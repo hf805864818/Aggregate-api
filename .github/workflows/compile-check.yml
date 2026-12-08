@@ -1,0 +1,49 @@
+﻿name: compile-check
+
+on:
+  push:
+    branches: [main, platform]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host:
+    name: cargo check (host)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri
+      - name: cargo check
+        working-directory: desktop-tauri/src-tauri
+        run: cargo check -p agent2api-server --locked
+
+  ios:
+    name: cargo check (aarch64-apple-ios)
+    runs-on: macos-15
+    timeout-minutes: 60
+    # 已知：上游 v3.6.4 的 iOS target 编不过（qoder_umid/discovery.rs E0282）。
+    # 平台层的 ios-target-fix 落地后去掉 continue-on-error。
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri
+      - name: cargo check (ios)
+        working-directory: desktop-tauri/src-tauri
+        run: cargo check -p agent2api-server --target aarch64-apple-ios --locked
+
+  security-gates:
+    name: security gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: run gates
+        run: sh scripts/security-gates.sh
