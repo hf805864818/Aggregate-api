@@ -125,10 +125,6 @@ chrono = "0.4"
 chrono-tz = "0.10"
 croner = "5.0"
 rquickjs = { version = "0.14", features = ["futures"] }
-# A2A-PLATFORM: rquickjs-sys 0.14 未提供 aarch64-apple-ios 的预生成绑定，
-# 打开 bindgen 特性让它按 target 现场生成（macOS runner 自带 libclang）。
-# 不 vendoring：整包含数百个 QuickJS C 源，进仓库不划算。
-rquickjs-sys = { version = "0.14", features = ["bindgen"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 futures = "0.3"
 tokio-stream = "0.1"
@@ -188,6 +184,11 @@ ed25519-dalek = { version = "2", default-features = false, features = ["fast", "
 
 # AutoClaw 凭证解密的 DPAPI（providers/autoclaw/crypto.rs）。仅 Windows
 # 目标生效；其它平台该适配器的「导入桌面端登录态」是桩实现。
+
+# A2A-PLATFORM: 仅 iOS 需要现场生成 rquickjs 绑定（其余平台有预生成文件）。
+# 放全局会让 host 构建也依赖 libclang；放这里只影响 iOS target。
+[target.'cfg(target_os = "ios")'.dependencies]
+rquickjs-sys = { version = "0.14", features = ["bindgen"] }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Security_Cryptography",
