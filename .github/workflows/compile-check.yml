@@ -17,9 +17,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop-tauri/src-tauri
+      # NOTE: 不用 --locked —— target 专属依赖（iOS 的 rquickjs-sys/bindgen）
+      # 会让 lock 需要重解析。S1 收尾时用专门的 lockfile 作业生成并提交一次。
       - name: cargo check
         working-directory: desktop-tauri/src-tauri
-        run: cargo check -p agent2api-server --locked
+        run: cargo check -p agent2api-server
 
   ios:
     name: cargo check (aarch64-apple-ios)
@@ -38,7 +40,7 @@ jobs:
           workspaces: desktop-tauri/src-tauri
       - name: cargo check (ios)
         working-directory: desktop-tauri/src-tauri
-        run: cargo check -p agent2api-server --target aarch64-apple-ios --locked
+        run: cargo check -p agent2api-server --target aarch64-apple-ios
 
   security-gates:
     name: security gates
