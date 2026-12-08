@@ -1,4 +1,4 @@
-use std::io::Read;
+﻿use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{atomic::{AtomicU8, Ordering}, OnceLock};
 
@@ -65,12 +65,21 @@ fn probe_native_jit_pipeline_flush() -> Result<(), String> {
     }
 }
 
-#[cfg(not(all(
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "android")
+// A2A-PLATFORM: iOS 单独处理（见下），这里排除掉它，避免重复定义。
+#[cfg(not(any(
+    all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")),
+    all(target_arch = "aarch64", target_os = "ios"),
 )))]
 fn probe_native_jit_pipeline_flush() -> Result<(), String> {
     Ok(())
+}
+
+// A2A-PLATFORM: iOS 禁止在数据页上取执行权（没有 JIT），cranelift 无法分配可执行内存。
+// 主动声明"不可 JIT"，让 configure_compatible_target() 切到 Pulley 解释执行。
+// 这样非越狱 / 签名安装也能跑 WASM 插件（性能低于 JIT，但能跑）。
+#[cfg(all(target_arch = "aarch64", target_os = "ios"))]
+fn probe_native_jit_pipeline_flush() -> Result<(), String> {
+    Err("iOS 不支持 JIT（无法分配可执行内存）".to_string())
 }
 
 fn pulley_host_target() -> &'static str {
@@ -91,7 +100,7 @@ fn native_jit_fallback_reason() -> Option<&'static str> {
                 crate::server::logging::log(
                     "[Plugin]",
                     &format!(
-                        "⚠️ 当前 ARM64 Linux 内核或容器环境不支持 membarrier（{reason}），Wasm 引擎已自动切换为解释执行兼容模式（{}）",
+                        "⚠️ 当前环境无法使用 Wasm JIT（{reason}），已自动切换为解释执行兼容模式（{}）",
                         pulley_host_target()
                     ),
                 );
