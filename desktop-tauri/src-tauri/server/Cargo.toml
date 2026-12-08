@@ -125,6 +125,10 @@ chrono = "0.4"
 chrono-tz = "0.10"
 croner = "5.0"
 rquickjs = { version = "0.14", features = ["futures"] }
+# A2A-PLATFORM: rquickjs-sys 0.14 未提供 aarch64-apple-ios 的预生成绑定，
+# 打开 bindgen 特性让它按 target 现场生成（macOS runner 自带 libclang）。
+# 不 vendoring：整包含数百个 QuickJS C 源，进仓库不划算。
+rquickjs-sys = { version = "0.14", features = ["bindgen"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 futures = "0.3"
 tokio-stream = "0.1"
