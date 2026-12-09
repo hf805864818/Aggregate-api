@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: ios-ipa
+
+# 在 macOS runner 上打出**未签名** IPA。
+#
+# 为什么是未签名：本仓库没有 Apple 开发者证书与描述文件（secrets=0），
+# 而我们要的产物正是"给用户自己签名安装"的那一份 —— 未签名 IPA 解包后
+# 由 Sideloadly / AltStore / TrollStore / 自签工具重签即可。
+#
+# 产物：App-ipa artifact，内含 App.ipa（Payload/App.app）。
+# 注意：未签名 IPA **不能**直接装进设备，也不代表 iOS 保活/本机网关已验证。
+#
+# 触发：手动 + oem-v* tag。macOS runner 分配不稳（历史上多次 15 分钟被取消），
+# 所以它是独立 workflow，不在任何 required checks 里。
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['oem-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: build unsigned ipa
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/mobile/package-lock.json
+
+      - name: 显示 Xcode 版本
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: 安装前端依赖
+        run: npm --prefix desktop-tauri/mobile ci --replace-registry-host=always
+
+      - name: 生成 iOS 模式的 web 产物
+        run: npm --prefix desktop-tauri/mobile run build:native
+
+      - name: 同步 Capacitor iOS 工程
+        working-directory: desktop-tauri/mobile
+        run: npx cap sync ios
+
+      - name: 列出 scheme（诊断用）
+        continue-on-error: true
+        working-directory: desktop-tauri/mobile/ios/App
+        run: xcodebuild -list -project App.xcodeproj
+
+      - name: xcodebuild（未签名）
+        working-directory: desktop-tauri/mobile/ios/App
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | xcpretty || xcodebuild \
+            -project App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: 打包未签名 IPA
+        run: |
+          APP="desktop-tauri/mobile/ios/App/build/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::找不到 $APP"
+            find desktop-tauri/mobile/ios/App/build -name "*.app" -maxdepth 6 || true
+            exit 1
+          fi
+          rm -rf Payload App.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry App.ipa Payload
+          ls -lh App.ipa
+          unzip -l App.ipa | head -n 20
+
+      - name: 检查 IPA 内容
+        run: |
+          unzip -p App.ipa "Payload/App.app/Info.plist" > /tmp/Info.plist
+          plutil -p /tmp/Info.plist | head -n 40
+          # 后台音频声明必须进包
+          plutil -p /tmp/Info.plist | grep -q "UIBackgroundModes" \
+            || { echo "::error::IPA 里没有 UIBackgroundModes"; exit 1; }
+          # web 产物必须在
+          unzip -l App.ipa | grep -q "Payload/App.app/public/index.html" \
+            || { echo "::error::IPA 里没有 web 产物"; exit 1; }
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: App-ipa
+          path: App.ipa
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
