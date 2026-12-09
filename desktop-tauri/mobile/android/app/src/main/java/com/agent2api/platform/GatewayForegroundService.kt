@@ -9,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -62,20 +63,20 @@ class GatewayForegroundService : Service() {
         // A2A-PLATFORM S-FGS-IMPL：重复 ACTION_START 不能再走一遍 native ——
         // 第二次若返回非 0，失败分支会把正在跑的网关 shutdown 掉。
         if (gatewayStarted) {
-            Log.i(TAG, "本机网关已在运行，忽略重复启动")
+            // 服务已经在跑，但参数仍要更新：用户可能只改了端口又点了一次「启动」。
+            // 本次不重启 native，只覆盖持久化值，下一次 START_STICKY 拉起按新参数回读。
+            if (intent != null) {
+                persistParams(readParams(intent))
+            }
+            Log.i(TAG, "本机网关已在运行，忽略重复启动（已更新持久化参数）")
             return START_STICKY
-        }
-
-        // START_STICKY 重启时系统给的是 null intent：home/ui/port 全丢。
-        // 骨架这里回落到默认值（home=filesDir、port=3065），真实接入要读持久化配置。
-        if (intent == null) {
-            Log.w(TAG, "系统重启拉起：intent 为 null，参数回落到默认值")
         }
 
         // 5 秒窗口内先进入前台，再碰 native——native start 可能读库、建目录、起插件。
         if (!enterForeground(TEXT_RUNNING)) {
-            // 前台化失败基本等于 Manifest 或权限没配好（类型不匹配 / 缺权限）。
-            // 继续跑下去只会被系统当成后台服务掐掉，不如立刻退出并把原因留在日志里。
+            // 前台化失败基本等于 Manifest 或权限没配好（类型不匹配 / 缺权限 / 后台启动被拦）。
+            // 继续跑下去只会被系统当成后台服务掐掉，不如立刻退出并把原因留给 UI。
+            recordError("进入前台失败：系统拒绝把本机网关放到前台（查 Logcat $TAG）")
             Log.e(TAG, "进入前台失败，放弃启动本机网关")
             shutdownGateway()
             stopSelf()
@@ -83,21 +84,38 @@ class GatewayForegroundService : Service() {
         }
         acquireWakeLock()
 
-        val home = intent?.getStringExtra(EXTRA_HOME) ?: filesDir.absolutePath
-        val ui = intent?.getStringExtra(EXTRA_UI).orEmpty()
-        val port = intent?.getIntExtra(EXTRA_PORT, DEFAULT_PORT) ?: DEFAULT_PORT
+        // START_STICKY 重启时系统给的是 null intent：home/ui/port 全丢。
+        // 正常启动时先落盘；重启时按落盘值回读。回读不到就不能假装还能跑。
+        val params = if (intent == null) {
+            val saved = loadParams()
+            if (saved == null) {
+                recordError("系统重启拉起服务，但 SharedPreferences(\"$PREFS_NAME\") 里没有可用的 home/port，已放弃启动")
+                Log.e(TAG, "系统重启拉起：持久化参数缺失，放弃启动")
+                shutdownGateway()
+                stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            Log.i(TAG, "系统重启拉起：从 SharedPreferences 回读参数 home=${saved.home} port=${saved.port}")
+            saved
+        } else {
+            readParams(intent).also { persistParams(it) }
+        }
 
         // 同步调用，仅为先定接口形状：真实接入要挪到工作线程（README 第 6 节）。
+        var failure: String? = null
         val code = try {
-            GatewayRuntime.start(home, ui, port)
+            GatewayRuntime.start(params.home, params.ui, params.port)
         } catch (error: RuntimeException) {
             // JNI 层抛出的运行时异常不能穿透到 onStartCommand（会直接把进程带走）。
             Log.e(TAG, "本机网关启动抛异常：${error.message}", error)
+            failure = "网关启动抛异常 ${error.javaClass.simpleName}: ${error.message}"
             -199
         }
         if (code != GatewayRuntime.OK) {
-            // 没有网关照要守的进程，就别留在前台空转：放锁、撤通知、退出。
-            // 失败原因已在 GatewayRuntime 里落日志并写进 lastError，由 UI 读取展示。
+            // 没有网关要守的进程，就别留在前台空转：放锁、撤通知、退出。
+            // 失败原因落进 SharedPreferences，LocalGatewayPlugin.status() 原样回给 UI。
+            recordError(failure ?: GatewayRuntime.lastError ?: "native start 返回错误码 $code")
             Log.e(TAG, "本机网关启动失败 code=$code err=${GatewayRuntime.lastError}")
             shutdownGateway()
             stopForeground(Service.STOP_FOREGROUND_REMOVE)
@@ -105,8 +123,9 @@ class GatewayForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        clearError()
         gatewayStarted = true
-        Log.i(TAG, "本机网关已启动 home=$home port=$port")
+        Log.i(TAG, "本机网关已启动 home=${params.home} port=${params.port}")
         return START_STICKY
     }
 
@@ -153,6 +172,54 @@ class GatewayForegroundService : Service() {
             gatewayStarted = false
         }
         releaseWakeLock()
+    }
+
+    // ── 参数持久化与失败原因 ────────────────────────────────────────────────
+
+    /** 服务实际使用的启动参数；`intent` 与 SharedPreferences 都归一到这个形状。 */
+    private data class GatewayParams(val home: String, val ui: String, val port: Int)
+
+    private fun prefs(): SharedPreferences =
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** 从启动 Intent 读参数：home 缺省 filesDir，port 缺省 3065，非法 port 回落默认值。 */
+    private fun readParams(intent: Intent): GatewayParams {
+        val home = intent.getStringExtra(EXTRA_HOME)?.takeIf { it.isNotBlank() }
+            ?: filesDir.absolutePath
+        val ui = intent.getStringExtra(EXTRA_UI).orEmpty()
+        val rawPort = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
+        val port = if (rawPort in MIN_PORT..MAX_PORT) rawPort else DEFAULT_PORT
+        return GatewayParams(home, ui, port)
+    }
+
+    private fun persistParams(params: GatewayParams) {
+        prefs().edit()
+            .putString(KEY_HOME, params.home)
+            .putString(KEY_UI, params.ui)
+            .putInt(KEY_PORT, params.port)
+            .apply()
+    }
+
+    /** 回读持久化参数；home/port 任一缺失或非法即视为不可用，返回 null。 */
+    private fun loadParams(): GatewayParams? {
+        val saved = prefs()
+        val home = saved.getString(KEY_HOME, null)?.takeIf { it.isNotBlank() } ?: return null
+        val port = saved.getInt(KEY_PORT, -1)
+        if (port !in MIN_PORT..MAX_PORT) return null
+        val ui = saved.getString(KEY_UI, "").orEmpty()
+        return GatewayParams(home, ui, port)
+    }
+
+    /** 把失败原因落成 UI 可读的一行；LocalGatewayPlugin.status() 读这个键。 */
+    private fun recordError(message: String?) {
+        val text = message?.takeIf { it.isNotBlank() } ?: "本机网关启动失败（原因未知）"
+        prefs().edit().putString(KEY_LAST_ERROR, text).apply()
+        Log.e(TAG, text)
+    }
+
+    /** 启动成功后清掉上一次的失败原因，避免 UI 一直显示旧错误。 */
+    private fun clearError() {
+        prefs().edit().remove(KEY_LAST_ERROR).apply()
     }
 
     // ── WakeLock ────────────────────────────────────────────────────────────
@@ -240,8 +307,23 @@ class GatewayForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)                  // API 26 以下才看这条
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
 
+        // 通知上直接给「停止」：用户不必打开 App 再找开关，点一下等于发 ACTION_STOP。
+        builder.addAction(NOTIFICATION_STOP_ICON, TEXT_STOP_ACTION, stopActionIntent())
         launchIntent()?.let { builder.setContentIntent(it) }
         return builder.build()
+    }
+
+    /**
+     * 「停止」按钮的 PendingIntent。服务正在跑（通知存在即证明它活着），
+     * 用 `getService` 把 ACTION_STOP 送进去即可，不会再撞后台启动 FGS 的限制。
+     */
+    private fun stopActionIntent(): PendingIntent {
+        val intent = Intent(this, GatewayForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        // minSdk 24 >= 23：FLAG_IMMUTABLE 恒可用；API 31+ 不显式指定可变性会抛异常。
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getService(this, REQUEST_CODE_STOP_INTENT, intent, flags)
     }
 
     /** 点通知回到宿主 App。宿主没有 LAUNCHER activity 时返回 null，不给点击入口。 */
@@ -274,19 +356,33 @@ class GatewayForegroundService : Service() {
         const val EXTRA_UI: String = "com.agent2api.platform.extra.UI"
         const val EXTRA_PORT: String = "com.agent2api.platform.extra.PORT"
 
+        /** 参数持久化：START_STICKY 重启时靠这组键回读 home/ui/port。 */
+        const val PREFS_NAME: String = "agent2api_gateway"
+        const val KEY_HOME: String = "home"
+        const val KEY_UI: String = "ui"
+        const val KEY_PORT: String = "port"
+
+        /** 最近一次启动失败的可读原因；LocalGatewayPlugin.status() 读它。 */
+        const val KEY_LAST_ERROR: String = "lastError"
+
+        private const val MIN_PORT: Int = 1
+        private const val MAX_PORT: Int = 65535
         private const val TAG: String = "A2A/GatewayService"
         private const val CHANNEL_NAME: String = "Agent2API 本机网关"
         private const val CHANNEL_DESC: String = "本机网关运行期间常驻，用于保持后台连接"
         private const val NOTIFY_TITLE: String = "Agent2API 本机网关"
         private const val TEXT_RUNNING: String = "网关在本机运行中"
         private const val TEXT_STOPPING: String = "正在停止本机网关"
+        private const val TEXT_STOP_ACTION: String = "停止"
         private const val REQUEST_CODE_CONTENT_INTENT: Int = 1
+        private const val REQUEST_CODE_STOP_INTENT: Int = 2
 
         /**
          * 系统内置图标，保证本文件不依赖 app module 的 `R` 即可编译。
          * 接入后换成 `R.drawable.ic_stat_gateway`（单色矢量 24dp）。
          */
         private val NOTIFICATION_ICON: Int = android.R.drawable.stat_sys_download
+        private val NOTIFICATION_STOP_ICON: Int = android.R.drawable.ic_menu_close_clear_cancel
 
         /**
          * 启动本机网关。`home` 为数据目录，`ui` 为静态前端资源目录（可空串），
@@ -294,21 +390,45 @@ class GatewayForegroundService : Service() {
          *
          * 用 `ContextCompat.startForegroundService`：API 26+ 直接调
          * `startService` 会在后台被系统拒掉。
+         *
+         * @return true 表示请求已交给系统；false 表示系统当场拒绝（服务不会起来），
+         *   此时失败原因已经写进 [KEY_LAST_ERROR]，`LocalGatewayPlugin.status()` 能直接回读。
          */
         @JvmStatic
-        fun start(context: Context, home: String, ui: String, port: Int) {
+        fun start(context: Context, home: String, ui: String, port: Int): Boolean {
             val intent = Intent(context, GatewayForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_HOME, home)
                 putExtra(EXTRA_UI, ui)
                 putExtra(EXTRA_PORT, port)
             }
-            try {
+            return try {
                 ContextCompat.startForegroundService(context, intent)
+                true
             } catch (error: RuntimeException) {
-                // Android 12+ 禁止从后台启动前台服务；崩溃会发生在调用方。
-                Log.w("A2A/GatewayService", "后台启动前台服务被拒：${error.message}")
+                // Android 12+ 禁止从后台启动前台服务：ForegroundServiceStartNotAllowedException
+                // 是在**调用方**这一侧抛出的，服务根本没起来，onStartCommand 没机会落盘。
+                val reason = describeStartFailure(error)
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_LAST_ERROR, reason)
+                    .apply()
+                Log.w(TAG, reason)
+                false
             }
+        }
+
+        /**
+         * 把系统拒绝翻译成 UI 能直接展示的一行。按类名判 `ForegroundServiceStartNotAllowedException`，
+         * 不直接引用该类：它 API 31 才存在，catch 类型写死会让低版本设备加载服务类时就报错。
+         */
+        private fun describeStartFailure(error: RuntimeException): String = when {
+            error.javaClass.simpleName == "ForegroundServiceStartNotAllowedException" ->
+                "系统拒绝启动前台服务（后台启动限制）：${error.message}"
+            error is SecurityException ->
+                "系统拒绝启动前台服务（缺少前台服务权限）：${error.message}"
+            else ->
+                "启动本机网关失败 ${error.javaClass.simpleName}: ${error.message}"
         }
 
         /**
