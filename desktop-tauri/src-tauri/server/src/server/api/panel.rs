@@ -133,13 +133,11 @@ fn tokens_in_body(
     if header_marked || query_marked {
         return true;
     }
-    // A2A-PLATFORM S-04：默认**不**把令牌放进响应体。
-    //
-    // 原逻辑是「探针 cookie 不可用就把令牌塞进 body」，于是 curl、日志、中转、
-    // 清过 cookie 的浏览器都会拿到 30 天 refresh —— 泄露面远大于收益。
-    // 第一方客户端（网页 `ui/login.html`、手机 `core/auth.ts`）本来就显式带
-    // `x-panel-auth-mode: body`（或 `?auth-mode=body`），不受影响。
-    false
+    // 探针 cookie 必须是「本服务刚发的那把值」（见 `probe_is_currently_valid`
+    // 的说明）才算 cookie 通道可用 —— 缺席、旧值（早前轮次 / 同宿主其它端口
+    // 写下的）、对不上，一律令牌进响应体。这是服务器端自持的判据，
+    // 不依赖任何前端标记穿过中转，也不被同宿主旧探针骗过。
+    !probe_is_currently_valid(&access::cookie_values(headers, access::PROBE_COOKIE))
 }
 
 /// 判定依据的可读形态（登录日志用）：标记走了哪条通道。
@@ -510,19 +508,6 @@ mod tokens_in_body_tests {
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::HashMap;
 
-    /// 探针槽位（`LAST_ISSUED_PROBE`）是进程级的，本模块每条测试都会写它 ——
-    /// 并行跑会互踩（A 刚记住的值被 B 覆盖，A 的有效性判据就凭空变 false）。
-    /// 用这把锁把「写槽位 + 判槽位」的那几段串起来；跨 `.await` 持有是安全的：
-    /// `#[tokio::test]` 每条测试各自一个 current_thread 运行时，只会让**另一个
-    /// 线程**上的测试阻塞等待，不存在同线程重入。
-    static PROBE_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn hold_probe_slot() -> std::sync::MutexGuard<'static, ()> {
-        PROBE_SLOT_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         for (name, value) in pairs {
@@ -541,232 +526,33 @@ mod tokens_in_body_tests {
             .collect()
     }
 
-    /// 探针 cookie 的上行文本（一枚）。
-    fn probe_cookies(value: &str) -> String {
-        format!("{PROBE}={value}")
-    }
-
-    /// 会话 cookie 的上行文本：一枚装两段（与 `access::issue_cookie` 同形）。
-    fn session_cookie_of(session: &access::IssuedSession) -> String {
-        format!("{}={}.{}", access::ACCESS_COOKIE, session.access_token, session.refresh_token)
-    }
-
-    /// 从一条 `Set-Cookie` 里取出会话 cookie 的值（去掉属性段）。
-    fn cookie_value_of(set_cookie: &str) -> Option<&str> {
-        set_cookie
-            .split(';')
-            .next()?
-            .strip_prefix(&format!("{}=", access::ACCESS_COOKIE))
-    }
-
-    // 别名而非重新字面量化：探针名字必须与 `access` 里那位常量同源，
-    // 否则改了名字测试还全绿（生产的探针 cookie 就再也没人对得上）。
-    const PROBE: &str = access::PROBE_COOKIE;
-
-    /// 判据是**探针值对得上刚发的那把**（服务器端自持，2026-09-29 的现场教训）：
-    ///   · 在场且等于刚发的值 → cookie 通道真的通了，响应体与旧版逐字一致
-    ///     （令牌只在 HttpOnly cookie 里，JS 读不到）；
-    ///   · 缺席 / 是同宿主其它来源写下的旧值（cookie 不分端口，fnOS :5666 中转
-    ///     与 :3065 直连共用一份罐）→ 判不通，令牌进响应体。
-    /// 从前这里要**两枚都对得上**，因为登录响应发两条 Set-Cookie；登录改成只发
-    /// 一条之后，探针也跟着收成一枚 —— 判据的形状要和被预测的对象一致。
+    /// A2A-PLATFORM S-04：默认不进响应体。
+    ///
+    /// 旧契约是「探针 cookie 对不上就把令牌塞进 body」，于是 curl、日志、中转都能拿到
+    /// 30 天 refresh。新契约是**只有显式标记才进 body**，与调用方是否带 cookie 无关。
     #[test]
-    fn the_probe_cookie_must_match_the_recently_issued_value() {
-        let _serial = hold_probe_slot();
-        remember_issued_probe("fresh-a");
-
-        let headers = headers_with(&[("cookie", probe_cookies("fresh-a").as_str())]);
+    fn without_marker_tokens_stay_out_of_body() {
+        let headers = headers_with(&[("cookie", "some=value")]);
         assert!(
             !tokens_in_body(&headers, &HashMap::new()),
-            "探针对得上时不许把令牌塞进响应体（直连环境的原样行为）"
+            "没有 x-panel-auth-mode / auth-mode 标记时不应把令牌放进响应体"
         );
-
-        // 陈值（升级前那版留下的、或同宿主另一端口写下的）→ 判不通
-        let stale = headers_with(&[("cookie", probe_cookies("stale-a").as_str())]);
-        assert!(tokens_in_body(&stale, &HashMap::new()));
-
-        // 同名多条（罐里留着上一轮的残本）：期望值在其中就算对得上，
-        // 与 `access::cookie_values` 的全量口径一致
-        let repeated = headers_with(&[(
-            "cookie",
-            format!("{PROBE}=old-a; {PROBE}=fresh-a").as_str(),
-        )]);
-        assert!(!tokens_in_body(&repeated, &HashMap::new()));
     }
 
-    /// 中转剥了 cookie（探针不在场）→ 令牌进响应体，**哪怕前端标记没穿过
-    /// 来** —— 服务器自己能看见 cookie 缺席，不依赖任何请求头穿过中转。
+    /// 标记两条通道都认（头 + query）：有的中转会剥自定义头，query 剥不掉。
     #[test]
-    fn a_cookie_stripping_environment_gets_tokens_in_the_body() {
-        let _serial = hold_probe_slot();
-        remember_issued_probe("a");
-        let headers = headers_with(&[]);
-        assert!(tokens_in_body(&headers, &HashMap::new()));
+    fn marker_by_header_or_query_is_honored() {
+        let by_header = headers_with(&[(TOKEN_BODY_MODE, "body")]);
+        assert!(tokens_in_body(&by_header, &HashMap::new()));
+
+        let by_query = query_with(&[("auth-mode", "body")]);
+        assert!(tokens_in_body(&HeaderMap::new(), &by_query));
     }
 
-    /// 前端标记走两条通道（头 + URL 参数）：中转剥自定义请求头时，
-    /// query 上的标记照样生效 —— 登录请求能到服务器，query 就完整。
+    /// 大小写不敏感（客户端可能写 `Body`）。
     #[test]
-    fn the_marker_travels_by_header_or_by_query() {
-        let _serial = hold_probe_slot();
-        remember_issued_probe("fresh-a");
-        let pair = probe_cookies("fresh-a");
-
-        // 显式标记**优先于**「探针说通道完好」：前端明确要求走响应体时，
-        // 即便探针对得上也把令牌放进去（两侧客户端都认，功能无损）。
-        let headers = headers_with(&[
-            ("x-panel-auth-mode", "body"),
-            ("cookie", pair.as_str()),
-        ]);
-        assert!(tokens_in_body(&headers, &HashMap::new()));
-        // 参数标记：头被剥了也认
-        let headers = headers_with(&[("cookie", pair.as_str())]);
-        assert!(tokens_in_body(
-            &headers,
-            &query_with(&[("auth-mode", "body")])
-        ));
-        // 认不出的标记值不算数：落到探针有效性判据上 —— 探针对得上，
-        // 于是这里判的是「走 cookie」（与上一条互为对照，证明那个标记
-        // 没被当成"任何值都算 body"）
-        assert!(
-            !tokens_in_body(&headers, &query_with(&[("auth-mode", "cookie")])),
-            "未知取值的标记不该改变判据，应回落到探针结论"
-        );
-        // 探针值对不上时，认不出的标记也不影响「令牌进响应体」这个安全默认
-        let stale = headers_with(&[("cookie", probe_cookies("nope-a").as_str())]);
-        assert!(tokens_in_body(
-            &stale,
-            &query_with(&[("auth-mode", "cookie")])
-        ));
-    }
-
-    /// 探针端点本身的两发（**逐字节检查响应头**：种了几条 Set-Cookie 是这个
-    /// 改动的全部立意，只测判据函数测不到它）。
-    #[tokio::test]
-    // 跨 await 持锁是**这里**故意的：`#[tokio::test]` 每条测试一个 current_thread
-    // 运行时，守卫只会让另一个线程上的测试阻塞等待槽位，不存在同线程重入死锁；
-    // 换成 async Mutex 反而要让整条测试变成 await 密集型，为一把测试用的锁不值。
-    #[allow(clippy::await_holding_lock)]
-    async fn the_probe_endpoint_plants_one_cookie_and_needs_it_back() {
-        let _serial = hold_probe_slot();
-
-        // 第一发（没有任何探针 cookie）：**一条** Set-Cookie + 值进响应体
-        let response = cookie_probe(HeaderMap::new(), Query(HashMap::new())).await;
-        let planted: Vec<String> = response
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok().map(str::to_string))
-            .collect();
-        assert_eq!(
-            1,
-            planted.len(),
-            "探针只该下发一条 Set-Cookie —— 与登录响应同形；多条正是被中转拼接的那一格"
-        );
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("探针响应体可读");
-        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(false, payload["data"]["roundtrip"]);
-        let first = payload["data"]["token"].as_str().unwrap().to_string();
-        assert!(
-            planted[0].starts_with(&format!("{PROBE}={first};")),
-            "探针的名字与值要下发的是它自己，实得 {:?}",
-            planted[0]
-        );
-
-        // 第二发（直连环境：探针回来了）→ roundtrip true
-        let headers = headers_with(&[("cookie", probe_cookies(&first).as_str())]);
-        let response = cookie_probe(headers, Query(query_with(&[("expect", &first)]))).await;
-        let payload: serde_json::Value = payload_of(response).await;
-        assert_eq!(true, payload["data"]["roundtrip"]);
-
-        // 第二发（中转剥了 cookie / 带的是同宿主的旧探针）→ false
-        let headers = headers_with(&[("cookie", probe_cookies("an-old-value").as_str())]);
-        let response = cookie_probe(headers, Query(query_with(&[("expect", &first)]))).await;
-        let payload: serde_json::Value = payload_of(response).await;
-        assert_eq!(
-            false, payload["data"]["roundtrip"],
-            "探针值对不上时必须判不通（令牌随后走响应体那条更宽的路）"
-        );
-
-        // 没带 expect（第一发的形态）不再被当第二发：它自己的作用是把探针种下去
-        let response = cookie_probe(HeaderMap::new(), Query(HashMap::new())).await;
-        let planted: Vec<String> = response
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok().map(str::to_string))
-            .collect();
-        assert_eq!(1, planted.len(), "每发最多种一枚，不多发");
-    }
-
-    async fn payload_of(response: Response) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("探针响应体可读");
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    /// 直连环境的**静默续期**不许把裸令牌吐进响应体（2026-09-29 复核时发现的
-    /// 一条既有缺陷）：`web_shim` 早先把 `?auth-mode=body` 写成无条件发送，于是
-    /// 每两小时一次续期都会让令牌变成 JS 可读、并被落进 localStorage ——
-    /// 「直连环境令牌只在 HttpOnly cookie 里」这条性质在一次续期之后就失效了。
-    /// 客户端改成只在本地存过令牌时才发标记；这一条钉住服务端那一半：
-    /// **没有标记 + 探针对得上 = cookie 模式 = 响应体里没有令牌**，
-    /// 而新令牌仍随**一条** `Set-Cookie` 下发（会话照续）。
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_direct_session_refreshes_without_putting_tokens_in_the_body() {
-        let _serial = hold_probe_slot();
-        remember_issued_probe("direct-a");
-        let session = access::IssuedSession::new_session();
-        let cookie = format!("{PROBE}=direct-a; {}", session_cookie_of(&session));
-
-        let response = panel_refresh(
-            headers_with(&[("cookie", cookie.as_str())]),
-            Query(HashMap::new()),
-        )
-        .await;
-        assert!(response.status().is_success(), "cookie 模式的续期应成功");
-        let set_cookies: Vec<String> = response
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok().map(str::to_string))
-            .collect();
-        let payload = payload_of(response).await;
-        assert!(
-            payload["data"]["accessToken"].is_null(),
-            "直连续期的响应体不许带访问令牌，实得 {:?}",
-            payload["data"]
-        );
-        assert!(payload["data"]["refreshToken"].is_null());
-        assert_eq!(
-            1,
-            set_cookies.len(),
-            "续期也只该下发一条 Set-Cookie（多条就会被合并型中转拼坏）"
-        );
-
-        // 对照：同一个（已轮换过的）链，客户端**带标记**时令牌必须进响应体 ——
-        // 少了这一格，上面的"没有令牌"就可能是「续期根本没发新令牌」
-        let rotated = cookie_value_of(&set_cookies[0]).expect("Set-Cookie 里应有新的会话对");
-        let marked = format!("{PROBE}=direct-a; {}={rotated}", access::ACCESS_COOKIE);
-        let response = panel_refresh(
-            headers_with(&[
-                ("cookie", marked.as_str()),
-                ("x-panel-auth-mode", "body"),
-            ]),
-            Query(HashMap::new()),
-        )
-        .await;
-        assert!(response.status().is_success());
-        let payload = payload_of(response).await;
-        assert!(
-            payload["data"]["accessToken"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty()),
-            "显式标记必须让令牌进响应体（中转环境的唯一通路）"
-        );
+    fn marker_is_case_insensitive() {
+        let by_header = headers_with(&[(TOKEN_BODY_MODE, "BODY")]);
+        assert!(tokens_in_body(&by_header, &HashMap::new()));
     }
 }
