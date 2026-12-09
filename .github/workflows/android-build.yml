@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: android-build
+
+# 让 Android 工程在 CI 里真的编译一次。
+#
+# 为什么单独一个 workflow：`compile-check` 只跑 host 的 cargo check，
+# `frontend-artifacts` 只校验 web 产物；Kotlin / Gradle / Manifest 的改动
+# 此前**没有任何门禁**，写错了要等出包才发现。
+#
+# 非阻塞：它不在分支保护的 required checks 里。等这条链稳定跑绿几次，
+# 再把它加进去。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, beta]
+    paths:
+      - 'desktop-tauri/mobile/android/**'
+      - 'desktop-tauri/mobile/src/**'
+      - 'desktop-tauri/mobile/package.json'
+      - 'desktop-tauri/mobile/package-lock.json'
+      - '.github/workflows/android-build.yml'
+  pull_request:
+    branches: [main, beta]
+    paths:
+      - 'desktop-tauri/mobile/android/**'
+      - '.github/workflows/android-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  assemble:
+    name: assembleDebug
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/mobile/package-lock.json
+
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 安装 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装前端依赖
+        run: npm --prefix desktop-tauri/mobile ci --replace-registry-host=always
+
+      - name: 生成 APK 模式的 web 产物
+        run: npm --prefix desktop-tauri/mobile run build:native
+
+      - name: 同步 Capacitor 工程
+        working-directory: desktop-tauri/mobile
+        run: npx cap sync android
+
+      - name: gradle assembleDebug
+        working-directory: desktop-tauri/mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: 上传 APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: desktop-tauri/mobile/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
+          retention-days: 7
