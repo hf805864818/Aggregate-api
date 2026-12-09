@@ -16,13 +16,14 @@ pub const BUILTIN_SUBSCRIPTION_IDS: [&str; 5] = [
 /// 非官方签名的插件包不得声明这些 id；声明即拒绝（`ownership` 层启动拒绝 +
 /// 所有权过滤）。`custom-` 前缀是用户自建通道的命名空间，同样不向第三方包
 /// 开放 —— 否则第三方包可以抢先占用用户后续要创建的通道 id。
-pub const BUILTIN_CHANNEL_IDS: [&str; 6] = [
-    "workbuddy",
-    "zcode",
-    "trae",
-    "qoder",
-    "catpaw",
-    "loomy",
+pub const BUILTIN_CHANNEL_IDS: &[&str] = &[
+    // 与 `providers::PROVIDERS` 逐项对齐（29 家）。漏一个，未签名原生 pack
+    // 就能声明那个 id 接手该家的全部流量。
+    "workbuddy", "workbuddy-intl", "raccoon", "catpaw", "autoclaw", "autoclaw-intl",
+    "qoder", "qoder-intl", "cline-free", "cline-pass", "accio", "accio-cn",
+    "zcode", "zcode-intl", "codearts", "trae", "loomy", "kuku", "monkeycode",
+    "monkeycode-intl", "commandcode", "antigravity", "officeace", "orcaterm",
+    "chatglm", "modelscope", "modelscope-intl", "atomcode", "lobsterai",
 ];
 
 /// `custom-` 前缀的内置通道命名空间。

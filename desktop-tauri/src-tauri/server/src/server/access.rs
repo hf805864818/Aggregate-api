@@ -1335,6 +1335,25 @@ pub fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
     rightmost.eq_ignore_ascii_case("https")
 }
 
+/// XFF 的全部跳，按「客户端 → 代理」顺序（左到右）。
+///
+/// A2A-PLATFORM S-06-IMPL：多跳代理时不能只取最右一跳 —— 那是**最近的代理**，
+/// 不是客户端；代理后面的所有用户会因此共用一把锁。调用方应从右向左跳过
+/// 自己信任的代理，取第一个不可信地址。
+fn forwarded_for_hops(headers: &HeaderMap) -> Vec<String> {
+    let mut hops = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        let Ok(text) = value.to_str() else { continue };
+        for hop in text.split(',') {
+            let hop = hop.trim();
+            if !hop.is_empty() {
+                hops.push(hop.to_string());
+            }
+        }
+    }
+    hops
+}
+
 /// 判定真实来源，`rules` 显式传入（单测据此构造可信/不可信两类对端）。
 fn origin_with(rules: &[ProxyRule], peer: SocketAddr, headers: &HeaderMap) -> ClientOrigin {
     if !peer_is_trusted(peer.ip(), rules) {
@@ -1344,9 +1363,14 @@ fn origin_with(rules: &[ProxyRule], peer: SocketAddr, headers: &HeaderMap) -> Cl
             via_trusted_proxy: false,
         };
     }
-    // 对端可信：取最右一跳；缺失 / 空 / 解析不出 IP 一律**回落对端**，不猜。
-    let ip = rightmost_forwarded_for(headers)
-        .and_then(|hop| hop.parse::<IpAddr>().ok())
+    // 对端可信：从右向左跳过**同样是可信代理**的跳，取第一个不可信地址。
+    // 单层代理时这就是最右一跳；多跳时不会把中间代理当成客户端。
+    // 缺失 / 空 / 解析不出 / 全是可信地址：一律回落到对端，不猜。
+    let ip = forwarded_for_hops(headers)
+        .into_iter()
+        .rev()
+        .filter_map(|hop| hop.parse::<IpAddr>().ok())
+        .find(|hop| !peer_is_trusted(*hop, rules))
         .unwrap_or_else(|| peer.ip());
     ClientOrigin {
         ip,
@@ -1523,6 +1547,9 @@ pub fn login_locked_for(source: IpAddr, username: &str) -> bool {
     if identity_locked {
         return true;
     }
+    if source.is_loopback() {
+        return false;
+    }
     let key = lock_ip(source);
     let table = match ip_flood().lock() {
         Ok(table) => table,
@@ -1537,7 +1564,11 @@ pub fn login_locked_for(source: IpAddr, username: &str) -> bool {
 /// 登录失败：身份计数 +1，同一 IP 的总体计数 +1；各自达到阈值就锁一段时间。
 pub fn record_login_failure_for(source: IpAddr, username: &str) {
     record_identity_failure(source, username);
-    record_ip_failure(source);
+    // 同机反代下所有请求都落在 127.0.0.1；给回环地址记「出口喷洒」等于
+    // 把整台机器后面的所有用户一起锁死。IP 维度只对可区分的来源生效。
+    if !source.is_loopback() {
+        record_ip_failure(source);
+    }
 }
 
 /// 登录成功：清空该身份与**该 IP 总体**的失败记录。

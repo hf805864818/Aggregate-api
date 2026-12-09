@@ -93,8 +93,17 @@ fn strict_unregistered_credentials() -> bool {
 /// 把返回给插件的 secret 裁空并显式标记不可用。
 fn redact_credentials(account: &mut Value) {
     if let Some(fields) = account.as_object_mut() {
-        fields.insert("secret".to_string(), Value::String(String::new()));
+        // S-08：secret 正常是对象，裁空时必须保持「对象或 null」的形状，
+        // 否则按 `secret: object` 反序列化的插件会直接解析失败。
+        fields.insert("secret".to_string(), Value::Null);
         fields.insert("credential_available".to_string(), Value::Bool(false));
+        fields.insert("credential_trust".to_string(), Value::String("unsigned".to_string()));
+    }
+}
+
+fn set_credential_trust(account: &mut Value, trust: &str) {
+    if let Some(fields) = account.as_object_mut() {
+        fields.insert("credential_trust".to_string(), Value::String(trust.to_string()));
     }
 }
 
@@ -486,7 +495,9 @@ impl AccountStore {
         // （脚本插件 / 内置 provider）默认放行但标 unknown，严格模式才裁剪。
         let provider = record.provider();
         match provider_credential_trust(&provider) {
-            ProviderCredentialTrust::OfficialSigned => {}
+            ProviderCredentialTrust::OfficialSigned => {
+                set_credential_trust(&mut account, "official");
+            }
             ProviderCredentialTrust::UnsignedPack => redact_credentials(&mut account),
             ProviderCredentialTrust::Unregistered => {
                 let strict = strict_unregistered_credentials();
@@ -494,12 +505,7 @@ impl AccountStore {
                 if strict {
                     redact_credentials(&mut account);
                 }
-                if let Some(fields) = account.as_object_mut() {
-                    fields.insert(
-                        "credential_trust".to_string(),
-                        Value::String("unknown".to_string()),
-                    );
-                }
+                set_credential_trust(&mut account, "unknown");
             }
         }
         Some(account)
