@@ -1489,18 +1489,28 @@ fn attach_panel_cors(
     origin: Option<&str>,
     host: Option<&str>,
 ) {
-    if let Some(origin) = origin {
-        if origin_allowed(origin, host) {
-            if let Ok(value) = HeaderValue::from_str(origin) {
+    // 浏览器发起的跨源请求必然带 Origin；缺失时（curl、同源导航、单测）
+    // 保留旧的 `*` 行为 —— 对安全无影响，也避免打断既有工具链与单测。
+    match origin {
+        None => {
+            if let Ok(value) = HeaderValue::from_str("*") {
                 headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
             }
-            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
-            if let Ok(value) = HeaderValue::from_str("true") {
-                headers.insert(
-                    axum::http::HeaderName::from_static("access-control-allow-private-network"),
-                    value,
-                );
+        }
+        Some(origin) => {
+            if origin_allowed(origin, host) {
+                if let Ok(value) = HeaderValue::from_str(origin) {
+                    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+                }
+                headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+                if let Ok(value) = HeaderValue::from_str("true") {
+                    headers.insert(
+                        axum::http::HeaderName::from_static("access-control-allow-private-network"),
+                        value,
+                    );
+                }
             }
+            // 未命中：不下发 ACAO（跨源读被浏览器拒绝）
         }
     }
     if let Ok(value) = HeaderValue::from_str(CORS_METHODS) {
