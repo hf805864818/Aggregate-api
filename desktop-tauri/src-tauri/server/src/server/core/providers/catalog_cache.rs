@@ -116,6 +116,57 @@ fn db() -> Option<Db> {
     DB.get().and_then(|slot| slot.as_ref()).cloned()
 }
 
+/// A2A-PLATFORM S2-A ─────────────────────────────────────────────
+///
+/// 缓存按**接入档案的代数**分键：`g{generation}:{scope}`。
+///
+/// 为什么必须这样：一台设备可以有多条接入方式（本机 / 不同网关），而模型目录、
+/// 头像、会话缓存都来自「某一条接入方式」。切到另一条之后仍读旧键，用户会看到
+/// 上一个网关的模型清单与头像 —— 这就是「切了服务器还显示旧数据」。
+/// `profiles::activate` 每次切换都把 `generation` +1，于是旧键自然失效；
+/// 旧键不立刻删（切回去时还能命中同一代），只在超过 7 天后清掉。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn scope_key(db: &Db, scope: &str) -> String {
+    let generation = crate::server::core::profiles::generation(db);
+    format!("g{generation}:{scope}")
+}
+
+/// `g12:workbuddy` → `workbuddy`；不带代前缀的旧键原样返回。
+fn strip_generation(key: &str) -> String {
+    match key.split_once(':') {
+        Some((prefix, scope))
+            if prefix.starts_with('g')
+                && prefix.len() > 1
+                && prefix[1..].chars().all(|c| c.is_ascii_digit()) =>
+        {
+            scope.to_string()
+        }
+        _ => key.to_string(),
+    }
+}
+
+/// 清掉**非当前代**且超过 7 天的条目（当前代永不清理）。
+fn prune_other_generations(all: &mut Map<String, Value>, current: &str) {
+    const STALE_MS: i64 = 7 * 86_400_000;
+    let now = now_ms();
+    all.retain(|key, entry| {
+        let Some((prefix, _)) = key.split_once(':') else {
+            return true;
+        };
+        if !prefix.starts_with('g') || prefix == current {
+            return true;
+        }
+        let at = entry.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
+        now.saturating_sub(at) <= STALE_MS
+    });
+}
+
 /// 读一份缓存。库不可用 / 键不存在 / 值不是合法 JSON / 这一家没有条目 → `None`。
 ///
 /// `None` 的语义是「没有可用的缓存」，调用方据此保持原状（各家回落到静态
@@ -124,7 +175,9 @@ fn db() -> Option<Db> {
 pub fn load(scope: &str) -> Option<CachedCatalog> {
     let db = db()?;
     let all = db.with(read_all).flatten()?;
-    let entry = all.get(scope)?;
+    // A2A-PLATFORM S2-A：按当前接入档案的代数取键。
+    let key = scope_key(&db, scope);
+    let entry = all.get(&key)?;
     let models = entry.get("models").and_then(Value::as_array).cloned()?;
     // 空清单不算缓存：它表达的是「这次没拉到东西」，装回去等于把目录清空
     if models.is_empty() {
@@ -144,13 +197,13 @@ pub fn save(scope: &str, models: &[Value], fetched_at: i64) {
         return;
     }
     let Some(db) = db() else { return };
+    let key = scope_key(&db, scope);
+    let generation = key.split_once(':').map(|(p, _)| p.to_string()).unwrap_or_default();
     let written = db
         .with(|conn| {
             let mut all = read_all(conn).unwrap_or_default();
-            all.insert(
-                scope.to_string(),
-                json!({ "models": models, "fetchedAt": fetched_at }),
-            );
+            prune_other_generations(&mut all, &generation);
+            all.insert(key.clone(), json!({ "models": models, "fetchedAt": fetched_at }));
             write_all(conn, &all)
         })
         .unwrap_or(false);
@@ -168,9 +221,10 @@ pub fn load_legacy(provider: &str) -> Option<CachedCatalog> {
 
 pub fn save_migrated(scope: &str, cached: CachedCatalog) -> Option<CachedCatalog> {
     let Some(db) = db() else { return Some(cached) };
+    let key = scope_key(&db, scope);
     let (catalog, written) = db.with(|conn| {
         let mut all = read_all(conn).unwrap_or_default();
-        if let Some(entry) = all.get(scope) {
+        if let Some(entry) = all.get(&key) {
             if let Some(models) = entry.get("models").and_then(Value::as_array) {
                 if models.iter().any(|model| model.get("id").and_then(Value::as_str)
                     .is_some_and(|id| !id.trim().is_empty()))
@@ -182,7 +236,7 @@ pub fn save_migrated(scope: &str, cached: CachedCatalog) -> Option<CachedCatalog
                 }
             }
         }
-        all.insert(scope.to_string(), json!({ "models": cached.models, "fetchedAt": cached.fetched_at }));
+        all.insert(key.clone(), json!({ "models": cached.models, "fetchedAt": cached.fetched_at }));
         let written = write_all(conn, &all);
         (cached, written)
     })?;
@@ -203,7 +257,7 @@ pub fn cached_scopes() -> Vec<(String, i64)> {
                 return None;
             }
             let at = entry.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
-            Some((scope.clone(), at))
+            Some((strip_generation(scope), at))
         })
         .collect()
 }
