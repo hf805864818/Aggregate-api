@@ -19,6 +19,40 @@ const PUBLIC_KEY: &str = "pluginPublic";
 /// 台账键的前缀：`pluginLedger.<kind>`。
 const LEDGER_PREFIX: &str = "pluginLedger.";
 
+/// A2A-PLATFORM S-08-IMPL
+/// 判定某个 provider 是否由**官方签名**的插件包声明。
+///
+/// 依据（在只改本文件、不改 `bootstrap.rs` 的前提下，只能按 provider 反查）：
+///   1. `plugins.json` 的 `PackRegistry` 为每个已安装包保存 `signed`；
+///      该字段只在 `install::verify_signature` 用内置 `OFFICIAL_PUBKEYS`
+///      验签通过后为 true。
+///   2. provider 与包的归属由包的 `manifest_providers` 声明决定。按注册表
+///      顺序取第一个**受支持且已启用**且声明该 provider 的包，与
+///      `ownership::owners` 的「受支持」判定一致；包没启用就没有进程在跑，
+///      不需要下发凭证。
+///   3. 找不到这样的包（未安装、注册表损坏退化为空表、纯内置 provider）
+///      时按非官方处理 —— 失败关闭，宁可裁掉凭证也不外泄。
+///
+/// 这是过渡实现：`StoreCallbacks` 没有调用方 pack id，只能推断。后续若
+/// bootstrap 把调用方 pack id 注入回调，应改成直接读调用方的签名状态并删除
+/// 本函数。每次读账号都会读一遍注册表并按包做一次形态检查；插件账号读不是
+/// 热路径，先不为它加缓存，避免注册表变更后缓存不一致。
+fn official_signed_provider(provider: &str) -> bool {
+    crate::server::core::plugin_host::PackRegistry::load()
+        .packs
+        .iter()
+        .find(|pack| {
+            pack.enabled
+                && crate::server::core::plugin_host::support_state(*pack)
+                    == crate::server::core::plugin_host::PackSupportState::Supported
+                && pack
+                    .manifest_providers
+                    .iter()
+                    .any(|item| item.id.as_str() == provider)
+        })
+        .is_some_and(|pack| pack.signed)
+}
+
 /// 网关骨架键：这些**不进**摊平后的 secret（它们是记录的元数据，不是凭证）。
 ///
 /// ── 为什么需要这张表 ────────────────────────────────────────
@@ -371,7 +405,7 @@ impl AccountStore {
                 None => serde_json::json!({ "state": "unset" }),
             }
         };
-        Some(serde_json::json!({
+        let mut account = serde_json::json!({
             "id": record.id(),
             "provider": record.provider(),
             "identity": record.get("pluginIdentity").cloned().unwrap_or_else(|| Value::String(record.id().to_string())),
@@ -380,7 +414,18 @@ impl AccountStore {
             "desktop": record.get("desktop").and_then(Value::as_bool).unwrap_or(false),
             "maxConcurrentConfigured": record.get("maxConcurrent").and_then(Value::as_u64).unwrap_or(0),
             "proxy": proxy,
-        }))
+        });
+        // A2A-PLATFORM S-08-IMPL
+        // 非官方签名包只拿到账号的公开字段：secret 置空并显式标记不可用，避免
+        // 第三方面板直接拿到 accessToken / refreshToken / cookie 明文。
+        // 官方签名包保持原样（不新增字段，兼容现有插件契约）。
+        if !official_signed_provider(record.provider().as_str()) {
+            if let Some(fields) = account.as_object_mut() {
+                fields.insert("secret".to_string(), Value::String(String::new()));
+                fields.insert("credential_available".to_string(), Value::Bool(false));
+            }
+        }
+        Some(account)
     }
 
     /// 一条账号记录属于哪个 provider（不存在时 `None`）。
