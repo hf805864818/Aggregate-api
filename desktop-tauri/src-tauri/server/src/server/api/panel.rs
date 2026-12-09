@@ -288,6 +288,22 @@ pub async fn panel_setup(
     if access::admin_registered() {
         return management_error(409, "管理员账号已存在，无需重复注册");
     }
+    // A2A-PLATFORM S-03：首次注册只允许本机。
+    //
+    // 未注册窗口在 0.0.0.0 / Docker 默认监听下可被任意来源抢注（三轮审计 P0-S2），
+    // 而 `/api/panel/` 前缀又被闸门豁免，CAPTCHA 只是 PoW 挡不住脚本。
+    // 远程部署若确需远程注册，显式设置 AGENT2API_SETUP_ALLOW_REMOTE=1。
+    let allow_remote = std::env::var("AGENT2API_SETUP_ALLOW_REMOTE").ok().as_deref() == Some("1");
+    if !allow_remote && !addr.ip().is_loopback() {
+        logging::log(
+            "[Security]",
+            &format!("⛔ 拒绝远程管理员注册（来源 {}）", addr.ip()),
+        );
+        return errors::management_error(
+            403,
+            "首次注册仅允许在本机进行；如需远程注册，请设置 AGENT2API_SETUP_ALLOW_REMOTE=1",
+        );
+    }
     let payload = parse_body(&body).unwrap_or(serde_json::Value::Null);
     if let Err(response) = check_captcha(&payload, state.local_panel).await {
         return response;
