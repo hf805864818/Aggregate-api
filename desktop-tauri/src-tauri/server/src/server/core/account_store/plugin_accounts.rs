@@ -4,6 +4,9 @@
 //! 记录的优先级、并发与冷却逻辑。`source` 只记来源，provider runtime id 才是归属。
 //! 旧插件继续使用 `plugin_upsert_account`，本体使用带来源的同一落库内核。
 
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
 use serde_json::{Map, Value};
 
 use crate::server::core::account_store::state::StoredAccount;
@@ -18,6 +21,100 @@ const SECRET_KEY: &str = "pluginSecret";
 const PUBLIC_KEY: &str = "pluginPublic";
 /// 台账键的前缀：`pluginLedger.<kind>`。
 const LEDGER_PREFIX: &str = "pluginLedger.";
+
+/// 严格模式环境变量：设为 `1` 时，来源未登记的 provider 也裁剪凭证。
+const STRICT_PLUGIN_CREDENTIALS_ENV: &str = "AGENT2API_STRICT_PLUGIN_CREDENTIALS";
+
+/// A2A-PLATFORM S-08-IMPL
+/// 账号凭证的信任档位（按 provider 反查 `plugins.json` 的声明包得到）。
+enum ProviderCredentialTrust {
+    /// 有受支持且已启用的官方签名包声明该 provider：按官方通道处理。
+    OfficialSigned,
+    /// 有受支持且已启用的包声明，但包不是官方签名（原生第三方 pack）。
+    UnsignedPack,
+    /// 没有任何受支持且已启用的 `InstalledPack` 声明该 provider：
+    /// 脚本插件（Magpie）或内置 provider，来源未登记。
+    Unregistered,
+}
+
+/// A2A-PLATFORM S-08-IMPL
+/// 判定某个 provider 当前落在哪个信任档位。
+///
+/// 依据（在只改本文件、不改 `bootstrap.rs` 的前提下，只能按 provider 反查）：
+///   1. `plugins.json` 的 `PackRegistry` 为每个已安装包保存 `signed`；
+///      该字段只在 `install::verify_signature` 用内置 `OFFICIAL_PUBKEYS`
+///      验签通过后为 true。
+///   2. provider 与包的归属由包的 `manifest_providers` 声明决定。按注册表
+///      顺序取第一个**受支持且已启用**且声明该 provider 的包，与
+///      `ownership::owners` 的「受支持」判定一致；包没启用就没有进程在跑。
+///   3. 找不到这样的包（脚本插件、内置 provider、注册表损坏退化为空表）
+///      归为 `Unregistered`，**不再直接当非官方裁剪**。
+///
+/// ── 为什么「找不到包」默认放行 ────────────────────────────────
+/// Magpie 脚本插件不在 `plugins.json` 里（它们由脚本注册表管理），没有
+/// `InstalledPack.signed` 可查；而账号凭证是它们的核心依赖。把「没有包记录」
+/// 直接当成「非官方」会把整类脚本插件打挂，所以默认放行、只标
+/// `credential_trust: "unknown"` 并按 provider 记一次告警。等脚本侧有了
+/// 签名/来源模型，再把 `AGENT2API_STRICT_PLUGIN_CREDENTIALS=1` 变成默认。
+///
+/// 这是过渡实现：`StoreCallbacks` 没有调用方 pack id，只能推断。后续若
+/// bootstrap 把调用方 pack id 注入回调，应改成直接读调用方的签名状态并删除
+/// 本函数。每次读账号都会读一遍注册表并按包做一次形态检查；插件账号读不是
+/// 热路径，先不为它加缓存，避免注册表变更后缓存不一致。
+fn provider_credential_trust(provider: &str) -> ProviderCredentialTrust {
+    let found = crate::server::core::plugin_host::PackRegistry::load()
+        .packs
+        .iter()
+        .find(|pack| {
+            pack.enabled
+                && crate::server::core::plugin_host::support_state(*pack)
+                    == crate::server::core::plugin_host::PackSupportState::Supported
+                && pack
+                    .manifest_providers
+                    .iter()
+                    .any(|item| item.id.as_str() == provider)
+        });
+    match found {
+        Some(pack) if pack.signed => ProviderCredentialTrust::OfficialSigned,
+        Some(_) => ProviderCredentialTrust::UnsignedPack,
+        None => ProviderCredentialTrust::Unregistered,
+    }
+}
+
+fn strict_unregistered_credentials() -> bool {
+    std::env::var(STRICT_PLUGIN_CREDENTIALS_ENV)
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// 把返回给插件的 secret 裁空并显式标记不可用。
+fn redact_credentials(account: &mut Value) {
+    if let Some(fields) = account.as_object_mut() {
+        fields.insert("secret".to_string(), Value::String(String::new()));
+        fields.insert("credential_available".to_string(), Value::Bool(false));
+    }
+}
+
+/// 来源未登记的 provider 只告警一次（进程内按 provider 去重）。
+fn log_unregistered_provider_once(provider: &str, strict: bool) {
+    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = logged.lock().unwrap_or_else(|error| error.into_inner());
+    if !guard.insert(provider.to_string()) {
+        return;
+    }
+    let policy = if strict {
+        "AGENT2API_STRICT_PLUGIN_CREDENTIALS=1，已裁剪 secret"
+    } else {
+        "默认放行，仅标记 credential_trust=unknown"
+    };
+    logging::log(
+        "Plugin",
+        &format!(
+            "provider {provider} 的来源未登记，未做签名校验（脚本插件或内置 provider）；{policy}"
+        ),
+    );
+}
 
 /// 网关骨架键：这些**不进**摊平后的 secret（它们是记录的元数据，不是凭证）。
 ///
@@ -371,7 +468,7 @@ impl AccountStore {
                 None => serde_json::json!({ "state": "unset" }),
             }
         };
-        Some(serde_json::json!({
+        let mut account = serde_json::json!({
             "id": record.id(),
             "provider": record.provider(),
             "identity": record.get("pluginIdentity").cloned().unwrap_or_else(|| Value::String(record.id().to_string())),
@@ -380,7 +477,29 @@ impl AccountStore {
             "desktop": record.get("desktop").and_then(Value::as_bool).unwrap_or(false),
             "maxConcurrentConfigured": record.get("maxConcurrent").and_then(Value::as_u64).unwrap_or(0),
             "proxy": proxy,
-        }))
+        });
+        // A2A-PLATFORM S-08-IMPL
+        // 三档信任：官方签名包放行；已登记的非官方原生 pack 裁剪；没有包记录
+        // （脚本插件 / 内置 provider）默认放行但标 unknown，严格模式才裁剪。
+        let provider = record.provider();
+        match provider_credential_trust(&provider) {
+            ProviderCredentialTrust::OfficialSigned => {}
+            ProviderCredentialTrust::UnsignedPack => redact_credentials(&mut account),
+            ProviderCredentialTrust::Unregistered => {
+                let strict = strict_unregistered_credentials();
+                log_unregistered_provider_once(&provider, strict);
+                if strict {
+                    redact_credentials(&mut account);
+                }
+                if let Some(fields) = account.as_object_mut() {
+                    fields.insert(
+                        "credential_trust".to_string(),
+                        Value::String("unknown".to_string()),
+                    );
+                }
+            }
+        }
+        Some(account)
     }
 
     /// 一条账号记录属于哪个 provider（不存在时 `None`）。

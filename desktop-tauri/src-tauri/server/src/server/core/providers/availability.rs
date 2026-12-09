@@ -10,6 +10,29 @@ pub const BUILTIN_SUBSCRIPTION_IDS: [&str; 5] = [
     "gemini-subscription",
 ];
 
+/// A2A-PLATFORM S-09-IMPL
+/// 内置通道 provider id：由本体或官方签名插件提供。
+///
+/// 非官方签名的插件包不得声明这些 id；声明即拒绝（`ownership` 层启动拒绝 +
+/// 所有权过滤）。`custom-` 前缀是用户自建通道的命名空间，同样不向第三方包
+/// 开放 —— 否则第三方包可以抢先占用用户后续要创建的通道 id。
+pub const BUILTIN_CHANNEL_IDS: [&str; 6] = [
+    "workbuddy",
+    "zcode",
+    "trae",
+    "qoder",
+    "catpaw",
+    "loomy",
+];
+
+/// `custom-` 前缀的内置通道命名空间。
+pub const CUSTOM_CHANNEL_PREFIX: &str = "custom-";
+
+/// 该 provider id 是否属于内置通道。
+pub fn is_builtin_channel(id: &str) -> bool {
+    BUILTIN_CHANNEL_IDS.contains(&id) || id.starts_with(CUSTOM_CHANNEL_PREFIX)
+}
+
 /// **scoped runtime**（使用独立 FULL-auth 边界的稳定身份）的完整名单。
 ///
 /// 它决定的是**语义**，不是**可用性**：这些家的凭证以完整形态交给宿主、
