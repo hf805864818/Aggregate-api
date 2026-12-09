@@ -62,7 +62,10 @@ enum ProviderCredentialTrust {
 /// 本函数。每次读账号都会读一遍注册表并按包做一次形态检查；插件账号读不是
 /// 热路径，先不为它加缓存，避免注册表变更后缓存不一致。
 fn provider_credential_trust(provider: &str) -> ProviderCredentialTrust {
-    let found = crate::server::core::plugin_host::PackRegistry::load()
+    // A2A-PLATFORM S-08-IMPL：先把注册表绑到局部变量。
+    // 直接写 `PackRegistry::load().packs.iter()` 会让 `found` 借到临时值（E0716）。
+    let registry = crate::server::core::plugin_host::PackRegistry::load();
+    let found = registry
         .packs
         .iter()
         .find(|pack| {
