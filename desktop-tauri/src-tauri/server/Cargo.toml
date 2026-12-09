@@ -73,7 +73,6 @@ agent2api-provider-protocol = { git = "https://github.com/ProvidersPlugin/Agent2
 # LTS 安全补丁；不链接 WASI，不向插件暴露文件、进程或环境变量。
 # `pulley` 供 ARM64 Linux 在老内核或受限容器不支持 `membarrier` 时自动回退解释执行（Issue #767）。
 wasmtime = { version = "36.0.19", default-features = false, features = ["async", "cache", "cranelift", "pooling-allocator", "pulley", "runtime", "std"] }
-sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
 # Qoder 国际版签到的 UMID 组件安装（providers/qoder/risk.rs）：官方 qodercli
 # npm 包是 .tgz（gzip + tar），解出内嵌的 runtime-info 二进制。flate2 已在
 # 依赖树里（image 拉的），声明出来直接复用；tar 解析手写（几十行，见 risk.rs）
@@ -189,6 +188,12 @@ ed25519-dalek = { version = "2", default-features = false, features = ["fast", "
 # 放全局会让 host 构建也依赖 libclang；放这里只影响 iOS target。
 [target.'cfg(target_os = "ios")'.dependencies]
 rquickjs-sys = { version = "=0.14.0", features = ["bindgen"] }
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+# sysinfo 的 apple 后端在 iOS 目标上会引用 libc::proc_pidinfo（iOS 没有这个符号），
+# 导致 aarch64-apple-ios 直接编译失败（E0425，ios-build #1 实测）。它只服务
+# windows/linux 的进程监督，iOS 用不到，所以从通用依赖挪到非 iOS 段。
+sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Security_Cryptography",
