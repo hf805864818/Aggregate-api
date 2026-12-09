@@ -219,31 +219,34 @@ pub fn activate(db: &Db, id: &str) -> Result<Profile, String> {
     let ts = now_ms();
     // A2A-PLATFORM S2-FIX
     //
-    // 单条 UPDATE 完成「清旧 + 置新」，代数由前一句 SELECT 算好再传参：
-    //   · 不用两条语句，避免「零条 active」的中间态；
-    //   · 不把 `MAX(generation)` 写进 UPDATE 的子查询 —— SQLite 对「在 UPDATE
-    //     目标表上再取聚合」的实现依版本而异，之前那次它返回 0 行变更，
-    //     上层只能报一句无信息量的"切换档案失败"；
-    //   · 代数 = 全表最大值 + 1，跨档案单调递增，缓存键 `gN:*` 不会撞号。
-    let changed = db
-        .with(|conn| {
-            let next: i64 = conn
-                .query_row("SELECT COALESCE(MAX(generation), 0) + 1 FROM profiles", [], |row| row.get(0))
-                .unwrap_or(1);
-            conn.execute(
+    // 单条 UPDATE 完成「清旧 + 置新」；代数先算再传参（不把 MAX 放进同表子查询）。
+    // 底层错误必须透出来：前一版把 `execute` 的错误吞成 0，CI 只能看到
+    // 一句没有信息量的“切换档案失败”，查了三轮才定位。
+    let outcome = db.with(|conn| -> Result<i64, String> {
+        let next: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(generation), 0) + 1 FROM profiles",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("读取代数失败：{error}"))?;
+        let changed = conn
+            .execute(
                 "UPDATE profiles
                     SET active = CASE WHEN id = ?1 THEN 1 ELSE 0 END,
                         generation = CASE WHEN id = ?1 THEN ?3 ELSE generation END,
                         updated_at = CASE WHEN id = ?1 THEN ?2 ELSE updated_at END",
                 params![id, ts, next],
             )
-        })
-        .and_then(|result| result.ok())
-        .unwrap_or(0);
-    if changed == 0 {
-        return Err("切换档案失败：目标档案不存在或数据库不可用".to_string());
+            .map_err(|error| format!("更新档案失败：{error}"))?;
+        Ok(changed as i64)
+    });
+    match outcome {
+        None => Err("数据库不可用，无法切换档案".to_string()),
+        Some(Err(reason)) => Err(format!("切换档案失败：{reason}")),
+        Some(Ok(0)) => Err("切换档案失败：没有匹配的档案行".to_string()),
+        Some(Ok(_)) => get(db, id).ok_or_else(|| "切换后读不回来".to_string()),
     }
-    get(db, id).ok_or_else(|| "切换后读不回来".to_string())
 }
 
 /// 把档案里的网关密钥解出来（只在需要发请求时调用，不经过任何列表接口）。
