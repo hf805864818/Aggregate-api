@@ -47,13 +47,15 @@ PY
 )
 ats_bad=$(printf '%s\n' "$ats_out" | sed -n 's/^BAD //p')
 ats_acc=$(printf '%s\n' "$ats_out" | sed -n 's/^ACC //p')
-if [ -n "${ats_bad// /}" ]; then fail_hit "iOS ATS 任意加载" $ats_bad;
-elif [ -n "${ats_acc// /}" ]; then accept_hit "iOS ATS 任意加载（$ats_acc）";
+has() { [ -n "$(printf '%s' "$1" | tr -d '[:space:]')" ]; }
+if has "$ats_bad"; then fail_hit "iOS ATS 任意加载" $ats_bad;
+elif has "$ats_acc"; then accept_hit "iOS ATS 任意加载（$ats_acc）";
 else ok "iOS ATS 任意加载"; fi
 
 # 2) Android 明文
 if grep -RIn --include='*.xml' 'usesCleartextTraffic="true"' . >"$tmp" 2>/dev/null; then
-  if grep -q 'A2A-ACCEPTED-RISK' $(cut -d: -f1 "$tmp" | sort -u) 2>/dev/null; then
+  files=$(cut -d: -f1 "$tmp" | sort -u)
+  if [ -n "$files" ] && grep -q 'A2A-ACCEPTED-RISK' $files 2>/dev/null; then
     accept_hit "Android 明文全局"
   else
     fail_hit "Android 明文全局" "$(cat "$tmp")"
@@ -77,7 +79,8 @@ fi
 # 4) 未签名插件开关
 if grep -RIn --include='*.plist' --include='*.sh' --include='*.yml' --include='*.yaml' \
      -E 'AGENT2API_ALLOW_UNSIGNED[A-Z_]*["<]*[= ]*"?1' . >"$tmp" 2>/dev/null; then
-  if grep -q 'A2A-ACCEPTED-RISK' $(cut -d: -f1 "$tmp" | sort -u) 2>/dev/null; then
+  files=$(cut -d: -f1 "$tmp" | sort -u)
+  if [ -n "$files" ] && grep -q 'A2A-ACCEPTED-RISK' $files 2>/dev/null; then
     accept_hit "未签名插件开关"
   else
     fail_hit "未签名插件开关" "$(cat "$tmp")"
