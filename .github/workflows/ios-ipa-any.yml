@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: ios-ipa-any
+
+# 与 ios-ipa 同一条构建，但用 matrix 同时排三个 macOS 标签：
+# 单标签排队 15 分钟就会被取消（本仓库实测多次），并行三个能显著提高拿到机器的概率。
+# 谁先跑完谁出包；其余 job 可手动取消。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: ipa (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/mobile/package-lock.json
+
+      - name: 显示 Xcode
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: 安装前端依赖
+        run: npm --prefix desktop-tauri/mobile ci --replace-registry-host=always
+
+      - name: 生成 iOS web 产物
+        run: npm --prefix desktop-tauri/mobile run build:native
+
+      - name: 同步 Capacitor iOS
+        working-directory: desktop-tauri/mobile
+        run: npx cap sync ios
+
+      - name: xcodebuild（未签名）
+        working-directory: desktop-tauri/mobile/ios/App
+        run: |
+          xcodebuild \
+            -project App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: 打包 IPA
+        run: |
+          APP="desktop-tauri/mobile/ios/App/build/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::找不到 $APP"
+            find desktop-tauri/mobile/ios/App/build -name "*.app" -maxdepth 6 || true
+            exit 1
+          fi
+          rm -rf Payload App.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry App.ipa Payload
+          ls -lh App.ipa
+          unzip -l App.ipa | head -n 15
+
+      - name: 断言内容
+        run: |
+          unzip -p App.ipa "Payload/App.app/Info.plist" > /tmp/Info.plist
+          plutil -p /tmp/Info.plist | grep -q "UIBackgroundModes" || { echo "::error::缺 UIBackgroundModes"; exit 1; }
+          unzip -l App.ipa | grep -q "Payload/App.app/public/index.html" || { echo "::error::缺 web 产物"; exit 1; }
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: App-ipa-${{ matrix.runner }}
+          path: App.ipa
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
