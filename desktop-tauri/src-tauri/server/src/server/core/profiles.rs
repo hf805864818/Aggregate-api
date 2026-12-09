@@ -256,3 +256,82 @@ pub fn gateway_key(db: &Db, id: &str) -> Option<String> {
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::db::test_temp::TempDb;
+
+    #[test]
+    fn local_profile_starts_inactive_without_key() {
+        let (db, _guard) = TempDb::open("profiles-local");
+        let profile = create(&db, KIND_LOCAL, "", "", "").expect("本机档案应当能建");
+        assert_eq!(profile.kind, KIND_LOCAL);
+        assert!(!profile.active, "新建档案不应自动生效");
+        assert!(!profile.has_key, "本机档案没有密钥");
+        assert_eq!(profile.label, "本机", "空 label 应回落默认名");
+        assert!(active(&db).is_none(), "还没有档案被激活");
+    }
+
+    #[test]
+    fn gateway_profile_requires_address() {
+        let (db, _guard) = TempDb::open("profiles-gateway");
+        let error = create(&db, KIND_GATEWAY, "家里", "  ", "").unwrap_err();
+        assert!(error.contains("网关地址"), "应提示缺地址：{error}");
+        let profile = create(&db, KIND_GATEWAY, "家里", "http://192.168.1.9:3065", "")
+            .expect("带地址的网关档案应当能建");
+        assert_eq!(profile.gateway_url, "http://192.168.1.9:3065");
+        assert!(!profile.has_key);
+    }
+
+    #[test]
+    fn activation_is_exclusive_and_bumps_generation() {
+        let (db, _guard) = TempDb::open("profiles-activate");
+        let a = create(&db, KIND_LOCAL, "本机", "", "").unwrap();
+        let b = create(&db, KIND_GATEWAY, "公司", "http://10.0.0.2:3065", "").unwrap();
+
+        let first = activate(&db, &a.id).unwrap();
+        assert!(first.active);
+        assert_eq!(first.generation, 2, "首次激活也推进一代（1 → 2）");
+        assert_eq!(generation(&db), 2);
+
+        let second = activate(&db, &b.id).unwrap();
+        assert!(second.active);
+        assert_eq!(second.generation, 2);
+        assert_eq!(active_id(&db), Some(b.id.clone()));
+
+        let list = list(&db);
+        assert_eq!(list.iter().filter(|p| p.active).count(), 1, "永远只有一条生效");
+        let reloaded = get(&db, &a.id).unwrap();
+        assert!(!reloaded.active);
+    }
+
+    #[test]
+    fn active_profile_cannot_be_deleted() {
+        let (db, _guard) = TempDb::open("profiles-delete");
+        let a = create(&db, KIND_LOCAL, "", "", "").unwrap();
+        let b = create(&db, KIND_LOCAL, "第二个", "", "").unwrap();
+        activate(&db, &a.id).unwrap();
+
+        let error = remove(&db, &a.id).unwrap_err();
+        assert!(error.contains("正在使用"), "应拒绝删除生效档案：{error}");
+        remove(&db, &b.id).expect("非生效档案可以直接删");
+        assert!(get(&db, &b.id).is_none());
+    }
+
+    #[test]
+    fn update_can_change_label_and_address() {
+        let (db, _guard) = TempDb::open("profiles-update");
+        let p = create(&db, KIND_GATEWAY, "旧名", "http://a:3065", "").unwrap();
+        let updated = update(&db, &p.id, Some("新名"), Some("http://b:3065"), None).unwrap();
+        assert_eq!(updated.label, "新名");
+        assert_eq!(updated.gateway_url, "http://b:3065");
+
+        let unchanged = update(&db, &p.id, None, None, None).unwrap();
+        assert_eq!(unchanged.label, "新名", "未提供的字段应保持原值");
+
+        let missing = update(&db, "pf_missing", Some("x"), None, None).unwrap_err();
+        assert!(missing.contains("不存在"));
+    }
+}

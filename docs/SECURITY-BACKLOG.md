@@ -68,3 +68,10 @@
 | F-03 | iOS 腿阻塞编译门 | 拆成独立非阻塞 workflow |
 | F-04 | 上游 `build.yml` 跨仓派发 | 已 disable |
 | F-05 | `AGENTS.md` 被误覆盖 | 还原上游，规则移到 OWNERS |
+
+## 新增（S2）
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-31 | 档案密钥复用 `SecretScope::Accounts` 密钥域（未单独开域，轮换账号密钥会同时影响档案密钥） | accepted（crypto 加域时拆分） |
+| S-32 | `/api/profiles*` 走面板认证，但**不校验**调用者是否有权改写接入方式（单管理员形态下等价） | open（多用户形态前必须补） |
