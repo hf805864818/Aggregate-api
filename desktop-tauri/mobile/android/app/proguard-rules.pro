@@ -19,3 +19,7 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# A2A-PLATFORM: JNI 符号与类名绑定，R8 改名即 UnsatisfiedLinkError。
+-keep class com.agent2api.platform.JniBridge { *; }
+-keepclasseswithmembernames class * { native <methods>; }

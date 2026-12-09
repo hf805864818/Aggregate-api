@@ -1,4 +1,4 @@
-﻿<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # SECURITY · 每个 PR 自审清单
 
 - [ ] 新端点是否需要鉴权？默认拒绝？

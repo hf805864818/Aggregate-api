@@ -1,4 +1,4 @@
-﻿<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # PRD · 全量功能清单（勾选即完成）
 
 > 验收口径：每项都要能在真机走通，且错误/空态/加载三态齐全。
@@ -43,6 +43,9 @@
 
 - **已完成**：schema v47 `profiles` 表（部分唯一索引保证单一生效）、`core/profiles.rs`
   存储层（创建 / 更新 / 删除 / 激活 / 代数 / 密钥封存）、`/api/profiles*` 五个端点。
-- **进行中**：首装向导与设置页切换（UI）、按代缓存隔离。
+- **已完成（补充）**：首装向导与设置页切换（UI，产物经 frontend-artifacts 校验）、
+  按代缓存隔离（键 `g{generation}:{scope}`，旧代 7 天清理）。
+- **已知缺口**：`kind=local` 在前端是显式占位（native 网关未实现，后端仍接受该 kind）；
+  `/api/profiles*` 无角色校验（S-32）；档案密钥复用 Accounts 密钥域（S-31）。
 - **验收判据**：①同一时刻只有一条 active；②切换后 generation 自增；③列表不回密钥；
   ④删除生效档案被拒绝；⑤首装二选一可完成并进入主界面。
