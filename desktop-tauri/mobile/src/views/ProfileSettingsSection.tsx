@@ -1,5 +1,11 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { t } from '../core/i18n'
+import {
+  LOCAL_GATEWAY_BASE,
+  ensureLocalGateway,
+  readLocalGatewayStatus,
+  type LocalGatewayStatus,
+} from '../core/local-gateway'
 import { connectToGateway, resolveGatewayBase, type ConnectOutcome } from '../core/profile-connect'
 import {
   activateProfile,
@@ -29,9 +35,10 @@ import { useReloadSoon } from '../ui/useReloadSoon'
  * 上一版把「设为当前」当成「切换」并整页重载，界面说切了、客户端还连着旧的 ——
  * 这是本次修掉的 P0。
  *
- * ── local 是占位，不是可用项 ─────────────────────────────────
- * 内嵌网关（native crate）还没实现：激活一条 local 档案不会启动任何东西。
- * 所以列表里标「尚未支持」、不提供「连接到这个网关」、也不提供「设为当前」。
+ * ── local 档案：网关真能用时才算可用项 ───────────────────────
+ * 内嵌网关（Android 的 `LocalGateway` 插件 + native 库）可用时，「连接到这个网关」
+ * 会先把本机网关拉起来，再按常规流程把客户端切到 127.0.0.1:3065；网关不可用
+ * （iOS 没有内嵌网关、安装包没打进 native 库）时仍是「尚未支持」的占位，不提供按钮。
  */
 
 const KIND_OPTIONS: ReadonlyArray<{ id: ProfileKind; label: string }> = [
@@ -54,6 +61,21 @@ export function ProfileSettingsSection() {
   const [editing, setEditing] = useState<ProfileEntry | null>(null)
   const [actionError, setActionError] = useState('')
   const [connecting, setConnecting] = useState('')
+  const [localGateway, setLocalGateway] = useState<LocalGatewayStatus | null>(null)
+
+  // 本机网关能不能用是「安装包 + native 库」决定的，和用户点没点过无关，
+  // 所以进页面读一次就够了；available 不会在会话中途变。
+  useEffect(() => {
+    let alive = true
+    void readLocalGatewayStatus().then(next => {
+      if (alive) setLocalGateway(next)
+    })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const localReady = localGateway?.supported === true && localGateway.available === true
 
   const currentBase = server?.base || ''
   const loading = profilesStatus === 'idle' || profilesStatus === 'loading'
@@ -89,6 +111,28 @@ export function ProfileSettingsSection() {
     // 网页形态已经在 connectToGateway 里发起跨 origin 跳转，这里不能再 reload
     // （会把跳转打回去）。
     if (outcome.kind === 'switched') reload()
+  }
+
+  /**
+   * local 档案的连接：先起本机网关，再走和 gateway 档案完全一样的落点逻辑。
+   * 顺序不能反——先切过去再启动，中间那一瞬客户端连的是一台没在监听的端口。
+   */
+  const handleConnectLocal = async (profile: ProfileEntry) => {
+    setActionError('')
+    setConnecting(profile.id)
+    try {
+      await ensureLocalGateway()
+      const outcome = connectToGateway({
+        label: profile.label || t('本机'),
+        gatewayUrl: LOCAL_GATEWAY_BASE,
+      })
+      store.toast(t('已连接到该网关，正在重新加载'), 'success')
+      if (outcome.kind === 'switched') reload()
+    } catch (error) {
+      setActionError(errorText(error))
+    } finally {
+      setConnecting('')
+    }
   }
 
   return (
@@ -149,8 +193,11 @@ export function ProfileSettingsSection() {
         <ListGroup>
           {profiles.map(item => {
             const local = item.kind === 'local'
-            const base = resolveGatewayBase(item.gatewayUrl)
+            // local 档案的地址以本机网关常量为准：档案里存的那条可能是历史遗留
+            // 的端口，连过去只会得到「拒绝连接」。
+            const base = resolveGatewayBase(local ? LOCAL_GATEWAY_BASE : item.gatewayUrl)
             const connected = Boolean(base) && base === currentBase
+            const connectable = local ? localReady : Boolean(item.gatewayUrl)
             return (
               <ListItem
                 key={item.id}
@@ -165,11 +212,13 @@ export function ProfileSettingsSection() {
                   .join(' · ')}
                 trailing={
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    {local ? <TonalChip tone='warning'>{t('尚未支持')}</TonalChip> : null}
+                    {local && !localReady ? (
+                      <TonalChip tone='warning'>{t('尚未支持')}</TonalChip>
+                    ) : null}
                     {!local && item.active ? (
                       <TonalChip tone='success'>{t('当前档案')}</TonalChip>
                     ) : null}
-                    {!local && item.gatewayUrl ? (
+                    {connectable ? (
                       connected ? (
                         <TonalChip tone='primary'>{t('已连接')}</TonalChip>
                       ) : (
@@ -179,7 +228,8 @@ export function ProfileSettingsSection() {
                           disabled={connecting === item.id}
                           onClick={event => {
                             event.stopPropagation()
-                            handleConnect(item)
+                            if (local) void handleConnectLocal(item)
+                            else handleConnect(item)
                           }}
                         >
                           {connecting === item.id ? t('正在连接…') : t('连接到这个网关')}

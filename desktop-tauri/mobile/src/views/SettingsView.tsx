@@ -34,6 +34,8 @@ import {
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { KeepAliveSection } from './KeepAliveSection'
+import { LocalGatewaySection } from './LocalGatewaySection'
 import { ProfileSettingsSection } from './ProfileSettingsSection'
 
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeMode; label: string }> = [
@@ -305,6 +307,10 @@ export function SettingsView() {
       </ListGroup>
 
       <ProfileSettingsSection />
+
+      <LocalGatewaySection />
+
+      <KeepAliveSection />
 
       <SectionHeader title='监控与转发' />
       <ListGroup>
