@@ -1,4 +1,5 @@
-﻿# platform/
+﻿<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# platform/
 
 本目录是**唯一**自有层。上游文件一律不改；必须改的，通过本目录的模块 + 最小 patch 承接。
 

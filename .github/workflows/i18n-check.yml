@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: i18n-check
+
+# i18n 缺译门禁 —— 统计 i18n-src 里「基线有键、目标语言没翻」的条目。
+#
+# ── 为什么值得单独一道闸 ──────────────────────────────────────
+# 词典的降级是**静默**的：build.mjs 对空值键直接跳过不输出，运行时 t() 查不到就
+# 回落简体原文。于是「某条文案没翻」在界面上表现为「那一行突然变回中文」，
+# 既不报错也不空屏，只能靠人眼逐语言点过去才看得见。这道闸把这件事交给机器。
+#
+# ── 阈值为什么是 873，而不是 50 ───────────────────────────────
+# 首次接入时按仓库真实状态实测：en / ja / ko / pt-BR 四个语言的缺译合计 873 条
+# （基线是 en——本仓库没有独立的 zh-Hans 目录，简体原文就是 JSON 的键本身）。
+# 873 条来自两处，且是高度重复的同一批文案：
+#   · 268 条键在 en / ja / ko / pt-BR **四份里同时为空**（最先该补的就是这批，
+#     修一条能同时消掉 4 条缺译，见 docs 里 S1 的收尾清单）；
+#   · 23 条键在 ja / ko / pt-BR 里整条缺席（en 有、三份没有）。
+# 阈值若直接写 50，这道闸从第一天起就是红的，红久了就会被无视或被 continue-on-error
+# 绕过——那等于没接。所以先把阈值钉在实测基线（873），做成**只许降不许升的棘轮**：
+# 新增键却不补译文 → 计数上涨 → 立刻失败；修掉存量 → 计数下降 → 自动留出余量。
+#
+# ── 收紧路线（S1 收尾后收紧到 0）──────────────────────────────
+#   现在        873   ← 本文件钉住的起始值（= 268×3 空值 + 23×3 缺席）
+#   Step 1       69   ← 补完那 268 条四语同空的键，每个语言 −268
+#   Step 2        0   ← 补齐 23 条缺席键（ja / ko / pt-BR 各 23 条），可改用 --strict
+# 每次下调都请单独一个 PR 改这一行数字，让「收紧」在 review 里可见，而不是悄悄漂移。
+# 需要临时放宽（例如合上游大批英文文案）时，同样改这一行并在提交信息里写明原因。
+#
+# ── 不统计 zh-Hant 的空值 ────────────────────────────────────
+# zh-Hant 是生成式语言：build.mjs 把简体键用 opencc(cn→twp) + zh-hant-glossary.json
+# 直接生成繁体，`i18n-src/zh-Hant` 里的非空值只是人工覆盖。所以它的空值不是缺译，
+# 计进去会平白多出 8826 条假阳性。要看「把生成式语言也按字面算」的审计口径：
+#   node scripts/i18n-check.mjs --include-generated     # 合计 9699
+#
+# ── 不加 paths 过滤 ──────────────────────────────────────────
+# 刻意不写 paths: ——一旦写成只匹配 i18n-src/**，改了别处的 PR 就不会触发本检查，
+# 而它很可能要被设成 required check，跳过 = 卡住合并。
+
+on:
+  push:
+    branches: [main, beta]
+  pull_request:
+    branches: [main, beta]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: i18n-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  missing:
+    name: 缺译统计与阈值门禁
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # 只要 Node 本体：scripts/i18n-check.mjs 全用内置模块（fs / path / url），
+      # 不引入第三方依赖，所以这里不跑 npm ci、也不配 cache。
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: 统计缺译（超出阈值即失败）
+        # 阈值见文件头的说明；S1 收尾后收紧到 0。
+        run: node scripts/i18n-check.mjs --max-missing 873
