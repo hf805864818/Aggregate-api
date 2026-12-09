@@ -8,10 +8,10 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-01 | 无 Key 时 `/api/*` 全放行（`http.rs:1586-1592`） | open |
-| S-02 | 面板 CORS `ACAO:*` + `allow-private-network:true` 作用于整个面板 Router | open |
-| S-03 | `setup` 无来源限制，0.0.0.0 下可抢注管理员 | open |
-| S-04 | refresh 默认进响应体（30 天） | open |
+| S-01 | 无 Key 时 `/api/*` 全放行 | **fixed**：仅回环来源放行（`a243fbe0`） |
+| S-02 | 面板 CORS `ACAO:*` + PNA | **fixed**：同源/回环/桌面壳白名单（`c6842b06`） |
+| S-03 | `setup` 无来源限制 | **fixed**：仅本机，远程需 `AGENT2API_SETUP_ALLOW_REMOTE=1` |
+| S-04 | refresh 默认进响应体 | **fixed**：仅显式 `auth-mode=body` 才进（`e23998d5`） |
 | S-05 | cookie 无 `Secure`、网关无 TLS | accepted（反代终止 TLS；LAN http 为 v1 主场景） |
 | S-06 | 登录锁定按 TCP peer IP，反代下全局锁 | open |
 | S-07 | `is_loopback()` 门禁在同机反代下失效（desktop-import/launch） | open |
@@ -22,7 +22,7 @@
 |---|---|---|
 | S-08 | 未签名插件可读明文 `secret`（`plugin_accounts.rs:374`） | open |
 | S-09 | 未签名 manifest 可声明内置 provider id | open |
-| S-10 | 原生插件继承全部环境变量（含 `AGENT2API_ACCOUNT_KEY`） | open |
+| S-10 | 原生插件继承环境变量 | **fixed**：清洗对所有子进程生效 |
 | S-11 | 三开关（ALLOW_NATIVE_PACKS/EXEC/UNSIGNED）默认值需重定 | open |
 | S-12 | 插件签名公钥编译进二进制，fork 无法轮换 | accepted（追加自有 key_id，不删旧） |
 
@@ -30,7 +30,7 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-13 | 迁移失败 → `db=None` 继续启动 → 面板可抢注 | open |
+| S-13 | 迁移失败带病启动 | **fixed**：默认 fail-closed（`AGENT2API_ALLOW_DEGRADED_DB=1` 才降级） |
 | S-14 | 云同步上传不校验远端 manifest | open |
 | S-15 | 备份 `deny_unknown_fields` 导致新版备份旧版读不了 | open |
 | S-16 | 跨 schema 回滚 = 网关拒启动 | accepted（回滚必须带库备份，写进运维文档） |
