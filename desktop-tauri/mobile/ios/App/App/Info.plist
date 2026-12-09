@@ -116,5 +116,31 @@
 	<true/>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<!--
+	  后台常驻（platform/ios/KeepAlive/，设计依据 docs/ADR-001-gateway-ownership.md）
+	  音频常驻：audio 模式 + 循环播放 1 秒全零 WAV，进程级常驻；被杀 / 重启后不自动恢复。
+	  增强常驻：在 audio 之上叠 location 模式（显著位置变化），能被系统在被杀后拉起；
+	  当前不开启 location，原因：声明了却不在代码里真正启动 CLLocationManager，
+	  只会招审核质疑、不产生唤醒；权限被拒后系统还会持续降级。启用时把数组里
+	  注释掉的那一行放出来，并在壳里成对设置 allowsBackgroundLocationUpdates = true。
+
+	  BGTaskScheduler 两个标识是给将来的短刷新 / 长兜底预留的：现在只声明、不注册，
+	  系统不会调度；identifier 必须与代码里 register(forTaskWithIdentifier:) 的字符串逐字一致，
+	  重签换 bundle id 时要一起改。
+	-->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<!-- <string>location</string> 增强常驻时才启用（见上） -->
+	</array>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>启用「增强常驻」时读取位置，用于在你离开当前网络后自动恢复与网关的连接；不开启该功能时不请求定位。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>启用「增强常驻」后，App 需要在你离开当前网络时被系统唤醒并重连网关；可随时在系统设置里关闭。</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.agent2api.mobile.refresh</string>
+		<string>com.agent2api.mobile.processing</string>
+	</array>
 </dict>
 </plist>
