@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: ios-build
+
+# 独立、非阻塞：macOS runner 分配率不稳（实测 12.5%），不能进发版必需路径。
+on:
+  workflow_dispatch:
+  push:
+    tags: ['oem-v*']
+
+jobs:
+  check:
+    name: cargo check (aarch64-apple-ios)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri
+      - name: bindgen sysroot
+        run: |
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=--target=arm64-apple-ios -isysroot $(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+      - name: cargo check (ios)
+        working-directory: desktop-tauri/src-tauri
+        run: cargo check -p agent2api-server --target aarch64-apple-ios

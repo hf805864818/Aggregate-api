@@ -1,4 +1,4 @@
-﻿use std::io::Read;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{atomic::{AtomicU8, Ordering}, OnceLock};
 

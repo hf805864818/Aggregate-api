@@ -1,0 +1,20 @@
+Agent2API fork: Aggregate-api
+Copyright (C) 2026 hf805864818
+
+This repository is a fork of Agent2API (https://github.com/aimod-cc/Agent2API),
+licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only).
+See LICENSE for the full text.
+
+Baseline: upstream v3.6.4 (commit 69152b36), forked 2026-12-08.
+
+Modifications made by this fork (AGPL-3.0 §5(a) notice):
+- 2026-12-08  server/core/plugin_host/wasm/compilation.rs: enable Pulley
+              interpretation on iOS (A2A-PLATFORM marker).
+- 2026-12-08  server/Cargo.toml: iOS-only rquickjs-sys bindgen dependency.
+- 2026-12-09  .github/workflows: new compile-check / ios-build / lockfile
+              workflows; upstream build.yml disabled.
+- 2026-12-09  docs/, platform/, scripts/: fork-specific documentation and gates.
+
+Corresponding source: this public repository. Network users of any deployed
+instance may obtain the source at the URL above; the in-app "About" page will
+link to the exact tag once the app ships (AGPL-3.0 §13).

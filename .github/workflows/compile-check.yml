@@ -1,8 +1,9 @@
-﻿name: compile-check
+# SPDX-License-Identifier: AGPL-3.0-only
+name: compile-check
 
 on:
   push:
-    branches: [main, platform]
+    branches: [main, beta]
   pull_request:
   workflow_dispatch:
 
@@ -17,35 +18,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop-tauri/src-tauri
-      # NOTE: 不用 --locked —— target 专属依赖（iOS 的 rquickjs-sys/bindgen）
-      # 会让 lock 需要重解析。S1 收尾时用专门的 lockfile 作业生成并提交一次。
+      # Cargo.lock 由 lockfile 作业生成并提交；在此之前不加 --locked。
       - name: cargo check
         working-directory: desktop-tauri/src-tauri
         run: cargo check -p agent2api-server
 
-  ios:
-    name: cargo check (aarch64-apple-ios)
-    runs-on: macos-15
-    timeout-minutes: 60
-    # 已知：上游 v3.6.4 的 iOS target 编不过（qoder_umid/discovery.rs E0282）。
-    # 平台层的 ios-target-fix 落地后去掉 continue-on-error。
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop-tauri/src-tauri
-      - name: cargo check (ios)
-        working-directory: desktop-tauri/src-tauri
-        run: cargo check -p agent2api-server --target aarch64-apple-ios
-
-  security-gates:
+  gates:
     name: security gates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: run gates
+        # 上游遗留（ATS/明文）修完前保持非严格；S1 安全批次后改为 '1'。
+        env:
+          A2A_GATES_STRICT: '0'
         run: sh scripts/security-gates.sh
