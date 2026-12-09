@@ -1663,12 +1663,13 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         // A2A-PLATFORM S-01：没有创建任何网关 Key 时，管理面只放行**回环**来源。
         // 原行为是"无 Key 就全放行"，叠加面板面 CORS 后任意网页可读写本机管理面。
         // 扩展缺失（单测 / 未启用 ConnectInfo）时保持旧行为，避免误伤。
+        // A2A-PLATFORM S-06：来源判定复用可信代理逻辑（同机反代下 peer 恒为 127.0.0.1）。
         let peer = request
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|info| info.0.ip());
-        if let Some(ip) = peer {
-            if !ip.is_loopback() {
+            .map(|info| info.0);
+        if let Some(addr) = peer {
+            if !crate::server::access::client_origin(addr, request.headers()).is_loopback() {
                 return errors::management_error(
                     401,
                     "尚未创建网关 Key，且请求不来自本机；请先在网关上创建 Key 后重试",
