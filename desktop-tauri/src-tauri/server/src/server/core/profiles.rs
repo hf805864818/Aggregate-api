@@ -237,7 +237,7 @@ pub fn activate(db: &Db, id: &str) -> Result<Profile, String> {
                 params![id, ts],
             )
         })
-        .unwrap_or(None)
+        .and_then(|result| result.ok())
         .unwrap_or(0);
     if changed == 0 {
         return Err("切换档案失败".to_string());
