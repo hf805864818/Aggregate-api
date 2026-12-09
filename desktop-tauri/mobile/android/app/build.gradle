@@ -1,5 +1,10 @@
 apply plugin: 'com.android.application'
 
+// Kotlin：platform/android/*.kt 已搬进 src/main/java/com/agent2api/platform/。
+// Kotlin 插件默认就把 src/main/java 当源码目录（.java / .kt 混排是官方支持的），
+// 所以不需要额外的 sourceSets 配置。
+apply plugin: 'kotlin-android'
+
 // APK 签名密钥的路径与密码：**不进仓库**。
 //
 // 密钥（agent2api-release.jks）与密码一起公开，等于把「签一个同包名的假
@@ -49,6 +54,32 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
+
+    packaging {
+        // 本机网关的 libagent2api_server.so 走 jniLibs。useLegacyPackaging = false
+        // 表示 .so 不压缩进 APK，安装时直接映射 —— 省一次解压、少一份磁盘占用，
+        // 代价是 APK 体积略大。minSdk 24 上这本来就是 AGP 8 的默认值，写出来
+        // 是为了把这个选择钉住：有人为了省体积改回 legacy 时能看见这里的理由。
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}
+
+// Kotlin 编译目标 JVM 21。
+//
+// 必须和 Java 侧对齐：Java 的 source/targetCompatibility 是 21，来自
+// app/capacitor.build.gradle（Capacitor 8 生成，`apply from` 在下面）。
+// 两边不一致时 KGP 的 JVM target 校验会直接让构建失败 —— Gradle 8 下
+// kotlin.jvm.target.validation.mode 的默认值就是 ERROR。
+//
+// 这里用 `kotlin { compilerOptions { } }`，而不是 `android { kotlinOptions { } }`：
+// 后者自 Kotlin 2.0 起已废弃，官方迁移文档给的 Android 目标形态就是下面这样。
+// 旧写法 `kotlinOptions { jvmTarget = '21' }` 与这里等价。
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+    }
 }
 
 // release 包缺密钥或密码时，在配置阶段就失败：否则 AGP 会走到打包末尾才报
@@ -75,6 +106,12 @@ dependencies {
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    // Kotlin 侧（GatewayForegroundService / GatewayRuntime）是纯 Kotlin 源码，
+    // 需要 Kotlin 扩展与 ktx 惯用法。版本刻意取 variables.gradle 里已有的
+    // androidxCoreVersion = '1.17.0'：core 与 core-ktx 走同一条版本线，避免
+    // 两个 artifact 版本漂移。该版本 aar 元数据要求 minCompileSdk = 36、
+    // AGP >= 8.9.1；本工程 compileSdk 36 / AGP 8.13.0，满足。
+    implementation "androidx.core:core-ktx:1.17.0"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
