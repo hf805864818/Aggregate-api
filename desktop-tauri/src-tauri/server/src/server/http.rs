@@ -451,6 +451,16 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/accounts", any(api::accounts::accounts_entry))
         .route("/api/accounts/", any(api::accounts::accounts_entry))
         .route("/api/accounts/{*rest}", any(api::accounts::accounts_entry))
+        // A2A-PLATFORM S2：双形态档案（列表 / 新建 / 修改 / 删除 / 激活）
+        .route(
+            "/api/profiles",
+            get(api::profiles::list_profiles).post(api::profiles::create_profile),
+        )
+        .route(
+            "/api/profiles/{id}",
+            post(api::profiles::update_profile).delete(api::profiles::delete_profile),
+        )
+        .route("/api/profiles/{id}/activate", post(api::profiles::activate_profile))
         // ── Agent（本机 AI 客户端的配置接管）──
         // 全部固定路径：客户端的 id 走 body（与代理池同一约定，理由见
         // api::proxies 的模块头 —— 通配段会与 404 兜底互相干扰）。

@@ -98,6 +98,7 @@ pub mod credential_maintenance;
 pub mod credit_snapshots;
 pub mod daily_credit_burn;
 pub mod crypto;
+pub mod profiles;
 pub mod custom_providers;
 pub mod debug_traffic;
 pub mod degrade;

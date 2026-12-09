@@ -404,7 +404,7 @@ pub fn is_reserved(key: &str) -> bool {
 /// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
 /// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
 /// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
-pub const SCHEMA_VERSION: i64 = 46;
+pub const SCHEMA_VERSION: i64 = 47;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -975,6 +975,28 @@ ALTER TABLE requests ADD COLUMN credit REAL;
 /// 区分「读版本号失败 / 跑 DDL 失败 / 写版本号失败」三种，保留 rusqlite 的
 /// 错误类型（含 SQLite 的错误码与消息）才说得清是哪一步坏的。那句「库比程序新」
 /// 的拒绝理由用 `ToSqlConversionFailure` 承载（它的 `Display` 就是原话）。
+/// ── 版本 47：双形态档案（本机 / 网关）────────────────────────────
+///
+/// 一台设备可以保存多条接入方式，但同一时刻只有一条生效：`active` 列 +
+/// 部分唯一索引 `WHERE active = 1` 由数据库保证「不会同时有两条生效」。
+/// 切换时 `generation` 自增，用于让按代缓存（模型目录 / 头像 / 会话）失效。
+/// `key_sealed` 存 `crypto::seal` 的信封，空串表示该档案不需要密钥（本机形态）。
+const V47_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS profiles (
+  id          TEXT PRIMARY KEY,
+  kind        TEXT NOT NULL,
+  label       TEXT NOT NULL DEFAULT '',
+  gateway_url TEXT NOT NULL DEFAULT '',
+  key_sealed  TEXT NOT NULL DEFAULT '',
+  generation  INTEGER NOT NULL DEFAULT 1,
+  active      INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL DEFAULT 0,
+  updated_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_profiles_created ON profiles(created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_active ON profiles(active) WHERE active = 1;
+";
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if current == SCHEMA_VERSION {
@@ -1161,6 +1183,7 @@ fn apply_version(
         44 => v44_upgrade_request_speed_status(conn),
         45 => v45_upgrade_local_direct_device_cols(conn),
         46 => v46_upgrade_request_ids(conn),
+        47 => conn.execute_batch(V47_SCHEMA),
         _ => Ok(()),
     }
 }
