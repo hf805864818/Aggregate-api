@@ -7,7 +7,7 @@ use axum::{body::Bytes, extract::{ConnectInfo, Query, State}, http::HeaderMap, r
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::server::{access::local_session::{self, Source}, core::plugin_host::wasm::native,
+use crate::server::{access::{self, local_session::{self, Source}}, core::plugin_host::wasm::native,
     errors::management_error, http::ok_json, ServerState};
 
 #[derive(Deserialize)]
@@ -23,8 +23,27 @@ pub(crate) struct Intent {
 }
 
 fn source(headers: &HeaderMap, peer: SocketAddr) -> Result<Source, native::ImportError> {
-    if !peer.ip().is_loopback() { return Err(native::ImportError::forbidden()); }
-    // 不使用Forwarded/X-Forwarded-For，不接受普通panel cookie或API key；单个真实header才可继续。
+    // A2A-PLATFORM S-07-IMPL
+    // 门禁从「TCP 对端是不是回环」改成「**真实来源**是不是回环」。
+    //
+    // 为什么：本机专属端点原先只判 `peer.ip().is_loopback()`，而同机反代一装，
+    // 公网请求进来的 TCP 对端恒为 127.0.0.1 —— 判据永远为真，这个端点就等于
+    // 挂在公网上（S-07 的原始洞）。真实来源按可信代理链算：只有对端命中
+    // `AGENT2API_TRUSTED_PROXIES` 时才读 `X-Forwarded-For`，并且取**最右一跳**
+    // （最左那几跳由客户端自带、可被伪造），缺失/解析失败一律回落到对端
+    // （见 `access::client_origin`）。
+    //
+    // 过了代理还不算完：反代到本机这一段若是明文 HTTP，浏览器↔代理之间没有
+    // 不可篡改的绑定，任何人只要能摸到那个代理，就能把「本机专属」当成公网
+    // 入口用。所以**经过可信代理时要求 `X-Forwarded-Proto: https`** —— TLS 必须
+    // 终止在可信代理上，缺头或不是 https 一律按不可信处理（fail-safe）。
+    let origin = access::client_origin(peer, headers);
+    if !origin.is_loopback() { return Err(native::ImportError::forbidden()); }
+    if origin.via_trusted_proxy && !access::forwarded_proto_is_https(headers) {
+        return Err(native::ImportError::forbidden());
+    }
+    // 凭据来源与来源 IP 是两条独立的路：不使用Forwarded/X-Forwarded-* 作为**凭据**，
+    // 不接受普通panel cookie或API key；单个真实header才可继续。
     let mut tokens = headers.get_all("x-panel-token").iter();
     let token = tokens.next().and_then(|token| token.to_str().ok()).ok_or_else(native::ImportError::forbidden)?;
     if tokens.next().is_some() || token.len()!=64 || !token.bytes().all(|byte|byte.is_ascii_hexdigit()) {
