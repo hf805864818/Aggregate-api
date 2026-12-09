@@ -1,7 +1,32 @@
-# 钩子脚本必须以 LF 检出。
+# 全仓库文本文件统一按 LF 检出、按 LF 入库。
 #
-# Windows 上 core.autocrlf=true 会把文本文件检出成 CRLF，而 CRLF 的
-# `#!/bin/sh` 会让 Git Bash 报 "bad interpreter"，钩子直接失效（还不会
-# 报错提示，只是静默不跑）。只约束 .githooks/ 下的文件，仓库其余部分
-# 维持现状，不做全仓库行尾规范化。
+# 背景：Windows 上 core.autocrlf=true 会把文本文件检出成 CRLF。CRLF 的
+# `#!/bin/sh` 会让 Git Bash 报 "bad interpreter"，钩子直接失效（还不会报错
+# 提示，只是静默不跑）；CRLF 混进源码也会把 diff 和 review 噪声化。
+#
+# 落地前核对过本规则收口的文本面（docs/、platform/、scripts/、.github/、
+# desktop-tauri/mobile/src/、.githooks/，132 个文件，b87100dc）：
+# 0 个 CRLF、0 个裸 CR，所以本规则不会产生一次性的“再规范化” diff。
+* text=auto eol=lf
+
+# 钩子脚本必须以 LF 检出。下一行比上面的通配规则更具体，覆盖之。
 .githooks/** text eol=lf
+
+# 二进制：不做行尾转换，也不当文本做 diff。
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.webp  binary
+*.gif   binary
+*.ico   binary
+*.jar   binary
+*.ipa   binary
+*.zip   binary
+*.so    binary
+*.dylib binary
+*.a     binary
+*.ttf   binary
+*.woff  binary
+*.woff2 binary
+*.mp3   binary
+*.mp4   binary
