@@ -26,8 +26,13 @@ ext {
         new File(rootProject.projectDir, '../package.json')
     )
     def semver = mobilePkg.version.tokenize('-')[0].tokenize('.')
+    // A2A-PLATFORM：把 oem 序号折进 versionCode。
+    // 原来 3.6.4-oem.1 与 3.6.4-oem.2 都等于 30604 —— 既不能保证「只增不减」，
+    // 也放行了 oem.2 → oem.1 的降级安装。现在 = 基础值 * 100 + 序号。
+    def oemMatch = (mobilePkg.version =~ /-oem\.(\d+)$/)
+    def oemSequence = oemMatch.find() ? oemMatch.group(1).toInteger() : 0
     apkVersionName = mobilePkg.version
-    apkVersionCode = semver[0].toInteger() * 10000 +
-                     semver[1].toInteger() * 100 +
-                     (semver.size() > 2 ? semver[2].toInteger() : 0)
+    apkVersionCode = (semver[0].toInteger() * 10000 +
+                      semver[1].toInteger() * 100 +
+                      (semver.size() > 2 ? semver[2].toInteger() : 0)) * 100 + oemSequence
 }
