@@ -13,8 +13,8 @@
 | S-03 | `setup` 无来源限制 | **fixed**：改用 `client_origin` 判真实来源（`d18e2908`） |
 | S-04 | refresh 默认进响应体 | **mitigated**：服务端默认不进；第一方网页仍带 marker，故网页 refresh 仍在 body/localStorage |
 | S-05 | cookie 无 `Secure`、网关无 TLS | accepted（反代终止 TLS；LAN http 为 v1 主场景） |
-| S-06 | 登录锁定按 TCP peer IP，反代下全局锁 | open |
-| S-07 | `is_loopback()` 门禁在同机反代下失效（desktop-import/launch） | open |
+| S-06 | 登录锁定按 TCP peer IP，反代下全局锁 | **fixed**：`(ip, username)` 锁定 + `TRUSTED_PROXIES`（`9685221e`）；多跳 XFF 取法待改 |
+| S-07 | `is_loopback()` 门禁在同机反代下失效 | **fixed**：`client_origin` + 有 XFF 才要求 XFP（`d18e2908`） |
 
 ## 插件信任
 
@@ -22,7 +22,7 @@
 |---|---|---|
 | S-08 | 未签名插件可读明文 `secret` | **mitigated**：三档信任（官方/非官方原生/未登记）；未登记默认放行，注册表损坏即 fail-open |
 | S-09 | 未签名 manifest 可声明内置 provider id | **mitigated**：6 个内置 id 已拦；`raccoon` 等其余内置未覆盖 |
-| S-10 | 原生插件继承环境变量 | **fixed**：清洗对所有子进程生效 |
+| S-10 | 原生插件继承环境变量 | **accepted**：native pack 在 spawn 前即被拒绝，清洗无可达路径 |
 | S-11 | 三开关默认值 | open（只有常量与文档，无读取点） |
 | S-12 | 插件签名公钥编译进二进制，fork 无法轮换 | accepted（追加自有 key_id，不删旧） |
 
