@@ -6,7 +6,37 @@ use serde::{Deserialize, Serialize};
 use super::install::{self, InstalledPack, PackRegistry};
 
 pub(super) fn unavailable_reason(pack: &InstalledPack) -> Option<String> {
-    super::support::legacy_reason(pack).or_else(|| suspended_reason(pack))
+    super::support::legacy_reason(pack)
+        .or_else(|| builtin_channel_reason(pack))
+        .or_else(|| suspended_reason(pack))
+}
+
+/// A2A-PLATFORM S-09-IMPL
+/// 非官方签名的包声明「内置通道」provider 时的拒绝原因。
+///
+/// 判据是 `InstalledPack::signed`：该字段只在 `install::verify_signature` 用
+/// 内置 `OFFICIAL_PUBKEYS` 验签通过后置为 true；旧记录缺省 false，按非官方
+/// 处理（失败关闭）。官方签名包直接返回 `None`，行为不变。
+///
+/// 内置通道清单在 `providers::availability::BUILTIN_CHANNEL_IDS` 与
+/// `custom-` 前缀，不在本文件重复维护。
+pub(super) fn builtin_channel_conflict(pack: &InstalledPack, provider: &str) -> Option<String> {
+    if pack.signed {
+        return None;
+    }
+    crate::server::core::providers::availability::is_builtin_channel(provider).then(|| {
+        format!(
+            "该 provider「{provider}」属于内置通道，第三方插件不得声明；请从插件包「{}」的清单中移除它后重新安装。",
+            pack.id
+        )
+    })
+}
+
+/// 包清单里第一个内置通道冲突；用于把整包标成不可用。
+fn builtin_channel_reason(pack: &InstalledPack) -> Option<String> {
+    pack.manifest_providers
+        .iter()
+        .find_map(|provider| builtin_channel_conflict(pack, provider.id.as_str()))
 }
 
 pub(super) fn suspended_reason(pack: &InstalledPack) -> Option<String> {
@@ -22,6 +52,11 @@ pub(super) fn suspended_reason(pack: &InstalledPack) -> Option<String> {
     Some("插件文件已安装，但该提供商目前暂停开放，不会启动或参与转发；恢复开放后可重新启用。".into())
 }
 
+/// 本体保留身份（安装阶段、按 id 判定）。
+///
+/// 这里只覆盖订阅身份：安装校验能看到清单，但拿不到签名状态。需要区分
+/// 「官方签名 / 第三方」的内置通道规则在 [`builtin_channel_conflict`]，
+/// 它在拿到 `InstalledPack` 之后才判。
 pub(super) fn reserved(id: &str) -> bool {
     crate::server::core::providers::availability::BUILTIN_SUBSCRIPTION_IDS.contains(&id)
 }
@@ -64,8 +99,11 @@ fn owners_using(registry: &PackRegistry, prepared: Option<&InstalledPack>, scrip
             .unwrap_or_else(|| super::support::installed_state(pack) == super::PackSupportState::Supported);
         if !supported { continue; }
         for provider in source.manifest_providers.iter().map(|item| item.id.as_str()) {
+            // A2A-PLATFORM S-09-IMPL：非官方包声明的内置通道 id 不进入所有权表，
+            // bootstrap 的 allowed_providers 与适配器登记都会因此跳过它们。
             if !reserved(provider) && !crate::server::core::providers::availability::is_suspended(provider)
-                && script_owner(provider).is_none() {
+                && script_owner(provider).is_none()
+                && builtin_channel_conflict(source, provider).is_none() {
                 owners.insert(provider.to_string(), pack.id.clone());
             }
         }
