@@ -29,7 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: run gates
-        # 上游遗留（ATS/明文）修完前保持非严格；S1 安全批次后改为 '1'。
+        # 严格模式：只有带 `A2A-ACCEPTED-RISK` 标记的命中才降级为 ACCEPTED，
+        # 其余命中直接让 required check 变红。当前命中项均已标记（S-23/S-24）。
         env:
-          A2A_GATES_STRICT: '0'
+          A2A_GATES_STRICT: '1'
         run: sh scripts/security-gates.sh
