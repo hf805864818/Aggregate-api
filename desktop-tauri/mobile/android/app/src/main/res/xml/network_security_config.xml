@@ -21,8 +21,8 @@
       条路径，`normalizeBase` 只补 http 是因为那是最常见形态）。
   对一个「连自己家局域网网关」的工具，这个取舍比「连不上」更可接受。
 -->
-<network-security-config
-    <!-- A2A-ACCEPTED-RISK S-24: base 允许明文以支持局域网 http；公网 http 由运行时策略阻断 -->>
+<network-security-config>
+    <!-- A2A-ACCEPTED-RISK S-24: base 允许明文以支持局域网 http；公网 http 由运行时策略阻断 -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
