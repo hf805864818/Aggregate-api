@@ -25,6 +25,14 @@ Modifications made by this fork (AGPL-3.0 §5(a) notice):
 - 2026-12-09  docs/, platform/, scripts/, .github/workflows/{compile-check.yml,
               ios-build.yml, lockfile.yml, i18n-check.yml, android-build.yml}:
               fork-specific documentation, gates and CI.
+- 2026-12-09  mobile/ios/App/App/KeepAlive/{AudioKeeper,KeepAliveState,
+              KeepAliveWatchdog,SilentWav}.swift and mobile/android/.../
+              platform/{GatewayForegroundService,GatewayRuntime}.kt: these are the
+              copies compiled into the shipped apps (the platform/ tree holds the
+              reference sources).
+- 2026-12-09  .github/workflows/{ios-ipa.yml,ios-ipa-any.yml}: unsigned IPA build.
+- 2026-12-09  scripts/{bump-version.mjs,check-encoding.mjs}, docs/VERSIONING-NOTES.md,
+              docs/PITFALLS.md, docs/HISTORY-NOTES.md, .gitattributes.
 - 2026-12-09  S2 dual-form profiles: server/db/schema.rs (v47), new core/profiles.rs
               and api/profiles.rs, core/providers/catalog_cache.rs (generation-keyed),
               api/mod.rs, core/mod.rs, mobile/src/** (wizard + settings section),

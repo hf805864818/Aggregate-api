@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # 版本号规则
-> 状态：**方案，未落地**。仓库当前 0 个 `oem-*` tag，`package.json` / `tauri.conf.json` / `Cargo.toml`
-> 仍是 `3.6.4`；首次发版时按本文统一改并打 tag。
+> 状态：**已落地**。`3.6.4-oem.1` 已统一到 12 处版本字段，tag `oem-v3.6.4-oem.1`
+> 指向首个 OEM 提交；后续 bump 用 `scripts/bump-version.mjs`（见 `docs/VERSIONING-NOTES.md`）。
 
 
 - **产品版本**：`<upstream_version>-oem.<N>`，例：上游 `3.6.4` → 我们 `3.6.4-oem.1`

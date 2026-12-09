@@ -87,3 +87,11 @@ fi
 # 两种情况都放行；真正的把关交给构建是否成功
 echo "pre-commit: 产物已重建并加入本次提交"
 exit 0
+
+# A2A-PLATFORM：禁止空提交。
+# 2026-12-09 连发三个「声称修好了」的空提交（c8e3c821 / c90c8448 / b4048d5a），
+# 根因是改文件的脚本按行匹配失败后仍然提交。这里在钩子上兜一层。
+if git diff --cached --quiet; then
+  echo "pre-commit: staged 为空，拒绝创建空提交" >&2
+  exit 1
+fi

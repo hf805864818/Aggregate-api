@@ -9,7 +9,7 @@
 ## 同步策略
 
 - **主线只跟上游稳定 tag**（当前 v3.6.4）；beta 只在 `beta` 分支跟踪，不合并进 main。
-- 上游出新稳定版时：`compare(v3.6.4...新tag)` 取变更面 → 在 `upstream-sync` 上 merge → 解冲突（只应在我们的 6 个改动文件上）→ 合并回 main。
+- 上游出新稳定版时：`compare(v3.6.4...新tag)` 取变更面 → 在 `upstream-sync` 上 merge → 解冲突（改动面见下方清单）→ 合并回 main。
 - 我们的改动文件清单（截至 `b87100dc`：**78 个提交 / 78 个文件**，`compare(69152b36...b87100dc)` 实测）：
   - Rust：`server/Cargo.toml`、`Cargo.lock`、`core/plugin_host/wasm/compilation.rs`、
     `server/mod.rs`、`access.rs`、`http.rs`、`api/panel.rs`、`api/plugin_desktop_import.rs`、
