@@ -21,7 +21,7 @@ jobs:
       # Cargo.lock 由 lockfile 作业生成并提交；在此之前不加 --locked。
       - name: cargo check
         working-directory: desktop-tauri/src-tauri
-        run: cargo check -p agent2api-server
+        run: cargo check -p agent2api-server --locked
 
   gates:
     name: security gates

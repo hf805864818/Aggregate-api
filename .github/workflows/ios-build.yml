@@ -25,4 +25,4 @@ jobs:
           echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=--target=arm64-apple-ios -isysroot $(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
       - name: cargo check (ios)
         working-directory: desktop-tauri/src-tauri
-        run: cargo check -p agent2api-server --target aarch64-apple-ios
+        run: cargo check -p agent2api-server --target aarch64-apple-ios --locked
