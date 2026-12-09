@@ -1,0 +1,70 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# SECURITY-BACKLOG
+
+> 来源：三轮 16 路审计。每条带状态；PR 必须引用编号。
+> 状态：`open` / `mitigated`（有缓解但未根治）/ `fixed` / `accepted`（明确接受，附理由）
+
+## 认证与暴露面
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-01 | 无 Key 时 `/api/*` 全放行（`http.rs:1586-1592`） | open |
+| S-02 | 面板 CORS `ACAO:*` + `allow-private-network:true` 作用于整个面板 Router | open |
+| S-03 | `setup` 无来源限制，0.0.0.0 下可抢注管理员 | open |
+| S-04 | refresh 默认进响应体（30 天） | open |
+| S-05 | cookie 无 `Secure`、网关无 TLS | accepted（反代终止 TLS；LAN http 为 v1 主场景） |
+| S-06 | 登录锁定按 TCP peer IP，反代下全局锁 | open |
+| S-07 | `is_loopback()` 门禁在同机反代下失效（desktop-import/launch） | open |
+
+## 插件信任
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-08 | 未签名插件可读明文 `secret`（`plugin_accounts.rs:374`） | open |
+| S-09 | 未签名 manifest 可声明内置 provider id | open |
+| S-10 | 原生插件继承全部环境变量（含 `AGENT2API_ACCOUNT_KEY`） | open |
+| S-11 | 三开关（ALLOW_NATIVE_PACKS/EXEC/UNSIGNED）默认值需重定 | open |
+| S-12 | 插件签名公钥编译进二进制，fork 无法轮换 | accepted（追加自有 key_id，不删旧） |
+
+## 数据与迁移
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-13 | 迁移失败 → `db=None` 继续启动 → 面板可抢注 | open |
+| S-14 | 云同步上传不校验远端 manifest | open |
+| S-15 | 备份 `deny_unknown_fields` 导致新版备份旧版读不了 | open |
+| S-16 | 跨 schema 回滚 = 网关拒启动 | accepted（回滚必须带库备份，写进运维文档） |
+
+## 移动端
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-17 | 原生桥无 origin/frame 校验；包内页无 CSP | open |
+| S-18 | 3066 控制面无鉴权、无 Origin 校验 | open |
+| S-19 | 主框架导航只按 host 放行 + 回注全部 server 令牌 | open |
+| S-20 | 发布 entitlements `get-task-allow=true` | open |
+| S-21 | root daemon + 插件目录 mobile 可写 → 本地提权 | open |
+| S-22 | 令牌明文 localStorage + `allowBackup=true` | open |
+| S-23 | iOS ATS 任意加载 | **accepted**：LAN http 是 v1 主场景；已在 Info.plist 标 `A2A-ACCEPTED-RISK`，S1 后期改为「私网 http 放行 + 公网 http 阻断」的运行时策略 |
+| S-24 | Android 全局明文 | **accepted**：同上，已标 `A2A-ACCEPTED-RISK` |
+| S-25 | APK 更新链无独立签名 | open |
+
+## 发布与合规
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-26 | 自更新仓库名运行时由上游 CDN 决定 | open |
+| S-27 | 无 `.sha256` 生成、无 SHA256SUMS | open |
+| S-28 | AGPL §5(a) 修改声明 | fixed（NOTICE） |
+| S-29 | AGPL §13 源码入口 | open（About 页改指 fork 仓库） |
+| S-30 | 商标/非官方声明 | open（产品名待定） |
+
+## 已修
+
+| ID | 项 | 修复 |
+|---|---|---|
+| F-01 | `Cargo.lock` 过期导致 `--locked` 全红 | 提交 CI 生成的 lock |
+| F-02 | 安全闸跨行规则假阴性 + 恒 exit 0 | 重写为 python 解析 + 严格模式 |
+| F-03 | iOS 腿阻塞编译门 | 拆成独立非阻塞 workflow |
+| F-04 | 上游 `build.yml` 跨仓派发 | 已 disable |
+| F-05 | `AGENTS.md` 被误覆盖 | 还原上游，规则移到 OWNERS |

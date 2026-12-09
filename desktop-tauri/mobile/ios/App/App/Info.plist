@@ -51,6 +51,8 @@
 	  提交 App Store 时这几项需要在审核备注里说明用途（局域网设备管理）。
 	-->
 	<key>NSAppTransportSecurity</key>
+	<!-- A2A-ACCEPTED-RISK S-23: LAN http 是 v1 主场景，ATS 任意加载暂时保留；
+	     后续改为运行时策略：私网 http 放行、公网 http 阻断。见 docs/SECURITY-BACKLOG.md -->
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
