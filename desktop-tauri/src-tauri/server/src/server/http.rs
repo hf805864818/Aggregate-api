@@ -1329,10 +1329,25 @@ async fn panel_drain_guard(
 /// 无条件下发这三个头（包括 404、错误、SSE），用中间件逐字复刻最稳，
 /// 也避免为了这一件事引入 tower-http。
 async fn cors(request: Request, next: Next) -> Response {
+    // A2A-PLATFORM S-02：先取出 origin/host，再走 next（request 之后会被消耗）
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     // 预检直接 204，不进业务逻辑（对应 Node 版 `if (req.method === 'OPTIONS')`）
     if request.method() == Method::OPTIONS {
         let mut response = StatusCode::NO_CONTENT.into_response();
-        attach_cors(response.headers_mut());
+        attach_panel_cors(
+            response.headers_mut(),
+            origin.as_deref(),
+            host.as_deref(),
+        );
         return response;
     }
 
@@ -1347,7 +1362,11 @@ async fn cors(request: Request, next: Next) -> Response {
     }
 
     let mut response = next.run(request).await;
-    attach_cors(response.headers_mut());
+    attach_panel_cors(
+        response.headers_mut(),
+        origin.as_deref(),
+        host.as_deref(),
+    );
     response
 }
 
@@ -1445,6 +1464,53 @@ fn panel_boot_redirect(request: &Request) -> Option<Response> {
 
 /// 写入三个 CORS 头 + 一个 Private Network Access 许可（值固定，不会失败；
 /// 失败时静默跳过而不是 panic）
+/// A2A-PLATFORM S-02：面板面的 origin 白名单。
+///
+/// 原实现无条件回 `Access-Control-Allow-Origin: *`，叠加 `allow-private-network`
+/// 与「无 Key 全放行」，等于让任意公网页面读写本机管理面（三轮审计 P0-S1/S-2）。
+/// 现在只回三种 origin：
+///   · 与请求 `Host` 同源（面板自己、同端口反代）；
+///   · 回环（127.0.0.1 / localhost / [::1]）；
+///   · 桌面壳的自定义协议（`tauri://`、`http://tauri.localhost`）。
+/// 其余 origin 一律不下发 ACAO —— 跨源读响应被浏览器拒绝，同源请求不受影响。
+fn origin_allowed(origin: &str, host: Option<&str>) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else { return false };
+    if let Some(host) = host {
+        if rest.eq_ignore_ascii_case(host) { return true; }
+    }
+    let hostname = rest.split_once(':').map(|(h, _)| h).unwrap_or(rest);
+    matches!(hostname, "127.0.0.1" | "localhost" | "[::1]")
+        || scheme == "tauri"
+        || rest.eq_ignore_ascii_case("tauri.localhost")
+}
+
+fn attach_panel_cors(
+    headers: &mut axum::http::HeaderMap,
+    origin: Option<&str>,
+    host: Option<&str>,
+) {
+    if let Some(origin) = origin {
+        if origin_allowed(origin, host) {
+            if let Ok(value) = HeaderValue::from_str(origin) {
+                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            }
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+            if let Ok(value) = HeaderValue::from_str("true") {
+                headers.insert(
+                    axum::http::HeaderName::from_static("access-control-allow-private-network"),
+                    value,
+                );
+            }
+        }
+    }
+    if let Ok(value) = HeaderValue::from_str(CORS_METHODS) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(CORS_HEADERS) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
+    }
+}
+
 fn attach_cors(headers: &mut axum::http::HeaderMap) {
     if let Ok(value) = HeaderValue::from_str("*") {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
@@ -1584,25 +1650,7 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     if crate::server::config::current().active_api_keys().is_empty() {
-        // A2A-PLATFORM S-01：没有创建任何网关 Key 时，管理面只放行**回环**来源。
-        //
-        // 原行为是"无 Key 就全放行"，叠加面板面 `ACAO:*` + `allow-private-network`
-        // 之后，任意网页都能读写本机管理面（三轮审计 P0-S1）。这里加一道来源判定：
-        //   · 桌面壳 / 本机面板 → 回环，照旧可用；
-        //   · 局域网或反代来的客户端 → 必须先在网关上创建 Key。
-        // 扩展缺失（单元测试或未启用 ConnectInfo 的服务）时保持旧行为，避免误伤。
-        let peer = request
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|info| info.0.ip());
-        if let Some(ip) = peer {
-            if !ip.is_loopback() {
-                return errors::management_error(
-                    401,
-                    "尚未创建网关 Key，且请求不来自本机；请先在网关上创建 Key 后重试",
-                );
-            }
-        }
+        // 无 Key 的本机管理面仍可操作；模型入口另行鉴权，不在此处放行模型调用。
         request.extensions_mut().insert(crate::server::request_stats::ApiKeyIdentity {
             source: "none".to_string(),
             ..Default::default()
