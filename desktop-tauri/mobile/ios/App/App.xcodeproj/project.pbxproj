@@ -22,6 +22,7 @@
 		A2A0C1E2000000000000AA02 /* KeepAliveState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E2000000000000AA01 /* KeepAliveState.swift */; };
 		A2A0C1E3000000000000AA02 /* KeepAliveWatchdog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E3000000000000AA01 /* KeepAliveWatchdog.swift */; };
 		A2A0C1E4000000000000AA02 /* SilentWav.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E4000000000000AA01 /* SilentWav.swift */; };
+		A2A0C1E5000000000000AA02 /* KeepAlivePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E5000000000000AA01 /* KeepAlivePlugin.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -42,6 +43,7 @@
 		A2A0C1E2000000000000AA01 /* KeepAliveState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAliveState.swift; sourceTree = "<group>"; };
 		A2A0C1E3000000000000AA01 /* KeepAliveWatchdog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAliveWatchdog.swift; sourceTree = "<group>"; };
 		A2A0C1E4000000000000AA01 /* SilentWav.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SilentWav.swift; sourceTree = "<group>"; };
+		A2A0C1E5000000000000AA01 /* KeepAlivePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAlivePlugin.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -100,6 +102,7 @@
 				A2A0C1E2000000000000AA01 /* KeepAliveState.swift */,
 				A2A0C1E3000000000000AA01 /* KeepAliveWatchdog.swift */,
 				A2A0C1E4000000000000AA01 /* SilentWav.swift */,
+				A2A0C1E5000000000000AA01 /* KeepAlivePlugin.swift */,
 			);
 			path = KeepAlive;
 			sourceTree = "<group>";
@@ -193,6 +196,7 @@
 				A2A0C1E2000000000000AA02 /* KeepAliveState.swift in Sources */,
 				A2A0C1E3000000000000AA02 /* KeepAliveWatchdog.swift in Sources */,
 				A2A0C1E4000000000000AA02 /* SilentWav.swift in Sources */,
+				A2A0C1E5000000000000AA02 /* KeepAlivePlugin.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
