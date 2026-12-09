@@ -217,35 +217,29 @@ pub fn activate(db: &Db, id: &str) -> Result<Profile, String> {
         return Err("档案不存在".to_string());
     }
     let ts = now_ms();
-    // A2A-PLATFORM S2-FIX：两条 execute 必须同事务，且代数取**全表最大值 + 1**。
+    // A2A-PLATFORM S2-FIX
     //
-    // ① 事务：原实现直接两条 execute，第二条失败会留下「一条 active 都没有」，
-    //    面板与缓存全落在 generation=0 的空档上。`Db::with` 只给 `&Connection`，
-    //    用 `unchecked_transaction()`（与 `db::schema::migrate` 同一手法）。
-    // ② 代数：原实现按**单条档案**自增，于是「先激活 A、再建 B 并激活」两条都
-    //    等于 2，缓存键 `g2:*` 撞号 —— A 的模型清单会直接出现在 B 下。
-    //    改成全表 max + 1 之后，代数在整个库里单调递增，跨档案也不会重复。
-    let ok = db
+    // 单条 UPDATE 完成「清旧 + 置新 + 换代」，不用两条语句也不用显式事务：
+    // SQLite 的单条语句本身原子，既不会留下「零条 active」的中间态，也不依赖
+    // `unchecked_transaction` 的提交语义（上一版在测试里出现过 active 未清）。
+    //
+    // 代数取**全表最大值 + 1**：按单条档案自增会让「先激活 A、再建 B 并激活」
+    // 两条都等于 2，缓存键 g2:* 撞号，A 的模型清单会显示在 B 下面。
+    let changed = db
         .with(|conn| {
-            let Ok(tx) = conn.unchecked_transaction() else {
-                return false;
-            };
-            let cleared = tx.execute("UPDATE profiles SET active = 0 WHERE active = 1", []);
-            let bumped = tx.execute(
+            conn.execute(
                 "UPDATE profiles
-                    SET active = 1,
-                        generation = (SELECT COALESCE(MAX(generation), 0) + 1 FROM profiles),
-                        updated_at = ?2
-                  WHERE id = ?1",
+                    SET active = CASE WHEN id = ?1 THEN 1 ELSE 0 END,
+                        generation = CASE WHEN id = ?1
+                                          THEN (SELECT COALESCE(MAX(generation), 0) + 1 FROM profiles)
+                                          ELSE generation END,
+                        updated_at = CASE WHEN id = ?1 THEN ?2 ELSE updated_at END",
                 params![id, ts],
-            );
-            match (cleared, bumped) {
-                (Ok(_), Ok(_)) => tx.commit().is_ok(),
-                _ => false, // 事务随 drop 回滚
-            }
+            )
         })
-        .unwrap_or(false);
-    if !ok {
+        .unwrap_or(None)
+        .unwrap_or(0);
+    if changed == 0 {
         return Err("切换档案失败".to_string());
     }
     get(db, id).ok_or_else(|| "切换后读不回来".to_string())
