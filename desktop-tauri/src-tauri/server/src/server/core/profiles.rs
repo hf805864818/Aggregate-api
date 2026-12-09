@@ -219,9 +219,13 @@ pub fn activate(db: &Db, id: &str) -> Result<Profile, String> {
     let ts = now_ms();
     // A2A-PLATFORM S2-FIX
     //
-    // 单条 UPDATE 完成「清旧 + 置新」；代数先算再传参（不把 MAX 放进同表子查询）。
-    // 底层错误必须透出来：前一版把 `execute` 的错误吞成 0，CI 只能看到
-    // 一句没有信息量的“切换档案失败”，查了三轮才定位。
+    // 两条 UPDATE **必须在一个事务里**，且顺序固定为「先清旧、再置新」：
+    //   · 单条 `UPDATE ... CASE` 会在置新那一行时撞上部分唯一索引
+    //     `idx_profiles_active`（旧 active 行还没清），CI 实测报
+    //     `UNIQUE constraint failed: profiles.active`；
+    //   · 两条语句不加事务则可能留下「零条 active」的中间态。
+    // 代数先算好再传参（不把 MAX 放进同表子查询），且全表单调递增，
+    // 缓存键 `gN:{scope}` 不会跨档案撞号。
     let outcome = db.with(|conn| -> Result<i64, String> {
         let next: i64 = conn
             .query_row(
@@ -230,15 +234,20 @@ pub fn activate(db: &Db, id: &str) -> Result<Profile, String> {
                 |row| row.get(0),
             )
             .map_err(|error| format!("读取代数失败：{error}"))?;
-        let changed = conn
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|error| format!("开启事务失败：{error}"))?;
+        tx.execute("UPDATE profiles SET active = 0 WHERE active = 1", [])
+            .map_err(|error| format!("清除旧生效档案失败：{error}"))?;
+        let changed = tx
             .execute(
                 "UPDATE profiles
-                    SET active = CASE WHEN id = ?1 THEN 1 ELSE 0 END,
-                        generation = CASE WHEN id = ?1 THEN ?3 ELSE generation END,
-                        updated_at = CASE WHEN id = ?1 THEN ?2 ELSE updated_at END",
-                params![id, ts, next],
+                    SET active = 1, generation = ?2, updated_at = ?3
+                  WHERE id = ?1",
+                params![id, next, ts],
             )
-            .map_err(|error| format!("更新档案失败：{error}"))?;
+            .map_err(|error| format!("置新生效档案失败：{error}"))?;
+        tx.commit().map_err(|error| format!("提交切换失败：{error}"))?;
         Ok(changed as i64)
     });
     match outcome {
