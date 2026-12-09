@@ -46,6 +46,9 @@ final class KeepAliveWatchdog {
     private var timer: DispatchSourceTimer?
     private var session: URLSession?
     private var heartbeatInFlight = false
+    /// A2A-PLATFORM KEEPALIVE-IMPL：心跳发起时刻。回调丢失时用它复位，
+    /// 否则 heartbeatInFlight 永久为 true，心跳静默停摆且不报错。
+    private var heartbeatStartedAt: Date?
     private var lastAttemptAt: Date?
 
     private init() {}
@@ -62,7 +65,7 @@ final class KeepAliveWatchdog {
     }
 
     /// 启动 watchdog 并同时拉起音频常驻。可重复调用（已在跑时只更新配置）。
-    func start(gatewayBase: URL, installId: String) {
+    func start(gatewayBase: URL, installId: String, audioEnabled: Bool = true) {
         queue.sync {
             config = Configuration(gatewayBase: gatewayBase, installId: installId)
             guard timer == nil else { return }
@@ -81,7 +84,11 @@ final class KeepAliveWatchdog {
             source.resume()
             timer = source
         }
-        audio.start()
+        if audioEnabled {
+            audio.start()
+        } else {
+            audio.stopForUserOptOut()
+        }
     }
 
     /// 停止 watchdog。不动音频会话：那是 AudioKeeper 的事，避免这里误 deactivate。
@@ -139,13 +146,23 @@ final class KeepAliveWatchdog {
             audio.rearm(reason: "watchdog tick: isPlaying=false")
         }
 
-        if heartbeatInFlight { return }
+        if heartbeatInFlight {
+            if let started = heartbeatStartedAt,
+               now.timeIntervalSince(started) > config.timeout * 2 {
+                heartbeatInFlight = false
+                heartbeatStartedAt = nil
+                state.recordHeartbeat(ok: false, error: "心跳超时未回调（已复位）", now: now)
+            } else {
+                return
+            }
+        }
         if let last = lastAttemptAt, now.timeIntervalSince(last) < config.heartbeat { return }
         scheduleHeartbeat(config: config, now: now)
     }
 
     private func scheduleHeartbeat(config: Configuration, now: Date) {
         heartbeatInFlight = true
+        heartbeatStartedAt = now
         lastAttemptAt = now
         let seq = state.nextSequence()
         onMain { [weak self] in
@@ -164,6 +181,7 @@ final class KeepAliveWatchdog {
                                                        seq: seq,
                                                        probe: probe) else {
             heartbeatInFlight = false
+            heartbeatStartedAt = nil
             state.recordHeartbeat(ok: false, error: "心跳 URL 构造失败", now: Date())
             return
         }
@@ -191,6 +209,7 @@ final class KeepAliveWatchdog {
 
             self.queue.async {
                 self.heartbeatInFlight = false
+                self.heartbeatStartedAt = nil
                 self.state.recordHeartbeat(ok: ok, error: detail, now: Date())
             }
         }

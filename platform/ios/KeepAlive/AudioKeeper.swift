@@ -58,6 +58,9 @@ final class AudioKeeper {
     private var rearmWork: DispatchWorkItem?
     private var rearmAttempt = 0
     private var sessionActive = false
+    /// 用户档位是否允许保活（三档里的「关」= false）。
+    /// A2A-PLATFORM KEEPALIVE-IMPL：没有这一位时，用户关档后任何系统通知都会把它拉起来。
+    private var enabled = false
     private var lastErrorText: String?
 
     private init() {
@@ -88,6 +91,7 @@ final class AudioKeeper {
     /// 打开音频常驻，可重复调用（幂等）。
     func start() {
         onQueue {
+            enabled = true
             installObserversIfNeeded()
             activateSession()
             _ = ensurePlaying()
@@ -109,6 +113,8 @@ final class AudioKeeper {
     /// 媒体服务重置）都不许调到这里 —— 见文件头约束 1。
     func stopForUserOptOut() {
         onQueue {
+            enabled = false
+            removeObservers()
             rearmWork?.cancel()
             rearmWork = nil
             rearmAttempt = 0
@@ -176,6 +182,7 @@ final class AudioKeeper {
 
     @discardableResult
     private func ensurePlaying() -> Bool {
+        guard enabled else { return false }
         if !sessionActive { activateSession() }
         if player == nil { player = makePlayer() }
         guard let player = player else {
@@ -200,6 +207,7 @@ final class AudioKeeper {
     // MARK: - 重连与退避
 
     private func rearmIfNeeded(reason: String) {
+        guard enabled else { return }
         // 先原地试一次：来电挂断、闹钟弹窗结束后，播放通常立刻就能恢复。
         if ensurePlaying() { return }
         if rearmWork == nil {
@@ -253,6 +261,14 @@ final class AudioKeeper {
             guard let self = self else { return }
             self.queue.async { self.handleMediaServicesReset() }
         })
+    }
+
+    private func removeObservers() {
+        let center = NotificationCenter.default
+        for observer in observers {
+            center.removeObserver(observer)
+        }
+        observers.removeAll()
     }
 
     private func handleInterruption(_ note: Notification) {
