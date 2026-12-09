@@ -739,7 +739,8 @@ mod tests {
     #[test]
     fn rejects_legacy_native_manifest() {
         let err = validate_manifest(&manifest(1), 1).unwrap_err();
-        assert!(err.contains("旧原生提供商插件已停止支持"), "旧原生包应给出停用提示: {err}");
+        // A2A-PLATFORM S-11：文案改成可执行建议，断言用稳定子串。
+        assert!(err.contains("旧式本地原生包"), "旧原生包应给出停用提示: {err}");
     }
 
     #[test]
