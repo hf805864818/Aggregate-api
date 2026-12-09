@@ -36,11 +36,61 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
+
+        <!--
+          本机网关前台服务，代码见
+          app/src/main/java/com/agent2api/platform/GatewayForegroundService.kt。
+
+          android:name 必须与 Kotlin 侧的包名 + 类名逐字一致：
+          那边是 `package com.agent2api.platform` + `class GatewayForegroundService`，
+          少一个字母系统就会在 startForegroundService 时抛
+          ActivityNotFoundException / 起不来（且不报原因）。
+
+          exported="false"                  只有本应用的 Intent 能启动它
+          enabled="true"                    默认启用（写出来是为了让改动可见）
+          foregroundServiceType="dataSync"  Android 14+ 强制要求，且必须与运行时代码
+                                            传给 startForeground 的类型**一致**，否则抛
+                                            IllegalArgumentException
+          stopWithTask="false"              用户从最近任务划掉 App 时不停服务 ——
+                                            本机模式要的就是「App 退后台，网关还在」
+        -->
+        <service
+            android:name="com.agent2api.platform.GatewayForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="false" />
     </application>
 
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- 本机网关（前台服务）所需，来自 platform/android/manifest-additions.xml。 -->
+
+    <!-- 前台服务本体（API 28+）。没有它 startForeground 直接抛异常。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <!-- dataSync 类型专用权限（API 34+）。
+         targetSdk 34 起 FGS 必须声明类型；targetSdk 36 下缺这条，
+         startForeground(..., FOREGROUND_SERVICE_TYPE_DATA_SYNC) 抛 SecurityException。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- Android 13+ 的通知运行时权限。不申请也起得来前台服务，但通知不显示，
+         用户看不到「网关在跑」这条明示 —— 而明示正是前台服务存在的理由，
+         所以 MainActivity 在 onCreate 里主动申请（见该文件的
+         requestNotificationPermissionIfNeeded）。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- PARTIAL_WAKE_LOCK：息屏时保持 CPU 运转。只管 CPU，不管网络。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- 暂不加 platform/android/manifest-additions.xml 里那条
+         REQUEST_IGNORE_BATTERY_OPTIMIZATIONS（作者标注为可选）：
+         它只服务于「弹忽略电池优化对话框」这条引导（README 第 4 节），
+         目前没有任何代码调用它，而 Google Play 对这条权限审核严格。
+         等设置页真的做出这个入口，再单独提一次并写明理由。 -->
+
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 </manifest>

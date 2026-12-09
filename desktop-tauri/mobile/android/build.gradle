@@ -10,6 +10,18 @@ buildscript {
         classpath 'com.android.tools.build:gradle:8.13.0'
         classpath 'com.google.gms:google-services:4.4.4'
 
+        // Kotlin：让 app module 里的 .kt 参与编译（platform/android/*.kt 已搬进
+        // app/src/main/java/com/agent2api/platform/）。没有这一行，Kotlin 插件
+        // 的 apply 会在配置阶段报「Plugin with id 'kotlin-android' not found」。
+        //
+        // 版本依据（JetBrains 官方兼容表，KGP 与 Kotlin 同版本号）：
+        //   KGP 2.5.0          Gradle 8.14–9.8.1    AGP 8.8.2–9.4.1   ← 两者都覆盖本工程
+        //   本工程              Gradle 8.14.3         AGP 8.13.0
+        //   KGP 2.2.20–2.2.21  Gradle 7.6.3–8.14    AGP 7.3.1–8.11.1  ← AGP 8.13.0 已超上限
+        // 2.2.x 是最后一个「不支持 AGP 8.13」的线，所以取 2.5.0（当前稳定版）。
+        // 升级 Gradle / AGP 时这张表要跟着重看，别只看 Kotlin 有没有新版。
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.5.0'
+
         // NOTE: Do not place your application dependencies here; they belong
         // in the individual module build.gradle files
     }
