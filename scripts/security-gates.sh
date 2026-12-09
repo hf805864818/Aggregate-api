@@ -89,6 +89,40 @@ else
   ok "未签名插件开关"
 fi
 
+# 5) 移动端配置文件必须可解析
+# 历史事故：把 ACCEPTED-RISK 注释插进 <application> 属性位，Android 打包直接失败，
+# 而行式 grep 完全看不见 —— 所以这里做真正的解析。
+parse_bad=$(python3 - <<'PY'
+import os
+import plistlib
+import xml.etree.ElementTree as ET
+
+bad = []
+for root, dirs, files in os.walk('desktop-tauri/mobile'):
+    if '/.git' in root:
+        continue
+    for name in files:
+        p = os.path.join(root, name)
+        if name.endswith('.xml'):
+            try:
+                ET.parse(p)
+            except Exception as exc:
+                bad.append('%s(%s)' % (p, exc))
+        elif name.endswith('.plist'):
+            try:
+                with open(p, 'rb') as fh:
+                    plistlib.load(fh)
+            except Exception as exc:
+                bad.append('%s(%s)' % (p, exc))
+print(' '.join(bad))
+PY
+)
+if [ -n "$parse_bad" ]; then
+  fail_hit "移动端配置解析失败" $parse_bad
+else
+  ok "移动端 XML/plist 解析"
+fi
+
 if [ "$fail" -ne 0 ]; then
   if [ "$strict" = "1" ]; then
     note "security gates: FAILED (strict)"
