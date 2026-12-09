@@ -219,28 +219,29 @@ pub fn activate(db: &Db, id: &str) -> Result<Profile, String> {
     let ts = now_ms();
     // A2A-PLATFORM S2-FIX
     //
-    // 单条 UPDATE 完成「清旧 + 置新 + 换代」，不用两条语句也不用显式事务：
-    // SQLite 的单条语句本身原子，既不会留下「零条 active」的中间态，也不依赖
-    // `unchecked_transaction` 的提交语义（上一版在测试里出现过 active 未清）。
-    //
-    // 代数取**全表最大值 + 1**：按单条档案自增会让「先激活 A、再建 B 并激活」
-    // 两条都等于 2，缓存键 g2:* 撞号，A 的模型清单会显示在 B 下面。
+    // 单条 UPDATE 完成「清旧 + 置新」，代数由前一句 SELECT 算好再传参：
+    //   · 不用两条语句，避免「零条 active」的中间态；
+    //   · 不把 `MAX(generation)` 写进 UPDATE 的子查询 —— SQLite 对「在 UPDATE
+    //     目标表上再取聚合」的实现依版本而异，之前那次它返回 0 行变更，
+    //     上层只能报一句无信息量的"切换档案失败"；
+    //   · 代数 = 全表最大值 + 1，跨档案单调递增，缓存键 `gN:*` 不会撞号。
     let changed = db
         .with(|conn| {
+            let next: i64 = conn
+                .query_row("SELECT COALESCE(MAX(generation), 0) + 1 FROM profiles", [], |row| row.get(0))
+                .unwrap_or(1);
             conn.execute(
                 "UPDATE profiles
                     SET active = CASE WHEN id = ?1 THEN 1 ELSE 0 END,
-                        generation = CASE WHEN id = ?1
-                                          THEN (SELECT COALESCE(MAX(generation), 0) + 1 FROM profiles)
-                                          ELSE generation END,
+                        generation = CASE WHEN id = ?1 THEN ?3 ELSE generation END,
                         updated_at = CASE WHEN id = ?1 THEN ?2 ELSE updated_at END",
-                params![id, ts],
+                params![id, ts, next],
             )
         })
         .and_then(|result| result.ok())
         .unwrap_or(0);
     if changed == 0 {
-        return Err("切换档案失败".to_string());
+        return Err("切换档案失败：目标档案不存在或数据库不可用".to_string());
     }
     get(db, id).ok_or_else(|| "切换后读不回来".to_string())
 }
