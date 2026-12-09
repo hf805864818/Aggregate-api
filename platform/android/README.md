@@ -1,0 +1,190 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# Android 本机模式 · 骨架
+
+> 状态：**骨架**（2026-12-09）。接口、清单片段、交叉编译要点已定；native 侧未实现，
+> 也还没接进 `desktop-tauri/mobile/android` 的 Gradle 工程。
+> 依据：`docs/ADR-001-gateway-ownership.md` 第 3 条 ——「Android：内嵌 `.so` + 前台服务
+> （`FOREGROUND_SERVICE_DATA_SYNC`）+ WakeLock」。
+
+## 1. 这套东西干什么
+
+F6 双形态里「本机」的那一半：网关跑在手机里，App 自己连 `127.0.0.1`，不需要另一台机器。
+
+```
+App UI ──HTTP──> 127.0.0.1:3065
+                    ▲ 监听（只绑 127.0.0.1，不绑 0.0.0.0）
+                    │
+   GatewayForegroundService   前台服务：通知渠道 + START_STICKY + PARTIAL_WAKE_LOCK
+                    │
+                    ▼
+   GatewayRuntime             JNI 薄壳：加载 .so、归一错误码、不把异常抛给调用方
+                    │
+                    ▼
+   libagent2api_server.so     Rust 网关（本次未实现，落点 app/src/main/jniLibs/arm64-v8a/）
+```
+
+| 文件 | 职责 |
+|---|---|
+| `GatewayForegroundService.kt` | 前台服务：渠道 `agent2api-gateway`、`START_STICKY`、WakeLock 获取/释放、`start(context)/stop(context)` 静态入口 |
+| `GatewayRuntime.kt` | JNI 声明骨架：`start/stop/isRunning` + `available/lastError`；库加载失败不抛，落到 `available=false` |
+| `manifest-additions.xml` | 要合并进宿主的四条权限 + `service` 声明（可选的电池优化权限也在这里） |
+| `build-notes.md` | 交叉编译 `aarch64-linux-android`：NDK r27、16 KB page 对齐、产物落点 |
+
+## 2. 为什么必须是前台服务
+
+Android 上「在后台一直活着」不是姿势问题，是系统给的配额问题：
+
+- **后台服务没有配额。** Android 8（API 26）起，应用进后台后 `startService` 起的服务约 1 分钟内被系统停掉；`startForegroundService` 起的服务必须在 **5 秒内** `startForeground`，否则抛 `RemoteServiceException`（表现就是「一启动就闪退」）。
+- **只有前台服务（FGS）被允许长期跑。** 这是系统**明示**的常驻形态，交换条件是必须挂一条用户看得见、划不掉的通知。
+- **Doze / App Standby 会掐网络。** `PARTIAL_WAKE_LOCK` 只保证 CPU 不休眠（息屏不降频），保不住网络与后台调度；所以还要引导用户把本应用加进电池优化白名单（第 4 节）。
+- **别的调度器顶不上。** `JobScheduler` / `WorkManager` 的最短周期是 15 分钟级的，做不了「App 一打开就能连上网关」。
+
+所以 ADR-001 第 3 条的结论是：Android 用 FGS + WakeLock，把「在线」这件事写在通知栏上，而不是偷偷跑。
+
+**明确不做的两件事**：不隐藏通知（系统会把 FGS 降级成普通通知甚至直接杀进程）；不做「复活式」保活（互相拉起、无障碍模拟点击这类，商店直接判恶意，自签分发也不该这么写）。
+
+## 3. Android 14+ 的 `foregroundServiceType`
+
+- `targetSdkVersion >= 34`（本仓库现在是 36）时，**FGS 必须声明类型**。缺了不是「不生效」，而是启动瞬间抛 `MissingForegroundServiceTypeException`，App 闪退。
+- 类型要**两处一致**：Manifest 的 `android:foregroundServiceType="dataSync"`，运行时 `Service.startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)`。对不上抛 `IllegalArgumentException`（形如 `Starting FGS with type dataSync ... requires permissions ...`）。
+- **为什么选 `dataSync`**：网关干的是「在本机持续收发并同步数据」，不属于 media / location / camera / mic / phoneCall 任何一类。ADR-001 第 3 条写的也是这个类型，保持一致。
+- 权限两条：`FOREGROUND_SERVICE`（API 28+）与 `FOREGROUND_SERVICE_DATA_SYNC`（API 34+），见 `manifest-additions.xml`。
+- **Android 15（API 35）的 6 小时上限**：`dataSync` 类 FGS 在 24 小时窗口内累计运行满 6 小时会被系统强制停止，并回调 `Service.onTimeout(startId, fgsType)`。对本机网关是硬限制 —— 用户长期挂后台后网关会被停，需回前台重新拉起，这条路径上 `START_STICKY` 不生效。
+
+  > **结论：本机模式在 Android 15+ 上不承诺 7×24。** UI 必须按 ADR-001 的常驻等级如实展示，不能把「有前台服务」说成「永远在线」。
+
+  接 S5 时补 `onTimeout` 覆写（需 `compileSdk >= 35`，本仓库是 36，够用）并把「已被系统停下」回传 UI。
+
+## 4. 电池优化白名单引导
+
+两层，缺哪层都会出现「图标还在、实际连不上」。
+
+**第一层：Doze 白名单（系统级）**
+
+```kotlin
+val pm = context.getSystemService(PowerManager::class.java)
+if (pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName)) {
+    // 首选：直接弹「是否允许忽略电池优化」，需要 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 权限
+    context.startActivity(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}"))
+    )
+    // 备选：不需要权限，但要用户自己在列表里找到本应用
+    // Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+}
+```
+
+- `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 在 Google Play 上审核很严（只批少数场景）；本仓库走官网 / 自签分发，可以用，但**设置页必须写清为什么**（例：本机网关需要在后台维持连接，否则 App 一退到后台请求就超时）。
+- 判定只看 `isIgnoringBatteryOptimizations(pkg)`，不要「用户说点过了」就当过。
+
+**第二层：厂商自启动 / 省电策略（无统一 API）**
+
+国产 ROM 会额外杀 FGS，且没有标准接口。只能给逐厂商路径 + 行为观测：
+
+| 厂商 | 位置 |
+|---|---|
+| 小米 / HyperOS | 设置 → 应用设置 → 应用管理 → 本应用 → 自启动 + 省电策略「无限制」（另需「后台弹出界面」才收得到通知） |
+| 华为 / HarmonyOS | 设置 → 应用 → 应用启动管理 → 改「手动管理」（自启动 / 关联启动 / 后台活动） |
+| OPPO / ColorOS | 设置 → 电池 → 应用耗电管理 → 允许后台运行（部分机型另有「耗电异常优化」） |
+| vivo / OriginOS | 设置 → 电池 → 后台耗电管理 → 允许后台高耗电 |
+| 三星 One UI | 设置 → 电池 → 后台使用限制 → 把本应用移出「休眠应用」 |
+
+行为观测（唯一可靠的检测）：App 内诊断页记录「通知图标消失」「服务本应存活但 `GatewayRuntime.isRunning()` 返回 false」两个事件。**不猜**。
+
+**不做**：静默拉起白名单、用无障碍服务替用户点设置页。这两件事是信任问题，不是技术问题。
+
+## 5. 与 iOS 音频保活的区别
+
+同一份 ADR，两套机制，根子上不一样：
+
+| | Android（本文件） | iOS（签名安装 / TrollStore） |
+|---|---|---|
+| 机制 | 前台服务 + `PARTIAL_WAKE_LOCK` | `UIBackgroundModes: audio` + 循环播 1s 全零 WAV |
+| 系统态度 | **明示允许**（这是系统给的常驻形态） | 借道（复用音频后台模式，本质是钻空子） |
+| 用户可见性 | 必须可见：常驻通知，划不掉 | 不可见：后台放「无声的音频」 |
+| 被系统杀 | 一般不会被杀；Android 15+ `dataSync` 有 6 小时上限 | 内存压力下会杀；增强常驻靠定位事件拉起 |
+| 上架风险 | 无（但 Play 对 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 审核严） | 音频保活是明确的商店红线，只能自签 / TrollStore |
+| 实现要点 | 通知渠道 + `foregroundServiceType` + `START_STICKY` | 静音会话 + `prefersInterruptionOnRouteDisconnect = true` + 原生 watchdog |
+
+一句话：**Android 是系统允许的常驻，iOS 是用户不知情的伪装。** 这也决定了 Android 这边的等级不该被吹成「系统级」——ADR-001 的等级表里 Android 应落在「进程级 + 系统允许的前台服务」。
+
+> 待回填：`docs/ADR-001-gateway-ownership.md` 的「常驻等级」表目前只有越狱 deb / TrollStore 两行，**没有 Android 行**，S5 落地时补一行，别让 UI 各写各的。
+
+## 6. 生命周期与线程
+
+- `onCreate` 建通知渠道；`onStartCommand` **先** `startForeground` **再**碰 native —— 5 秒窗口里不做耗时的事。
+- 当前骨架在 `onStartCommand` 里同步调 `GatewayRuntime.start(...)`。真实接入时 native 启动可能阻塞（读库、建 SQLite、起插件），**必须丢到工作线程**，成功后再更新通知文案；骨架保留同步调用是为了让接口形状先定下来。
+- `onStartCommand` 返回 `START_STICKY`：进程被系统回收后由系统拉起，但 **`intent` 为 null，参数全丢**。真实接入需要把 `home/ui/port` 持久化（SharedPreferences / DataStore），重启时读回来；骨架这里回落到默认值并在日志里 `Log.w` 标出来。
+- `onDestroy` 释放 WakeLock + `GatewayRuntime.stop()`，顺序不能反：先停网关再放锁，否则最后几毫秒的收尾可能被息屏打断。
+- 启动失败（错误码 ≠ 0）时**不留在前台空转**：没有网关就没有要守的进程，放锁、撤通知、`stopSelf()`，失败原因留在日志与 `GatewayRuntime.lastError` 里由 UI 展示。
+
+## 7. 错误码
+
+`GatewayRuntime.start/stop` 统一返回 `Int`，`0` 为成功：
+
+| 码 | 常量 | 含义 / 下一步 |
+|---:|---|---|
+| `0` | `OK` | 成功 |
+| `-100` | `ERR_NOT_LOADED` | `libagent2api_server.so` 没加载上（ABI 不匹配 / 没打进 `jniLibs`）→ 看 `lastError` 原文 |
+| `-101` | `ERR_BAD_ARGS` | 参数不合法（`home` 空、端口越界）→ 这不是 native 报的，是 Kotlin 侧拦下的 |
+| `-102` | `ERR_NATIVE_CODE` | native 正常返回了一个非 0 码（它自己的错误分类）→ 查 native 日志 |
+| `-103` | `ERR_NATIVE_MISSING` | 库在但符号找不到 / 签名不符（native 侧还没实现时就是它） |
+
+## 8. 接入步骤（S5 要做的事）
+
+1. 把 `GatewayForegroundService.kt`、`GatewayRuntime.kt` 拷到
+   `desktop-tauri/mobile/android/app/src/main/java/com/agent2api/platform/`。
+2. 把 `manifest-additions.xml` 的两块合并进
+   `desktop-tauri/mobile/android/app/src/main/AndroidManifest.xml`
+   （**本次刻意没动它**，避免与其它分支在同一个文件上打架）。
+3. `app/build.gradle` 加 Kotlin 插件与依赖（清单见下节）。
+4. 交叉编译 `.so` 放进 `app/src/main/jniLibs/arm64-v8a/`，见 `build-notes.md`。
+5. `MainActivity` 里在 Android 13+ 申请 `POST_NOTIFICATIONS`（前台服务的通知同样受这个权限影响）。
+6. UI 侧：调用 `GatewayForegroundService.start(context, home, ui, port)`；
+   读 `GatewayRuntime.available/lastError` 做错误展示；设置页加第 4 节的白名单引导入口。
+
+### 依赖（接进 Gradle 时要加的）
+
+```groovy
+// app/build.gradle
+plugins {
+    id 'org.jetbrains.kotlin.android'          // 现在工程里没有 Kotlin 插件，必须加
+}
+
+android {
+    // ...
+    kotlinOptions { jvmTarget = '21' }          // 与 capacitor.build.gradle 的 Java 21 对齐
+}
+
+dependencies {
+    // 三个文件只用到这里的 NotificationCompat / ContextCompat，没有别的第三方依赖
+    implementation "androidx.core:core-ktx:$androidxCoreVersion"   // variables.gradle 里是 1.17.0
+}
+```
+
+`NotificationCompat`、`ContextCompat`、`NotificationManagerCompat` 都在 `androidx.core:core`（`core-ktx` 带它）。不引 `lifecycle`、不引 `work-runtime`。
+
+## 9. 未实现 / 待办
+
+| 项 | 状态 |
+|---|---|
+| `libagent2api_server.so` native 实现 | **未实现**。`GatewayRuntime` 只有声明，`available` 恒为 `false` |
+| Manifest 实际合并 | **未做**。片段是文档形式，宿主 `AndroidManifest.xml` 一个字没动 |
+| Gradle / Kotlin 插件接入 | **未做**。三个 `.kt` 现在不在任何 module 的 source set 里 |
+| `onTimeout`（Android 15 6 小时上限） | 未写，见第 3 节 |
+| `start/stop` 参数持久化 | 未写，`START_STICKY` 重启后回落默认值 |
+| 通知文案 i18n | 骨架里是硬编码中文字面量，接入时要挪进 `strings.xml` 并按项目规则走 `t()` |
+| 小图标 | 骨架用系统内置 `android.R.drawable.stat_sys_download` 以保证自包含可编译；接入后换 `R.drawable.ic_stat_gateway`（单色矢量 24dp） |
+| 服务状态回传 UI | 现在只有日志 + `GatewayRuntime.lastError`，没有广播/Flow |
+| 真机验证 | **NOT RUN**。没有跑过 `./gradlew assembleDebug`，也没有上过设备 |
+
+## 10. 端口与目录（单一真相源）
+
+| 项 | 值 | 落点 |
+|---|---|---|
+| 端口 | `3065` | `GatewayForegroundService.DEFAULT_PORT`；与桌面端 `AGENT2API_PROXY_PORT` 默认值一致 |
+| 数据目录 | `context.filesDir` | 对应桌面端 `AGENT2API_PROXY_HOME` |
+| `ui` 目录 | 由调用方传（可空串） | 空串表示只跑 API，不托管前端资源 |
+| 监听地址 | 只允许 `127.0.0.1` | native 侧负责；**不得**绑 `0.0.0.0` |
+
+监听地址这条是硬的：`AGENTS.md` 要求冒烟测试显式绑 `127.0.0.1`，手机端同理 —— 本机网关一旦绑到 `0.0.0.0`，同一个 Wi-Fi 下任何人都能连上来。

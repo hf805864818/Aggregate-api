@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!--
+  这是「片段」，不是一份完整的 Manifest：不要拿它整个覆盖宿主文件。
+
+  合并目标：desktop-tauri/mobile/android/app/src/main/AndroidManifest.xml
+
+  两处插入位置：
+
+  (1) 四条 <uses-permission>（最后一条可选）—— 插在现有权限块里，紧挨
+      <uses-permission android:name="android.permission.INTERNET" /> 之后。
+
+  (2) <application> 里的 <service> —— 插在 <application> 内最后一个子节点
+      （目前是 FileProvider 的 <provider>）之后。必须留在 <application> 内部，
+      放到外面 aapt 会当成无效节点。
+
+  为什么是独立的 Service 组件：前台服务要在 Activity 被回收之后继续跑，
+  不能挂在 Activity 上。这正是 docs/ADR-001-gateway-ownership.md 第 3 条
+  「Android：内嵌 .so + 前台服务（FOREGROUND_SERVICE_DATA_SYNC）+ WakeLock」。
+
+  本次提交**没有**改宿主 Manifest —— 留到 S5 实际接入时改，避免与其它分支在
+  同一个文件上打架。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 前台服务本体（API 28+）。没有它 startForeground 直接抛异常。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <!-- dataSync 类型专用权限（API 34+）。
+         targetSdk 34 起，FGS 必须声明类型；targetSdk 36 下缺这条，
+         startForeground(..., FOREGROUND_SERVICE_TYPE_DATA_SYNC) 抛 SecurityException。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- Android 13+ 的通知运行时权限。不申请也起得来前台服务，但通知不显示，
+         用户看不到「网关在跑」这条明示 —— 而明示正是前台服务存在的理由，
+         所以要在 MainActivity 里主动申请。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- PARTIAL_WAKE_LOCK：息屏时保持 CPU 运转。只管 CPU，不管网络。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- 可选：README 第 4 节的电池优化白名单引导。加这条才能直接弹
+         「是否允许忽略电池优化」的对话框；不加也能跳系统设置列表页
+         （Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS）。
+         Google Play 对该权限审核严格，本仓库走自签/官网分发，可用；
+         设置页必须写明为什么需要。 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <application>
+
+        <!--
+          exported="false"                    只有本应用的 Intent 能启动它
+          enabled="true"                      默认启用（写出来是为了让改动可见）
+          foregroundServiceType="dataSync"    Android 14+ 强制要求，且必须与
+                                             运行时代码传的类型**一致**，否则
+                                             抛 IllegalArgumentException
+          stopWithTask="false"                用户从最近任务划掉 App 时不停服务 ——
+                                             本机模式要的就是「App 退后台，网关还在」
+        -->
+        <service
+            android:name="com.agent2api.platform.GatewayForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="false" />
+
+    </application>
+
+</manifest>
