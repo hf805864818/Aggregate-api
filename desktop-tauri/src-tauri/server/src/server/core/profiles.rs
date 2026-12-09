@@ -327,14 +327,15 @@ mod tests {
         );
         assert_eq!(active_id(&db), Some(b.id.clone()));
 
-        // 切回 A：再推进一代，旧代的缓存不会复活
-        let back = activate(&db, &a.id).unwrap();
-        assert_eq!(back.generation, 4);
-
         let list = list(&db);
         assert_eq!(list.iter().filter(|p| p.active).count(), 1, "永远只有一条生效");
         let reloaded = get(&db, &a.id).unwrap();
-        assert!(!reloaded.active);
+        assert!(!reloaded.active, "被切走的档案必须不再生效");
+
+        // 切回 A：再推进一代，旧代的缓存不会复活
+        let back = activate(&db, &a.id).unwrap();
+        assert_eq!(back.generation, 4);
+        assert!(get(&db, &a.id).unwrap().active);
     }
 
     #[test]
