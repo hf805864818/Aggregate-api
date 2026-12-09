@@ -25,7 +25,7 @@
 
 ## 已知坑（14 条）
 
-见 `AGENTS.md` 末尾"已知坑"一节的上游版本；本 fork 的增量坑记在 `docs/PITFALLS.md`。
+上游已知坑见 `.agents/skills/release-flow/SKILL.md`；本 fork 的事故记录见下方「两条硬规则」。
 
 ## 改上游文件的两条硬规则（2026-12-09 事故后补）
 

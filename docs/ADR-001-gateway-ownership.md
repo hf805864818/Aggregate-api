@@ -21,6 +21,7 @@
 | 越狱 deb | 系统级（launchd） | 自动恢复 | KeepAlive 重启 |
 | TrollStore / 重签 IPA · 增强常驻 | 进程级 + 定位拉起 | 不恢复，需点开 App | 定位事件可拉起 |
 | TrollStore / 重签 IPA · 音频常驻 | 进程级 | 不恢复 | 不恢复 |
+| Android 本机（内嵌 .so + FGS + WakeLock） | 进程级（系统允许的前台服务） | 不自动恢复（无 BOOT_COMPLETED） | 一般不被杀；被系统回收可 `START_STICKY` 拉起（参数丢失）；Android 15+ `dataSync` 满 6h 被系统停 |
 | 前台 | 仅前台 | — | — |
 
 ## 保活实现要点（来自第四轮审计）
@@ -30,6 +31,13 @@
 - 监听 interruption / routeChange / `mediaServicesWereReset`；watchdog 在原生层，5s tick。
 - 进后台必须 checkpoint/close SQLite，否则 `0xdead10cc` 被杀。
 - 重签同 bundle id 数据保留，但 Keychain 跨 team 断链 → 凭据放容器内加密文件。
+
+## TrollStore 与签名安装的硬约束（实施依据）
+
+- TrollStore 只支持 **iOS 14.0b2–16.6.1 / 16.7RC / 17.0**；iOS 18+ 只能走证书签名（免费 7 天、付费 ad-hoc 1 年）。
+- 签名安装**没有 launchd**，也**没有 exec**：原生插件包不可用，WASM 只能走 Pulley 解释执行。
+- 重签换 team 会断 Keychain：凭据必须放容器内加密文件，不能只依赖 Keychain。
+- 同一份 IPA 不能同时服务 ldid / TrollStore / 个人重签三种装法。
 
 ## 后果
 

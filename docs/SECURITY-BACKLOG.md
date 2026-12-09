@@ -8,10 +8,10 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-01 | 无 Key 时 `/api/*` 全放行 | **fixed**：仅回环来源放行（`a243fbe0`） |
-| S-02 | 面板 CORS `ACAO:*` + PNA | **fixed**：同源/回环/桌面壳白名单（`c6842b06`） |
-| S-03 | `setup` 无来源限制 | **fixed**：仅本机，远程需 `AGENT2API_SETUP_ALLOW_REMOTE=1` |
-| S-04 | refresh 默认进响应体 | **fixed**：仅显式 `auth-mode=body` 才进（`e23998d5`） |
+| S-01 | 无 Key 时 `/api/*` 全放行 | **mitigated**：仅回环来源放行；未配 `TRUSTED_PROXIES` 的同机反代仍只看 peer |
+| S-02 | 面板 CORS `ACAO:*` + PNA | **mitigated**：白名单生效；无 Origin 仍回 `*`，且网关面开关被同函数覆盖 |
+| S-03 | `setup` 无来源限制 | **fixed**：改用 `client_origin` 判真实来源（`d18e2908`） |
+| S-04 | refresh 默认进响应体 | **mitigated**：服务端默认不进；第一方网页仍带 marker，故网页 refresh 仍在 body/localStorage |
 | S-05 | cookie 无 `Secure`、网关无 TLS | accepted（反代终止 TLS；LAN http 为 v1 主场景） |
 | S-06 | 登录锁定按 TCP peer IP，反代下全局锁 | open |
 | S-07 | `is_loopback()` 门禁在同机反代下失效（desktop-import/launch） | open |
@@ -20,10 +20,10 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-08 | 未签名插件可读明文 `secret`（`plugin_accounts.rs:374`） | open |
-| S-09 | 未签名 manifest 可声明内置 provider id | open |
+| S-08 | 未签名插件可读明文 `secret` | **mitigated**：三档信任（官方/非官方原生/未登记）；未登记默认放行，注册表损坏即 fail-open |
+| S-09 | 未签名 manifest 可声明内置 provider id | **mitigated**：6 个内置 id 已拦；`raccoon` 等其余内置未覆盖 |
 | S-10 | 原生插件继承环境变量 | **fixed**：清洗对所有子进程生效 |
-| S-11 | 三开关（ALLOW_NATIVE_PACKS/EXEC/UNSIGNED）默认值需重定 | open |
+| S-11 | 三开关默认值 | open（只有常量与文档，无读取点） |
 | S-12 | 插件签名公钥编译进二进制，fork 无法轮换 | accepted（追加自有 key_id，不删旧） |
 
 ## 数据与迁移

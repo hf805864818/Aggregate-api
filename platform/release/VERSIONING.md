@@ -1,5 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # 版本号规则
+> 状态：**方案，未落地**。仓库当前 0 个 `oem-*` tag，`package.json` / `tauri.conf.json` / `Cargo.toml`
+> 仍是 `3.6.4`；首次发版时按本文统一改并打 tag。
+
 
 - **产品版本**：`<upstream_version>-oem.<N>`，例：上游 `3.6.4` → 我们 `3.6.4-oem.1`
 - 预发布：`3.6.4-oem.1-beta.N`

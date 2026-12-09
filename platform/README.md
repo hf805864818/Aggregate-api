@@ -1,7 +1,7 @@
 ﻿<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # platform/
 
-本目录是**唯一**自有层。上游文件一律不改；必须改的，通过本目录的模块 + 最小 patch 承接。
+本目录是**唯一**自有层。上游文件只在必要时改：必须带 `A2A-PLATFORM` 标记并登记 NOTICE；必须改的，通过本目录的模块 + 最小 patch 承接。
 
 ```
 backend/   插件后端选择器（Wasm / Native / ScriptBun / ScriptRemote）

@@ -13,7 +13,18 @@ Modifications made by this fork (AGPL-3.0 §5(a) notice):
 - 2026-12-08  server/Cargo.toml: iOS-only rquickjs-sys bindgen dependency.
 - 2026-12-09  .github/workflows: new compile-check / ios-build / lockfile
               workflows; upstream build.yml disabled.
-- 2026-12-09  docs/, platform/, scripts/: fork-specific documentation and gates.
+- 2026-12-09  server/src/server/{access.rs,http.rs,mod.rs,api/panel.rs,
+              api/plugin_desktop_import.rs,api/plugin_desktop_launch.rs,
+              core/account_store/plugin_accounts.rs,core/plugin_host/{install.rs,
+              lifecycle.rs,ownership.rs,support.rs},core/providers/availability.rs}:
+              security hardening S-01..S-13 (A2A-PLATFORM markers).
+- 2026-12-09  desktop-tauri/src-tauri/Cargo.lock: regenerated for the iOS bindgen dependency.
+- 2026-12-09  mobile/ios/.../Info.plist, mobile/android/.../AndroidManifest.xml,
+              mobile/android/.../res/xml/network_security_config.xml: background audio,
+              BGTask keys, accepted-risk markers.
+- 2026-12-09  docs/, platform/, scripts/, .github/workflows/{i18n-check.yml,live
+              ios-build.yml,lockfile.yml}: fork-specific documentation, gates and CI.
+- 2026-12-09  .github/workflows/build.yml: disabled in the GitHub UI (file itself unchanged).
 
 Corresponding source: this public repository. Network users of any deployed
 instance may obtain the source at the URL above; the in-app "About" page will

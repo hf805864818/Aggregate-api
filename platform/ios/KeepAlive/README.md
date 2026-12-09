@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # iOS 签名安装 · 后台保活骨架（音频为主 · 定位可选）
 
 > 位置：`platform/ios/KeepAlive/`（`platform/` 是唯一自有层，见 `platform/README.md`）
