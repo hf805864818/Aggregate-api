@@ -17,6 +17,11 @@
 		50B271D11FEDC1A000F3C39B /* public in Resources */ = {isa = PBXBuildFile; fileRef = 50B271D01FEDC1A000F3C39B /* public */; };
 		9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9582B6822FE993A50072D4E8 /* SceneDelegate.swift */; };
 		A17C20D101C940E39C030001 /* ImageSaverPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A17C20D101C940E39C030002 /* ImageSaverPlugin.swift */; };
+// A2A-PLATFORM IOS-WIRE
+		A2A0C1E1000000000000AA02 /* AudioKeeper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E1000000000000AA01 /* AudioKeeper.swift */; };
+		A2A0C1E2000000000000AA02 /* KeepAliveState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E2000000000000AA01 /* KeepAliveState.swift */; };
+		A2A0C1E3000000000000AA02 /* KeepAliveWatchdog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E3000000000000AA01 /* KeepAliveWatchdog.swift */; };
+		A2A0C1E4000000000000AA02 /* SilentWav.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E4000000000000AA01 /* SilentWav.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -32,6 +37,11 @@
 		9582B6822FE993A50072D4E8 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		A17C20D101C940E39C030002 /* ImageSaverPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageSaverPlugin.swift; sourceTree = "<group>"; };
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
+// A2A-PLATFORM IOS-WIRE
+		A2A0C1E1000000000000AA01 /* AudioKeeper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioKeeper.swift; sourceTree = "<group>"; };
+		A2A0C1E2000000000000AA01 /* KeepAliveState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAliveState.swift; sourceTree = "<group>"; };
+		A2A0C1E3000000000000AA01 /* KeepAliveWatchdog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAliveWatchdog.swift; sourceTree = "<group>"; };
+		A2A0C1E4000000000000AA01 /* SilentWav.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SilentWav.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -76,8 +86,22 @@
 				504EC3131FED79650016851F /* Info.plist */,
 				2FAD9762203C412B000D30F8 /* config.xml */,
 				50B271D01FEDC1A000F3C39B /* public */,
+				// A2A-PLATFORM IOS-WIRE
+				A2A0C1E0000000000000AA01 /* KeepAlive */,
 			);
 			path = App;
+			sourceTree = "<group>";
+		};
+// A2A-PLATFORM IOS-WIRE
+		A2A0C1E0000000000000AA01 /* KeepAlive */ = {
+			isa = PBXGroup;
+			children = (
+				A2A0C1E1000000000000AA01 /* AudioKeeper.swift */,
+				A2A0C1E2000000000000AA01 /* KeepAliveState.swift */,
+				A2A0C1E3000000000000AA01 /* KeepAliveWatchdog.swift */,
+				A2A0C1E4000000000000AA01 /* SilentWav.swift */,
+			);
+			path = KeepAlive;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -164,6 +188,11 @@
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
 				9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */,
 				A17C20D101C940E39C030001 /* ImageSaverPlugin.swift in Sources */,
+				// A2A-PLATFORM IOS-WIRE
+				A2A0C1E1000000000000AA02 /* AudioKeeper.swift in Sources */,
+				A2A0C1E2000000000000AA02 /* KeepAliveState.swift in Sources */,
+				A2A0C1E3000000000000AA02 /* KeepAliveWatchdog.swift in Sources */,
+				A2A0C1E4000000000000AA02 /* SilentWav.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
