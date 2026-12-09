@@ -369,6 +369,23 @@ impl ServerState {
                         ));
                     }
                 }
+                // A2A-PLATFORM S-13：默认**拒绝带病启动**。
+                //
+                // 原行为是 `db = None` 继续跑。三轮审计指出它的真实后果：
+                // 迁移失败后 `config.json` 已改名 `.migrated`（配置回落为空），
+                // 而 `panelAdmin` 在库里 → `admin_registered()` 变 false →
+                // 面板回到「未注册」状态，任何能访问端口的人都能抢注管理员。
+                // 所以这里默认 fail-closed；确实需要带病排查时显式打开开关。
+                if std::env::var("AGENT2API_ALLOW_DEGRADED_DB").ok().as_deref() != Some("1") {
+                    return Err(format!(
+                        "数据库打开失败（{error}）。为避免「配置为空 + 面板显示未注册」被抢注，\
+                         默认拒绝启动；确认要带病运行时请设置 AGENT2API_ALLOW_DEGRADED_DB=1。"
+                    ));
+                }
+                logging::console_line(
+                    "[Storage]",
+                    "⚠️ AGENT2API_ALLOW_DEGRADED_DB=1：数据库不可用，本次带病启动（面板注册状态可能失真）",
+                );
                 None
             }
         };
