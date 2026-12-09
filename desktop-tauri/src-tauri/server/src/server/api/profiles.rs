@@ -49,6 +49,17 @@ pub async fn create_profile(State(state): State<ServerState>, body: Bytes) -> Re
     let label = text(&payload, "label").unwrap_or_default();
     let url = text(&payload, "gatewayUrl").unwrap_or_default();
     let key = text(&payload, "gatewayKey").unwrap_or_default();
+    // 字段长度上限：这几条路由没有 DefaultBodyLimit，字段不设限时一个请求就能
+    // 往 kv 里塞进 MB 级的 key_sealed（axum 默认 2 MiB 只兜住总量，不兜住语义）。
+    if label.chars().count() > 64 {
+        return errors::management_error(400, "备注名最多 64 个字符");
+    }
+    if url.chars().count() > 2048 {
+        return errors::management_error(400, "网关地址过长（上限 2048）");
+    }
+    if key.chars().count() > 4096 {
+        return errors::management_error(400, "网关密钥过长（上限 4096）");
+    }
     match profiles::create(db, &kind, &label, &url, &key) {
         Ok(profile) => ok_json(json!({ "profile": profile })),
         Err(reason) => errors::management_error(400, reason),

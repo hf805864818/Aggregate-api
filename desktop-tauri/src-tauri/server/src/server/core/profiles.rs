@@ -217,16 +217,32 @@ pub fn activate(db: &Db, id: &str) -> Result<Profile, String> {
         return Err("档案不存在".to_string());
     }
     let ts = now_ms();
+    // A2A-PLATFORM S2-FIX：两条 execute 必须同事务，且代数取**全表最大值 + 1**。
+    //
+    // ① 事务：原实现直接两条 execute，第二条失败会留下「一条 active 都没有」，
+    //    面板与缓存全落在 generation=0 的空档上。`Db::with` 只给 `&Connection`，
+    //    用 `unchecked_transaction()`（与 `db::schema::migrate` 同一手法）。
+    // ② 代数：原实现按**单条档案**自增，于是「先激活 A、再建 B 并激活」两条都
+    //    等于 2，缓存键 `g2:*` 撞号 —— A 的模型清单会直接出现在 B 下。
+    //    改成全表 max + 1 之后，代数在整个库里单调递增，跨档案也不会重复。
     let ok = db
         .with(|conn| {
-            conn.execute("UPDATE profiles SET active = 0 WHERE active = 1", [])
-                .is_ok()
-                && conn
-                    .execute(
-                        "UPDATE profiles SET active = 1, generation = generation + 1, updated_at = ?2 WHERE id = ?1",
-                        params![id, ts],
-                    )
-                    .is_ok()
+            let Ok(tx) = conn.unchecked_transaction() else {
+                return false;
+            };
+            let cleared = tx.execute("UPDATE profiles SET active = 0 WHERE active = 1", []);
+            let bumped = tx.execute(
+                "UPDATE profiles
+                    SET active = 1,
+                        generation = (SELECT COALESCE(MAX(generation), 0) + 1 FROM profiles),
+                        updated_at = ?2
+                  WHERE id = ?1",
+                params![id, ts],
+            );
+            match (cleared, bumped) {
+                (Ok(_), Ok(_)) => tx.commit().is_ok(),
+                _ => false, // 事务随 drop 回滚
+            }
         })
         .unwrap_or(false);
     if !ok {
@@ -298,8 +314,15 @@ mod tests {
 
         let second = activate(&db, &b.id).unwrap();
         assert!(second.active);
-        assert_eq!(second.generation, 2);
+        assert_eq!(
+            second.generation, 3,
+            "代数必须全库单调递增：跨档案不能撞号（否则缓存键 gN 会串）"
+        );
         assert_eq!(active_id(&db), Some(b.id.clone()));
+
+        // 切回 A：再推进一代，旧代的缓存不会复活
+        let back = activate(&db, &a.id).unwrap();
+        assert_eq!(back.generation, 4);
 
         let list = list(&db);
         assert_eq!(list.iter().filter(|p| p.active).count(), 1, "永远只有一条生效");
