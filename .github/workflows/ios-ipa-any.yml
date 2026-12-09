@@ -19,7 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26, macos-15, macos-14]
+        # macos-14 在本仓库实测 1 秒内被取消（label 不可调度），去掉。
+        runner: [macos-26, macos-15]
     steps:
       - uses: actions/checkout@v4
 

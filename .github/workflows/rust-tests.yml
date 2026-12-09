@@ -33,12 +33,19 @@ jobs:
   server:
     name: 服务端测试 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # macOS runner 在本仓库经常排队 15 分钟后被取消（steps=0，从未分配），
+    # 那不是测试失败，却会把整条 rust-tests 判红、掩盖真正的代码问题。
+    # 这里把它降级为参考信号：ubuntu + windows 仍是硬门。
+    continue-on-error: ${{ matrix.experimental == true }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         # 显式钉在 macos-26（与构建仓库一致），避开 macos-latest 通配标签在 arm64 池排队过长甚至被取消的问题
         os: [ubuntu-latest, windows-latest, macos-26]
+        include:
+          - os: macos-26
+            experimental: true
     steps:
       - uses: actions/checkout@v7
         with:
