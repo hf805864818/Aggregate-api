@@ -50,8 +50,16 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: 安装 Android SDK
-        uses: android-actions/setup-android@v3
+      # 不用 android-actions/setup-android：它在当前镜像上跑 sdkmanager 会
+      # “Failed to find package 'tools'” 直接失败。GitHub 的 ubuntu 镜像自带
+      # Android SDK，接受许可并让 Gradle 自己补平台即可。
+      - name: 接受 Android SDK 许可
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID SDK: $SDK"
+          ls "$SDK" || true
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
 
       - name: 安装前端依赖
         run: npm --prefix desktop-tauri/mobile ci --replace-registry-host=always
