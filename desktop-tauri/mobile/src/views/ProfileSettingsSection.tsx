@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { t } from '../core/i18n'
+import { connectToGateway, resolveGatewayBase, type ConnectOutcome } from '../core/profile-connect'
 import {
   activateProfile,
   createProfile,
@@ -17,23 +18,25 @@ import {
   SegmentedControl,
   TonalChip,
 } from '../ui/components'
+import { useReloadSoon } from '../ui/useReloadSoon'
 
 /**
  * 设置页「接入方式」一节（S2 双形态的管理面）。
  *
- * ── 为什么切换后整页重载 ─────────────────────────────────────
- * 激活会让后端 `generation + 1`，模型目录 / 头像 / 会话都按代缓存。前端没有
- * 一套「按代失效」的重建路径，所以切完直接重载页面 —— 最小实现，不会留下
- * 一半旧数据一半新数据的中间态。
+ * ── 两种动作是分开的，别混 ───────────────────────────────────
+ *   · 设为当前 = 服务端记录（`active` + generation+1），不改变客户端连哪台网关；
+ *   · 连接到这个网关 = 写 `agent2api.servers` + 切 activeServer，才真正换连接。
+ * 上一版把「设为当前」当成「切换」并整页重载，界面说切了、客户端还连着旧的 ——
+ * 这是本次修掉的 P0。
  *
- * ── 为什么删除失败要原样展示 ─────────────────────────────────
- * 生效中的档案后端会拒绝（「不能删除正在使用的档案，请先切换到其它档案」）。
- * 这条拒绝是产品语义的一部分，吞掉它用户只会看到「点了没反应」。
+ * ── local 是占位，不是可用项 ─────────────────────────────────
+ * 内嵌网关（native crate）还没实现：激活一条 local 档案不会启动任何东西。
+ * 所以列表里标「尚未支持」、不提供「连接到这个网关」、也不提供「设为当前」。
  */
 
 const KIND_OPTIONS: ReadonlyArray<{ id: ProfileKind; label: string }> = [
   { id: 'gateway', label: '用网关服务器' },
-  { id: 'local', label: '用本机' },
+  { id: 'local', label: '本机（尚未支持）' },
 ]
 
 function kindLabel(profile: ProfileEntry): string {
@@ -45,11 +48,15 @@ function errorText(error: unknown): string {
 }
 
 export function ProfileSettingsSection() {
-  const { profiles, profilesStatus, profilesError } = useStore()
+  const { profiles, profilesStatus, profilesError, server } = useStore()
+  const { reloadStuck, reload } = useReloadSoon()
   const [editorOpen, setEditorOpen] = useState(false)
   const [editing, setEditing] = useState<ProfileEntry | null>(null)
   const [actionError, setActionError] = useState('')
-  const [switching, setSwitching] = useState('')
+  const [connecting, setConnecting] = useState('')
+
+  const currentBase = server?.base || ''
+  const loading = profilesStatus === 'idle' || profilesStatus === 'loading'
 
   const openCreate = () => {
     setEditing(null)
@@ -63,17 +70,25 @@ export function ProfileSettingsSection() {
     setEditorOpen(true)
   }
 
-  const handleActivate = async (id: string) => {
+  const handleConnect = (profile: ProfileEntry) => {
     setActionError('')
-    setSwitching(id)
+    setConnecting(profile.id)
+    let outcome: ConnectOutcome
     try {
-      await activateProfile(id)
-      store.toast(t('已切换，正在重新加载'), 'success')
-      window.setTimeout(() => window.location.reload(), 600)
+      outcome = connectToGateway({
+        label: profile.label || profile.gatewayUrl,
+        gatewayUrl: profile.gatewayUrl,
+      })
+      store.toast(t('已连接到该网关，正在重新加载'), 'success')
     } catch (error) {
       setActionError(errorText(error))
-      setSwitching('')
+      setConnecting('')
+      return
     }
+    setConnecting('')
+    // 网页形态已经在 connectToGateway 里发起跨 origin 跳转，这里不能再 reload
+    // （会把跳转打回去）。
+    if (outcome.kind === 'switched') reload()
   }
 
   return (
@@ -87,13 +102,38 @@ export function ProfileSettingsSection() {
         }
       />
 
-      {profilesStatus === 'error' && profilesError ? (
-        <div className='fc-inner-block' style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>
-          {profilesError}
+      {loading ? (
+        <div
+          role='status'
+          aria-label={t('正在读取接入方式…')}
+          className='fc-inner-block'
+          style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+        >
+          <span style={{ height: 12, width: '42%', borderRadius: 6, background: 'var(--fc-inset)' }} />
+          <span style={{ height: 12, width: '66%', borderRadius: 6, background: 'var(--fc-inset)' }} />
         </div>
       ) : null}
 
-      {profiles.length === 0 ? (
+      {profilesStatus === 'error' ? (
+        <ListGroup>
+          <ListItem
+            icon='alert'
+            title={t('读取接入方式失败')}
+            subtitle={t(profilesError || '')}
+            trailing={
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={() => void store.refreshProfiles()}
+              >
+                {t('重试')}
+              </button>
+            }
+          />
+        </ListGroup>
+      ) : null}
+
+      {profilesStatus === 'ready' && profiles.length === 0 ? (
         <ListGroup>
           <ListItem
             icon='server'
@@ -103,49 +143,80 @@ export function ProfileSettingsSection() {
             onClick={openCreate}
           />
         </ListGroup>
-      ) : (
+      ) : null}
+
+      {profilesStatus === 'ready' && profiles.length > 0 ? (
         <ListGroup>
-          {profiles.map(item => (
-            <ListItem
-              key={item.id}
-              icon={item.kind === 'local' ? 'server' : 'globe'}
-              title={item.label || kindLabel(item)}
-              subtitle={[
-                kindLabel(item),
-                item.gatewayUrl || null,
-                item.hasKey ? t('已保存密钥') : t('未设置密钥'),
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-              trailing={
-                item.active ? (
-                  <TonalChip tone='success'>{t('当前生效')}</TonalChip>
-                ) : (
-                  <button
-                    type='button'
-                    className='fc-btn is-tonal is-sm is-pill'
-                    disabled={Boolean(switching)}
-                    onClick={event => {
-                      event.stopPropagation()
-                      void handleActivate(item.id)
-                    }}
-                  >
-                    {switching === item.id ? t('切换中…') : t('切换')}
-                  </button>
-                )
-              }
-              chevron
-              onClick={() => openEdit(item)}
-            />
-          ))}
+          {profiles.map(item => {
+            const local = item.kind === 'local'
+            const base = resolveGatewayBase(item.gatewayUrl)
+            const connected = Boolean(base) && base === currentBase
+            return (
+              <ListItem
+                key={item.id}
+                icon={local ? 'server' : 'globe'}
+                title={item.label || kindLabel(item)}
+                subtitle={[
+                  kindLabel(item),
+                  item.gatewayUrl || null,
+                  item.hasKey ? t('已保存密钥') : t('未设置密钥'),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+                trailing={
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    {local ? <TonalChip tone='warning'>{t('尚未支持')}</TonalChip> : null}
+                    {!local && item.active ? (
+                      <TonalChip tone='success'>{t('当前档案')}</TonalChip>
+                    ) : null}
+                    {!local && item.gatewayUrl ? (
+                      connected ? (
+                        <TonalChip tone='primary'>{t('已连接')}</TonalChip>
+                      ) : (
+                        <button
+                          type='button'
+                          className='fc-btn is-tonal is-sm is-pill'
+                          disabled={connecting === item.id}
+                          onClick={event => {
+                            event.stopPropagation()
+                            handleConnect(item)
+                          }}
+                        >
+                          {connecting === item.id ? t('正在连接…') : t('连接到这个网关')}
+                        </button>
+                      )
+                    ) : null}
+                  </div>
+                }
+                chevron
+                onClick={() => openEdit(item)}
+              />
+            )
+          })}
         </ListGroup>
-      )}
+      ) : null}
 
       {actionError ? (
         <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--fc-danger)', padding: '0 4px' }}>
           {actionError}
         </div>
       ) : null}
+
+      {reloadStuck ? (
+        <div style={{ fontSize: 12.5, color: 'var(--fc-warning)', padding: '0 4px' }}>
+          {t('页面没能自动重新加载，请手动刷新。')}
+        </div>
+      ) : null}
+
+      <ListGroup>
+        <ListItem
+          icon='repeat'
+          title={t('重新选择接入方式')}
+          subtitle={t('重新打开首装向导，选择这台设备怎么接入。')}
+          chevron
+          onClick={() => store.openProfileWizard()}
+        />
+      </ListGroup>
 
       {editorOpen ? (
         <ProfileEditorSheet
@@ -172,11 +243,13 @@ function ProfileEditorSheet({
   const [key, setKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState(false)
 
-  const gateway = kind === 'gateway'
+  const local = kind === 'local'
+  const gateway = !local
 
   const handleSave = async () => {
-    if (busy) return
+    if (busy || local) return
     setError('')
     if (gateway && !address.trim()) {
       setError(t('请填写网关地址'))
@@ -208,8 +281,43 @@ function ProfileEditorSheet({
     }
   }
 
+  const handleActivate = async () => {
+    if (!profile || busy || local) return
+    setError('')
+    setBusy(true)
+    try {
+      await activateProfile(profile.id)
+      await store.refreshProfiles()
+      store.toast(t('已设为当前档案'), 'success')
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleClearKey = async () => {
+    if (!profile || busy) return
+    setError('')
+    setBusy(true)
+    try {
+      // 显式传空串：后端把 `Some("")` 当「清空」，不传才是「保持原密钥」。
+      await updateProfile(profile.id, { gatewayKey: '' })
+      await store.refreshProfiles()
+      store.toast(t('密钥已清除'), 'success')
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleDelete = async () => {
     if (!profile || busy) return
+    if (!confirmDelete) {
+      setConfirmDelete(true)
+      return
+    }
     setError('')
     setBusy(true)
     try {
@@ -219,6 +327,7 @@ function ProfileEditorSheet({
       onClose()
     } catch (err) {
       setError(errorText(err))
+      setConfirmDelete(false)
     } finally {
       setBusy(false)
     }
@@ -234,21 +343,21 @@ function ProfileEditorSheet({
           {!creating ? (
             <button
               type='button'
-              className='fc-btn is-danger is-pill'
+              className={`fc-btn ${confirmDelete ? 'is-primary' : 'is-danger'} is-pill`}
               disabled={busy}
               onClick={() => void handleDelete()}
             >
-              {t('删除')}
+              {confirmDelete ? t('确认删除') : t('删除')}
             </button>
           ) : null}
           <button
             type='button'
             className='fc-btn is-primary'
             style={{ flex: 1 }}
-            disabled={busy || (gateway && !address.trim())}
+            disabled={busy || local || (gateway && !address.trim())}
             onClick={() => void handleSave()}
           >
-            {busy ? t('保存中…') : t('保存')}
+            {local ? t('本机接入尚未开放') : busy ? t('保存中…') : t('保存')}
           </button>
         </div>
       }
@@ -287,14 +396,47 @@ function ProfileEditorSheet({
               className='fc-input fc-mono'
               value={key}
               onChange={event => setKey(event.target.value)}
-              placeholder={profile?.hasKey ? t('留空则保持原密钥') : t('粘贴网关管理员 Key 或面板 API Key')}
+              placeholder={
+                profile?.hasKey ? t('留空则保持原密钥') : t('粘贴网关管理员 Key 或面板 API Key')
+              }
             />
           </>
         ) : (
           <div className='fc-inner-block' style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-            {t('本机内嵌网关，不需要地址与密钥，直接在本机运行。')}
+            {t('本机接入尚未开放：需要内嵌网关，S5 完成后可用。')}
           </div>
         )}
+
+        {!creating && !local ? (
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {profile && !profile.active ? (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                disabled={busy}
+                onClick={() => void handleActivate()}
+              >
+                {t('设为当前')}
+              </button>
+            ) : null}
+            {profile?.hasKey ? (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                disabled={busy}
+                onClick={() => void handleClearKey()}
+              >
+                {t('清除密钥')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {confirmDelete ? (
+          <div style={{ fontSize: 12.5, color: 'var(--fc-warning)' }}>
+            {t('删除后不可恢复，确认再点一次。')}
+          </div>
+        ) : null}
 
         {error ? (
           <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--fc-danger)' }}>{error}</div>
