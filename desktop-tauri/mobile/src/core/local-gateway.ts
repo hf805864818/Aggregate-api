@@ -1,0 +1,173 @@
+import { registerPlugin } from '@capacitor/core'
+import { isPackaged } from './servers'
+
+/**
+ * Android 本机网关（原生插件 `LocalGateway`）的 JS 侧。
+ *
+ * ── 契约（与 LocalGatewayPlugin.kt 对齐）─────────────────────
+ *   start({ home?, ui?, port? }) → { accepted, available, running, lastError }
+ *   stop()                       → { available, running, lastError }
+ *   status()                     → { available, running, lastError }
+ *
+ * `available` 是「这个安装包里到底有没有可用的 native 库」——不是「网关在不在跑」。
+ * 它来自 `System.loadLibrary("agent2api_server")` 是否成功：没打进 .so、ABI 不匹配
+ * 时恒 false，此时任何 start 都会失败，界面据此把按钮禁掉。iOS 目前没有内嵌网关，
+ * 插件不存在，`supported` 为 false。
+ *
+ * ── start 是「提交」不是「已在跑」────────────────────────────
+ * 插件只保证前台服务被系统接受；服务本身异步起来，返回瞬间的 `running` 常是 false。
+ * 所以启动后要轮询 `status()` 一小段，拿最终状态；`ensureLocalGateway()` 更要等到
+ * 真在跑才允许切过去（否则客户端会指到一个还没监听的端口）。
+ *
+ * ── 端口固定 3065 ────────────────────────────────────────────
+ * 与桌面端默认端口一致；网关只绑 127.0.0.1，不从局域网可达。
+ */
+
+export const LOCAL_GATEWAY_PORT = 3065
+export const LOCAL_GATEWAY_BASE = `http://127.0.0.1:${LOCAL_GATEWAY_PORT}`
+/** available=false 时给用户看的那句话；也是提前失败的错误文案。 */
+export const LOCAL_GATEWAY_UNSUPPORTED = '本机网关尚未编入此安装包'
+
+export type LocalGatewayStatus = {
+  /** 插件在这个安装包里存不存在（网页 / iOS / 老包为 false） */
+  supported: boolean
+  /** native 库是否可用；false 时 start 必失败 */
+  available: boolean
+  running: boolean
+  lastError: string
+}
+
+type LocalGatewayPayload = {
+  accepted?: boolean
+  available?: boolean
+  running?: boolean
+  lastError?: string
+  port?: number
+}
+
+type LocalGatewayPlugin = {
+  start(options: { home: string; ui: string; port: number }): Promise<LocalGatewayPayload>
+  stop(): Promise<LocalGatewayPayload>
+  status(): Promise<LocalGatewayPayload>
+}
+
+/** 插件名按 Capacitor 约定与类名一致：`LocalGatewayPlugin` → `LocalGateway`。 */
+const LocalGateway = registerPlugin<LocalGatewayPlugin>('LocalGateway')
+
+/**
+ * 启动参数。三个都传，但 `home` / `ui` 传空串表示「用插件的默认值」：
+ *   · home —— 空串 → `context.filesDir`（网关数据目录，对应桌面端的 AGENT2API_PROXY_HOME）
+ *   · ui   —— 空串 → 只跑 API，不托管静态资源
+ * 不硬编码 Android 的文件系统路径：那属于原生侧，JS 猜不出沙箱布局。
+ */
+const START_ARGS = { home: '', ui: '', port: LOCAL_GATEWAY_PORT }
+/** 启动后等前台服务进入运行态的上限（毫秒）。服务异步起，正常 1 秒内就到。 */
+const START_SETTLE_MS = 2500
+/** 连接 local 档案前必须确认在跑，给的时间更宽一点。 */
+const CONNECT_SETTLE_MS = 5000
+const POLL_INTERVAL_MS = 250
+
+let cached: LocalGatewayStatus | null = null
+
+function unavailable(): LocalGatewayStatus {
+  return { supported: false, available: false, running: false, lastError: '' }
+}
+
+function normalize(payload: LocalGatewayPayload | null | undefined): LocalGatewayStatus {
+  return {
+    supported: true,
+    available: payload?.available === true,
+    running: payload?.running === true,
+    lastError: typeof payload?.lastError === 'string' ? payload.lastError : '',
+  }
+}
+
+/** Capacitor 在没编进插件的宿主上抛的是英文 "not implemented"，换成界面原话。 */
+function friendly(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (/not implemented|no web implementation|does not have/i.test(message)) {
+    return LOCAL_GATEWAY_UNSUPPORTED
+  }
+  return message
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => {
+    setTimeout(resolve, ms)
+  })
+}
+
+/** 最近一次读到的状态（同步），没读过返回 null。 */
+export function localGatewaySnapshot(): LocalGatewayStatus | null {
+  return cached
+}
+
+/**
+ * 读状态。`force` 为 true 时绕过缓存——启动 / 停止之后必须走这条路，
+ * 否则界面还停在旧状态上。
+ */
+export async function readLocalGatewayStatus(force = false): Promise<LocalGatewayStatus> {
+  if (!isPackaged()) return unavailable()
+  if (cached && !force) return cached
+  try {
+    cached = normalize(await LocalGateway.status())
+    return cached
+  } catch {
+    cached = null
+    return unavailable()
+  }
+}
+
+/** 轮询到 running 为 true 或超时；返回最后一次读到的状态。 */
+async function waitUntilRunning(timeoutMs: number): Promise<LocalGatewayStatus> {
+  const deadline = Date.now() + timeoutMs
+  let status = await readLocalGatewayStatus(true)
+  while (!status.running && Date.now() < deadline) {
+    await sleep(POLL_INTERVAL_MS)
+    status = await readLocalGatewayStatus(true)
+  }
+  return status
+}
+
+/**
+ * 启动网关。系统拒绝（插件 reject）时抛错，文案已是可展示的中文；
+ * 被接受但还没进入运行态时返回当前状态（`running:false`），由调用方决定怎么展示。
+ */
+export async function startLocalGateway(): Promise<LocalGatewayStatus> {
+  if (!isPackaged()) throw new Error(LOCAL_GATEWAY_UNSUPPORTED)
+  let payload: LocalGatewayPayload = {}
+  try {
+    payload = (await LocalGateway.start(START_ARGS)) || {}
+  } catch (error) {
+    throw new Error(friendly(error))
+  }
+  const status = await waitUntilRunning(START_SETTLE_MS)
+  const reported = typeof payload.lastError === 'string' ? payload.lastError : ''
+  return reported && reported !== status.lastError ? { ...status, lastError: reported } : status
+}
+
+/** 停止网关。没在跑时原生侧也当成功，这里同样不报错。 */
+export async function stopLocalGateway(): Promise<LocalGatewayStatus> {
+  if (!isPackaged()) return unavailable()
+  try {
+    await LocalGateway.stop()
+  } catch (error) {
+    throw new Error(friendly(error))
+  }
+  return readLocalGatewayStatus(true)
+}
+
+/**
+ * 「先确保本机网关在跑」——S2 的 local 档案连接走这里。
+ * 不可用（没编进包 / 库没加载上）或等不到运行态时抛错，调用方把消息上屏即可。
+ */
+export async function ensureLocalGateway(): Promise<LocalGatewayStatus> {
+  const current = await readLocalGatewayStatus(true)
+  if (!current.supported || !current.available) throw new Error(LOCAL_GATEWAY_UNSUPPORTED)
+  if (current.running) return current
+  const started = await startLocalGateway()
+  if (started.running) return started
+  const status = await waitUntilRunning(CONNECT_SETTLE_MS - START_SETTLE_MS)
+  if (status.running) return status
+  throw new Error(status.lastError || '本机网关没有启动成功')
+}
