@@ -59,6 +59,13 @@ class GatewayForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        // A2A-PLATFORM S-FGS-IMPL：重复 ACTION_START 不能再走一遍 native ——
+        // 第二次若返回非 0，失败分支会把正在跑的网关 shutdown 掉。
+        if (gatewayStarted) {
+            Log.i(TAG, "本机网关已在运行，忽略重复启动")
+            return START_STICKY
+        }
+
         // START_STICKY 重启时系统给的是 null intent：home/ui/port 全丢。
         // 骨架这里回落到默认值（home=filesDir、port=3065），真实接入要读持久化配置。
         if (intent == null) {
@@ -81,7 +88,13 @@ class GatewayForegroundService : Service() {
         val port = intent?.getIntExtra(EXTRA_PORT, DEFAULT_PORT) ?: DEFAULT_PORT
 
         // 同步调用，仅为先定接口形状：真实接入要挪到工作线程（README 第 6 节）。
-        val code = GatewayRuntime.start(home, ui, port)
+        val code = try {
+            GatewayRuntime.start(home, ui, port)
+        } catch (error: RuntimeException) {
+            // JNI 层抛出的运行时异常不能穿透到 onStartCommand（会直接把进程带走）。
+            Log.e(TAG, "本机网关启动抛异常：${error.message}", error)
+            -199
+        }
         if (code != GatewayRuntime.OK) {
             // 没有网关照要守的进程，就别留在前台空转：放锁、撤通知、退出。
             // 失败原因已在 GatewayRuntime 里落日志并写进 lastError，由 UI 读取展示。
@@ -268,7 +281,12 @@ class GatewayForegroundService : Service() {
                 putExtra(EXTRA_UI, ui)
                 putExtra(EXTRA_PORT, port)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (error: RuntimeException) {
+                // Android 12+ 禁止从后台启动前台服务；崩溃会发生在调用方。
+                Log.w("A2A/GatewayService", "后台启动前台服务被拒：${error.message}")
+            }
         }
 
         /**
@@ -281,7 +299,12 @@ class GatewayForegroundService : Service() {
             val intent = Intent(context, GatewayForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (error: RuntimeException) {
+                Log.w("A2A/GatewayService", "停止请求被拒，退化为 stopService：${error.message}")
+                context.stopService(Intent(context, GatewayForegroundService::class.java))
+            }
         }
     }
 }

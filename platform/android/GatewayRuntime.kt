@@ -188,19 +188,23 @@ object GatewayRuntime {
         return false
     }
 
-    /**
-     * 真正的 JNI 面。native 侧只认这里的符号（`Java_com_agent2api_platform_JniBridge_*`），
-     * 不要改类名或方法名，改了就得同步改 `.so` 的导出符号。
-     *
-     * 声明成独立私有对象而不是直接挂在 [GatewayRuntime] 上，是为了让「库没加载上」
-     * 时根本不走到符号解析：`GatewayRuntime.start` 先查 [available] 再转调这里，
-     * 否则缺库时命中 `UnsatisfiedLinkError`（那是 Error，不是 Exception）。
-     */
-    private object JniBridge {
-        external fun start(home: String, ui: String, port: Int): Int
+}
 
-        external fun stop(): Int
+/**
+ * 真正的 JNI 面。native 侧只认这里的符号（`Java_com_agent2api_platform_JniBridge_*`）。
+ *
+ * A2A-PLATFORM S-JNI-IMPL：必须是**顶层** object。嵌在 [GatewayRuntime] 里时，
+ * Kotlin 编译出的类名是 `GatewayRuntime$JniBridge`，JNI 符号要写成
+ * `..._GatewayRuntime_00024JniBridge_start`，与文档和 `.so` 导出不一致，
+ * 接 native 时必然 `UnsatisfiedLinkError`。
+ *
+ * 「库没加载上就不解析符号」的保护仍在 GatewayRuntime：先查 `available` 再转调，
+ * 否则会命中 `UnsatisfiedLinkError`（那是 Error，不是 Exception）。
+ */
+internal object JniBridge {
+    external fun start(home: String, ui: String, port: Int): Int
 
-        external fun isRunning(): Boolean
-    }
+    external fun stop(): Int
+
+    external fun isRunning(): Boolean
 }
