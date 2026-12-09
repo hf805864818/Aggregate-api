@@ -35,8 +35,34 @@ export type ProfilesPayload = {
   generation?: number
 }
 
-export function fetchProfiles(signal?: AbortSignal): Promise<ProfilesPayload> {
-  return apiCall<ProfilesPayload>('/api/profiles', { signal })
+/**
+ * 列表读的超时上限。
+ *
+ * 这条请求挂在会话刷新之后、界面门禁之前 —— 它不返回，`profilesStatus` 就永远
+ * 停在 `loading`，设置页的「接入方式」一节也会一直是骨架。所以必须自带超时，
+ * 而不是等浏览器的默认网络超时（那里可能是 30s+）。
+ */
+const PROFILES_TIMEOUT_MS = 8000
+
+export async function fetchProfiles(signal?: AbortSignal): Promise<ProfilesPayload> {
+  const controller = new AbortController()
+  let timedOut = false
+  const forwardAbort = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener('abort', forwardAbort)
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, PROFILES_TIMEOUT_MS)
+  try {
+    return await apiCall<ProfilesPayload>('/api/profiles', { signal: controller.signal })
+  } catch (error) {
+    if (timedOut) throw new Error('读取接入方式超时')
+    throw error
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', forwardAbort)
+  }
 }
 
 export type CreateProfileInput = {

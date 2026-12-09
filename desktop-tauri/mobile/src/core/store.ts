@@ -109,6 +109,8 @@ export type AppState = {
   profilesActiveId: string
   profilesStatus: ProfilesStatus
   profilesError: string
+  /** 这批档案属于哪一台服务器（serverIdentity）。服务器变了就要整体丢弃。 */
+  profilesIdentity: string
   profileWizardOpen: boolean
   toasts: ToastItem[]
   revision: number
@@ -205,6 +207,7 @@ let state: AppState = {
   profilesActiveId: '',
   profilesStatus: 'idle',
   profilesError: '',
+  profilesIdentity: '',
   profileWizardOpen: false,
   toasts: [],
   revision: 0,
@@ -223,6 +226,25 @@ function patchState(partial: Partial<AppState>): void {
 
 let toastSeq = 1
 let refreshAbort: AbortController | null = null
+
+/**
+ * 档案切片的整体复位。
+ *
+ * 两条路径都要用它：切服务器（旧服务器的档案不能留在新服务器上）、以及
+ * 「读到一半换了服务器」（旧请求回来时认不出这批数据属于谁）。
+ */
+function profilesResetPatch(
+  identity = '',
+  status: ProfilesStatus = 'idle',
+): Partial<AppState> {
+  return {
+    profiles: [],
+    profilesActiveId: '',
+    profilesStatus: status,
+    profilesError: '',
+    profilesIdentity: identity,
+  }
+}
 
 export const store = {
   getState(): AppState {
@@ -307,6 +329,7 @@ export const store = {
     setActiveServer(id)
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
+      ...profilesResetPatch(),
       server: activeServer(),
       servers: listServers(),
       session: null,
@@ -324,6 +347,7 @@ export const store = {
       syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     }
     patchState({
+      ...profilesResetPatch(),
       server: activeServer(),
       servers: listServers(),
       sessionError: '',
@@ -340,6 +364,7 @@ export const store = {
     removeServer(id)
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
+      ...profilesResetPatch(),
       server: activeServer(),
       servers: listServers(),
       session: null,
@@ -373,20 +398,24 @@ export const store = {
   /**
    * 读一次接入档案。空列表是合法状态（首装），由 App 据此进向导；
    * 失败不抛给调用方 —— 这条接口读不到时界面照常可用，只是没有向导与切换入口。
+   *
+   * 超时（8s）由 `fetchProfiles` 兜住，这里不重复计时：否则 loading 会永久停在
+   * 请求回来之前，而请求本身永远不会回来。
    */
   async refreshProfiles(): Promise<void> {
     const srv = activeServer()
+    const identity = serverIdentity()
     if (!srv || !srv.base) {
-      patchState({
-        profiles: [],
-        profilesActiveId: '',
-        profilesStatus: 'idle',
-        profilesError: '',
-      })
+      patchState(profilesResetPatch())
       return
     }
-    const identity = serverIdentity()
-    patchState({ profilesStatus: 'loading', profilesError: '' })
+    // 服务器换过之后立刻丢弃上一台的档案：新服务器还在读的那段时间里，
+    // 界面不能继续显示旧服务器的那批记录（「串台」）。
+    if (state.profilesIdentity !== identity) {
+      patchState(profilesResetPatch(identity, 'loading'))
+    } else {
+      patchState({ profilesStatus: 'loading', profilesError: '' })
+    }
     try {
       const payload = await fetchProfiles()
       if (serverIdentity() !== identity) return
@@ -396,6 +425,7 @@ export const store = {
         profilesActiveId: payload?.activeId || '',
         profilesStatus: 'ready',
         profilesError: '',
+        profilesIdentity: identity,
       })
     } catch (error) {
       if (serverIdentity() !== identity) return
@@ -411,6 +441,7 @@ export const store = {
     if (!srv || !srv.base) {
       syncNetworkTarget('', false)
       patchState({
+        ...profilesResetPatch(),
         server: null,
         servers: listServers(),
         session: null,
@@ -419,7 +450,6 @@ export const store = {
       })
       return
     }
-
     if (refreshAbort) {
       if (!force) return
       refreshAbort.abort()
