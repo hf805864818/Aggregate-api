@@ -560,6 +560,12 @@
   box-shadow: var(--fc-shadow-dock);
 }
 
+/* 「还没选择接入方式」提示条：与断线横幅同形，但用 warning 色区分
+   —— 断线是故障，未选接入方式只是待办，用同一个红色会误导。 */
+.fc-conn-banner.is-warning {
+  border-color: var(--fc-warning);
+}
+
 .fc-conn-spinner {
   width: 15px;
   height: 15px;

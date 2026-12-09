@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { store, useStore } from './core/store'
 import { ConnectionBanner } from './ui/ConnectionBanner'
+import { ProfileHintBanner } from './ui/ProfileHintBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
 import { AddAccountSheet } from './views/CheckinAndAddSheets'
@@ -13,6 +14,7 @@ import { KeyEditorSheet, ModelMappingSheet, ModelTestSheet } from './views/Forwa
 import { KeysView } from './views/KeysView'
 import { ModelsView } from './views/ModelsView'
 import { NavCustomizerSheet } from './views/NavCustomizerSheet'
+import { ProfileOnboardingView } from './views/ProfileOnboardingView'
 import { RoutingView } from './views/RoutingView'
 import { ScheduledView } from './views/ScheduledView'
 import {
@@ -77,7 +79,7 @@ function ActiveSheetHost() {
 }
 
 export function App() {
-  const { tab, packaged, server, authLost } = useStore()
+  const { tab, packaged, server, authLost, profiles, profilesStatus, profileWizardOpen } = useStore()
 
   useEffect(() => {
     if (server?.base) {
@@ -140,6 +142,17 @@ export function App() {
     )
   }
 
+  // 首装（档案为空）或用户从提示条点回来时，整屏进向导 —— 这时不该有任何
+  // 主界面骨架先闪一下，所以放在 authLost 之后、正常布局之前。
+  if (profilesStatus === 'ready' && (profiles.length === 0 || profileWizardOpen)) {
+    return (
+      <>
+        <ProfileOnboardingView />
+        <ToastHost />
+      </>
+    )
+  }
+
   return (
     <>
       {tab === 'dashboard' ? <DashboardView /> : null}
@@ -151,6 +164,7 @@ export function App() {
       {tab === 'keys' ? <KeysView /> : null}
       {tab === 'chat' ? <ChatView /> : null}
       {tab === 'settings' ? <SettingsView /> : null}
+      <ProfileHintBanner />
       <ConnectionBanner />
       <NavigationDock />
       <ActiveSheetHost />
