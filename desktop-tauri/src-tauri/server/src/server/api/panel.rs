@@ -296,7 +296,10 @@ pub async fn panel_setup(
     // 而 `/api/panel/` 前缀又被闸门豁免，CAPTCHA 只是 PoW 挡不住脚本。
     // 远程部署若确需远程注册，显式设置 AGENT2API_SETUP_ALLOW_REMOTE=1。
     let allow_remote = std::env::var("AGENT2API_SETUP_ALLOW_REMOTE").ok().as_deref() == Some("1");
-    if !allow_remote && !addr.ip().is_loopback() {
+    // A2A-PLATFORM S-03-IMPL：改用可信代理解析后的真实来源。
+    // 同机反代下 TCP 对端恒为 127.0.0.1，只看 peer 等于把抢注窗口重新打开。
+    let setup_origin = access::client_origin(addr, &headers);
+    if !allow_remote && !setup_origin.is_loopback() {
         logging::log(
             "[Security]",
             &format!("⛔ 拒绝远程管理员注册（来源 {}）", addr.ip()),

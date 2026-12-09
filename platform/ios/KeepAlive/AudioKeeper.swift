@@ -143,7 +143,7 @@ final class AudioKeeper {
                 // 只给一次 routeChange(oldDeviceUnavailable)，部分版本连这个回调都不给，
                 // 表现就是「静默停播 + 无回调」，只能等 watchdog 5s 轮询才发现。
                 // 置 true 让系统在路由断开时补一次 interruption，rearm 立刻就能跑。
-                session.prefersInterruptionOnRouteDisconnect = true
+                try? session.setPrefersInterruptionOnRouteDisconnect(true)
             }
 
             try session.setActive(true)
@@ -261,7 +261,11 @@ final class AudioKeeper {
 
         switch type {
         case .began:
-            // 系统已经把我们停掉了，此刻重试只会被打回，只记录等 ended。
+            // A2A-PLATFORM S-04-IMPL：系统在中断开始时就已停用会话，必须把
+            // sessionActive 置 false；否则 ended 后 ensurePlaying 会跳过 setActive(true)，
+            // 播放永远起不来（真机必现）。
+            sessionActive = false
+            player?.pause()
             lastErrorText = "音频被系统中断（interruption began）"
         case .ended:
             // 不管有没有 AVAudioSession.InterruptionOptions.shouldResume 都要重连：

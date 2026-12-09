@@ -102,8 +102,11 @@ fn source(peer: SocketAddr, headers: &HeaderMap) -> Result<Caller, String> {
     // https 一律按不可信处理（fail-safe）。远程切号那条路（`require_remote_desktop`）
     // 判的是会话与来源域，不受这一位影响。
     let origin = access::client_origin(peer, headers);
+    // A2A-PLATFORM S-07-IMPL：仅当请求确实经过代理（带 XFF）时才要求 XFP。
+    let forwarded_via_proxy =
+        origin.via_trusted_proxy && headers.contains_key("x-forwarded-for");
     let local_gate = origin.is_loopback()
-        && (!origin.via_trusted_proxy || access::forwarded_proto_is_https(headers));
+        && (!forwarded_via_proxy || access::forwarded_proto_is_https(headers));
     if local_gate && crate::server::core::update::desktop_shell() {
         let mut values = headers.get_all("x-panel-token").iter();
         if let Some(token) = values.next().and_then(|value| value.to_str().ok()) {

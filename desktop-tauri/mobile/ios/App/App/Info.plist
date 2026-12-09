@@ -137,10 +137,5 @@
 	<string>启用「增强常驻」时读取位置，用于在你离开当前网络后自动恢复与网关的连接；不开启该功能时不请求定位。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>启用「增强常驻」后，App 需要在你离开当前网络时被系统唤醒并重连网关；可随时在系统设置里关闭。</string>
-	<key>BGTaskSchedulerPermittedIdentifiers</key>
-	<array>
-		<string>com.agent2api.mobile.refresh</string>
-		<string>com.agent2api.mobile.processing</string>
-	</array>
 </dict>
 </plist>

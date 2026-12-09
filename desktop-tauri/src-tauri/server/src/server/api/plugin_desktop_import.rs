@@ -39,7 +39,12 @@ fn source(headers: &HeaderMap, peer: SocketAddr) -> Result<Source, native::Impor
     // 终止在可信代理上，缺头或不是 https 一律按不可信处理（fail-safe）。
     let origin = access::client_origin(peer, headers);
     if !origin.is_loopback() { return Err(native::ImportError::forbidden()); }
-    if origin.via_trusted_proxy && !access::forwarded_proto_is_https(headers) {
+    // A2A-PLATFORM S-07-IMPL：只在确实带了 XFF（真的经过代理转发）时才要求 XFP；
+    // 否则把 127.0.0.1 写进 TRUSTED_PROXIES 的桌面直连会被误判成代理流量而 403。
+    if origin.via_trusted_proxy
+        && headers.contains_key("x-forwarded-for")
+        && !access::forwarded_proto_is_https(headers)
+    {
         return Err(native::ImportError::forbidden());
     }
     // 凭据来源与来源 IP 是两条独立的路：不使用Forwarded/X-Forwarded-* 作为**凭据**，
