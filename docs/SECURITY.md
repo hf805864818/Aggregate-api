@@ -1,4 +1,5 @@
-﻿# SECURITY · 每个 PR 自审清单
+﻿<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# SECURITY · 每个 PR 自审清单
 
 - [ ] 新端点是否需要鉴权？默认拒绝？
 - [ ] 是否引入新的 `unwrap`/`panic`（`panic=abort` 会整进程死）？
