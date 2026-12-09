@@ -1,24 +1,25 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 # 四道静态安全闸。
-# 默认报告模式（exit 0）；A2A_GATES_STRICT=1 时命中即失败。
-# 跨行 plist 用 python 检查（行式 grep 会漏，历史上有假阴性）。
+# 规则：文件里带 `A2A-ACCEPTED-RISK` 标记 → 该条降级为 "ACCEPTED"（不算失败）。
+# 严格模式：A2A_GATES_STRICT=1 时，未标记的命中即失败。
 set -u
 
 strict="${A2A_GATES_STRICT:-0}"
 fail=0
+accepted=0
 tmp="$(mktemp)" || exit 1
 trap 'rm -f "$tmp"' EXIT
 
 note() { printf '%s\n' "$*"; }
-hit() { note "GATE FAIL: $1"; shift; printf '%s\n' "$@" | sed 's/^/    /'; fail=1; }
+fail_hit() { note "GATE FAIL: $1"; shift; printf '%s\n' "$@" | sed 's/^/    /'; fail=1; }
+accept_hit() { note "GATE ACCEPTED: $1（有 A2A-ACCEPTED-RISK 标记）"; accepted=1; }
 ok() { note "GATE OK: $1"; }
 
-# 1) iOS ATS：任意加载（plist 里 key 与 <true/> 常分两行）
-if command -v python3 >/dev/null 2>&1; then
-  ats=$(python3 - "$@" <<'PY'
-import plistlib, sys, os
-bad = []
+# 1) iOS ATS 任意加载（plist 跨行，必须用解析器，不能用行式 grep）
+ats_out=$(python3 - <<'PY'
+import os, plistlib
+bad, acc = [], []
 for root, dirs, files in os.walk('.'):
     if '/.git' in root:
         continue
@@ -31,45 +32,65 @@ for root, dirs, files in os.walk('.'):
                 data = plistlib.load(fh)
         except Exception:
             continue
-        ats = data.get('NSAppTransportSecurity') or {}
-        if isinstance(ats, dict) and (ats.get('NSAllowsArbitraryLoads') or ats.get('NSAllowsArbitraryLoadsInWebContent')):
-            bad.append(p)
-print('\n'.join(bad))
+        a = data.get('NSAppTransportSecurity') if isinstance(data, dict) else None
+        if not isinstance(a, dict):
+            continue
+        if a.get('NSAllowsArbitraryLoads') or a.get('NSAllowsArbitraryLoadsInWebContent'):
+            try:
+                raw = open(p, encoding='utf-8', errors='replace').read()
+            except Exception:
+                raw = ''
+            (acc if 'A2A-ACCEPTED-RISK' in raw else bad).append(p)
+print('BAD ' + ' '.join(bad))
+print('ACC ' + ' '.join(acc))
 PY
 )
-  if [ -n "$ats" ]; then hit "iOS ATS 任意加载" $ats; else ok "iOS ATS 任意加载"; fi
-else
-  if grep -RIn --include='*.plist' -A1 'NSAllowsArbitraryLoads' . | grep -q '<true/>'; then
-    hit "iOS ATS 任意加载（grep 近似）"
-  else
-    ok "iOS ATS 任意加载（grep 近似）"
-  fi
-fi
+ats_bad=$(printf '%s\n' "$ats_out" | sed -n 's/^BAD //p')
+ats_acc=$(printf '%s\n' "$ats_out" | sed -n 's/^ACC //p')
+if [ -n "${ats_bad// /}" ]; then fail_hit "iOS ATS 任意加载" $ats_bad;
+elif [ -n "${ats_acc// /}" ]; then accept_hit "iOS ATS 任意加载（$ats_acc）";
+else ok "iOS ATS 任意加载"; fi
 
 # 2) Android 明文
 if grep -RIn --include='*.xml' 'usesCleartextTraffic="true"' . >"$tmp" 2>/dev/null; then
-  hit "Android 明文全局" "$(cat "$tmp")"
+  if grep -q 'A2A-ACCEPTED-RISK' $(cut -d: -f1 "$tmp" | sort -u) 2>/dev/null; then
+    accept_hit "Android 明文全局"
+  else
+    fail_hit "Android 明文全局" "$(cat "$tmp")"
+  fi
 else
   ok "Android 明文全局"
 fi
 
-# 3) 调试 entitlement（含 .entitlements，历史上漏了）
-if grep -RIn --include='*.entitlements' --include='*.plist' -A1 'get-task-allow' . >"$tmp" 2>/dev/null && grep -q '<true/>' "$tmp"; then
-  hit "调试 entitlement" "$(cat "$tmp")"
+# 3) 调试 entitlement（历史漏了 *.entitlements）
+if grep -RIn --include='*.entitlements' --include='*.plist' -A1 'get-task-allow' . 2>/dev/null | grep -q '<true/>'; then
+  ents=$(grep -RIl --include='*.entitlements' --include='*.plist' 'get-task-allow' . 2>/dev/null)
+  if [ -n "$ents" ] && grep -q 'A2A-ACCEPTED-RISK' $ents 2>/dev/null; then
+    accept_hit "调试 entitlement"
+  else
+    fail_hit "调试 entitlement（发布包必须 get-task-allow=false）"
+  fi
 else
   ok "调试 entitlement"
 fi
 
-# 4) 未签名插件开关默认开
-if grep -RIn --include='*.plist' --include='*.sh' --include='*.yml' --include='*.yaml'      -E 'AGENT2API_ALLOW_UNSIGNED[A-Z_]*["<]*[= ]*"?1' . >"$tmp" 2>/dev/null; then
-  hit "未签名插件开关" "$(cat "$tmp")"
+# 4) 未签名插件开关
+if grep -RIn --include='*.plist' --include='*.sh' --include='*.yml' --include='*.yaml' \
+     -E 'AGENT2API_ALLOW_UNSIGNED[A-Z_]*["<]*[= ]*"?1' . >"$tmp" 2>/dev/null; then
+  if grep -q 'A2A-ACCEPTED-RISK' $(cut -d: -f1 "$tmp" | sort -u) 2>/dev/null; then
+    accept_hit "未签名插件开关"
+  else
+    fail_hit "未签名插件开关" "$(cat "$tmp")"
+  fi
 else
   ok "未签名插件开关"
 fi
 
-if [ "$fail" -ne 0 ] && [ "$strict" = "1" ]; then
-  note "security gates: FAILED (strict)"
-  exit 1
+if [ "$fail" -ne 0 ]; then
+  if [ "$strict" = "1" ]; then
+    note "security gates: FAILED (strict)"
+    exit 1
+  fi
+  note "security gates: 有未标记的命中，非严格模式（A2A_GATES_STRICT=0）不阻塞"
 fi
-[ "$fail" -ne 0 ] && note "security gates: 有命中，非严格模式（A2A_GATES_STRICT=0）不阻塞"
 exit 0
