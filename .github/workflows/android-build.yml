@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 name: android-build
 
-# 让 Android 工程在 CI 里真的编译一次。
+# 在 CI 里真编一次 Android 工程。
 #
-# 为什么单独一个 workflow：`compile-check` 只跑 host 的 cargo check，
-# `frontend-artifacts` 只校验 web 产物；Kotlin / Gradle / Manifest 的改动
-# 此前**没有任何门禁**，写错了要等出包才发现。
+# 覆盖范围（2026-12-09 审计后）：此前只盯 mobile/android/**，于是
+# platform/android/*.kt 与 capacitor.config.ts 改了都不触发 —— 而 Kotlin
+# 正是这个 job 想守的东西。现在 push 与 PR 用同一份 paths。
 #
-# 非阻塞：它不在分支保护的 required checks 里。等这条链稳定跑绿几次，
-# 再把它加进去。
+# 注意：本 job 产出的是 Capacitor 外壳 + web 产物，不含本机网关的
+# libagent2api_server.so（native crate 尚未创建）。不要把它当成"本机模式已验证"。
+#
+# 非阻塞：不在分支保护的 required checks 里；等这条链稳定跑绿若干次再考虑加。
 
 on:
   workflow_dispatch:
@@ -19,11 +21,26 @@ on:
       - 'desktop-tauri/mobile/src/**'
       - 'desktop-tauri/mobile/package.json'
       - 'desktop-tauri/mobile/package-lock.json'
+      - 'desktop-tauri/mobile/capacitor.config.ts'
+      - 'desktop-tauri/mobile/vite.config.ts'
+      - 'desktop-tauri/mobile/tsconfig.json'
+      - 'desktop-tauri/mobile/tsconfig.app.json'
+      - 'desktop-tauri/mobile/public/**'
+      - 'platform/android/**'
       - '.github/workflows/android-build.yml'
   pull_request:
     branches: [main, beta]
     paths:
       - 'desktop-tauri/mobile/android/**'
+      - 'desktop-tauri/mobile/src/**'
+      - 'desktop-tauri/mobile/package.json'
+      - 'desktop-tauri/mobile/package-lock.json'
+      - 'desktop-tauri/mobile/capacitor.config.ts'
+      - 'desktop-tauri/mobile/vite.config.ts'
+      - 'desktop-tauri/mobile/tsconfig.json'
+      - 'desktop-tauri/mobile/tsconfig.app.json'
+      - 'desktop-tauri/mobile/public/**'
+      - 'platform/android/**'
       - '.github/workflows/android-build.yml'
 
 permissions:
@@ -49,17 +66,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
 
       # 不用 android-actions/setup-android：它在当前镜像上跑 sdkmanager 会
-      # “Failed to find package 'tools'” 直接失败。GitHub 的 ubuntu 镜像自带
-      # Android SDK，接受许可并让 Gradle 自己补平台即可。
+      # "Failed to find package 'tools'" 直接失败。镜像自带 SDK，接受许可即可。
       - name: 接受 Android SDK 许可
         run: |
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID SDK: $SDK"
-          ls "$SDK" || true
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: 安装前端依赖
         run: npm --prefix desktop-tauri/mobile ci --replace-registry-host=always
@@ -71,17 +87,40 @@ jobs:
         working-directory: desktop-tauri/mobile
         run: npx cap sync android
 
+      # cap sync 会重写两个已入库的生成文件。没有这道断言时，有人加了插件却忘了
+      # 提交重新生成的文件，CI 会把工作区"修好"然后绿，仓库却仍是旧状态。
+      - name: 生成文件必须与仓库一致
+        run: |
+          if ! git diff --exit-code -- desktop-tauri/mobile/android; then
+            echo "::error::cap sync 改动了已入库的生成文件，请本地跑 npx cap sync android 并提交"
+            exit 1
+          fi
+
       - name: gradle assembleDebug
+        id: build
         working-directory: desktop-tauri/mobile/android
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
+      - name: 检查 APK 内容（外壳阶段断言）
+        if: steps.build.outcome == 'success'
+        run: |
+          APK=$(ls desktop-tauri/mobile/android/app/build/outputs/apk/debug/*.apk | head -n1)
+          echo "APK: $APK ($(stat -c%s "$APK") bytes)"
+          unzip -l "$APK" | grep -q 'assets/public/mobile.js' || { echo '::error::APK 缺少 web 产物'; exit 1; }
+          if unzip -l "$APK" | grep -q 'lib/arm64-v8a/libagent2api_server.so'; then
+            echo "native 网关已打进 APK"
+          else
+            echo "::notice::当前 APK 不含 libagent2api_server.so（native crate 未创建，属预期）"
+          fi
+
       - name: 上传 APK
-        if: always()
+        if: steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
           path: desktop-tauri/mobile/android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
+          overwrite: true
           retention-days: 7
