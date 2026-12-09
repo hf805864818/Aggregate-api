@@ -15,6 +15,11 @@ name: ios-ipa
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner label (macos-15 / macos-14 / macos-26)'
+        required: false
+        default: 'macos-15'
   push:
     tags: ['oem-v*']
 
@@ -24,7 +29,7 @@ permissions:
 jobs:
   ipa:
     name: build unsigned ipa
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
