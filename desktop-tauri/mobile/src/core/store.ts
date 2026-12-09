@@ -18,6 +18,7 @@ import {
   type UnitsPreference,
 } from './units'
 import { clearPanelAuth, setAuthLostHandler, storeApiKey } from './client'
+import { fetchProfiles, type ProfileEntry } from './profiles'
 import {
   beginInitialConnecting,
   isNetworkEverConnected,
@@ -78,6 +79,15 @@ export type ToastItem = {
   tone: 'info' | 'success' | 'danger'
 }
 
+/**
+ * 双形态档案的加载态：
+ *   idle    还没问过（未连接 / 首帧）
+ *   loading 请求在途
+ *   ready   读到了（空数组代表「首装，需要进向导」）
+ *   error   读失败（老网关没有这条接口 / 网络断了）—— 此时不拦主界面
+ */
+export type ProfilesStatus = 'idle' | 'loading' | 'ready' | 'error'
+
 export type AppState = {
   tab: TabId
   prevTab: TabId
@@ -95,6 +105,11 @@ export type AppState = {
   sessionError: string
   authLost: 'login' | 'key' | null
   mobileUpdate: MobileUpdateInfo | null
+  profiles: ProfileEntry[]
+  profilesActiveId: string
+  profilesStatus: ProfilesStatus
+  profilesError: string
+  profileWizardOpen: boolean
   toasts: ToastItem[]
   revision: number
 }
@@ -186,6 +201,11 @@ let state: AppState = {
   sessionError: '',
   authLost: null,
   mobileUpdate: null,
+  profiles: [],
+  profilesActiveId: '',
+  profilesStatus: 'idle',
+  profilesError: '',
+  profileWizardOpen: false,
   toasts: [],
   revision: 0,
 }
@@ -341,6 +361,51 @@ export const store = {
     })
   },
 
+  openProfileWizard(): void {
+    patchState({ profileWizardOpen: true })
+  },
+
+  closeProfileWizard(): void {
+    if (!state.profileWizardOpen) return
+    patchState({ profileWizardOpen: false })
+  },
+
+  /**
+   * 读一次接入档案。空列表是合法状态（首装），由 App 据此进向导；
+   * 失败不抛给调用方 —— 这条接口读不到时界面照常可用，只是没有向导与切换入口。
+   */
+  async refreshProfiles(): Promise<void> {
+    const srv = activeServer()
+    if (!srv || !srv.base) {
+      patchState({
+        profiles: [],
+        profilesActiveId: '',
+        profilesStatus: 'idle',
+        profilesError: '',
+      })
+      return
+    }
+    const identity = serverIdentity()
+    patchState({ profilesStatus: 'loading', profilesError: '' })
+    try {
+      const payload = await fetchProfiles()
+      if (serverIdentity() !== identity) return
+      const list = Array.isArray(payload?.profiles) ? payload.profiles : []
+      patchState({
+        profiles: list,
+        profilesActiveId: payload?.activeId || '',
+        profilesStatus: 'ready',
+        profilesError: '',
+      })
+    } catch (error) {
+      if (serverIdentity() !== identity) return
+      patchState({
+        profilesStatus: 'error',
+        profilesError: error instanceof Error ? error.message : String(error),
+      })
+    }
+  },
+
   async refresh(force = false): Promise<void> {
     const srv = activeServer()
     if (!srv || !srv.base) {
@@ -383,6 +448,10 @@ export const store = {
         authLost: null,
         revision: state.revision + 1,
       })
+      // 会话就绪即读接入档案：首装（空列表）要进向导，已配置的要在设置里列出来。
+      // 放在这里而不是 App 的 effect 里，是因为登录 / 切服务器 / 重连都会走 refresh，
+      // 一处挂上就覆盖了全部入口。
+      void store.refreshProfiles()
       void fetchGatewayConfig(controller.signal)
         .then(cfg => {
           if (serverIdentity() !== identity || controller.signal.aborted) return
