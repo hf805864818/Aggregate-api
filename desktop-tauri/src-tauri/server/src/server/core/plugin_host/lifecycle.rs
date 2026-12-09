@@ -127,14 +127,22 @@ impl Host {
         #[cfg(unix)]
         if self.options.script { command.process_group(0); }
         if let Some(dir) = &self.options.cwd { command.current_dir(dir); }
-        if self.options.script {
-            for (key, _) in std::env::vars_os() {
-                let name = key.to_string_lossy().to_ascii_uppercase();
-                if name.contains("PROXY") || name.contains("TOKEN") || name.contains("SECRET") || name.contains("PASSWORD")
-                    || name.contains("API_KEY") || name == "NODE_OPTIONS" || name == "BUN_OPTIONS" || name == "AGENT2API_ACCOUNT_KEY" {
-                    command.env_remove(key);
-                }
+        // A2A-PLATFORM S-10：环境清洗对**所有**插件子进程生效。
+        //
+        // 原实现只在 `options.script`（脚本插件）时清环境；原生 pack 子进程会完整
+        // 继承父进程环境，包括 `AGENT2API_ACCOUNT_KEY`、管理员口令、代理凭据 ——
+        // 三轮审计把它列为 P0（恶意/未签名原生插件可直接读账号密钥）。
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if name.contains("PROXY") || name.contains("TOKEN") || name.contains("SECRET")
+                || name.contains("PASSWORD") || name.contains("API_KEY")
+                || name == "NODE_OPTIONS" || name == "BUN_OPTIONS"
+                || name == "AGENT2API_ACCOUNT_KEY"
+            {
+                command.env_remove(key);
             }
+        }
+        if self.options.script {
             command.env("BUN_CONFIG_NO_CLEAR_TERMINAL", "1").env("DO_NOT_TRACK", "1")
                 .env("AGY_BRIDGE_STATE_FILE", std::path::Path::new(&self.options.data_dir)
                     .join("local-agents").join("agy-cli").join("sessions.json"));

@@ -133,11 +133,13 @@ fn tokens_in_body(
     if header_marked || query_marked {
         return true;
     }
-    // 探针 cookie 必须是「本服务刚发的那把值」（见 `probe_is_currently_valid`
-    // 的说明）才算 cookie 通道可用 —— 缺席、旧值（早前轮次 / 同宿主其它端口
-    // 写下的）、对不上，一律令牌进响应体。这是服务器端自持的判据，
-    // 不依赖任何前端标记穿过中转，也不被同宿主旧探针骗过。
-    !probe_is_currently_valid(&access::cookie_values(headers, access::PROBE_COOKIE))
+    // A2A-PLATFORM S-04：默认**不**把令牌放进响应体。
+    //
+    // 原逻辑是「探针 cookie 不可用就把令牌塞进 body」，于是 curl、日志、中转、
+    // 清过 cookie 的浏览器都会拿到 30 天 refresh —— 泄露面远大于收益。
+    // 第一方客户端（网页 `ui/login.html`、手机 `core/auth.ts`）本来就显式带
+    // `x-panel-auth-mode: body`（或 `?auth-mode=body`），不受影响。
+    false
 }
 
 /// 判定依据的可读形态（登录日志用）：标记走了哪条通道。
