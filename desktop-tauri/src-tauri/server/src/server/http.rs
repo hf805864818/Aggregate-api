@@ -1660,7 +1660,21 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     if crate::server::config::current().active_api_keys().is_empty() {
-        // 无 Key 的本机管理面仍可操作；模型入口另行鉴权，不在此处放行模型调用。
+        // A2A-PLATFORM S-01：没有创建任何网关 Key 时，管理面只放行**回环**来源。
+        // 原行为是"无 Key 就全放行"，叠加面板面 CORS 后任意网页可读写本机管理面。
+        // 扩展缺失（单测 / 未启用 ConnectInfo）时保持旧行为，避免误伤。
+        let peer = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0.ip());
+        if let Some(ip) = peer {
+            if !ip.is_loopback() {
+                return errors::management_error(
+                    401,
+                    "尚未创建网关 Key，且请求不来自本机；请先在网关上创建 Key 后重试",
+                );
+            }
+        }
         request.extensions_mut().insert(crate::server::request_stats::ApiKeyIdentity {
             source: "none".to_string(),
             ..Default::default()
