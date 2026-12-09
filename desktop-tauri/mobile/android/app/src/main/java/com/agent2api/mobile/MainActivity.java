@@ -8,6 +8,7 @@ import android.os.Bundle;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
+import com.agent2api.platform.LocalGatewayPlugin;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -23,6 +24,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ApkUpdaterPlugin.class);
         registerPlugin(ImageSaverPlugin.class);
         registerPlugin(ExternalUrlPlugin.class);
+        registerPlugin(LocalGatewayPlugin.class);
         super.onCreate(savedInstanceState);
 
         // 只申请权限，**不**在这里启动本机网关。
