@@ -5,7 +5,9 @@
 # 严格模式：A2A_GATES_STRICT=1 时，未标记的命中即失败。
 set -u
 
-strict="${A2A_GATES_STRICT:-0}"
+# A2A-PLATFORM：默认就是严格模式。想只看报告必须显式 A2A_GATES_STRICT=0 ——
+# 反过来（默认 0）会让任何忘记带 env 的调用方恒绿，等于没有闸。
+strict="${A2A_GATES_STRICT:-1}"
 fail=0
 accepted=0
 tmp="$(mktemp)" || exit 1
@@ -98,7 +100,11 @@ import plistlib
 import xml.etree.ElementTree as ET
 
 bad = []
+PRUNE = {'build', 'node_modules', '.gradle', '.cxx', 'intermediates', 'generated'}
 for root, dirs, files in os.walk('desktop-tauri/mobile'):
+    # 剪掉构建中间产物：Gradle 会把 merged_manifest 写成二进制 AXML，
+    # 半截的 values.xml 也常见 —— 不剪枝的话跑过一次 gradle 的工作区必然假红。
+    dirs[:] = [d for d in dirs if d not in PRUNE and not d.startswith('.git')]
     if '/.git' in root:
         continue
     for name in files:

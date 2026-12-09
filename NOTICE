@@ -22,8 +22,14 @@ Modifications made by this fork (AGPL-3.0 §5(a) notice):
 - 2026-12-09  mobile/ios/.../Info.plist, mobile/android/.../AndroidManifest.xml,
               mobile/android/.../res/xml/network_security_config.xml: background audio,
               BGTask keys, accepted-risk markers.
-- 2026-12-09  docs/, platform/, scripts/, .github/workflows/{i18n-check.yml,live
-              ios-build.yml,lockfile.yml}: fork-specific documentation, gates and CI.
+- 2026-12-09  docs/, platform/, scripts/, .github/workflows/{compile-check.yml,
+              ios-build.yml, lockfile.yml, i18n-check.yml, android-build.yml}:
+              fork-specific documentation, gates and CI.
+- 2026-12-09  S2 dual-form profiles: server/db/schema.rs (v47), new core/profiles.rs
+              and api/profiles.rs, core/providers/catalog_cache.rs (generation-keyed),
+              api/mod.rs, core/mod.rs, mobile/src/** (wizard + settings section),
+              i18n/i18n-src/{en,ja,ko,pt-BR}/settings.json, rebuilt ui/m/** and ui/i18n/**,
+              android/gradle.properties (no hardcoded JDK), android-build workflow.
 - 2026-12-09  .github/workflows/build.yml: disabled in the GitHub UI (file itself unchanged).
 
 Corresponding source: this public repository. Network users of any deployed
