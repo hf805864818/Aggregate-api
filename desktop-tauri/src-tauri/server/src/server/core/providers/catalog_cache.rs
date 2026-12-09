@@ -306,3 +306,75 @@ fn write_all(conn: &Connection, all: &Map<String, Value>) -> bool {
     )
     .is_ok()
 }
+
+#[cfg(test)]
+mod tests {
+    //! 按代分键与旧代清理 —— 两处写错都不会报错，只会让用户看见上一个网关的
+    //! 模型清单（「切了服务器还显示旧数据」），所以按「键怎么拼」与「谁被清掉」
+    //! 各钉一条。
+    //!
+    //! 不走 `install` / `load` / `save`：`DB` 是进程级 `OnceLock`，测试并行执行
+    //! 时装进去的库只可能是第一个到达的用例的临时库，后面的用例会读到别人的数据。
+    //! 这里直接测决定行为的三处内部逻辑（`scope_key` / `strip_generation` /
+    //! `prune_other_generations`），不依赖进程级状态，也不改生产代码结构。
+
+    use super::{now_ms, prune_other_generations, scope_key, strip_generation, SCOPE_WORKBUDDY};
+    use crate::server::core::profiles;
+    use crate::server::db::test_temp::TempDb;
+    use serde_json::{json, Map, Value};
+
+    #[test]
+    fn cache_is_partitioned_by_profile_generation() {
+        // 缓存键带当前接入档案的代数：切一次档案就换一代，旧键自然不再命中。
+        let (db, _guard) = TempDb::open("catalog-cache-generation");
+        let first =
+            profiles::create(&db, profiles::KIND_LOCAL, "本机", "", "").expect("建第一条档案");
+        let second =
+            profiles::create(&db, profiles::KIND_LOCAL, "第二个", "", "").expect("建第二条档案");
+
+        profiles::activate(&db, &first.id).expect("激活第一条档案");
+        let first_key = scope_key(&db, SCOPE_WORKBUDDY);
+        assert_eq!(first_key, "g2:workbuddy", "激活后缓存键应带当前代");
+
+        profiles::activate(&db, &second.id).expect("切到第二条档案");
+        let second_key = scope_key(&db, SCOPE_WORKBUDDY);
+        assert_eq!(second_key, "g3:workbuddy", "切一次档案就要换一代");
+
+        assert_ne!(
+            first_key, second_key,
+            "不同代必须是不同缓存键，否则切换后仍命中旧缓存"
+        );
+        assert_eq!(strip_generation(&first_key), SCOPE_WORKBUDDY);
+        assert_eq!(strip_generation(&second_key), SCOPE_WORKBUDDY);
+        assert_eq!(
+            strip_generation(SCOPE_WORKBUDDY),
+            SCOPE_WORKBUDDY,
+            "不带代前缀的旧键应原样返回"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_current_and_drops_stale_old() {
+        // 当前代永不清理；非当前代超过 7 天才清 —— 7 天以内留着，切回旧档案时
+        // 还有一次短暂回退可用。
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let now = now_ms();
+        let mut all: Map<String, Value> = Map::new();
+        all.insert("g5:x".to_string(), json!({ "models": [], "fetchedAt": now }));
+        all.insert(
+            "g4:y".to_string(),
+            json!({ "models": [], "fetchedAt": now - 8 * DAY_MS }),
+        );
+        all.insert("g3:z".to_string(), json!({ "models": [], "fetchedAt": now }));
+
+        prune_other_generations(&mut all, "g5");
+
+        assert!(all.contains_key("g5:x"), "当前代必须保留");
+        assert!(!all.contains_key("g4:y"), "旧代超过 7 天应被清掉");
+        assert!(
+            all.contains_key("g3:z"),
+            "旧代 7 天以内要留着，切回旧档案才有短暂回退"
+        );
+        assert_eq!(all.len(), 2, "只应留下当前代与未过期的旧代");
+    }
+}

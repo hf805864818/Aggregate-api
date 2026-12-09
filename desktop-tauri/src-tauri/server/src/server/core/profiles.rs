@@ -365,4 +365,98 @@ mod tests {
         let missing = update(&db, "pf_missing", Some("x"), None, None).unwrap_err();
         assert!(missing.contains("不存在"));
     }
+
+    // ── S2-T 补测 ────────────────────────────────────────────────
+    //
+    // 下面三条钉的是「换个写法也不会报错、但语义已经错了」的地方：
+    // 代的取值来源、切换与删除的先后次序、清空密钥与保留密钥的分界。
+
+    #[test]
+    fn activation_survives_missing_generation_column_values() {
+        // 代数取的是**全表 MAX + 1**，不是「本条 + 1」。
+        // 只要有一条档案的 generation 偏离（旧版本写入 / 导入 / 手工改库），
+        // 「本条 + 1」就会产出与旧缓存相同的键，按代失效当场失灵；而且偏离值
+        // 越大，之后越多的切换会撞回旧键。这里把一条档案顶到很大的值再激活
+        // 另一条，新代必须从那个最大值往上走。
+        let (db, _guard) = TempDb::open("profiles-generation-max");
+        let high = create(&db, KIND_LOCAL, "大代", "", "").unwrap();
+        let target = create(&db, KIND_LOCAL, "待激活", "", "").unwrap();
+
+        let forced: i64 = 9_000_000;
+        let changed = db
+            .with(|conn| {
+                conn.execute(
+                    "UPDATE profiles SET generation = ?2 WHERE id = ?1",
+                    rusqlite::params![high.id.as_str(), forced],
+                )
+            })
+            .expect("数据库句柄应可用")
+            .expect("手工改写 generation 应当成功");
+        assert_eq!(changed, 1, "应恰好命中一条档案");
+
+        let activated = activate(&db, &target.id).expect("激活应当成功");
+        assert_eq!(
+            activated.generation,
+            forced + 1,
+            "新代必须是全表最大值 + 1，而不是本条自增"
+        );
+        assert_eq!(generation(&db), forced + 1);
+        assert_eq!(
+            get(&db, &high.id).unwrap().generation,
+            forced,
+            "非目标档案的 generation 不应被顺手改写"
+        );
+    }
+
+    #[test]
+    fn delete_after_switch_removes_inactive_profile() {
+        // 切换成功后旧档案必须变成可删：删不掉说明 `active` 没被清干净，
+        // 而唯一索引会让下一次激活直接失败。
+        let (db, _guard) = TempDb::open("profiles-delete-after-switch");
+        let a = create(&db, KIND_LOCAL, "甲", "", "").unwrap();
+        let b = create(&db, KIND_GATEWAY, "乙", "http://10.0.0.3:3065", "").unwrap();
+
+        activate(&db, &a.id).unwrap();
+        assert_eq!(active_id(&db), Some(a.id.clone()));
+
+        activate(&db, &b.id).unwrap();
+        remove(&db, &a.id).expect("切走之后的旧档案应当可以删除");
+
+        assert!(get(&db, &a.id).is_none(), "被删的档案不应还能读到");
+        assert_eq!(
+            active_id(&db),
+            Some(b.id.clone()),
+            "删除旧档案不应影响当前生效档案"
+        );
+        assert!(get(&db, &b.id).unwrap().active);
+    }
+
+    #[test]
+    fn update_empty_key_clears_secret() {
+        // `Some("")` 是「清空」，`None` 是「保持不变」。两者写反的表现是
+        // 「界面上删了密钥，请求里仍在用旧密钥」—— 只能靠这条钉住。
+        let (db, _guard) = TempDb::open("profiles-clear-key");
+        // 带密钥创建会落一份 `crypto::seal` 信封（测试态写到临时配置目录）。
+        // 若该目录不可写，`seal` 失败、档案根本建不出来；此时跳过本用例，
+        // 不让「环境没有可写目录」变成一条假失败。
+        let Ok(profile) = create(&db, KIND_GATEWAY, "带密钥", "http://10.0.0.4:3065", "secret")
+        else {
+            eprintln!("跳过 update_empty_key_clears_secret：测试环境无法写出密钥信封");
+            return;
+        };
+        assert!(profile.has_key, "带非空 key 创建后 has_key 应为 true");
+        assert!(
+            gateway_key(&db, &profile.id).is_some(),
+            "刚存进去的密钥应当解得回来"
+        );
+
+        let cleared = update(&db, &profile.id, None, None, Some("")).expect("空 key 应当被接受");
+        assert!(!cleared.has_key, "传空字符串必须把已存密钥清掉");
+        assert_eq!(cleared.label, "带密钥", "清空密钥不应顺手改别的字段");
+        assert!(
+            gateway_key(&db, &profile.id).is_none(),
+            "清空之后不应还能解出网关密钥"
+        );
+        assert!(!get(&db, &profile.id).unwrap().has_key);
+    }
 }
