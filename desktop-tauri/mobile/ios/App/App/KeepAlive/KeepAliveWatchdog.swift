@@ -262,7 +262,7 @@ final class KeepAliveWatchdog {
             }
             return Probe(backgroundRemaining: UIApplication.shared.backgroundTimeRemaining,
                          thermal: KeepAliveWatchdog.thermalText(ProcessInfo.processInfo.thermalState),
-                         battery: UIDevice.current.batteryLevel)
+                         battery: Double(UIDevice.current.batteryLevel))
         }
     }
 
