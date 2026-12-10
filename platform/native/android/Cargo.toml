@@ -8,7 +8,6 @@ edition = "2021"
 rust-version = "1.88"
 license = "AGPL-3.0-only"
 repository = "https://github.com/aimod-cc/Agent2API"
-homepage = "https://github.com/aimod-cc/Agent2API"
 publish = false
 
 # ── 为什么 lib 名是 agent2api_server ────────────────────────────
@@ -32,6 +31,25 @@ crate-type = ["cdylib"]
 #   platform/native/android/src/lib.rs
 #     ../../../desktop-tauri/src-tauri/server
 gateway = { package = "agent2api-server", path = "../../../desktop-tauri/src-tauri/server" }
+
+# ── 为什么这里要直接写一条 rquickjs-sys ────────────────────────────
+# `rquickjs-sys 0.14` 的 `src/bindings/` 里没有 `aarch64-linux-android.rs`
+# （只有 gnu / musl / apple / windows 那一批），编译时 include! 直接找不到文件：
+#   error: couldn't find file `.../rquickjs-sys-0.14.0/src/bindings/aarch64-linux-android.rs`
+# 它自己的 warning 就给了答案：`try the "bindgen" feature instead`。
+#
+# 仓库在 iOS 上已经踩过同一个坑，解法写在 server/Cargo.toml：
+#   [target.'cfg(target_os = "ios")'.dependencies]
+#   rquickjs-sys = { version = "=0.14.0", features = ["bindgen"] }
+# 但那条只覆盖 iOS。Android 要在**本 crate** 补一条：Cargo 对同一个包
+# （同一个 `=0.14.0`）做 feature 合并，这里开的 bindgen 会作用到整张图里
+# 那一份 rquickjs-sys 上，`server/Cargo.toml` 一个字都不用动。
+#
+# 代价：android 目标构建时 rquickjs-sys 要现场跑 bindgen，需要 libclang
+# （CI 装 libclang-dev 并给 LIBCLANG_PATH；见 .github/workflows/android-build.yml）。
+# 这条依赖只为 feature 而存在，本 crate 的代码并不 use 它。
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs-sys = { version = "=0.14.0", features = ["bindgen"] }
 
 # ── 自成 workspace：不并入 desktop-tauri/src-tauri ──────────────
 # 那边 workspace 根的 `[profile.release] panic = "abort"`，而 cdylib 的 JNI

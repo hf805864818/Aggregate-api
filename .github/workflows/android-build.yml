@@ -156,6 +156,26 @@ jobs:
           workspaces: platform/native/android -> target/android-native
           key: android-native-arm64
 
+      # rquickjs-sys 没有 aarch64-linux-android 的预生成绑定，本 crate 为 android
+      # 目标开了它的 `bindgen` feature（见 platform/native/android/Cargo.toml），
+      # 于是构建期要跑一次 bindgen —— bindgen 靠 libclang，runner 默认没有。
+      - name: 安装 libclang（rquickjs bindgen 依赖）
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libclang-dev llvm
+          LIBCLANG=$(ls -1 /usr/lib/llvm-*/lib/libclang.so 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -z "$LIBCLANG" ]; then
+            LIBCLANG=$(ls -1 /usr/lib/*/libclang.so* 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          if [ -z "$LIBCLANG" ]; then
+            echo "::error::装完 libclang-dev 仍找不到 libclang.so"
+            dpkg -L libclang-dev | grep -i libclang | head -n 20 || true
+            exit 1
+          fi
+          echo "LIBCLANG_PATH=$(dirname "$LIBCLANG")" >> "$GITHUB_ENV"
+          echo "libclang: $LIBCLANG"
+
       # 镜像自带的 NDK 版本会变，先 ls 再决定用哪个；没有就按 build-notes 的
       # r27（27.2.12479018）装一份。r27 支持但不默认 16 KB 页对齐。
       - name: 定位 NDK（自带优先，缺失时装 r27）
@@ -199,6 +219,9 @@ jobs:
           echo "AR_aarch64_linux_android=$TOOLCHAIN/bin/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target/android-native" >> "$GITHUB_ENV"
+          # rquickjs 的 bindgen 必须知道 android 的 sysroot：缺了它 clang 会去
+          # /usr/include 找 glibc 的 bits/libc-header-start.h（bionic 没有这个文件）。
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--target=aarch64-linux-android24 --sysroot=$TOOLCHAIN/sysroot" >> "$GITHUB_ENV"
           # `24` 是「最低 API 24」，不是 NDK 版本号。
           "$CLANG" --version | head -n 1
 
