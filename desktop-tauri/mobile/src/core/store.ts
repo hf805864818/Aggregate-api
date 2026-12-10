@@ -108,6 +108,14 @@ export type AppState = {
   loading: boolean
   sessionError: string
   authLost: 'login' | 'key' | null
+  /**
+   * 用户主动点开的「登录管理面板」页。
+   *
+   * 与 `authLost` 分开：`authLost` 是凭证失守后的强制拦截（不可取消、盖住主界面），
+   * 这个是一次性覆盖层 —— 只用 Key 登录的用户也能从设置页主动去登管理员，
+   * 点「关闭」就退回原来的页面。合进 `authLost` 会让「取消登录」变成「退出应用」。
+   */
+  authPrompt: boolean
   mobileUpdate: MobileUpdateInfo | null
   profiles: ProfileEntry[]
   profilesActiveId: string
@@ -206,6 +214,7 @@ let state: AppState = {
   loading: false,
   sessionError: '',
   authLost: null,
+  authPrompt: false,
   mobileUpdate: null,
   profiles: [],
   profilesActiveId: '',
@@ -324,6 +333,23 @@ export const store = {
 
   setAuthLost(authLost: 'login' | 'key' | null): void {
     patchState({ authLost })
+  },
+
+  /**
+   * 打开管理员登录页（设置页「登录管理面板」）。
+   *
+   * 复用 `AuthGateView` 的登录表单 —— 那就是唯一一套账号 / 密码 / 验证码 / 第三方登录
+   * 界面，再写一套只会和它漂移。这里只负责把「要不要显示」从 `authLost` 里拆出来，
+   * 让它变成可取消的主动操作。
+   */
+  openAuth(): void {
+    if (state.authPrompt) return
+    patchState({ authPrompt: true, sheet: null })
+  },
+
+  closeAuth(): void {
+    if (!state.authPrompt) return
+    patchState({ authPrompt: false })
   },
 
   setMobileUpdate(mobileUpdate: MobileUpdateInfo | null): void {
