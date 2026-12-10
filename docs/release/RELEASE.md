@@ -8,7 +8,7 @@
 ## 1 全流程一眼看完
 
 ```
-release.mjs --version 3.6.4-oem.2     改 9 处版本 → 提交 → 打 tag oem-v3.6.4-oem.2
+release.mjs --version 3.6.4-oem.2     改 9 处版本 + 重建前端产物 → 提交 → 打 tag oem-v3.6.4-oem.2
         ↓ git push（分支 + tag）
 release.yml（tag 触发）                 校验 tag ↔ 版本 → 等 APK/IPA → sha256 → 建 Release（draft）
         ↓
@@ -50,17 +50,16 @@ git push origin oem-v3.6.4-oem.2
 
 | 做 | 不做 |
 |---|---|
-| 校验 semver、必须高于当前版本、默认必须带 `-oem.N` | 不重编前端产物（`ui/m/mobile.js`、`ui/sw.js`） |
-| 前置体检：工作区干净、tag 本地/远端都查重 | 不跑 `cargo check` |
-| 调 `bump-version.mjs`，并**只允许那 9 个文件变脏**（多一个就中止） | 默认不 push（要推加 `--push`） |
-| 提交（`chore(release): oem-v<版本>`）→ 复核干净 → 打附注 tag | 不做任何 force 操作；tag 已存在就失败 |
+| 校验 semver、必须高于当前版本、默认必须带 `-oem.N` | 不跑 `cargo check` |
+| 前置体检：工作区干净、tag 本地/远端都查重、HEAD 必须在 `origin/main` 历史上 | 默认不 push（要推加 `--push`） |
+| 调 `bump-version.mjs`，随后显式重建前端产物（失败即中止） | 不做任何 force 操作；tag 已存在就失败 |
+| 提交 9 个版本落点 + 重建的 `ui/m`、`ui/sw.js`（提交前断言变脏文件全部在允许集合内） | 不把无关改动卷进发版提交 |
 
-> **前端产物必须自己重编**：`bump-version.mjs` 把版本写进了 `mobile.js` 与 `sw.js` 的来源，
-> 但产物要显式重编，否则 CI 的 `frontend-artifacts` 逐字节核对会红：
-> ```bash
-> npm --prefix desktop-tauri/mobile run build
-> git status --porcelain -- desktop-tauri/ui    # 有改动就一并提交，再打 tag
-> ```
+> **前端产物由脚本重建并提交**：`bump-version.mjs` 只改版本来源；`release.mjs` 会在提交前跑
+> `npm --prefix desktop-tauri/mobile run build`，把 `desktop-tauri/ui/m`、`desktop-tauri/ui/sw.js`
+> 与 9 个版本文件一起提交。构建失败会直接中止，不会留下旧 `mobile.js` 的 tag。
+>
+> 该断言也意味着：`--allow-dirty` 只能放行版本落点/前端产物上的既有改动，其它脏文件仍会中止。
 
 ### 2.2 手动路径（脚本不可用时）
 
@@ -128,13 +127,13 @@ gh release view "$TAG" --json isDraft,tagName,assets \
 
 ```bash
 gh release download "$TAG" -p 'SHA256SUMS' -p '*.apk'
-sha256sum -c SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 - [ ] APK 能装：`adb install -r Agent2API-<版本>.apk`，装完在「关于」里看到的版本号与 tag 一致
 - [ ] 若发了 IPA：它是**未签名**的，需自签（Sideloadly / AltStore / TrollStore）才能装；解包后的 `Info.plist`
       `CFBundleShortVersionString` 应为 `3.6.4-oem.N`、`CFBundleVersion` 为 `N`
-- [ ] Release 正文的变更摘要是本区间的内容（不是上次的），`feat/fix/docs/ci` 分组正确
+- [ ] Release 正文的变更摘要是本区间的内容（不是上次的），`feat/fix/docs/ci/build/refactor/perf/test` 分组正确，`merge(sN):` 条目在「里程碑」组
 
 全部通过后发布：
 
@@ -163,6 +162,9 @@ gh release edit "$TAG" --draft=false
 
 ### 5.2 重投方法
 
+> **前置条件**：重投要求该 tag 的提交里已含 `release.yml`。更早的历史 tag（提交里没有本 workflow）
+> 只能发下一个 `oem.N+1`，不能靠重投补 Release。
+
 **只补 IPA（推荐）**：直接重跑 tag 上的 iOS 构建，再重投发布把它挂上去。
 
 ```bash
@@ -175,7 +177,8 @@ gh workflow run release.yml --ref "$TAG" \
   -f version=3.6.4-oem.2 -f draft=true
 ```
 
-重投时 `release.yml` 会**复用**刚跑成功的那次 iOS 运行（同提交 + 已成功），不会重复排队。
+重投时 `release.yml` 会**复用**已成功完成的那次 iOS 运行（同提交 + `conclusion == success`），
+不会重复排队；仍在跑或失败的运行不会被复用。
 
 **只重发 Release（构建都在、只是 Release 建歪了）**：
 
@@ -184,8 +187,21 @@ gh release delete "$TAG" --yes        # 只删 Release，不动 tag
 gh workflow run release.yml --ref "$TAG" -f version=3.6.4-oem.2 -f draft=true
 ```
 
-若 Release 已存在，`release.yml` 不会重建，而是**覆盖上传资产**（`gh release upload --clobber`）——
-所以只补 IPA 时也可以直接重投 `release.yml`，资产会被补齐。
+**重投会替换资产**：Release 已存在时，`release.yml` 不是重建，而是：
+
+1. 默认先 `gh release edit "$TAG" --draft=true`，把线上 Release 改回 draft（除非显式传 `publish=true`）；
+2. 对比 `gh release view --json assets` 与本次 `out/*`，用 `gh release delete-asset` 删掉本轮不再产出的旧资产
+   （典型：上一轮的 IPA）；
+3. `gh release upload --clobber` 覆盖同名资产；
+4. 始终用本轮 `body.md` 刷新 Release 正文。
+
+所以只补 IPA 时可以直接重投 `release.yml`，旧 IPA 会被清掉、新 IPA 会补上。若确实要直接更新一个已发布的
+Release（不再改回 draft），必须显式加 `-f publish=true`：
+
+```bash
+gh workflow run release.yml --ref "$TAG" \
+  -f version=3.6.4-oem.2 -f draft=false -f publish=true
+```
 
 **重投的三条纪律**：
 
@@ -213,7 +229,7 @@ gh release delete "$TAG" --yes           # 或直接删掉（tag 保留）
 ```bash
 git tag -d oem-v3.6.4-oem.2                    # 本地删
 git push origin :refs/tags/oem-v3.6.4-oem.2     # 远端删（会连带触发一次 release.yml 失败，忽略即可）
-git revert <chore(release) 那个提交>            # 把 9 处版本号退回去
+git revert <chore(release) 那个提交>            # 把 9 处版本号与前端产物一起退回去
 git push origin HEAD
 ```
 
@@ -239,6 +255,8 @@ iOS 侧 `CFBundleVersion` 必须递增。所以正确做法是**发 `oem.N+1`**�
 | 取件报 artifact 不存在 | 构建运行成功但产物已过 7 天保留期 | 重投 `release.yml`，它会重新派发 |
 | `publish` 报「没取到 APK」 | `release-apk` 转存失败 | 看 `build-android` 的「转存给 publish」步骤 |
 | Release 里 IPA 缺失 | macOS runner 没排上 | §5.2 重投，不影响其它资产 |
+| 重投后 Release 变回 draft | 未显式传 `publish=true`，这是防止误替换线上资产的默认行为 | 验收后 `gh release edit "$TAG" --draft=false`，或重投时加 `-f publish=true` |
+| 重投后旧 IPA 不见了 | 本轮没有产出 IPA，`release.yml` 按 `out/*` 清理了多余资产 | 先补跑 `ios-ipa-any.yml`，再重投 release |
 
 ---
 
@@ -246,7 +264,7 @@ iOS 侧 `CFBundleVersion` 必须递增。所以正确做法是**发 `oem.N+1`**�
 
 | 文件 | 作用 |
 |---|---|
-| `scripts/release.mjs` | 发版一条龙：校验 → bump → 提交 → tag（`--check` 只校验） |
+| `scripts/release.mjs` | 发版一条龙：校验 → bump → 重建前端产物 → 提交 → tag（`--check` 只校验） |
 | `scripts/bump-version.mjs` | 9 个文件 / 12 处版本落点（既有脚本，本文不改它） |
 | `.github/workflows/release.yml` | tag 校验 → 等 APK/IPA → sha256 → 建 Release（**非 required check**） |
 | `docs/VERSIONING-NOTES.md` | 版本号规则、tag 命名、iOS/Android 字段差异（既有文档） |

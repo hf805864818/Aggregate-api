@@ -15,9 +15,9 @@
  * ── 它做哪四件事 ──────────────────────────────────────────────
  *   1. 算并校验目标版本：必须是合法 semver、必须高于当前 package.json、默认必须带 -oem.<n> 后缀。
  *   2. 前置体检：工作区必须干净（脏的改动不能被卷进发版提交），tag 不得已存在（本地与远端都查）。
- *   3. 调 scripts/bump-version.mjs 改完 9 个文件 / 12 处，然后**只允许**这 9 个文件变脏 ——
- *      多出一个文件就判定失败，避免把无关改动混进 tag。
- *   4. 提交这 9 个文件（chore(release): oem-v<版本>）→ 复核工作区干净 → 打附注 tag
+ *   3. 调 scripts/bump-version.mjs 改完 9 个文件 / 12 处，再显式重建前端产物
+ *      （desktop-tauri/ui/m/、desktop-tauri/ui/sw.js），失败即中止。
+ *   4. 提交这 9 个文件与重建产物（chore(release): oem-v<版本>）→ 复核 → 打附注 tag
  *      `oem-v<版本>`（与 docs/VERSIONING-NOTES.md §4 的命名逐字一致）。
  *
  * ── 为什么先提交再打 tag ──────────────────────────────────────
@@ -26,8 +26,6 @@
  *   那样必然在 CI 里 first step 就红。所以提交必须排在 tag 之前。
  *
  * ── 它刻意不做的事 ────────────────────────────────────────────
- *   · 不重编前端产物（npm --prefix desktop-tauri/mobile run build）——bump-version.mjs 也不做，
- *     发布前请自行跑一次并提交，否则 CI 的 frontend-artifacts 会因逐字节不一致而红。
  *   · 不跑 cargo check。
  *   · 默认不 push（--push 才推）；不做任何 force 操作，tag 已存在就失败退出。
  *
@@ -42,6 +40,9 @@ import { compareSemver, parseSemver } from './lib/release-utils.mjs'
 const TAG_PREFIX = 'oem-v'
 const BUMP_SCRIPT = 'scripts/bump-version.mjs'
 const OEM_SUFFIX_RE = /-oem\.\d+$/
+const MOBILE_BUILD_DIR = 'desktop-tauri/mobile'
+const MOBILE_ARTIFACT_DIR = 'desktop-tauri/ui/m'
+const MOBILE_SERVICE_WORKER = 'desktop-tauri/ui/sw.js'
 
 /** 与 scripts/bump-version.mjs 的 TARGETS 保持一一对应；两侧同时改才算完整。 */
 const VERSION_TARGETS = [
@@ -71,7 +72,7 @@ function usage() {
     '  --no-tag           提交但不打 tag',
     '  --remote <name>    推送远端，默认 origin',
     '  --root <dir>       仓库根目录，默认当前工作目录',
-    '  --allow-dirty      允许工作区已有改动（不推荐：改动会被卷进发版提交）',
+    '  --allow-dirty      允许工作区已有改动（仍会校验变脏文件是否都在发版允许集合内）',
     '  --allow-non-oem    允许不带 -oem.<n> 后缀的版本号（如 3.7.0）',
     '  --help, -h         打印本段说明',
   ].join('\n')
@@ -318,6 +319,36 @@ function makeGit(root) {
   }
 }
 
+/** 发版允许变脏的路径：9 个版本落点 + 前端重建产物。 */
+function isAllowedReleasePath(rel) {
+  return VERSION_TARGETS.some(target => target.rel === rel)
+    || rel === MOBILE_ARTIFACT_DIR
+    || rel.startsWith(`${MOBILE_ARTIFACT_DIR}/`)
+    || rel === MOBILE_SERVICE_WORKER
+}
+
+/**
+ * bump 之后显式重建手机端入库产物。
+ * 必须在提交前跑：pre-commit 也会重建并 git add，但带 pathspec 的 commit 会把它排除。
+ */
+function rebuildFrontendArtifacts(root) {
+  const npmBin = process.env.RELEASE_NPM_BIN || (process.platform === 'win32' ? 'npm.cmd' : 'npm')
+  console.log(`\n▸ 重建前端产物：npm --prefix ${MOBILE_BUILD_DIR} run build`)
+  const build = spawnSync(npmBin, ['--prefix', MOBILE_BUILD_DIR, 'run', 'build'], {
+    cwd: root,
+    stdio: 'inherit',
+    env: { ...process.env },
+    // Windows 上 npm 是 npm.cmd，必须经 shell 才能启动。
+    shell: process.platform === 'win32',
+  })
+  if (build.error) {
+    throw new Error(`调用 npm 重建前端产物失败：${build.error.message}；请确认 npm 可用，或设 RELEASE_NPM_BIN`)
+  }
+  if (build.status !== 0) {
+    throw new Error(`前端产物重建失败（npm 退出码 ${build.status}），本次发版中止（工作区未被提交）`)
+  }
+}
+
 /** 工作区状态：返回被改动/未跟踪的文件列表（不含 ignored）。 */
 function dirtyFiles(git) {
   const out = git.run(['status', '--porcelain', '--untracked-files=all'])
@@ -465,6 +496,16 @@ function runRelease(root, opts) {
   }
   console.log(`分支：${branch.out || '（未知）'}`)
 
+  // 只允许从 main 的历史发版；feature 分支只要包含 origin/main 就仍然可以发。
+  // 等价于：git merge-base --is-ancestor HEAD origin/main
+  // 用 origin/main 而不是本地 main，避免本地 main 过期后误放行。
+  const ancestry = git.try(['merge-base', '--is-ancestor', 'HEAD', 'origin/main'])
+  if (!ancestry.ok) {
+    const detail = ancestry.err ? `：${ancestry.err}` : ''
+    throw new Error(`当前 HEAD 不是 origin/main 的祖先，拒绝发版${detail}（先 git fetch origin main，再 rebase/merge 到最新 main）`)
+  }
+  console.log('基线：HEAD 是 origin/main 的祖先')
+
   const dirty = dirtyFiles(git)
   if (dirty.length > 0 && !opts.allowDirty) {
     throw new Error(`工作区不干净，先处理这 ${dirty.length} 个文件再发版：\n${dirty.map(f => `    ${f}`).join('\n')}`)
@@ -499,44 +540,49 @@ function runRelease(root, opts) {
     return 0
   }
 
-  // 4. 只允许这 9 个文件变脏
-  const expected = new Set(VERSION_TARGETS.map(t => t.rel))
+  // 4. bump 之后显式重建前端产物；失败即中止，绝不带着旧 mobile.js 打 tag。
+  rebuildFrontendArtifacts(root)
+
+  // 5. 提交前断言：变脏文件必须全部落在允许集合（9 个版本落点 + ui/m + sw.js）。
+  //    pre-commit 重建后 git add 的产物也在这个集合里；commit 不再带 pathspec，
+  //    否则这些产物会被排除在提交外，tag 树里的 mobile.js 仍是旧版本。
   const afterBump = dirtyFiles(git)
-  const unexpected = afterBump.filter(f => !expected.has(f))
-  const touched = afterBump.filter(f => expected.has(f))
+  const unexpected = afterBump.filter(f => !isAllowedReleasePath(f))
+  const versionFiles = afterBump.filter(f => VERSION_TARGETS.some(t => t.rel === f))
+  const artifactFiles = afterBump.filter(f => !VERSION_TARGETS.some(t => t.rel === f))
   if (unexpected.length > 0) {
     throw new Error(
-      `bump-version.mjs 改到了预期之外的文件（${unexpected.length} 个），已中止，请人工核对：\n` +
+      `bump/前端重建改到了允许集合之外的文件（${unexpected.length} 个），已中止，请人工核对：\n` +
       unexpected.map(f => `    ${f}`).join('\n'),
     )
   }
-  if (touched.length === 0) {
-    console.log('\n⚠ bump-version.mjs 没有产生任何改动（版本号已是目标值？）——跳过提交与打 tag')
+  if (afterBump.length === 0) {
+    console.log('\n⚠ bump-version.mjs 与前端重建都没有产生任何改动（版本号已是目标值？）——跳过提交与打 tag')
     return 0
   }
-  console.log(`\n▸ 版本落点已改：${touched.length} 个文件`)
+  console.log(`\n▸ 版本落点已改：${versionFiles.length} 个文件；前端产物变更：${artifactFiles.length} 个文件`)
 
   if (opts.noCommit) {
     console.log('\n--no-commit：未提交、未打 tag。接下来你来做：')
-    console.log(`  git add -- ${touched.join(' ')}`)
+    console.log(`  git add -A -- ${[...versionFiles, MOBILE_ARTIFACT_DIR, MOBILE_SERVICE_WORKER].join(' ')}`)
     console.log(`  git commit -m "chore(release): ${tag}"`)
     console.log(`  git tag -a ${tag} -m "OEM 发布 ${target}"`)
     return 0
   }
 
-  // 5. 提交（只提交版本落点）
+  // 6. 提交（不带 pathspec：pre-commit 可能刚把 ui/m、ui/sw.js 加进暂存区）
   console.log(`\n▸ 提交：chore(release): ${tag}`)
-  // 带 pathspec 的 commit：即使 --allow-dirty 时有别的文件被 stage 过，也只会提交这 9 个落点。
-  git.run(['add', '--', ...touched])
-  git.run(['commit', '-m', `chore(release): ${tag}`, '--', ...touched])
+  // 显式把版本落点与两个产物路径都加入暂存区；commit 本身不再带 pathspec。
+  git.run(['add', '-A', '--', ...versionFiles, MOBILE_ARTIFACT_DIR, MOBILE_SERVICE_WORKER])
+  git.run(['commit', '-m', `chore(release): ${tag}`])
 
-  const stillDirty = dirtyFiles(git).filter(f => expected.has(f))
-  if (stillDirty.length > 0) {
-    throw new Error(`提交后这些版本落点仍是脏的：${stillDirty.join(', ')}（可能被 .gitignore 或 assume-unchanged 挡了）`)
+  const leftover = dirtyFiles(git).filter(f => isAllowedReleasePath(f))
+  if (leftover.length > 0) {
+    throw new Error(`提交后这些发版文件仍是脏的：${leftover.join(', ')}（可能被 .gitignore 或 assume-unchanged 挡了）`)
   }
   console.log(`▸ 提交后工作区：${dirtyFiles(git).length === 0 ? '干净' : '仍有其它改动（不属于本次发版）'}`)
 
-  // 6. tag
+  // 7. tag
   if (opts.noTag) {
     console.log(`\n--no-tag：已提交，未打 tag。需要时手动：git tag -a ${tag} -m "OEM 发布 ${target}"`)
     return printFollowUps(tag, target, branch.out || 'HEAD', opts, false)
@@ -549,7 +595,7 @@ function runRelease(root, opts) {
     throw new Error(`tag ${tag} 打完后核对失败（tag=${verify.out || '?'} HEAD=${head.out || '?'}）`)
   }
 
-  // 7. 推送（仅 --push）
+  // 8. 推送（仅 --push）
   if (!opts.push) {
     return printFollowUps(tag, target, branch.out || 'HEAD', opts, true)
   }
