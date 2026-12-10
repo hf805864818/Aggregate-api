@@ -8,7 +8,7 @@ name: release
 #
 # ── 触发 ────────────────────────────────────────────────────────
 #   push:       tags: ['oem-v*']          主路径：release.mjs 打完 tag 一推就发。
-#   workflow_dispatch                     重投路径：输入 version + draft，
+#   workflow_dispatch                     重投路径：输入 version + draft（可选 publish），
 #                                         必须用 --ref oem-v<version> 派发（见 docs/release/RELEASE.md §5）。
 #
 # ── 与既有 workflow 的关系（别改错）─────────────────────────────
@@ -42,6 +42,11 @@ on:
         options:
           - 'true'
           - 'false'
+      publish:
+        description: '允许更新已发布的 Release（默认 false：已存在时先改回 draft，验收后再手动发布）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write   # gh release create / upload
@@ -62,6 +67,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       tag: ${{ steps.check.outputs.tag }}
       draft: ${{ steps.check.outputs.draft }}
+      publish: ${{ steps.check.outputs.publish }}
     steps:
       - name: 检出触发 ref
         uses: actions/checkout@v4
@@ -76,6 +82,7 @@ jobs:
           # 不依赖 inputs 上下文在非 dispatch 事件下的取值行为。
           DISPATCH_VERSION: ${{ github.event.inputs.version || '' }}
           DISPATCH_DRAFT: ${{ github.event.inputs.draft || '' }}
+          DISPATCH_PUBLISH: ${{ github.event.inputs.publish || '' }}
         run: |
           set -euo pipefail
 
@@ -108,6 +115,13 @@ jobs:
             exit 1
           fi
 
+          # ── 只允许从 main 历史发版：tag 提交必须是 origin/main 的祖先
+          if ! git merge-base --is-ancestor "$TAG_SHA" origin/main; then
+            echo "::error::tag ${TAG} 的提交 ${TAG_SHA} 不在 origin/main 历史上；请从 main 最新 head 发版"
+            exit 1
+          fi
+          echo "✓ tag 提交 ${TAG_SHA} 在 origin/main 历史上"
+
           # ── 核心断言：tag == oem-v + package.json 的 version
           PKG_VERSION="$(node -p "require('./package.json').version")"
           EXPECTED_TAG="oem-v${PKG_VERSION}"
@@ -130,9 +144,21 @@ jobs:
             DRAFT_VALUE="${DISPATCH_DRAFT:-true}"
           fi
 
+          # ── publish 默认 false：已存在的 Release 先改回 draft，避免重投直接替换线上资产
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            PUBLISH_VALUE="false"
+          else
+            PUBLISH_VALUE="${DISPATCH_PUBLISH:-false}"
+          fi
+          case "$PUBLISH_VALUE" in
+            true|false) ;;
+            *) echo "::error::publish 输入必须是 true 或 false，实际：${PUBLISH_VALUE}"; exit 1 ;;
+          esac
+
           echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "draft=${DRAFT_VALUE}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH_VALUE}" >> "$GITHUB_OUTPUT"
 
       - name: 概要
         if: always()
@@ -140,6 +166,7 @@ jobs:
           TAG_VALUE: ${{ steps.check.outputs.tag }}
           VERSION_VALUE: ${{ steps.check.outputs.version }}
           DRAFT_VALUE: ${{ steps.check.outputs.draft }}
+          PUBLISH_VALUE: ${{ steps.check.outputs.publish }}
         run: |
           {
             echo "### 发布前校验"
@@ -150,6 +177,7 @@ jobs:
             echo "| tag | ${TAG_VALUE:-（未通过）} |"
             echo "| 版本 | ${VERSION_VALUE:-（未通过）} |"
             echo "| draft | ${DRAFT_VALUE:-（未通过）} |"
+            echo "| publish | ${PUBLISH_VALUE:-（未通过）} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ── 2. Android APK（主产物，必须成功）──────────────────────────
@@ -243,10 +271,10 @@ jobs:
           set -euo pipefail
           SHA="$(git rev-parse HEAD)"
 
-          # 挑一个值得跟踪的运行：还在排队的、或已经成功的（同提交 = 同代码）。
+          # 只复用已成功完成的运行；仍在跑或失败的一律不跟，避免拿空产物或旧结论。
           pick() {
             gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/$1/runs?head_sha=${SHA}&per_page=30" \
-              --jq '[.workflow_runs[] | select(.status != "completed" or .conclusion == "success")]
+              --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")]
                     | sort_by(.created_at) | reverse | .[0].id // empty' 2>/dev/null || true
           }
 
@@ -326,6 +354,7 @@ jobs:
       VERSION: ${{ needs.preflight.outputs.version }}
       TAG: ${{ needs.preflight.outputs.tag }}
       DRAFT: ${{ needs.preflight.outputs.draft }}
+      PUBLISH: ${{ needs.preflight.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -377,22 +406,28 @@ jobs:
             cat SHA256SUMS
           )
 
-          # 变更摘要：上一个 oem-v* tag 到本 tag，按 feat/fix/docs/ci 分组
+          # 变更摘要：上一个 oem-v* tag 到本 tag，按 feat/fix/docs/ci/build/refactor/perf/test 分组
+          # merge(sN): 提交单列「里程碑」；不排除 merge commit，否则合并进主干的条目会丢。
           PREV="$(git tag --list 'oem-v*' --sort=-v:refname | grep -v -x -F "$TAG" | head -n1 || true)"
           if [ -n "$PREV" ]; then
             echo "变更区间：${PREV}..${TAG}"
-            git log --no-merges --pretty=format:'%s' "${PREV}..${TAG}" > commits.txt || true
+            git log --pretty=format:'%s' "${PREV}..${TAG}" > commits.txt || true
           else
             echo "没有更早的 oem tag，取最近 100 条提交"
-            git log --no-merges --pretty=format:'%s' -n 100 "$TAG" > commits.txt || true
+            git log --pretty=format:'%s' -n 100 "$TAG" > commits.txt || true
           fi
 
           python3 - <<'PY' > changelog.md
           import re
 
           raw = open('commits.txt', encoding='utf-8').read().splitlines()
-          buckets = {'feat': [], 'fix': [], 'docs': [], 'ci': [], '其他': []}
-          pattern = re.compile(r'^(feat|fix|docs|ci)(\([^)]*\))?!?:\s*')
+          buckets = {
+              'feat': [], 'fix': [], 'docs': [], 'ci': [],
+              'build': [], 'refactor': [], 'perf': [], 'test': [],
+              'milestone': [], '其他': [],
+          }
+          pattern = re.compile(r'^(feat|fix|docs|ci|build|refactor|perf|test|merge)(\([^)]*\))?!?:\s*')
+          milestone = re.compile(r'^merge\(s\d+\)!?:\s*')
 
           for line in raw:
               text = line.strip()
@@ -400,17 +435,24 @@ jobs:
                   continue
               if text.startswith('chore(release)'):
                   continue
+              hit = milestone.match(text)
+              if hit:
+                  buckets['milestone'].append(text[hit.end():])
+                  continue
               hit = pattern.match(text)
               key = hit.group(1) if hit else '其他'
+              # merge(sN) 已由上面的 milestone 分支接走；其余 merge 前缀不单列。
+              if key == 'merge':
+                  key = '其他'
               buckets[key].append(text[hit.end():] if hit else text)
 
           print('### 变更')
-          for key in ('feat', 'fix', 'docs', 'ci', '其他'):
+          for key in ('feat', 'fix', 'docs', 'ci', 'build', 'refactor', 'perf', 'test', 'milestone', '其他'):
               items = buckets[key]
               if not items:
                   continue
               print('')
-              print('**%s**' % key)
+              print('**%s**' % ('里程碑' if key == 'milestone' else key))
               print('')
               for item in items:
                   print('- %s' % item)
@@ -462,12 +504,31 @@ jobs:
           fi
 
           if gh release view "$TAG" > /dev/null 2>&1; then
-            # 重投：Release 已存在，覆盖资产即可（不改标题与正文）
-            echo "▸ Release ${TAG} 已存在，覆盖上传资产"
+            # 重投：默认先把已发布版改回 draft，避免一次重投直接替换线上资产。
+            if [ "${PUBLISH}" != "true" ]; then
+              echo "▸ Release ${TAG} 已存在，先改回 draft（要更新已发布版请显式传 publish=true）"
+              gh release edit "$TAG" --draft=true
+            else
+              echo "▸ Release ${TAG} 已存在，按 publish=true 更新当前 Release"
+            fi
+
+            # 清掉上一轮遗留、这一轮不再产出的资产（典型：上一轮的 IPA）
+            gh release view "$TAG" --json assets --jq '.assets[].name' > existing-assets.txt
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              if [ ! -f "out/${asset}" ]; then
+                echo "▸ 删除多余资产：${asset}"
+                gh release delete-asset "$TAG" "$asset" --yes
+              fi
+            done < existing-assets.txt
+
+            echo "▸ 覆盖上传本轮资产"
             gh release upload "$TAG" out/* --clobber
+            # 无论新建还是重投，正文都按本轮 body.md 刷新
+            gh release edit "$TAG" --notes-file body.md
           else
             echo "▸ 创建 Release ${TAG}（draft=${DRAFT}）"
-            gh release create "$TAG" ${EXTRA[@]+"${EXTRA[@]}"} \
+            gh release create "$TAG" --verify-tag ${EXTRA[@]+"${EXTRA[@]}"} \
               --title "Agent2API ${VERSION}（OEM）" \
               --notes-file body.md \
               out/*
@@ -487,6 +548,7 @@ jobs:
             echo "| 版本 | ${VERSION} |"
             echo "| tag | ${TAG} |"
             echo "| draft | ${DRAFT} |"
+            echo "| publish | ${PUBLISH} |"
             echo "| APK 构建 | ${{ needs.build-android.result }} |"
             echo "| IPA 构建 | ${{ needs.build-ios.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
