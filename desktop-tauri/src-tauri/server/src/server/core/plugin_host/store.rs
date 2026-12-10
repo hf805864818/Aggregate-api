@@ -28,10 +28,12 @@
 //! 而不带 zip 的版本目录**没有签名可复原**（见 `provenance` 模块头「冷启动不能
 //! 从目录重建原归档真实性」）。所以这里在**验过 sha256、准备充分之后**把归档
 //! 复制一份到 `{config_dir}/plugin-store/archives/{id}/{version}.zip`。回滚用这份
-//! 缓存重新走完整的 `prepare`（内容与签名**重验一遍**）；目录里仍登记着该插件
-//! 时按条目是否声明签名决定是否验签，条目正好是回滚目标版本时再用它的 sha256
-//! 比对缓存字节；条目已不存在时按「必须验签」处理，不静默放行未签名包。缓存
-//! 没了就明确报「回滚点归档不可用」，而不是从目录反推一个包出来。
+//! 缓存重新走完整的 `prepare`（内容与签名**重验一遍**）。缓存字节拿什么当基准
+//! 有三档（见 `rollback` 里的注释）：**安装记录里的 `archive_sha256`**（装那一版
+//! 时算的，目录升级 / 下架之后仍然有效）→ 目录条目摘要（记录是 v48 及更早写
+//! 的、没有摘要时才用，且只在条目正好是回滚目标版本时可比）→ 都没有就要求
+//! 归档带有效签名，不静默放行未签名的缓存。缓存没了就明确报「回滚点归档
+//! 不可用」，而不是从目录反推一个包出来。
 //!
 //! ── 目录索引的损坏口径 ──────────────────────────────────────
 //! 缺字段的条目**跳过并记日志**，不影响同目录里其它条目（照
@@ -346,10 +348,17 @@ pub(crate) fn detail_json(id: &str) -> Result<Value, StoreError> {
 
 /// 一行安装记录。`previous_version` 是**当前版本的回滚点**；空串表示没有。
 ///
-/// 字段与 `plugin_store_installs` 的列一一对应。当前只有 `version` /
-/// `previous_version` 被回滚路径读回，其余四列只写不读（它们是这张表的
-/// 可观测性字段：`installed_at` / `verified` / `source` 供排障与将来界面展示，
+/// 字段与 `plugin_store_installs` 的列一一对应。回滚路径读 `version` /
+/// `previous_version` / `archive_sha256` 三列，其余四列只写不读（它们是这张表
+/// 的可观测性字段：`installed_at` / `verified` / `source` 供排障与将来界面展示，
 /// 现在没有消费方）—— 所以整体放行 `dead_code`，而不是删列。
+///
+/// ── `archive_sha256` 的语义：回滚点归档的摘要 ─────────────────
+/// 回滚要装的是 `previous_version`，所以这一列记的是**那一版归档**的 sha256
+/// （不是本行 `version` 那一版的）：`update` 从 A 升到 B 时，写进来的必须是 A
+/// 的摘要，回滚才拿它比对 `archives/{id}/A.zip`。没有回滚点（首装 / 刚回滚完）
+/// 时写本次装上的归档摘要 —— 下一次更新时它正好成为新回滚点的基准。空串 =
+/// v48 及更早写下的老行，没有摘要可用。
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InstallRecord {
@@ -359,6 +368,7 @@ pub(crate) struct InstallRecord {
     pub installed_at: i64,
     pub verified: bool,
     pub source: String,
+    pub archive_sha256: String,
 }
 
 /// 读一行。库不可用 → `None`（解不出回滚点，不是致命错误）。
@@ -367,7 +377,7 @@ pub(crate) fn record(db: Option<&Db>, id: &str) -> Option<InstallRecord> {
     let queried = db.with(|conn| {
         use rusqlite::OptionalExtension;
         conn.query_row(
-            "SELECT id, version, previous_version, installed_at, verified, source \
+            "SELECT id, version, previous_version, installed_at, verified, source, archive_sha256 \
              FROM plugin_store_installs WHERE id = ?1",
             [id],
             |row| {
@@ -378,6 +388,7 @@ pub(crate) fn record(db: Option<&Db>, id: &str) -> Option<InstallRecord> {
                     installed_at: row.get(3)?,
                     verified: row.get::<_, i64>(4)? != 0,
                     source: row.get(5)?,
+                    archive_sha256: row.get(6)?,
                 })
             },
         )
@@ -403,14 +414,15 @@ fn save_record(db: Option<&Db>, record: &InstallRecord) {
     let written = db.with(|conn| {
         conn.execute(
             "INSERT INTO plugin_store_installs \
-                (id, version, previous_version, installed_at, verified, source) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                (id, version, previous_version, installed_at, verified, source, archive_sha256) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT(id) DO UPDATE SET \
                 version = excluded.version, \
                 previous_version = excluded.previous_version, \
                 installed_at = excluded.installed_at, \
                 verified = excluded.verified, \
-                source = excluded.source",
+                source = excluded.source, \
+                archive_sha256 = excluded.archive_sha256",
             rusqlite::params![
                 record.id,
                 record.version,
@@ -418,6 +430,7 @@ fn save_record(db: Option<&Db>, record: &InstallRecord) {
                 record.installed_at,
                 i64::from(record.verified),
                 record.source,
+                record.archive_sha256,
             ],
         )
     });
@@ -506,6 +519,33 @@ fn rollback_archive(id: &str, version: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// 取「回滚点归档」（`previous` 那一版）的 sha256，供新写的安装记录当基准。
+///
+/// 两个来源，按可信度排序：
+///   1. **旧记录里的 `archive_sha256`** —— 但只有它描述的正好是 `previous` 才
+///      能用：`previous_version` 为空的行存的就是自己那一版的摘要（见
+///      [`InstallRecord::archive_sha256`]）；连续更新（A→B→C）时旧记录存的是
+///      更早一版（A）的摘要，不能拿来当 B 的基准；
+///   2. **缓存里的 `archives/{id}/{previous}.zip`** —— 归档是本模块在装
+///      `previous` 时从验过的字节复制过来的，读回来现算一份（连续更新时只能
+///      走这条；此时缓存若已被换过，基准会跟着变，但这一版装完之后的任何篡改
+///      仍会被下一次回滚抓到）。
+/// 两条都拿不到（缓存被清理 / 这一版根本不是商店装的）就返回 `None`：这次
+/// 更新照做，只是这一版的回滚点将来要退回「目录条目摘要 / 要求签名」。
+fn previous_archive_digest(db: Option<&Db>, id: &str, previous: &str) -> Option<String> {
+    if let Some(older) = record(db, id) {
+        if older.version == previous && older.previous_version.trim().is_empty() {
+            let digest = older.archive_sha256.trim();
+            if !digest.is_empty() {
+                return Some(digest.to_string());
+            }
+        }
+    }
+    let cached = archives_dir(id).join(format!("{previous}.zip"));
+    let bytes = read_archive_file(&cached).ok()?;
+    Some(super::install::sha256_hex(&bytes))
+}
+
 // ─── 安装 / 更新 / 回滚 ─────────────────────────────────────
 
 /// 校验归档字节并让 `packages` 完成解包 + 验签，**还没落盘到 `plugins/`**。
@@ -549,6 +589,18 @@ async fn install_entry(
     mode: ApplyMode,
 ) -> Result<String, StoreError> {
     let bytes = read_archive(entry)?;
+    // `read_archive` 内部已经算过一次 sha256（用来比对目录登记值），这里再算
+    // 一次留给安装记录：一次安装只多一次内存哈希，换来回滚时**不必**依赖目录
+    // 条目 —— 目录升级 / 下架之后，记录里的这份摘要就是唯一的基准。
+    let archive_digest = super::install::sha256_hex(&bytes);
+    let previous = previous.trim().to_string();
+    // 记录里存回滚点归档的摘要（回滚要装的是上一版）；首装没有回滚点，存
+    // 本次装上的归档摘要，下一次更新接续成新回滚点的基准。
+    let rollback_digest = if previous.is_empty() {
+        archive_digest
+    } else {
+        previous_archive_digest(db, &entry.id, &previous).unwrap_or_default()
+    };
     let require_signed = entry.signature.is_some();
     let prepared = prepare_bytes(&entry.id, &entry.version, &bytes, require_signed)?;
     let signed = prepared.signed();
@@ -564,6 +616,7 @@ async fn install_entry(
             installed_at: logging::now_ms(),
             verified: signed,
             source: "local".to_string(),
+            archive_sha256: rollback_digest,
         },
     );
     Ok(entry.version.clone())
@@ -649,25 +702,38 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
         ))
     })?;
     // ── 回滚同样走完整校验，不因为「以前装过」放行（S3-03）────
-    // 目录里仍登记着这个插件时，按条目是否声明签名决定 `require_signed`；
-    // 条目正好是回滚目标版本时，再用它的 sha256 比对缓存字节。目录里已经没有
-    // 这个插件的条目时，摘要无从核对，只能要求归档带有效签名（校验不过就
-    // 409，不静默放行未签名包）。
+    // 要回答的只有一个问题：「缓存里这份字节，是不是当初装的那份」。基准按
+    // 可信度与可用性排三档：
+    //   1. **安装记录里的 `archive_sha256`**：本机装上一版时算出来的摘要，与
+    //      目录是否还登记这个包无关 —— 目录升级（只剩新版本）或整个下架之后
+    //      它仍然有效。上一轮缺的就是这一档，未签名的包因此只能重装。
+    //   2. **目录条目摘要**：记录里没有摘要（v48 及更早写的行）时才退回它，
+    //      而且只有条目正好是回滚目标版本时才有可比的值。
+    //   3. 两者都没有：没有可核对的外部期望值，只能要求归档带有效签名
+    //      （校验不过就 409，不静默放行未签名包）。
+    let actual = super::install::sha256_hex(&bytes);
     let entry = find(id);
     let target_entry = entry.as_ref().filter(|entry| entry.version == target);
-    if let Some(entry) = target_entry {
-        let actual = super::install::sha256_hex(&bytes);
-        if actual != entry.sha256 {
+    let recorded = saved.archive_sha256.trim();
+    let baseline = if !recorded.is_empty() {
+        Some(("安装记录", recorded.to_string()))
+    } else {
+        target_entry.map(|entry| ("目录条目", entry.sha256.clone()))
+    };
+    if let Some((origin, expected)) = &baseline {
+        let origin = *origin;
+        if actual != *expected {
             return Err(StoreError::conflict(format!(
-                "回滚归档与目录登记的 sha256 不一致（{id} {target}）：目录 {}，缓存 {}。已拒绝回滚。",
-                entry.sha256, actual
+                "回滚归档与{origin}里的 sha256 不一致（{id} {target}）：{origin} {expected}，缓存 {actual}。已拒绝回滚。"
             )));
         }
     }
-    let require_signed = match &entry {
+    // 是否需要验签：目录里登记着回滚目标版本、且它声明了签名 → 按更强的那个
+    // 要求验签（S3-03，既有用例）；有摘要基准 → 字节已经对上，未签名包照装
+    // （这正是本版要恢复的能力）；一个基准都没有 → 只能要求签名。
+    let require_signed = match target_entry {
         Some(entry) => entry.signature.is_some(),
-        // 目录里没有这个插件：没有可核对的外部期望值，按「必须验签」处理。
-        None => true,
+        None => baseline.is_none(),
     };
     let catalog_missing = entry.is_none();
     let prepared = prepare_bytes(id, &target, &bytes, require_signed).map_err(|error| {
@@ -699,6 +765,8 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
         }
     }
     // 回滚点被消费掉：再回滚一次没有意义（会朝反方向走），所以清空。
+    // `archive_sha256` 记这次装上的归档摘要（就是刚比对过的那份），下一次更新
+    // 会把它接续成新回滚点的基准。
     save_record(
         db,
         &InstallRecord {
@@ -708,6 +776,7 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
             installed_at: logging::now_ms(),
             verified: signed,
             source: "local".to_string(),
+            archive_sha256: actual,
         },
     );
     Ok(target)
@@ -905,9 +974,11 @@ mod tests {
         assert_eq!(installed.expect("安装应成功"), "1.0.0");
         assert_eq!(installed_status(id).version, "1.0.0", "磁盘上应装的是 1.0.0");
         assert!(installed_status(id).installed, "安装后应算已装");
+        let cached_v1 = std::fs::read(archives_dir(id).join("1.0.0.zip")).expect("首装应缓存归档");
         let first = record(Some(&db), id).expect("应记下安装记录");
         assert_eq!(first.version, "1.0.0");
         assert_eq!(first.previous_version, "", "首装没有回滚点");
+        assert_eq!(first.archive_sha256, sha256(&cached_v1), "首装要把归档 sha256 写进记录");
 
         // 换目录：2.0.0 就位
         seed_store(&[(id, "2.0.0", None)]);
@@ -917,12 +988,18 @@ mod tests {
         let second = record(Some(&db), id).expect("更新后应刷新安装记录");
         assert_eq!(second.version, "2.0.0");
         assert_eq!(second.previous_version, "1.0.0", "回滚点应是上一版");
+        assert_eq!(
+            second.archive_sha256,
+            sha256(&cached_v1),
+            "记录里的摘要必须是回滚点（1.0.0）归档的，而不是刚装上的 2.0.0"
+        );
 
         // 再更新一次：目录还是 2.0.0 → 409（不是「静默成功」）
         let again = runtime.block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await });
         assert_eq!(again.expect_err("没有更新版本必须 409").status, 409);
 
-        // 回滚：装回 1.0.0，并清掉 2.0.0 的版本目录
+        // 回滚：装回 1.0.0，并清掉 2.0.0 的版本目录。**目录不需要指回 1.0.0**：
+        // 基准来自安装记录，目录里只有 2.0.0 也照样能回滚。
         let rolled = runtime.block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await });
         assert_eq!(rolled.expect("回滚应成功"), "1.0.0");
         assert_eq!(installed_status(id).version, "1.0.0", "回滚后 installedVersion 必须是 1.0.0");
@@ -931,16 +1008,102 @@ mod tests {
         let third = record(Some(&db), id).expect("回滚后应刷新安装记录");
         assert_eq!(third.version, "1.0.0");
         assert_eq!(third.previous_version, "", "回滚点已被消费");
+        assert_eq!(third.archive_sha256, sha256(&cached_v1), "回滚后记录里仍是这份归档的摘要");
 
         // 再回滚一次：没有回滚点 → 409
         let twice = runtime.block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await });
         assert_eq!(twice.expect_err("没有回滚点必须 409").status, 409);
     }
 
-    // ── ⑤ 回滚的签名 / 记录校验（S3-03 / S3-09）──────────────
+    // ── ⑤ 回滚基准：记录摘要 / 目录摘要 / 签名（S3-03 / S3-09）──────
 
     #[test]
-    fn rollback_rejects_unsigned_archive_without_catalog_entry() {
+    fn rollback_restores_unsigned_pack_after_catalog_advances() {
+        let id = "store-rollback-digest";
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) =
+            crate::server::db::test_temp::TempDb::open("plugin-store-rollback-digest");
+        let runtime = crate::test_support::runtime();
+
+        runtime
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+        // 测试包不带签名：这正是「目录升级后必须仍能回滚」的那类包。
+        let cached_v1 = std::fs::read(archives_dir(id).join("1.0.0.zip")).expect("首装应缓存归档");
+        let archive_digest = sha256(&cached_v1);
+        let first = record(Some(&db), id).expect("首装应留下安装记录");
+        assert_eq!(first.archive_sha256, archive_digest, "首装要把归档 sha256 写进记录");
+
+        // 目录前进到 2.0.0：这个包在目录里只剩新版本，1.0.0 的摘要再也无从核对。
+        seed_store(&[(id, "2.0.0", None)]);
+        runtime
+            .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("更新应成功");
+        let second = record(Some(&db), id).expect("更新后应刷新安装记录");
+        assert_eq!(second.version, "2.0.0");
+        assert_eq!(second.previous_version, "1.0.0");
+        assert_eq!(
+            second.archive_sha256, archive_digest,
+            "回滚基准必须是回滚点归档的摘要，而不是刚装上的 2.0.0"
+        );
+
+        // 回滚必须成功：基准来自安装记录，与目录里是否还登记 1.0.0 无关。
+        let rolled = runtime
+            .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await });
+        assert_eq!(rolled.expect("未签名包在目录升级后必须仍能回滚"), "1.0.0");
+        assert_eq!(installed_status(id).version, "1.0.0", "回滚后应装回 1.0.0");
+        assert!(!plugin_dir(id).join("2.0.0").exists(), "回滚要清掉新版本目录");
+        let third = record(Some(&db), id).expect("回滚后应刷新安装记录");
+        assert_eq!(third.version, "1.0.0");
+        assert_eq!(third.previous_version, "", "回滚点已被消费");
+        assert_eq!(third.archive_sha256, archive_digest, "回滚后记录仍指向这份归档");
+
+        // 再攒一个回滚点，然后篡改缓存：摘要对不上，必须 409（记录摘要这条路径）。
+        runtime
+            .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("再次更新应成功");
+        let cache_path = archives_dir(id).join("1.0.0.zip");
+        let mut tampered = std::fs::read(&cache_path).expect("回滚缓存应存在");
+        tampered.push(0); // 末尾多一个字节：与当初装的那份不同
+        std::fs::write(&cache_path, &tampered).expect("篡改回滚缓存");
+        let error = runtime
+            .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect_err("篡改过的回滚缓存必须被拒");
+        assert_eq!(error.status, 409, "摘要不一致要用 409: {}", error.message);
+        assert!(
+            error.message.contains("安装记录") && error.message.contains("sha256"),
+            "错误要说清楚是安装记录里的摘要对不上: {}",
+            error.message
+        );
+        assert_eq!(installed_status(id).version, "2.0.0", "被拒的回滚不能改动已装版本");
+    }
+
+    #[test]
+    fn rollback_restores_unsigned_archive_when_catalog_entry_is_gone() {
+        let id = "store-rollback-catalog-gone";
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) =
+            crate::server::db::test_temp::TempDb::open("plugin-store-catalog-gone");
+        let runtime = crate::test_support::runtime();
+
+        runtime
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+        seed_store(&[(id, "2.0.0", None)]);
+        runtime
+            .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("更新应成功");
+
+        // 目录整个下架：没有条目可核对摘要，但安装记录里记着回滚点归档的摘要。
+        seed_store(&[]);
+        let rolled = runtime
+            .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await });
+        assert_eq!(rolled.expect("记录里有摘要时，未签名包仍可回滚"), "1.0.0");
+        assert_eq!(installed_status(id).version, "1.0.0", "回滚后应装回 1.0.0");
+    }
+
+    #[test]
+    fn rollback_rejects_unsigned_archive_without_any_digest_baseline() {
         let id = "store-rollback-unsigned";
         seed_store(&[(id, "1.0.0", None)]);
         let (db, _guard) =
@@ -955,12 +1118,21 @@ mod tests {
             .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
             .expect("更新应成功");
 
-        // 目录清空：目标版本 1.0.0 没有任何条目可以核对摘要，缓存里的包又是
-        // 未签名的（测试包不签名）。
+        // 模拟 v48 及更早写下的老记录：没有归档摘要。目录也清空 —— 记录摘要与
+        // 目录条目摘要同时缺席，缓存里的未签名包（测试包不带签名）无从核对，
+        // 只能要求签名。这条是「两者都没有才要求签名」的守卫。
+        db.with(|conn| {
+            conn.execute(
+                "UPDATE plugin_store_installs SET archive_sha256 = '' WHERE id = ?1",
+                [id],
+            )
+        })
+        .expect("数据库应可用")
+        .expect("清空安装记录摘要应成功");
         seed_store(&[]);
         let error = runtime
             .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await })
-            .expect_err("目录里没有目标版本条目时，未签名归档必须被拒");
+            .expect_err("没有摘要基准时，未签名归档必须被拒");
         assert_eq!(error.status, 409, "拒绝回滚要用 409 说明状态冲突: {}", error.message);
         assert!(
             error.message.contains("签名") && error.message.contains("目录里已没有"),
@@ -1026,6 +1198,7 @@ mod tests {
             .expect("更新应成功");
 
         // 模拟记录与磁盘脱节：记录声称当前是 9.9.9，磁盘上是 2.0.0。
+        // 摘要留空：过期检查发生在摘要比对之前，这一列不参与本断言。
         save_record(
             Some(&db),
             &InstallRecord {
@@ -1035,6 +1208,7 @@ mod tests {
                 installed_at: crate::server::logging::now_ms(),
                 verified: false,
                 source: "local".to_string(),
+                archive_sha256: String::new(),
             },
         );
         let error = runtime
