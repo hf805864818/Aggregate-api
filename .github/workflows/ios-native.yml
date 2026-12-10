@@ -101,6 +101,21 @@ jobs:
             --manifest-path "$CRATE_MANIFEST" \
             --target-dir "$TARGET_DIR"
 
+      - name: 剥离调试段（同版本 LLVM）
+        run: |
+          # Xcode 16.4 的 LLVM 17 读不了 Rust 1.100（LLVM 23）对象的 DWARF 属性
+          # （Unknown attribute kind 102/105）。预编译 std 里也带调试段，所以不能只靠
+          # crate 的 profile，必须用**同一套 LLVM**（rustup 的 llvm-tools）把调试段剥掉。
+          RUST_SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          LLVM_STRIP="$RUST_SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip"
+          if [ -x "$LLVM_STRIP" ]; then
+            "$LLVM_STRIP" --strip-debug "$LIB_PATH" || true
+            echo "stripped debug sections: $(stat -f%z "$LIB_PATH" 2>/dev/null || stat -c%s "$LIB_PATH") bytes"
+          else
+            echo "::warning::找不到 rust llvm-strip，跳过调试段剥离"
+          fi
+
       - name: 断言产物（lipo / nm / sha256）
         run: |
           set -eo pipefail
