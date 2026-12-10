@@ -5,6 +5,7 @@ import {
   describePluginStoreError,
   fetchPluginCatalog,
   fetchPluginDetail,
+  hasPanelSession,
   installPlugin,
   isRetriableFailure,
   rollbackPlugin,
@@ -45,6 +46,13 @@ import { GlyphIcon } from '../ui/icons'
  * 安装/更新/回滚/卸载改的是同一份磁盘状态，允许并发只会把服务端推到 409。
  * 动作成功后重拉目录与详情：`installedVersion` 只有服务端知道，本地改状态
  * 迟早和服务端对不上。
+ *
+ * ── 为什么写操作要先问「有没有会话」──────────────────────────────
+ * 网关的插件写入口只认面板会话（及其角色）。只用一把 API Key 进来看商店的手机端
+ * 能读目录、能读详情，但一点「安装」就是 403 —— 之前那句「当前账号没有插件商店的
+ * 管理权限」把这件事说成了权限不足，用户既不知道该换什么、也不知道下一步去哪。
+ * 所以进入时读一次当前有没有会话：没有就把四个写按钮置灰，副标题说明要管理员账号，
+ * 点任何一个都把人送到登录页（`AuthGateView`，`store.setAuthLost('login')`）。
  */
 
 /** 补读权限的上限：一屏列表最多这么多条，超出的等用户点进详情再看。 */
@@ -82,6 +90,9 @@ function sourceLabel(source: string): string {
   return source
 }
 
+/** 和 `.fc-btn:disabled` 同一套观感（0.48 透明度），但按钮仍可点 —— 点了去登录。 */
+const LOCKED_BUTTON_STYLE = { opacity: 0.48, cursor: 'not-allowed' } as const
+
 export function PluginStoreView({ onClose }: { onClose: () => void }) {
   const [items, setItems] = useState<PluginStoreItem[]>([])
   const [loading, setLoading] = useState(true)
@@ -96,6 +107,9 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   const [actionError, setActionError] = useState<PluginStoreFailure | null>(null)
   const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
   const [readmeOpen, setReadmeOpen] = useState(false)
+  /** 进店时读一次：没有面板会话时四个写按钮置灰，点击一律引导去登录。 */
+  const [sessionReady] = useState(() => hasPanelSession())
+  const locked = !sessionReady
 
   /** id → 权限清单。目录带来的直接用，没带的靠补读填。 */
   const [permissionsById, setPermissionsById] = useState<Record<string, PluginStoreItem['permissions']>>({})
@@ -247,6 +261,43 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       setBusy(null)
     }
   }
+
+  /* ─── 会话：去登录 ───────────────────────────────────── */
+
+  /**
+   * 唯一的登录入口就是 `AuthGateView`（`authLost` 非空时整页显示）。
+   * 先把商店这层覆盖层关掉，再切过去，避免登录页压在商店下面。
+   */
+  const goLogin = () => {
+    store.closeSheet()
+    store.setAuthLost('login')
+  }
+
+  /**
+   * 写操作按钮的公共属性：锁定（没有会话）时保持禁用观感、但仍可点击 ——
+   * 点击不是执行动作，而是把人送到登录页。
+   */
+  const writeProps = (action: () => void) =>
+    locked
+      ? { onClick: goLogin, 'aria-disabled': true as const, style: LOCKED_BUTTON_STYLE }
+      : { onClick: action }
+
+  /** 没有会话时的说明条：写操作要管理员账号，不是「权限不足」。 */
+  const renderSessionNotice = () =>
+    locked ? (
+      <div
+        className='fc-plugin-note'
+        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
+      >
+        <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <GlyphIcon name='shield' size={14} />
+          {t('用管理员账号登录后可安装/更新')}
+        </span>
+        <button type='button' className='fc-btn is-tonal is-sm is-pill' onClick={goLogin}>
+          {t('去登录')}
+        </button>
+      </div>
+    ) : null
 
   /* ─── 渲染：权限角标 ─────────────────────────────────── */
 
@@ -427,7 +478,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
                   type='button'
                   className='fc-btn is-primary is-sm is-pill'
                   disabled={disabled}
-                  onClick={() => void runAction('update', item)}
+                  {...writeProps(() => void runAction('update', item))}
                 >
                   {pending === 'update' ? t('更新中…') : t('更新')}
                 </button>
@@ -445,7 +496,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
                 type='button'
                 className='fc-btn is-tonal is-sm is-pill'
                 disabled={disabled}
-                onClick={() => void runAction('rollback', item)}
+                {...writeProps(() => void runAction('rollback', item))}
               >
                 {pending === 'rollback' ? t('回滚中…') : t('回滚')}
               </button>
@@ -455,7 +506,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
                     type='button'
                     className='fc-btn is-danger is-sm is-pill'
                     disabled={disabled}
-                    onClick={() => void runAction('uninstall', item)}
+                    {...writeProps(() => void runAction('uninstall', item))}
                   >
                     {pending === 'uninstall' ? t('卸载中…') : t('确认卸载')}
                   </button>
@@ -473,7 +524,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
                   type='button'
                   className='fc-btn is-danger is-sm is-pill'
                   disabled={disabled}
-                  onClick={() => setConfirmUninstall(item.id)}
+                  {...writeProps(() => setConfirmUninstall(item.id))}
                 >
                   {t('卸载')}
                 </button>
@@ -484,7 +535,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
               type='button'
               className='fc-btn is-primary is-sm is-pill'
               disabled={disabled}
-              onClick={() => void runAction('install', item)}
+              {...writeProps(() => void runAction('install', item))}
             >
               {pending === 'install' ? t('安装中…') : t('安装')}
             </button>
@@ -498,6 +549,16 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
               <div>{actionError.message}</div>
               {actionError.detail ? (
                 <div className='fc-plugin-error-detail'>{actionError.detail}</div>
+              ) : null}
+              {actionError.needsLogin ? (
+                <button
+                  type='button'
+                  className='fc-btn is-tonal is-sm is-pill'
+                  style={{ marginTop: 8 }}
+                  onClick={goLogin}
+                >
+                  {t('去登录')}
+                </button>
               ) : null}
             </div>
           </div>
@@ -595,6 +656,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
           )
         }
       >
+        {renderSessionNotice()}
         {selectedId ? renderDetail() : renderList()}
       </CommonScaffold>
     </div>
