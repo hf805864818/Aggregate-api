@@ -157,6 +157,9 @@ mod record_persist;
 // 这一组端点就是「装插件」的唯一入口，见该文件模块头
 pub mod plugins;
 mod plugins_list;
+// 插件商店（`/api/plugin-store/*`）：目录浏览 + 安装 / 更新 / 回滚 / 卸载。
+// 与上面那组「装本地 zip」的分工见该文件模块头；写入口要求 owner / admin 角色
+pub mod plugin_store;
 pub mod plugin_tasks;
 pub mod plugin_login;
 pub mod plugin_helpers;

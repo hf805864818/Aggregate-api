@@ -846,6 +846,19 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/plugins/sources/refresh", post(api::plugin_third_party::refresh_sources))
         .route("/api/plugins/third-party/prepare", post(api::plugin_third_party::prepare_install))
         .route("/api/plugins/third-party/confirm", post(api::plugin_third_party::confirm_install))
+        // ── 插件商店（`/api/plugin-store/*`，本地目录源）──
+        // 六条全挂 protected：它们与上面 `/api/plugins/*` 是同一敏感度（安装会
+        // 落盘并起子进程），区别只在「来源是商店目录索引」而不是本地上传的 zip。
+        // 写入口在 handler 里另有一道角色校验（仅 owner / admin，受限 Key 403）——
+        // 中间件只判「有没有凭据」，判「能不能写」的那一层在 api::plugin_store。
+        //
+        // 排在前面的静态段 `catalog` 不会被 `{id}` 抢走：axum 0.8 的匹配按
+        // 段优先级，静态段先于捕获段。
+        .route("/api/plugin-store/catalog", get(api::plugin_store::catalog))
+        .route("/api/plugin-store/{id}", get(api::plugin_store::detail).delete(api::plugin_store::remove))
+        .route("/api/plugin-store/{id}/install", post(api::plugin_store::install))
+        .route("/api/plugin-store/{id}/update", post(api::plugin_store::update))
+        .route("/api/plugin-store/{id}/rollback", post(api::plugin_store::rollback))
         // 出站词表与提供商范围修改请求正文，必须沿用管理面鉴权。
         .route(
             "/api/sanitize",
