@@ -52,6 +52,8 @@ permissions:
 jobs:
   assemble:
     name: assembleDebug
+    # .so 由 native-lib 产出；APK 必须把它打进 jniLibs，否则本机模式 available 恒为 false。
+    needs: native-lib
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -99,6 +101,17 @@ jobs:
             exit 1
           fi
 
+      - name: 放入 libagent2api_server.so
+        uses: actions/download-artifact@v4
+        with:
+          name: libagent2api_server.so
+          path: desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a
+
+      - name: 确认 .so 就位
+        run: |
+          ls -l desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/
+          test -f desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_server.so
+
       - name: gradle assembleDebug
         id: build
         working-directory: desktop-tauri/mobile/android
@@ -112,11 +125,10 @@ jobs:
           APK=$(ls desktop-tauri/mobile/android/app/build/outputs/apk/debug/*.apk | head -n1)
           echo "APK: $APK ($(stat -c%s "$APK") bytes)"
           unzip -l "$APK" | grep -q 'assets/public/mobile.js' || { echo '::error::APK 缺少 web 产物'; exit 1; }
-          if unzip -l "$APK" | grep -q 'lib/arm64-v8a/libagent2api_server.so'; then
-            echo "native 网关已打进 APK"
-          else
-            echo "::notice::当前 APK 不含 libagent2api_server.so（native crate 未创建，属预期）"
-          fi
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libagent2api_server.so' \
+            || { echo '::error::APK 缺少 libagent2api_server.so，本机模式会 available=false'; exit 1; }
+          echo "native 网关已打进 APK"
+
 
       - name: 上传 APK
         if: steps.build.outcome == 'success'
@@ -271,6 +283,13 @@ jobs:
             exit 1
           fi
           echo "OK   全部 $COUNT 个 LOAD 段 Align 0x4000"
+
+      - name: strip（去掉调试符号，减小 APK）
+        run: |
+          SO=$(find . -name libagent2api_server.so -path '*aarch64-linux-android*' | head -n1)
+          echo "before: $(stat -c%s "$SO") bytes"
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$SO"
+          echo "after:  $(stat -c%s "$SO") bytes"
 
       - name: 上传 libagent2api_server.so
         uses: actions/upload-artifact@v4
