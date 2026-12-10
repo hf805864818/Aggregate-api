@@ -96,6 +96,30 @@ pub(super) fn select_daily_row(
     }
 }
 
+/// 取闭区间 `[from_key, to_key]` 内的聚合行（用量统计报表用）。
+///
+/// 与 [`select_daily_map`] 的差别只有 WHERE：那边是报表的「全量」，这里按日期键
+/// 取一段。日期键定长（`YYYY-MM-DD`），字典序即时间序，所以边界可以直接用字符串
+/// 比较；`date` 是主键，这条查询走主键索引，读的行数就是区间天数（≤ 90）。
+pub(super) fn select_daily_range(
+    conn: &Connection,
+    from_key: &str,
+    to_key: &str,
+) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
+    let sql = format!(
+        "SELECT {DAILY_COLUMNS} FROM request_daily \
+         WHERE date >= ?1 AND date <= ?2 ORDER BY date ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![from_key, to_key])?;
+    let mut out = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let day = decode_daily(row)?;
+        out.insert(day.date.clone(), day);
+    }
+    Ok(out)
+}
+
 pub(super) fn request_count(conn: &Connection, date: &str) -> rusqlite::Result<i64> {
     use rusqlite::OptionalExtension;
     conn.query_row("SELECT requests FROM request_daily WHERE date = ?1", [date], |row| row.get(0))
