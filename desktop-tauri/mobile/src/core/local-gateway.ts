@@ -2,20 +2,25 @@ import { registerPlugin } from '@capacitor/core'
 import { isPackaged } from './servers'
 
 /**
- * Android 本机网关（原生插件 `LocalGateway`）的 JS 侧。
+ * 本机网关（原生插件 `LocalGateway`）的 JS 侧 —— iOS 与 Android 共用同一份契约。
  *
- * ── 契约（与 LocalGatewayPlugin.kt 对齐）─────────────────────
+ * ── 契约（Android: LocalGatewayPlugin.kt / iOS: LocalGatewayPlugin.swift）──
  *   start({ home?, ui?, port? }) → { accepted, available, running, lastError }
  *   stop()                       → { available, running, lastError }
  *   status()                     → { available, running, lastError }
  *
  * `available` 是「这个安装包里到底有没有可用的 native 库」——不是「网关在不在跑」。
- * 它来自 `System.loadLibrary("agent2api_server")` 是否成功：没打进 .so、ABI 不匹配
- * 时恒 false，此时任何 start 都会失败，界面据此把按钮禁掉。iOS 目前没有内嵌网关，
- * 插件不存在，`supported` 为 false。
+ *   · Android：`System.loadLibrary("agent2api_server")` 是否成功，没打进 .so、
+ *     ABI 不匹配时恒 false。
+ *   · iOS：IPA 有没有链上 `libagent2api_server.a`，静态库没链进包时恒 false。
+ * 两端都是「没库就任何 start 都会失败」，界面据此把按钮禁掉，而不是让人点了才报错。
+ *
+ * ── 地址两端相同 ─────────────────────────────────────────────
+ * 都只用 `http://127.0.0.1:3065`：网关绑的是 loopback，不从局域网可达；
+ * 差别只在原生侧的沙箱布局（`home` / `ui` 传空串 = 用插件自己的默认值）。
  *
  * ── start 是「提交」不是「已在跑」────────────────────────────
- * 插件只保证前台服务被系统接受；服务本身异步起来，返回瞬间的 `running` 常是 false。
+ * 插件只保证启动请求被宿主接受；服务本身异步起来，返回瞬间的 `running` 常是 false。
  * 所以启动后要轮询 `status()` 一小段，拿最终状态；`ensureLocalGateway()` 更要等到
  * 真在跑才允许切过去（否则客户端会指到一个还没监听的端口）。
  *
@@ -29,7 +34,7 @@ export const LOCAL_GATEWAY_BASE = `http://127.0.0.1:${LOCAL_GATEWAY_PORT}`
 export const LOCAL_GATEWAY_UNSUPPORTED = '本机网关尚未编入此安装包'
 
 export type LocalGatewayStatus = {
-  /** 插件在这个安装包里存不存在（网页 / iOS / 老包为 false） */
+  /** 插件在这个安装包里存不存在（网页形态 / 没编进插件的宿主为 false） */
   supported: boolean
   /** native 库是否可用；false 时 start 必失败 */
   available: boolean
