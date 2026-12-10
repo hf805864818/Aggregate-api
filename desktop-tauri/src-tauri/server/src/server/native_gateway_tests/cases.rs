@@ -67,7 +67,7 @@ pub(super) async fn run(h: &Harness) {
         {"alias":"native-alias","target":"claude-opus-5-5","enabled":true},
         {"alias":"bound-alias","target":"claude-opus-5-5","enabled":true,"reasoning":"medium"}]),
     );
-    h.key("key-anthropic-tests", &["custom-native-anthropic"], &[]);
+    h.key("key-anthropic-tests", &["custom-native-anthropic"], &[], "admin");
     let key = "key-anthropic-tests";
     let request = native_request("native-alias", false);
     config::set_sanitize_fingerprints(true);
@@ -236,7 +236,7 @@ pub(super) async fn run(h: &Harness) {
         {"id":"test-chat","enabled":true},{"id":"fallback-model","enabled":true}]),
         json!([]),
     );
-    h.key("key-chat-tests", &["custom-native-chat"], &[]);
+    h.key("key-chat-tests", &["custom-native-chat"], &[], "admin");
     chat.push(Reply::sse(chat_stream("test-chat")));
     let (status, _, bytes) = h
         .call(
@@ -289,7 +289,7 @@ async fn responses(h: &Harness) {
         json!([{"id":"test-responses","enabled":true}]),
         json!([]),
     );
-    h.key("key-responses-tests", &["custom-native-responses"], &[]);
+    h.key("key-responses-tests", &["custom-native-responses"], &[], "admin");
     let request = json!({"model":"test-responses","stream":false,"input":[{"role":"user","content":"hi"}],
         "previous_response_id":"resp_previous","store":true,"reasoning":{"effort":"high","summary":"auto"},
         "tools":[{"type":"custom","name":"apply_patch","format":{"type":"text"}}],"future":{"keep":true}});
