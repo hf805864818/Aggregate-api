@@ -21,16 +21,18 @@
 //!   与 `ProviderAccum` / `AccountAccum` 的减法口径一致。
 //!
 //! ── 时区 ────────────────────────────────────────────────────────
-//! 日期一律是**服务端本地自然日**（`clock::today` / `clock::date_key`）；明细按
-//! `strftime(..., 'localtime')` 分组，与 `chrono::Local` 读同一个系统时区。
+//! 日期一律是**服务端本地自然日**（`clock::today` / `clock::date_key`）；明细
+//! 分组走 `clock::day_of`（与记账时写 `request_daily.date` 的**同一个函数**），
+//! 不在 SQL 里用 `strftime(..., 'localtime')`（D2：两套本地时区实现会在时区变更
+//! 后把同一批明细归到与聚合行不同的日期，导致同一天被拆成两行、总量重复计）。
 //! 响应里的 `timezone` 是当前 UTC 偏移（如 `+08:00`），`timezoneOffsetSeconds`
 //! 是同一件事的数值形态。
 //!
 //! ── 取数规模 ────────────────────────────────────────────────────
-//! `request_daily` 按区间取（最多 90 行）；`requests` 在 SQL 侧 `GROUP BY`
-//! 本地日期，只回「每天一行」，不做全表拉取。账号 / provider 两个维度来自
-//! 区间内那 ≤90 行聚合行的 JSON 列（`range_totals` 的既有实现），同样不是
-//! 全表扫描。
+//! `request_daily` 按区间取（最多 90 行）；`requests` 只取区间内的 `ts` 与三个
+//! token 列，逐行读完就累加进当天的桶（不在内存里保留明细），SQL 不做 `GROUP BY`、
+//! 也不回「每天一行」。账号 / provider 两个维度来自区间内那 ≤90 行聚合行的 JSON
+//! 列（`range_totals` 的既有实现），不是全表扫描。
 
 use std::collections::BTreeMap;
 
@@ -68,6 +70,9 @@ pub(super) struct DayUsage {
     pub credits: f64,
     /// 这一天在 `requests` 明细里出现过（用于判断 token 拆分有没有覆盖到）
     pub detail_seen: bool,
+    /// 这一天在 `requests` 明细里读到的条数（D3：与 `request_daily.requests`
+    /// 比对，不相等就说明明细被裁剪 / 丢失过，`tokens_in/out` 只是部分覆盖）
+    pub detail_requests: i64,
 }
 
 impl DayUsage {
@@ -88,6 +93,20 @@ pub(super) struct Loaded {
     pub credits_by_account: BTreeMap<String, f64>,
     pub warnings: Vec<String>,
 }
+
+/// 明细侧的取数语句：**只取 `ts` 与三个 token 列**，日期归组在 Rust 侧用
+/// `clock::day_of(ts)` 做。
+///
+/// 为什么不在 SQL 里 `strftime('%Y-%m-%d', ts / 1000, 'unixepoch', 'localtime')`
+/// 分组（D2）：`request_daily.date` 是**记账当时**用 `clock::day_of` 落下的本地日，
+/// 而 SQL 的 `localtime` 与 `chrono::Local` 是两套实现。时区变更后同一批明细会被
+/// SQL 归到与聚合行不同的日期上，于是同一天多出一行、`totals` 重复计。归组改成
+/// 与记账同一个函数，「明细 → 天」的口径只剩一处实现。
+const DETAIL_QUERY: &str = "SELECT ts, COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0), \
+     COALESCE(total_tokens, 0) \
+     FROM requests \
+     WHERE ts >= ?1 AND ts < ?2 AND status <> 0 AND is_test = 0 \
+     ORDER BY ts";
 
 /// `days` 天的闭区间窗口 `[from, to]`（含今天）。
 ///
@@ -130,45 +149,50 @@ pub(super) fn load(conn: &Connection, from: NaiveDate, to: NaiveDate) -> rusqlit
     let Some((start_ms, end_ms)) = super::request_date_bounds(from, to) else {
         return Ok(loaded);
     };
-    // 明细侧只回「每天一行」。`status <> 0` 与 `is_test = 0` 与 `fold_into_daily`
-    // 的过滤条件逐字一致：在途行与模型测试不计入聚合口径，这里也不能算。
-    // 本地日期用 SQLite 的 `localtime` 修饰符（与 chrono::Local 同一个系统时区）。
-    let mut stmt = conn.prepare(
-        "SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch', 'localtime') AS day, \
-                COUNT(*), COALESCE(SUM(prompt_tokens), 0), \
-                COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0) \
-         FROM requests \
-         WHERE ts >= ?1 AND ts < ?2 AND status <> 0 AND is_test = 0 \
-         GROUP BY day ORDER BY day",
-    )?;
-    let rows = stmt.query_map([start_ms, end_ms], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
+    // 明细侧逐行读，按 `clock::day_of(ts)` 归到本地日 —— 与记账写
+    // `request_daily.date` 是**同一个函数**（D2）。`status <> 0` 与 `is_test = 0`
+    // 与 `fold_into_daily` 的过滤条件逐字一致：在途行与模型测试不计入聚合口径。
+    //
+    // 不在 SQL 里 GROUP BY：`strftime(..., 'localtime')` 与 `chrono::Local` 是两套
+    // 本地时区实现，时区变更后会把同一批明细归到与聚合行不同的日期，同一天被拆成
+    // 两行、总量重复计。SQL 只负责按 ts 过滤 + 取 token 列。
+    let mut stmt = conn.prepare(DETAIL_QUERY)?;
+    let mut rows = stmt.query([start_ms, end_ms])?;
+    // 每天一个桶：(条数, tokens_in, tokens_out, tokens)。只留聚合值，不保留明细行。
+    let mut detail: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let ts: i64 = row.get(0)?;
+        let tokens_in: i64 = row.get(1)?;
+        let tokens_out: i64 = row.get(2)?;
+        let tokens: i64 = row.get(3)?;
+        let bucket = detail
+            .entry(date_key(clock::day_of(ts)))
+            .or_insert((0, 0, 0, 0));
+        bucket.0 += 1;
+        bucket.1 += tokens_in.max(0);
+        bucket.2 += tokens_out.max(0);
+        bucket.3 += tokens.max(0);
+    }
+
     let mut detail_only: Vec<String> = Vec::new();
-    for row in rows {
-        let (day, count, tokens_in, tokens_out, tokens) = row?;
+    for (day, (count, tokens_in, tokens_out, tokens)) in detail {
         if !loaded.days.contains_key(&day) {
             detail_only.push(day.clone());
             loaded.days.insert(
                 day.clone(),
                 DayUsage {
-                    requests: count.max(0),
+                    requests: count,
                     successful: None,
-                    tokens: tokens.max(0),
+                    tokens,
                     ..DayUsage::default()
                 },
             );
         }
         if let Some(entry) = loaded.days.get_mut(&day) {
-            entry.tokens_in = tokens_in.max(0);
-            entry.tokens_out = tokens_out.max(0);
+            entry.tokens_in = tokens_in;
+            entry.tokens_out = tokens_out;
             entry.detail_seen = true;
+            entry.detail_requests = count;
         }
     }
 
@@ -190,6 +214,22 @@ pub(super) fn load(conn: &Connection, from: NaiveDate, to: NaiveDate) -> rusqlit
             "{} 天缺少 requests 明细（{}）：tokens_in/tokens_out 记 0 —— 明细按保留期裁剪，长区间请以 tokens 总量为准",
             uncovered.len(),
             sample_dates(&uncovered),
+        ));
+    }
+    // D3：有明细但条数与聚合行对不上 = 明细被裁剪 / 丢过（不是「完全没明细」，
+    // 那条由上面的 uncovered 报）。只告警、不拿总量按比例拆 —— `tokens_in/out`
+    // 保持「已有明细之和」的口径，宁可少算也不编数据。
+    let partial: Vec<String> = loaded
+        .days
+        .iter()
+        .filter(|(_, day)| day.detail_seen && day.detail_requests != day.requests)
+        .map(|(key, day)| format!("{key} {}/{} 条", day.detail_requests, day.requests))
+        .collect();
+    if !partial.is_empty() {
+        loaded.warnings.push(format!(
+            "{} 天明细不完整（{}），tokens_in/out 按已有明细计",
+            partial.len(),
+            sample_dates(&partial),
         ));
     }
     Ok(loaded)
@@ -439,13 +479,23 @@ mod tests {
     use crate::server::request_stats::{NewRequestEntry, RequestStats, Retention};
 
     fn temp_stats() -> (tempfile::TempDir, RequestStats) {
+        let (dir, stats, _db) = temp_stats_with_db();
+        (dir, stats)
+    }
+
+    /// 需要直接动库（构造部分覆盖 / 坏行）时用这一版：多返回一个 `Db` 句柄。
+    fn temp_stats_with_db() -> (tempfile::TempDir, RequestStats, Db) {
         crate::server::logging::process_started_at();
         let dir = tempfile::tempdir().expect("应当能创建临时目录");
         let db = Db::open(&dir.path().join("agent2api.db")).expect("应当能创建临时数据库");
         // 第二个参数是「每次裁剪时现取保留期」的回调，不是值 —— 与 `request_stats::tests`
         // 里的 `Retention::default`（函数项）同一形态；写成 `Retention::default()` 会传进
         // 一个 `Retention` 值，类型对不上。
-        (dir, RequestStats::with_db(Some(db), Retention::default))
+        (
+            dir,
+            RequestStats::with_db(Some(db.clone()), Retention::default),
+            db,
+        )
     }
 
     /// 造一条已结束的请求：`tokens` 是 `(prompt, completion)`。
@@ -457,9 +507,28 @@ mod tests {
         status: i64,
         tokens: (i64, i64),
     ) {
+        seed_at(
+            stats,
+            id,
+            account,
+            clock::local_midnight_ms(day) + 3_600_000,
+            status,
+            tokens,
+        );
+    }
+
+    /// 按**固定毫秒时间戳**记账（归组用例要跨本地零点，不能用「当天 + 1 小时」推）。
+    fn seed_at(
+        stats: &RequestStats,
+        id: &str,
+        account: (&str, &str),
+        ts: i64,
+        status: i64,
+        tokens: (i64, i64),
+    ) {
         let mut entry = NewRequestEntry::new("public-model", 200);
         entry.id = id.to_string();
-        entry.ts = Some(clock::local_midnight_ms(day) + 3_600_000);
+        entry.ts = Some(ts);
         entry.account_id = account.0.to_string();
         entry.account_name = account.1.to_string();
         entry.provider = Some("test-provider".to_string());
@@ -583,5 +652,88 @@ mod tests {
         assert_eq!(rows[0]["label"], "账号A");
         assert_eq!(rows[0]["requests"], 2);
         assert_eq!(rows[0]["errors"], 0);
+    }
+
+    /// ⑤ D2：明细按 `clock::day_of(ts)` 归组（与记账同一实现），SQL 里不再用
+    /// `localtime`。用固定 ts 钉住跨本地零点的边界：零点前 1ms / 零点后 30min
+    /// 必须落在两个日期键上，且各自与聚合行合并成一行（不重复计）。
+    #[test]
+    fn detail_grouping_uses_clock_day_of() {
+        let (_dir, stats, db) = temp_stats_with_db();
+        let day = NaiveDate::from_ymd_opt(2024, 3, 10).expect("合法日期");
+        let midnight = clock::local_midnight_ms(day);
+        let before = midnight - 1;
+        let after = midnight + 30 * 60 * 1000;
+        let next_midnight = clock::local_midnight_ms(day.succ_opt().expect("次日"));
+        let next_after = next_midnight + 30 * 60 * 1000;
+
+        seed_at(&stats, "d0", ("acct-a", "账号A"), before, 200, (4, 1));
+        seed_at(&stats, "d1", ("acct-a", "账号A"), after, 200, (10, 2));
+        seed_at(&stats, "d2", ("acct-a", "账号A"), next_after, 200, (6, 3));
+
+        let loaded = db
+            .with(|conn| {
+                load(
+                    conn,
+                    day.pred_opt().expect("前一天"),
+                    day.succ_opt().expect("次日"),
+                )
+            })
+            .expect("数据库句柄应可用")
+            .expect("读取应成功");
+
+        let before_key = clock::date_key(day.pred_opt().expect("前一天"));
+        let day_key = clock::date_key(day);
+        let next_key = clock::date_key(day.succ_opt().expect("次日"));
+        assert_eq!(loaded.days[&before_key].requests, 1);
+        assert_eq!(loaded.days[&before_key].tokens_in, 4);
+        assert_eq!(loaded.days[&day_key].requests, 1);
+        assert_eq!(loaded.days[&day_key].tokens_in, 10);
+        assert_eq!(loaded.days[&next_key].requests, 1);
+        assert_eq!(loaded.days[&next_key].tokens_in, 6);
+        assert_eq!(
+            loaded.days.len(),
+            3,
+            "每天只有一行（明细与聚合行合并，不重复计）"
+        );
+        assert!(
+            !DETAIL_QUERY.contains("localtime"),
+            "明细归组必须在 Rust 侧用 clock::day_of，SQL 里不能再出现 localtime"
+        );
+    }
+
+    /// ⑥ D3：明细条数少于聚合行时必须在 `warnings` 里点名「x/y 条」，
+    /// 而不是只在「完全没明细」时才告警。
+    #[test]
+    fn partial_detail_coverage_is_reported() {
+        let (_dir, stats, db) = temp_stats_with_db();
+        let today = clock::today();
+        seed(&stats, "p1", ("acct-a", "账号A"), today, 200, (8, 2));
+        seed(&stats, "p2", ("acct-a", "账号A"), today, 200, (8, 2));
+        // 模拟明细被裁掉一条：聚合行仍是 2，明细只剩 1。
+        let removed = db
+            .with(|conn| conn.execute("DELETE FROM requests WHERE id = 'p2'", []))
+            .expect("数据库句柄应可用")
+            .expect("删除应成功");
+        assert_eq!(removed, 1);
+
+        let loaded = db
+            .with(|conn| load(conn, today, today))
+            .expect("数据库句柄应可用")
+            .expect("读取应成功");
+        let key = clock::date_key(today);
+        assert_eq!(loaded.days[&key].requests, 2, "请求数仍取聚合行");
+        assert_eq!(loaded.days[&key].tokens_in, 8, "token 拆分只算已有明细");
+        let warning = loaded
+            .warnings
+            .iter()
+            .find(|text| text.contains("明细不完整"))
+            .expect("部分覆盖必须告警");
+        assert!(warning.contains("1 天"), "文案应给出天数：{warning}");
+        assert!(warning.contains("1/2 条"), "文案应给出 x/y 条：{warning}");
+        assert!(
+            warning.contains("tokens_in/out 按已有明细计"),
+            "文案应说明 token 口径：{warning}"
+        );
     }
 }

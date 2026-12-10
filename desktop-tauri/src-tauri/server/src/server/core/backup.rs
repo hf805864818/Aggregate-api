@@ -17,7 +17,8 @@
 //!                createdAt, updatedAt }],
 //!   servers:  [{ name, baseUrl }],
 //!   settings: { <白名单键>: <值> },
-//!   accounts: [{ id, label, provider }] }
+//!   accounts: [{ id, label, provider }],
+//!   warnings: [<字符串>] }
 //! ```
 //!
 //! ── 三条不变量（改这个文件前先读）──────────────────────────────
@@ -37,6 +38,14 @@
 //! 不必理解 `profiles` 的完整形状就能拿到「这台机器连过哪些网关」。
 //! 导入时它**写回同一批行**（不会出现「档案 + 服务器」两份重复数据），去重键与
 //! 档案一致，所以同一份文档导入两次不会翻倍 —— 见 [`import`] 的去重口径。
+//!
+//! ── URL 凭据（D12）────────────────────────────────────────────
+//! `profiles.gatewayUrl` 与 `servers.baseUrl` 跟设置里的 URL 值走**同一条判据**
+//! `has_url_credentials`：带 `user:pass@` 的整条换成 `{"redacted": true}`，
+//! 连主机名一起丢。备份文档只需要说明「这里原本有个带凭据的地址」，不需要让
+//! 收件人知道它连到哪；导入侧见到这个占位对象按「缺地址」跳过，不会造出一行
+//! 指向空地址的档案。选「整条替换」而不是「去掉 userinfo 保留主机名」，与
+//! 设置值脱敏（`redact_value`）保持同一取舍。
 //!
 //! ── 计数口径：为什么「本模块导出的文档」首次导入会看到 `imported.servers = 0` ──
 //! 同一台网关在文档里出现两次（`profiles` 里一条 `kind = "gateway"` 的档案、
@@ -194,10 +203,18 @@ pub fn export(
     accounts: &[Value],
     raw_config: &Map<String, Value>,
 ) -> Result<Value, String> {
-    let profiles = export_profiles(db)?;
+    let (profiles, failed_profiles) = export_profiles(db)?;
     let servers = servers_from_profiles(&profiles);
     let settings = export_settings(raw_config);
     let accounts = accounts.iter().map(account_entry).collect::<Vec<_>>();
+    // D13：读失败的行不静默消失，计数后写进文档的 `warnings`。导出仍然成功
+    // （部分交付优于不交付），但收件人能看见「少了几条」，不会把残缺当完整。
+    let mut warnings: Vec<String> = Vec::new();
+    if failed_profiles > 0 {
+        warnings.push(format!(
+            "{failed_profiles} 条档案读取失败，已从导出中略去"
+        ));
+    }
     Ok(json!({
         "format": FORMAT,
         "version": VERSION,
@@ -206,11 +223,16 @@ pub fn export(
         "servers": servers,
         "settings": settings,
         "accounts": accounts,
+        "warnings": warnings,
     }))
 }
 
 /// 读档案列表。**只读 `key_sealed` 的存在性**（转成 `hasKey`），原文不进入返回值。
-fn export_profiles(db: &Db) -> Result<Vec<Value>, String> {
+///
+/// `gatewayUrl` 在投影时就过 `redacted_url`（D12）。第二个返回值是**读失败的
+/// 行数**：单行坏数据（列类型不符 / 读不出来）不能让整份导出 500，但也不能像
+/// `filter_map(Result::ok)` 那样静默消失（D13）—— 调用方据此写 `warnings`。
+fn export_profiles(db: &Db) -> Result<(Vec<Value>, usize), String> {
     db.with(|conn| {
         let Ok(mut statement) = conn.prepare(
             "SELECT id, kind, label, gateway_url, generation, active, key_sealed, created_at, updated_at
@@ -219,11 +241,12 @@ fn export_profiles(db: &Db) -> Result<Vec<Value>, String> {
             return Err("读取接入方式失败".to_string());
         };
         let Ok(rows) = statement.query_map([], |row| {
+            let gateway_url: String = row.get(3)?;
             Ok(json!({
                 "id": row.get::<_, String>(0)?,
                 "kind": row.get::<_, String>(1)?,
                 "label": row.get::<_, String>(2)?,
-                "gatewayUrl": row.get::<_, String>(3)?,
+                "gatewayUrl": redacted_url(&gateway_url),
                 "generation": row.get::<_, i64>(4)?,
                 "active": row.get::<_, i64>(5)? != 0,
                 // 只有布尔：密钥本体绝不进文档
@@ -234,23 +257,43 @@ fn export_profiles(db: &Db) -> Result<Vec<Value>, String> {
         }) else {
             return Err("读取接入方式失败".to_string());
         };
-        Ok(rows.filter_map(Result::ok).collect::<Vec<_>>())
+        let mut profiles = Vec::new();
+        let mut failed = 0usize;
+        for row in rows {
+            match row {
+                Ok(profile) => profiles.push(profile),
+                // 单行坏数据：计数，交给 `export` 写进 `warnings`，其余行照常导出
+                Err(_) => failed += 1,
+            }
+        }
+        Ok((profiles, failed))
     })
     .unwrap_or_else(|| Err("数据库不可用，无法导出接入方式".to_string()))
 }
 
 /// 从档案投影出 `servers`：网关形态的那几条就是「连过的服务器」。
+///
+/// `baseUrl` 与档案的 `gatewayUrl` 是**同一个值**，脱敏也必须一致：档案里已经是
+/// `{"redacted": true}` 时这里照样给占位对象（D12）。不能因为取不出字符串就把
+/// 这条服务器整个丢掉 —— 丢掉会让收件人以为「没有这台网关」，而事实是「有，
+/// 但地址里的凭据已脱敏」。
 fn servers_from_profiles(profiles: &[Value]) -> Vec<Value> {
     profiles
         .iter()
         .filter(|profile| profile.get("kind").and_then(Value::as_str) == Some("gateway"))
         .filter_map(|profile| {
-            let url = profile.get("gatewayUrl").and_then(Value::as_str).unwrap_or("");
-            if url.is_empty() {
-                return None;
-            }
             let name = profile.get("label").and_then(Value::as_str).unwrap_or("");
-            Some(json!({ "name": name, "baseUrl": url }))
+            let url = profile.get("gatewayUrl")?;
+            if let Some(text) = url.as_str() {
+                if text.is_empty() {
+                    return None;
+                }
+                return Some(json!({ "name": name, "baseUrl": text }));
+            }
+            if is_redacted(url) {
+                return Some(json!({ "name": name, "baseUrl": url.clone() }));
+            }
+            None
         })
         .collect()
 }
@@ -363,6 +406,20 @@ fn has_url_credentials(text: &str) -> bool {
     match rest.find('@') {
         Some(at) => !rest[..at].is_empty(),
         None => false,
+    }
+}
+
+/// 导出侧的 URL 字段脱敏（`profiles.gatewayUrl`；设置里的 URL 值走
+/// `redact_value` 的同一分支）。
+///
+/// 命中时**整条**换成 `{"redacted": true}`，而不是去掉 userinfo 后保留主机名：
+/// 备份文档不需要知道代理 / 网关具体连到哪，只需要知道「这里原本有个带凭据的
+/// 地址」。导入侧见到这个占位对象按「缺地址」跳过，不会造出一行指向空地址的档案。
+fn redacted_url(url: &str) -> Value {
+    if !url.is_empty() && has_url_credentials(url) {
+        json!({ "redacted": true })
+    } else {
+        json!(url)
     }
 }
 
@@ -903,5 +960,65 @@ mod tests {
         assert_eq!(outcome.imported.settings, 0);
         assert_eq!(outcome.skipped.len(), 1);
         assert_eq!(outcome.skipped[0].reason, "写配置失败");
+    }
+
+    /// ⑥ D12：`profiles.gatewayUrl` / `servers.baseUrl` 里的 userinfo 必须脱敏。
+    #[test]
+    fn export_redacts_url_credentials_in_profiles_and_servers() {
+        let (db, _guard) = TempDb::open("backup-url-redaction");
+        seed_profile(
+            &db,
+            "pf_cred",
+            "gateway",
+            "带凭据的网关",
+            "http://user:pass@10.0.0.2:3065",
+            "",
+        );
+        let doc = export(&db, &[], &Map::new()).expect("导出应当成功");
+        let text = serde_json::to_string(&doc).expect("文档应能序列化");
+
+        let profile = &doc["profiles"][0];
+        assert_eq!(
+            profile["gatewayUrl"]["redacted"],
+            json!(true),
+            "带凭据的 gatewayUrl 应整条换成占位对象：{text}"
+        );
+        let servers = doc["servers"].as_array().expect("servers 应是数组");
+        assert_eq!(servers.len(), 1, "服务器条目不因脱敏而丢失");
+        assert_eq!(servers[0]["baseUrl"]["redacted"], json!(true));
+        // 整条替换：userinfo 与主机名都不留
+        assert!(!text.contains("user:pass"), "文档里不得出现 URL 凭据：{text}");
+        assert!(!text.contains("10.0.0.2"), "脱敏后不得保留主机名：{text}");
+    }
+
+    /// ⑦ D13：单行坏档案不得被静默吞掉，必须计数并写进 `warnings`。
+    #[test]
+    fn damaged_profile_row_is_reported_in_warnings() {
+        let (db, _guard) = TempDb::open("backup-bad-row");
+        seed_profile(&db, "pf_ok", "local", "本机", "", "");
+        // `label` 是 TEXT 列，塞 BLOB 进去照样能落库，但按 String 读会失败 ——
+        // 这正是「坏行」在真实库里的一种形态（手改库 / 旧版本写入的类型漂移）。
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO profiles
+                   (id, kind, label, gateway_url, key_sealed, generation, active, created_at, updated_at)
+                 VALUES (?1, 'gateway', ?2, 'http://10.0.0.3:3065', '', 1, 0, 2, 2)",
+                params!["pf_bad", vec![0_u8, 1_u8]],
+            )
+            .expect("应能写入坏行")
+        })
+        .expect("数据库句柄应可用");
+
+        let doc = export(&db, &[], &Map::new()).expect("坏行不应让整份导出失败");
+        let profiles = doc["profiles"].as_array().expect("profiles 应是数组");
+        assert_eq!(profiles.len(), 1, "好档案照常导出，坏行被略去");
+        assert_eq!(profiles[0]["id"], json!("pf_ok"));
+        let warnings = doc["warnings"].as_array().expect("warnings 应是数组");
+        assert!(
+            warnings.iter().any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("1 条档案读取失败"))),
+            "坏行应计数进 warnings：{warnings:?}"
+        );
     }
 }

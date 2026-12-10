@@ -25,6 +25,13 @@
 //! `access::session_valid`（它同时认本机壳会话与网页 access token）。
 //! 只有 Key 的脚本会被 403 挡住 —— 它仍可以走整库恢复那条老通道，能力没有回退。
 //!
+//! ── 导出为什么也要求管理员会话（D4）──────────────────────────────
+//! 导出文档里没有密钥，但有**网关地址 + 账号展示名**（`label` 在没名字时会回落到
+//! email）。这仍然是「这台机器怎么接入、上面有谁」的侦察面：只带一个不受限网关
+//! Key 的脚本不该能一次拿走。于是 export 与 import 用**同一条判据**
+//! （`access::session_valid`），只带 Key 的调用方在这里拿到 403 —— 它仍能走整库
+//! 备份那条老通道，能力没有回退。
+//!
 //! ── 导出为什么也设上限、导入为什么要查 body 大小 ──────────────────
 //! 管理面外层请求体上限是 32MB（见 `http::gateway_router`）。配置文档正常只有
 //! 几十 KB，2MB 的闸门挡的是「拿错了文件」（整库备份 / 日志导出）—— 早点回 413
@@ -34,7 +41,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::Response;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::server::core::backup;
 use crate::server::errors;
@@ -42,25 +49,40 @@ use crate::server::http::{parse_body, raw_json};
 use crate::server::logging;
 use crate::server::ServerState;
 
+/// 从账号快照里取账号数组（D1）。
+///
+/// `AccountStore::list_visible_accounts()` 返回的是**快照对象**
+/// `{currentAccountId, currentAccountIds, accounts, providers, hiddenAccounts}`，
+/// 不是数组。直接对它调 `as_array()` 恒为 `None`，导出文档的 `accounts` 段就会
+/// 永远为空 —— 这正是 D1。这里只取 `accounts` 子数组；形状不对（快照换了协议 /
+/// 读不到）时按「没有账号」处理：导出照样产出，比整个接口 500 更有用。
+fn accounts_from_snapshot(snapshot: &Value) -> Vec<Value> {
+    snapshot
+        .get("accounts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// `GET /api/backup/export` —— 下载一份不含密钥的配置备份。
 ///
 /// 文档以**裸 JSON** 返回（不是 `{success,data}` 信封）：它同时是「文件」——
 /// 用户存下来之后要能原样贴回 `POST /api/backup/import`，包一层信封就成了
 /// 导入方必须知道的自定义形状。
-pub async fn export_document(State(state): State<ServerState>) -> Response {
+pub async fn export_document(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Response {
+    // D4：导出与导入同一条 owner/admin 判据 —— 只带网关 Key 的调用方在这里被挡。
+    if let Some(response) = require_admin(&headers, "导出") {
+        return response;
+    }
     let Some(db) = state.db() else {
         return errors::management_error(503, "数据库不可用，无法导出配置备份");
     };
-    let accounts = state.store().list_visible_accounts();
-    // `list_visible_accounts()` 返回的是 JSON 值（数组），`backup::export` 要的是切片。
-    // 形状不对时按「没有账号」处理：导出照样产出，只是 accounts 段为空，
-    // 比整个接口 500 更有用。
-    let accounts_array = accounts
-        .as_array()
-        .map(|items| items.as_slice())
-        .unwrap_or(&[]);
+    let accounts = accounts_from_snapshot(&state.store().list_visible_accounts());
     let raw_config = crate::server::config::current();
-    let document = match backup::export(db, accounts_array, raw_config.raw()) {
+    let document = match backup::export(db, &accounts, raw_config.raw()) {
         Ok(document) => document,
         Err(message) => return errors::management_error(500, message),
     };
@@ -117,7 +139,7 @@ pub async fn import_document(
     if !payload.is_object() || payload.get("format").is_none() {
         return crate::server::api::backup_api::import_backup(State(state), body).await;
     }
-    if let Some(response) = require_admin(&headers) {
+    if let Some(response) = require_admin(&headers, "导入") {
         return response;
     }
     let Some(db) = state.db() else {
@@ -162,14 +184,15 @@ fn apply_setting(key: &str, value: &serde_json::Value) -> Result<(), String> {
 
 /// owner/admin 闸门：必须是管理员会话（网页 access token 或桌面壳进程内会话）。
 ///
-/// 只带网关 Key 的调用方在这里被挡 —— 理由与整库恢复的区别见模块头。
-fn require_admin(headers: &HeaderMap) -> Option<Response> {
+/// 导入与导出共用这一条判据，只有文案里的动作不同。只带网关 Key 的调用方在这里
+/// 被挡 —— 理由与整库恢复的区别见模块头。
+fn require_admin(headers: &HeaderMap, action: &str) -> Option<Response> {
     if crate::server::access::session_valid(headers) {
         None
     } else {
         Some(errors::management_error(
             403,
-            "导入配置备份需要管理员会话：请登录面板后重试",
+            format!("{action}配置备份需要管理员会话：请登录面板后重试"),
         ))
     }
 }
@@ -210,5 +233,44 @@ mod tests {
         let _: fn(&str, &Value) -> Result<(), String> = apply_setting;
         let rejected = ImportRejected("x".to_string());
         assert_eq!(rejected.0, "x");
+    }
+
+    /// D1：快照对象里的 `accounts` 必须真的进导出文档（不是恒为空数组）。
+    #[test]
+    fn accounts_are_exported_from_snapshot_object() {
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("backup-api-accounts");
+        // 真实形状：`list_visible_accounts()` 给的是对象，账号在 `accounts` 子数组里；
+        // 顶层再放几个容易被误当成数组的兄弟字段（providers / hiddenAccounts）。
+        let snapshot = json!({
+            "currentAccountId": "acc_1",
+            "currentAccountIds": { "workbuddy": "acc_1" },
+            "accounts": [
+                { "id": "acc_1", "name": "小明", "provider": "workbuddy" },
+                { "id": "acc_2", "email": "a@example.com", "provider": "workbuddy" }
+            ],
+            "providers": [{ "id": "workbuddy", "label": "WorkBuddy", "count": 2 }],
+            "hiddenAccounts": { "groups": [] }
+        });
+        let accounts = accounts_from_snapshot(&snapshot);
+        assert_eq!(accounts.len(), 2, "快照对象里的账号必须被取出来");
+
+        let document = backup::export(&db, &accounts, &serde_json::Map::new())
+            .expect("导出应当成功");
+        let exported = document["accounts"].as_array().expect("accounts 应是数组");
+        assert_eq!(exported.len(), 2, "导出文档的 accounts 不得为空");
+        assert_eq!(exported[0]["id"], json!("acc_1"));
+        assert_eq!(exported[0]["label"], json!("小明"));
+        assert_eq!(exported[1]["label"], json!("a@example.com"));
+    }
+
+    /// D4：export 与 import 用同一条闸门 —— 没有管理员会话就 403。
+    #[test]
+    fn export_without_admin_session_is_forbidden() {
+        let anonymous = HeaderMap::new();
+        let response = require_admin(&anonymous, "导出").expect("无会话必须被挡");
+        assert_eq!(response.status().as_u16(), 403, "无会话的导出必须 403");
+        // import 共用同一条判据，文案里的动作不同
+        let response = require_admin(&anonymous, "导入").expect("无会话必须被挡");
+        assert_eq!(response.status().as_u16(), 403);
     }
 }
