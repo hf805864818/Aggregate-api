@@ -1,8 +1,10 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # 交叉编译 `libagent2api_server.so`（`aarch64-linux-android`）
 
-> 状态：**要点**，不是跑通的脚本。本次没有真的编过 `.so`（native 侧未实现），
-> 下面的命令与校验口径按 NDK r27 / Rust 1.88 写的，S5 接入时先照第 8 节逐条验一遍。
+> 状态（2026-12-10）：**要点 + 已落地**。crate 在 [`platform/native/android`](../native/android/README.md)，
+> `.so` 由 `android-build.yml` 的 `native-lib` job 真编译（NDK r27 / Rust stable / 16 KB 页对齐），
+> `assemble` 再放进 `app/src/main/jniLibs/arm64-v8a/` 打包并断言 APK 内含该 `.so`。
+> **未做**：本机（Windows）没有照第 8 节逐条跑过，真机 `NOT RUN`。
 > 配套：`platform/android/README.md`（设计）、`platform/android/GatewayRuntime.kt`（JNI 符号）。
 
 ## 1. 目标与落点
@@ -96,18 +98,19 @@ export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
 ```bash
 # 1) 环境（第 3 节）
-# 2) 编
-cargo build --release --target aarch64-linux-android -p agent2api-server-android
+# 2) 编（crate 已落地：platform/native/android/Cargo.toml，包名 agent2api-android）
+cargo build --release --target aarch64-linux-android \
+  --manifest-path platform/native/android/Cargo.toml -p agent2api-android
 
-# 3) 拷到 jniLibs（路径按第 1 节）
+# 3) 拷到 jniLibs（路径按第 1 节；CI 里由 download-artifact 直接落到这里，不入库）
 install -D -m 0644 \
   target-android/aarch64-linux-android/release/libagent2api_server.so \
   ../desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_server.so
 ```
 
 `-p` 的包名：现有 `agent2api-server` crate 只产出 bin（`Cargo.toml` 里 `autobins = false`
-+ 显式 `[[bin]]`），**不能直接当 `.so`**。Android 侧要新增一个 `crate-type = ["cdylib"]`
-的 wrapper（见第 7 节），包名暂定 `agent2api-server-android`，落地时按实际新建的 crate 改。
++ 显式 `[[bin]]`），**不能直接当 `.so`**。Android 侧用的是独立 crate `agent2api-android`
+（`crate-type = ["cdylib"]`，自成 workspace，见第 7 节）。
 
 ## 6. ABI 过滤
 
@@ -124,19 +127,19 @@ android {
 x86_64 只能给模拟器用；把 32 位 ARM 也编进去等于给每个用户多发一份几百 KB 的库，
 而 minSdk 24 的真机基本都是 64 位。
 
-## 7. native 侧要新增的东西（本次未做）
+## 7. native 侧（已落地，2026-12-10）
 
 | 项 | 说明 |
 |---|---|
-| wrapper crate | `crate-type = ["cdylib"]`，`crate-type` 不能再出 bin。位置建议 `platform/android/jni/`（自有层），不塞进 `desktop-tauri/src-tauri/server/` |
+| wrapper crate | `platform/native/android`：`crate-type = ["cdylib"]`、`lib.name = "agent2api_server"`、自成 workspace。不塞进 `desktop-tauri/src-tauri/server/` |
 | 启动映射 | `GatewayRuntime.start(home, ui, port)` → 拉起 `agent2api-server` 的启动入口（把 `home` 当 `AGENT2API_PROXY_HOME`、`port` 当 `AGENT2API_PROXY_PORT`、**强制绑 `127.0.0.1`**） |
-| JNI 符号 | `Java_com_agent2api_platform_JniBridge_start/stop/isRunning`，与 `GatewayRuntime.kt` 里的 `JniBridge` 严格对齐 |
+| JNI 符号 | `Java_com_agent2api_platform_JniBridge_start/stop/isRunning`，与 `GatewayRuntime.kt` 里的 `JniBridge` 严格对齐；CI 用 `llvm-nm -D --defined-only` 逐个断言 |
 | panic 策略 | `[profile.release] panic = "abort"` + 入口 `catch_unwind`；panic 穿过 JNI 边界 = 整进程崩 |
 | 日志 | `android_logger`，tag 用 `A2A/GatewayRuntime`，`adb logcat -s A2A/GatewayRuntime A2A/GatewayService` 一起看 |
 | 体积 | release 开 `strip = "symbols"`（导出符号保留，只去调试信息），并确认 `llvm-nm -D` 三个 JNI 符号还在 |
 
-⚠️ 上面这张表是**规划**，不是已有实现。仓库里现在没有这个 crate，也没有任何 native
-代码引用 `JniBridge`。
+⚠️ 表里「启动映射 / panic / 日志」是 crate 的实现方式，细节见
+`platform/native/android/README.md`；**真机侧仍未验证**（`NOT RUN`）。
 
 ## 8. 校验清单（编完逐条过）
 

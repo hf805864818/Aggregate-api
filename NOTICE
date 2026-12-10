@@ -21,15 +21,16 @@ Modifications made by this fork (AGPL-3.0 §5(a) notice):
 - 2026-12-09  desktop-tauri/src-tauri/Cargo.lock: regenerated for the iOS bindgen dependency.
 - 2026-12-09  mobile/ios/.../Info.plist, mobile/android/.../AndroidManifest.xml,
               mobile/android/.../res/xml/network_security_config.xml: background audio,
-              BGTask keys, accepted-risk markers.
+              accepted-risk markers.
 - 2026-12-09  docs/, platform/, scripts/, .github/workflows/{compile-check.yml,
               ios-build.yml, lockfile.yml, i18n-check.yml, android-build.yml}:
               fork-specific documentation, gates and CI.
 - 2026-12-09  mobile/ios/App/App/KeepAlive/{AudioKeeper,KeepAliveState,
               KeepAliveWatchdog,SilentWav}.swift and mobile/android/.../
               platform/{GatewayForegroundService,GatewayRuntime}.kt: these are the
-              copies compiled into the shipped apps (the platform/ tree holds the
-              reference sources).
+              copies compiled into the shipped apps. platform/ was only ever an
+              early reference; the delivered sources live under mobile/ (see the
+              2026-12-10 entry — the platform/android copy has since diverged).
 - 2026-12-09  .github/workflows/{ios-ipa.yml,ios-ipa-any.yml}: unsigned IPA build.
 - 2026-12-09  scripts/{bump-version.mjs,check-encoding.mjs}, docs/VERSIONING-NOTES.md,
               docs/PITFALLS.md, docs/HISTORY-NOTES.md, .gitattributes.
@@ -39,7 +40,38 @@ Modifications made by this fork (AGPL-3.0 §5(a) notice):
               i18n/i18n-src/{en,ja,ko,pt-BR}/settings.json, rebuilt ui/m/** and ui/i18n/**,
               android/gradle.properties (no hardcoded JDK), android-build workflow.
 - 2026-12-09  .github/workflows/build.yml: disabled in the GitHub UI (file itself unchanged).
+- 2026-12-10  Native gateway for the two mobile shells: new platform/native/android/**
+              (crate-type cdylib, lib.name = agent2api_server, JNI entry points
+              Java_com_agent2api_platform_JniBridge_{start,stop,isRunning}) and
+              platform/native/ios/** (crate-type staticlib, C ABI agent2api_start /
+              agent2api_stop / agent2api_is_running), each with a self-contained
+              workspace and its own README. Both are compiled in CI
+              (android-build.yml native-lib job, ios-native.yml).
+- 2026-12-10  Capacitor bridges that ship in the apps:
+              mobile/ios/App/App/KeepAlive/KeepAlivePlugin.swift,
+              mobile/ios/App/App/LocalGateway/{LocalGateway,LocalGatewayPlugin}.swift,
+              mobile/android/.../platform/LocalGatewayPlugin.kt, plus the Xcode
+              project wiring for the .a run-script / linker flags. Delivery lives
+              under mobile/: platform/ios/KeepAlive never received KeepAlivePlugin.swift,
+              platform/ has no LocalGateway/ at all,
+              platform/android has no LocalGatewayPlugin.kt, and
+              platform/android/GatewayForegroundService.kt (14732 B) has diverged from
+              the delivered mobile/android/.../platform/GatewayForegroundService.kt (22418 B).
+- 2026-12-10  S3 plugin store: server/api/plugin_store.rs, core/plugin_host/store.rs,
+              server/db/schema.rs (schema v48: install records + rollback points).
+- 2026-12-10  S4 backup and usage reporting: server/api/backup.rs, core/backup.rs,
+              api/usage_stats.rs, request_stats/usage_report.rs.
+- 2026-12-10  S6 logging and redaction: server/logging.rs, api/record_persist.rs,
+              api/profiles.rs.
+- 2026-12-10  scripts/{release.mjs, lib/release-utils.mjs, audit-secrets.sh} and
+              .github/workflows/{release.yml, ios-native.yml}: OEM release pipeline
+              (version check -> bump -> rebuild frontend -> tag -> wait for artifacts ->
+              SHA256SUMS -> GitHub Release) and the secret-audit script.
+- 2026-12-10  docs/release/**: OEM release runbook (how to ship, verify, roll back).
 
 Corresponding source: this public repository. Network users of any deployed
-instance may obtain the source at the URL above; the in-app "About" page will
-link to the exact tag once the app ships (AGPL-3.0 §13).
+instance may obtain the source at the URL above; every shipped build corresponds
+to a tag in this repository (oem-v<version>), and each build reports its own
+version, so the matching tag can be resolved (AGPL-3.0 §13). The in-app "About"
+page currently still points at the upstream project's URL; repointing it at this
+fork is tracked as S-29 in docs/SECURITY-BACKLOG.md.

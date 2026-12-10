@@ -1,8 +1,16 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-# Android 本机模式 · 骨架
+# Android 本机模式 · 前台服务 + JNI 薄壳
 
-> 状态：**骨架**（2026-12-09）。接口、清单片段、交叉编译要点已定；native 侧未实现，
-> 也还没接进 `desktop-tauri/mobile/android` 的 Gradle 工程。
+> 状态：**已落地（2026-12-10）**。交付实现是
+> `desktop-tauri/mobile/android/app/src/main/java/com/agent2api/platform/` 下的三份 Kotlin
+> （`GatewayForegroundService` / `GatewayRuntime` / `LocalGatewayPlugin`），
+> 本目录的两份 `.kt` 是**早期参考副本**：`GatewayRuntime.kt` 与交付一致，
+> `GatewayForegroundService.kt` 已分叉（本目录 14732 B / 交付 22418 B），
+> 且 `LocalGatewayPlugin.kt` 本目录没有。
+> native 侧已落地为 [`platform/native/android`](../native/android/README.md)（cdylib + JNI）：
+> `android-build.yml` 的 `native-lib` job 真编 `libagent2api_server.so`，`assemble` 再把它放进
+> `app/src/main/jniLibs/arm64-v8a/` 并断言 APK 里有 `lib/arm64-v8a/libagent2api_server.so`。
+> **未做**：真机验证 `NOT RUN` —— 没有在设备上跑过前台服务与 `127.0.0.1:3065` 的联通。
 > 依据：`docs/ADR-001-gateway-ownership.md` 第 3 条 ——「Android：内嵌 `.so` + 前台服务
 > （`FOREGROUND_SERVICE_DATA_SYNC`）+ WakeLock」。
 
@@ -20,14 +28,14 @@ App UI ──HTTP──> 127.0.0.1:3065
    GatewayRuntime             JNI 薄壳：加载 .so、归一错误码、不把异常抛给调用方
                     │
                     ▼
-   libagent2api_server.so     Rust 网关（本次未实现，落点 app/src/main/jniLibs/arm64-v8a/）
+   libagent2api_server.so     Rust 网关（由 platform/native/android 编出，落点 app/src/main/jniLibs/arm64-v8a/）
 ```
 
 | 文件 | 职责 |
 |---|---|
 | `GatewayForegroundService.kt` | 前台服务：渠道 `agent2api-gateway`、`START_STICKY`、WakeLock 获取/释放、`start(context)/stop(context)` 静态入口 |
-| `GatewayRuntime.kt` | JNI 声明骨架：`start/stop/isRunning` + `available/lastError`；库加载失败不抛，落到 `available=false` |
-| `manifest-additions.xml` | 要合并进宿主的四条权限 + `service` 声明（可选的电池优化权限也在这里） |
+| `GatewayRuntime.kt` | JNI 薄壳：`start/stop/isRunning` + `available/lastError`；库加载失败不抛，落到 `available=false`（与交付副本逐字节相同） |
+| `manifest-additions.xml` | 四条权限 + `service` 声明；**已合并进宿主** `AndroidManifest.xml`（电池优化那条仍刻意没加），此文件留作参考 |
 | `build-notes.md` | 交叉编译 `aarch64-linux-android`：NDK r27、16 KB page 对齐、产物落点 |
 
 ## 2. 为什么必须是前台服务
@@ -113,8 +121,8 @@ if (pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName)) {
 ## 6. 生命周期与线程
 
 - `onCreate` 建通知渠道；`onStartCommand` **先** `startForeground` **再**碰 native —— 5 秒窗口里不做耗时的事。
-- 当前骨架在 `onStartCommand` 里同步调 `GatewayRuntime.start(...)`。真实接入时 native 启动可能阻塞（读库、建 SQLite、起插件），**必须丢到工作线程**，成功后再更新通知文案；骨架保留同步调用是为了让接口形状先定下来。
-- `onStartCommand` 返回 `START_STICKY`：进程被系统回收后由系统拉起，但 **`intent` 为 null，参数全丢**。真实接入需要把 `home/ui/port` 持久化（SharedPreferences / DataStore），重启时读回来；骨架这里回落到默认值并在日志里 `Log.w` 标出来。
+- 当前实现在 `onStartCommand` 里同步调 `GatewayRuntime.start(...)`。native 启动可能阻塞（读库、建 SQLite、起插件），**理想上应丢到工作线程**，成功后再更新通知文案；现在保留同步调用是为了让接口形状先定下来（这条仍是待办，见第 9 节）。
+- `onStartCommand` 返回 `START_STICKY`：进程被系统回收后由系统拉起，但 **`intent` 为 null，参数全丢**。需要把 `home/ui/port` 持久化（SharedPreferences / DataStore），重启时读回来；现在回落到默认值并在日志里 `Log.w` 标出来（这条仍是待办）。
 - `onDestroy` 释放 WakeLock + `GatewayRuntime.stop()`，顺序不能反：先停网关再放锁，否则最后几毫秒的收尾可能被息屏打断。
 - 启动失败（错误码 ≠ 0）时**不留在前台空转**：没有网关就没有要守的进程，放锁、撤通知、`stopSelf()`，失败原因留在日志与 `GatewayRuntime.lastError` 里由 UI 展示。
 
@@ -128,27 +136,35 @@ if (pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName)) {
 | `-100` | `ERR_NOT_LOADED` | `libagent2api_server.so` 没加载上（ABI 不匹配 / 没打进 `jniLibs`）→ 看 `lastError` 原文 |
 | `-101` | `ERR_BAD_ARGS` | 参数不合法（`home` 空、端口越界）→ 这不是 native 报的，是 Kotlin 侧拦下的 |
 | `-102` | `ERR_NATIVE_CODE` | native 正常返回了一个非 0 码（它自己的错误分类）→ 查 native 日志 |
-| `-103` | `ERR_NATIVE_MISSING` | 库在但符号找不到 / 签名不符（native 侧还没实现时就是它） |
+| `-103` | `ERR_NATIVE_MISSING` | 库在但符号找不到 / 签名不符（`.so` 里的三个 JNI 符号没对上时会看到它） |
 
-## 8. 接入步骤（S5 要做的事）
+## 8. 接入步骤（2026-12-10 已全部落地）
 
-1. 把 `GatewayForegroundService.kt`、`GatewayRuntime.kt` 拷到
-   `desktop-tauri/mobile/android/app/src/main/java/com/agent2api/platform/`。
-2. 把 `manifest-additions.xml` 的两块合并进
+1. **已做**：三份 Kotlin 放在
+   `desktop-tauri/mobile/android/app/src/main/java/com/agent2api/platform/`
+   （`GatewayForegroundService.kt`、`GatewayRuntime.kt`、`LocalGatewayPlugin.kt`）；本目录的两份是早期副本。
+2. **已做**：`manifest-additions.xml` 的两块合并进
    `desktop-tauri/mobile/android/app/src/main/AndroidManifest.xml`
-   （**本次刻意没动它**，避免与其它分支在同一个文件上打架）。
-3. `app/build.gradle` 加 Kotlin 插件与依赖（清单见下节）。
-4. 交叉编译 `.so` 放进 `app/src/main/jniLibs/arm64-v8a/`，见 `build-notes.md`。
-5. `MainActivity` 里在 Android 13+ 申请 `POST_NOTIFICATIONS`（前台服务的通知同样受这个权限影响）。
-6. UI 侧：调用 `GatewayForegroundService.start(context, home, ui, port)`；
-   读 `GatewayRuntime.available/lastError` 做错误展示；设置页加第 4 节的白名单引导入口。
+   （`service android:foregroundServiceType="dataSync"` + `FOREGROUND_SERVICE` /
+   `FOREGROUND_SERVICE_DATA_SYNC` / `POST_NOTIFICATIONS` / `WAKE_LOCK`）。
+   仍**刻意没加** `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`（第 4 节那条引导还没有界面，权限先不加）。
+3. **已做**：`app/build.gradle` 已 `apply plugin: 'kotlin-android'`，`jvmTarget = 21`，
+   依赖见下节。
+4. **已做**：`.so` 由 `android-build.yml` 的 `native-lib` job 编出（crate：`platform/native/android`），
+   `assemble` 用 `download-artifact` 放进 `app/src/main/jniLibs/arm64-v8a/` 再打包，
+   并断言 APK 内存在 `lib/arm64-v8a/libagent2api_server.so`。仓库里**不入库** `.so`。
+5. **已做**：`MainActivity` 在 Android 13+ 申请 `POST_NOTIFICATIONS`。
+6. **已做**：JS 侧 `mobile/src/core/local-gateway.ts` 通过 Capacitor 插件 `LocalGateway`
+   （Android 实现是 `LocalGatewayPlugin.kt`，内部起 `GatewayForegroundService`）调 `start/stop/status`，
+   设置页入口在 `mobile/src/views/LocalGatewaySection.tsx`；`available/lastError` 直接用于错误展示。
+   第 4 节的电池优化白名单引导入口**仍未做**（见第 9 节）。
 
-### 依赖（接进 Gradle 时要加的）
+### 依赖（已接进 Gradle）
 
 ```groovy
 // app/build.gradle
 plugins {
-    id 'org.jetbrains.kotlin.android'          // 现在工程里没有 Kotlin 插件，必须加
+    id 'org.jetbrains.kotlin.android'          // 已经接进来了（见上）
 }
 
 android {
@@ -157,26 +173,27 @@ android {
 }
 
 dependencies {
-    // 三个文件只用到这里的 NotificationCompat / ContextCompat，没有别的第三方依赖
+    // 三个 Kotlin 文件只用到这里的 NotificationCompat / ContextCompat，没有别的第三方依赖
     implementation "androidx.core:core-ktx:$androidxCoreVersion"   // variables.gradle 里是 1.17.0
 }
 ```
 
 `NotificationCompat`、`ContextCompat`、`NotificationManagerCompat` 都在 `androidx.core:core`（`core-ktx` 带它）。不引 `lifecycle`、不引 `work-runtime`。
 
-## 9. 未实现 / 待办
+## 9. 落地状态 / 仍待办
 
 | 项 | 状态 |
 |---|---|
-| `libagent2api_server.so` native 实现 | **未实现**。`GatewayRuntime` 只有声明，`available` 恒为 `false` |
-| Manifest 实际合并 | **未做**。片段是文档形式，宿主 `AndroidManifest.xml` 一个字没动 |
-| Gradle / Kotlin 插件接入 | **未做**。三个 `.kt` 现在不在任何 module 的 source set 里 |
-| `onTimeout`（Android 15 6 小时上限） | 未写，见第 3 节 |
-| `start/stop` 参数持久化 | 未写，`START_STICKY` 重启后回落默认值 |
-| 通知文案 i18n | 骨架里是硬编码中文字面量，接入时要挪进 `strings.xml` 并按项目规则走 `t()` |
-| 小图标 | 骨架用系统内置 `android.R.drawable.stat_sys_download` 以保证自包含可编译；接入后换 `R.drawable.ic_stat_gateway`（单色矢量 24dp） |
-| 服务状态回传 UI | 现在只有日志 + `GatewayRuntime.lastError`，没有广播/Flow |
-| 真机验证 | **NOT RUN**。没有跑过 `./gradlew assembleDebug`，也没有上过设备 |
+| `libagent2api_server.so` native 实现 | **已落地（2026-12-10）**：`platform/native/android` 的 cdylib 提供三个 JNI 符号，CI 真编并打进 APK |
+| Manifest 实际合并 | **已做**：宿主 `AndroidManifest.xml` 里有 service 与四条权限（不含电池优化权限） |
+| Gradle / Kotlin 插件接入 | **已做**：`app/build.gradle` 已挂 `kotlin-android`，三份 `.kt` 在 source set 里 |
+| `onTimeout`（Android 15 6 小时上限） | **仍未写**，见第 3 节；S5 补 |
+| `start/stop` 参数持久化 | **仍未写**，`START_STICKY` 重启后回落默认值 |
+| 通知文案 i18n | **仍未做**，接入时要挪进 `strings.xml` 并按项目规则走 `t()` |
+| 小图标 | 仍用系统内置 `android.R.drawable.stat_sys_download`；计划换 `R.drawable.ic_stat_gateway`（单色矢量 24dp） |
+| 服务状态回传 UI | 仍只有 `GatewayRuntime.lastError` + 日志，没有广播/Flow |
+| 电池优化白名单引导入口 | **仍未做**（第 4 节的 UI 入口），所以 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 也没申请 |
+| 真机验证 | **NOT RUN**。没有上过设备；设备侧的 FGS 存活、`127.0.0.1:3065` 联通、6 小时上限都未验证 |
 
 ## 10. 端口与目录（单一真相源）
 
