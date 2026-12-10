@@ -406,8 +406,15 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 挂 protected：导出把全部凭证写进指定路径，导入整体替换数据库，
         // 都是 /api/config 级别敏感；文件由后端按壳选的路径直读直写
         // （大文件不过 HTTP，见 api::backup_api 的模块头）。
-        .route("/api/backup/export", post(api::backup_api::export_backup))
-        .route("/api/backup/import", post(api::backup_api::import_backup))
+        // GET 是新加的**配置**备份（明文 JSON 骨架，不含密钥，见 api::backup）；
+        // POST 仍是整库加密备份。同路径不同方法，互不影响。
+        .route(
+            "/api/backup/export",
+            post(api::backup_api::export_backup).get(api::backup::export_document),
+        )
+        // POST 由 api::backup 分流：body 带 format 的是配置导入（本切片新增），
+        // 不带的是整库恢复（原样转交 backup_api::import_backup，老前端零改动）。
+        .route("/api/backup/import", post(api::backup::import_document))
         // 恢复进度（前端轮询）：恢复是一次同步长调用，接口在结束时才返回，
         // 没有这条端点界面就只能显示一个不知道要转多久的「恢复中…」。
         .route("/api/backup/progress", get(api::backup_api::restore_progress))

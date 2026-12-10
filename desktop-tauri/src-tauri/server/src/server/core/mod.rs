@@ -78,6 +78,9 @@ pub mod auth_http;
 pub mod assistant_sessions;
 pub mod assistant_images;
 pub mod auto_checkin;
+// 配置备份 / 恢复：跨设备搬迁接入方式 / 服务器地址 / 白名单设置，绝不带密钥。
+// 整库备份在 `db::backup` —— 两条通道的分工见本模块头
+pub mod backup;
 pub mod beijing;
 pub mod billing;
 pub mod branding;
