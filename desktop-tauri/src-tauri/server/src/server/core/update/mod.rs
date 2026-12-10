@@ -33,10 +33,10 @@ use crate::server::{config, logging};
 
 pub use version::{
     api_base, asset_suffixes, assert_downloadable, compare_versions, desktop_shell,
-    installer_kind, installer_suffixes, is_prerelease_version, parse_version, pick_android_apk,
-    pick_asset_by_name, pick_installer, pick_ios_ipa, pick_listed_release, safe_file_name,
-    server_bundle_name, set_desktop_shell, UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES,
-    SOURCE_REPO,
+    installer_kind, installer_suffixes, is_oem_release, is_oem_version, is_prerelease_version,
+    parse_version, pick_android_apk, pick_asset_by_name, pick_installer, pick_ios_ipa,
+    pick_listed_release, safe_file_name, server_bundle_name, set_desktop_shell, update_repo,
+    UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES, SOURCE_REPO,
 };
 pub use integrity::{download_plan, parse_digest};
 

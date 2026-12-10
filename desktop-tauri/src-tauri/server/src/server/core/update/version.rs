@@ -52,12 +52,21 @@ pub const SOURCE_REPO: &str = "aimod-cc/Agent2API";
 /// 这是「没有可用 OEM 更新源」的信号，调用方据此显式报错并安全失败，
 /// 绝不回落到官网策略里那个可被远端改写的仓库名。
 pub fn update_repo() -> Option<String> {
-    match std::env::var(UPDATE_REPO_ENV) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
+    update_repo_from(std::env::var(UPDATE_REPO_ENV).ok().as_deref())
+}
+
+/// [`update_repo`] 的纯函数内核：给定环境变量原始值，返回生效的更新源。
+///
+/// `None` 表示环境变量未设置（走内置 OEM 仓库）；`Some` 为空 / 非法时返回
+/// `None`（无更新源）。抽出来是为了让「空值 = 无更新源」这条判据能直接单测，
+/// 不依赖进程级环境变量与测试执行顺序。
+pub fn update_repo_from(raw: Option<&str>) -> Option<String> {
+    match raw {
+        Some(value) => {
+            let trimmed = value.trim();
             is_repo_slug(trimmed).then(|| trimmed.to_string())
         }
-        Err(_) => Some(OEM_REPO.to_string()),
+        None => Some(OEM_REPO.to_string()),
     }
 }
 
@@ -991,5 +1000,23 @@ mod tests {
         assert!(!is_repo_slug("a/b/c")); // 多一段
         assert!(!is_repo_slug("/Aggregate-api")); // 空 owner
         assert!(!is_repo_slug("owner/repo name")); // 非法字符
+    }
+
+    #[test]
+    fn empty_or_malformed_update_repo_override_has_no_source() {
+        // 未设置环境变量 → 内置 OEM 仓库
+        assert_eq!(update_repo_from(None).as_deref(), Some(OEM_REPO));
+        // 显式设成空 / 空白 / 非法 slug → 无更新源，绝不回退上游
+        for raw in ["", "   ", "Aggregate-api", "a/b/c", "/Aggregate-api"] {
+            assert!(
+                update_repo_from(Some(raw)).is_none(),
+                "{raw:?} 应判为无可用 OEM 更新源"
+            );
+        }
+        // 合法覆写保留（运维显式配置时才可能指到别的仓库）
+        assert_eq!(
+            update_repo_from(Some(" hf805864818/Aggregate-api ")).as_deref(),
+            Some(OEM_REPO)
+        );
     }
 }

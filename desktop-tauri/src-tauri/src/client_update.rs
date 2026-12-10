@@ -8,18 +8,20 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, Once, OnceLock,
 };
 use std::time::Duration;
 
 use agent2api_server::server::config::UpdateChannels;
 use agent2api_server::server::core::update::{
     api_base, asset_suffixes, assert_downloadable, compare_versions, installer_kind,
-    installer_suffixes, is_prerelease_version, parse_digest, pick_installer, pick_listed_release,
-    safe_file_name, set_desktop_shell, website, DEFAULT_REPO, MAX_INSTALLER_BYTES, SOURCE_REPO,
+    installer_suffixes, is_oem_release, is_oem_version, is_prerelease_version, parse_digest,
+    pick_installer, pick_listed_release, safe_file_name, set_desktop_shell, update_repo, website,
+    MAX_INSTALLER_BYTES, SOURCE_REPO,
 };
+use agent2api_server::server::logging;
 use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tauri::AppHandle;
@@ -32,7 +34,13 @@ const REQUEST_TIMEOUT_MS: u64 = 25_000;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const RELEASE_LIST_PER_PAGE: u32 = 30;
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// 「官网强制更新目标不是 OEM 版本」的进程内一次性提示。
+///
+/// [`build_snapshot`] 会被状态轮询反复调用，每轮都打日志会把更新日志刷满；
+/// 这条规则一旦命中就是配置问题，只报一次够运维定位。
+static FORCE_TARGET_NOTICE: Once = Once::new();
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct ForceRule {
     minimum_version: Option<String>,
@@ -40,27 +48,24 @@ struct ForceRule {
     message: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct ForceUpdate {
     stable: ForceRule,
     beta: ForceRule,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// 官网 `app.json` 里与本机更新有关的那部分：只剩强制更新规则。
+///
+/// ── 为什么这里没有 `repo` ─────────────────────────────────────
+/// 官网策略过去带 `repo`，壳直接采信；远端只要把它指向上游发布仓库，
+/// OEM 客户端就会去上游找版本。更新源现在只认 [`update_repo`]
+/// （环境变量 → 内置 OEM 仓库），官网值在类型层面就进不来 —— 反序列化时
+/// 多出来的 `repo` 会被 serde 忽略，没有任何字段能读到它。
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct AppIndex {
-    repo: String,
     force_update: ForceUpdate,
-}
-
-impl Default for AppIndex {
-    fn default() -> Self {
-        Self {
-            repo: DEFAULT_REPO.to_string(),
-            force_update: ForceUpdate::default(),
-        }
-    }
 }
 
 impl AppIndex {
@@ -81,6 +86,20 @@ impl AppIndex {
             .unwrap_or(minimum)
             .trim();
         if compare_versions(target, minimum).is_none_or(|order| order < 0) {
+            return None;
+        }
+        // ── 强制更新目标也要过归属闸门 ─────────────────────────
+        // 官网把 `targetVersion` 写成上游 `3.6.6` 时，即使 CDN feed 不可用、
+        // 去 GitHub 取 `/releases/tags/v3.6.6` 也会被下面的 release 闸门
+        // 拒掉；但只拒 release 不够 —— `forceUpdate` 本身仍会把用户引到
+        // 上游下载页。目标版本号不归属 OEM 时，这条规则整条不生效。
+        if !is_oem_version(target) {
+            FORCE_TARGET_NOTICE.call_once(|| {
+                logging::log(
+                    "[ClientUpdate]",
+                    &format!("强制更新目标 {target} 不归属 OEM，已忽略该规则"),
+                );
+            });
             return None;
         }
         Some(json!({
@@ -314,20 +333,9 @@ fn parse_app_index(value: &Value) -> Option<AppIndex> {
     if value.get("schema").and_then(Value::as_u64) != Some(1) {
         return None;
     }
-    let index: AppIndex = serde_json::from_value(value.get("app")?.clone()).ok()?;
-    let mut parts = index.repo.split('/');
-    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
-        return None;
-    };
-    if ![owner, repo].iter().all(|part| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    }) {
-        return None;
-    }
-    Some(index)
+    // 只取 `forceUpdate`。官网策略里的 `repo` 不再解析，也不再校验 ——
+    // 更新源由 [`update_repo`] 决定，官网值即使存在也只是被丢弃的未知字段。
+    serde_json::from_value(value.get("app")?.clone()).ok()
 }
 
 async fn resolve_app_index() -> AppIndex {
@@ -356,7 +364,37 @@ async fn resolve_app_index() -> AppIndex {
     guard.app_index.clone()
 }
 
+fn log_oem_rejected(origin: &str, release: &Value) {
+    let tag = release
+        .get("tag_name")
+        .or_else(|| release.get("tag"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    logging::log(
+        "[ClientUpdate]",
+        &format!("上游版本被 OEM 闸门拒绝：origin={origin} tag={tag}"),
+    );
+}
+
+/// OEM 归属闸门：非 OEM 的 release 一律不进更新候选。
+///
+/// 返回 `None` 时调用方按「无更新」处理。日志带上来源与 tag，用来区分
+/// 「上游把版本推进了更新源」与「更新源本身没发布」——两者在界面上的
+/// 结果都是「无更新」，但排障时原因完全不同。
+fn gate_oem_release(release: Value, origin: &str) -> Option<Value> {
+    if is_oem_release(&release) {
+        return Some(release);
+    }
+    log_oem_rejected(origin, &release);
+    None
+}
+
 fn remember_release_digests(payload: &Value, repository: &str) {
+    // 校验值只从 OEM 发布里取：非 OEM release 即使挂着同名资产，也不该
+    // 为它建立「可信摘要」—— 那是下载放行的依据。
+    if !is_oem_release(payload) {
+        return;
+    }
     let Some(tag) = payload.get("tag_name").and_then(Value::as_str) else {
         return;
     };
@@ -438,6 +476,10 @@ async fn resolve_trusted_digest(url: &str) -> Option<(String, u64)> {
     let endpoint = format!("{}/repos/{repository}/releases/tags/{tag}", api_base());
     let (status, payload) = fetch_json(&endpoint, 15_000).await.ok()?;
     if !status.is_success() {
+        return None;
+    }
+    if !is_oem_release(&payload) {
+        log_oem_rejected("github/tags", &payload);
         return None;
     }
     remember_release_digests(&payload, &repository);
@@ -531,6 +573,13 @@ async fn fetch_release(
             } else {
                 pick_listed_release(items, channels).cloned()
             };
+            // CDN feed 里的候选也统一过闸门：`pick_listed_release` 已经挡过
+            // 列表路径，这里再挡一次是给强制更新 target 与未来新增的挑选
+            // 分支兜底 —— 任何要变成 `release_json` 的对象都必须先归属 OEM。
+            let picked = match picked {
+                Some(release) => gate_oem_release(release, "cdn"),
+                None => None,
+            };
             if picked.is_some() || required.is_none() {
                 if let Some(release) = picked.as_ref() {
                     remember_release_digests(release, repository);
@@ -587,6 +636,14 @@ async fn fetch_release(
             || is_prerelease_version(payload["tag_name"].as_str().unwrap_or(""));
         (payload["draft"] != true && channels.accepts(prerelease)).then_some(payload)
     };
+    // 所有从 GitHub 取回来的单对象 release（`/releases/latest`、强制更新
+    // 的 `/releases/tags/...`、beta 列表里挑出来的那一版）都在这里过闸门。
+    // `/releases/latest` 只保证「不是 draft / prerelease」，不保证归属；
+    // 上游把 `3.6.6` 发成 latest 时，这一层是最后一道防线。
+    let raw = match raw {
+        Some(release) => gate_oem_release(release, "github"),
+        None => None,
+    };
     if let Some(release) = raw.as_ref() {
         remember_release_digests(release, repository);
     }
@@ -596,11 +653,20 @@ async fn fetch_release(
 fn build_snapshot(current_version: &str) -> Value {
     set_desktop_shell(true);
     let channels = current_channels(current_version);
+    let configured_repo = update_repo();
     let guard = lock();
     let channel_current = guard.latest_channels == Some(channels);
-    let force_update = guard.app_index.required(current_version);
-    let latest = if channel_current || force_update.is_some() {
-        guard.latest.clone()
+    // 没有可用 OEM 更新源时，强制更新规则同样不生效：官网策略只能决定
+    // 「旧版本要不要被拦」，不能决定「去哪装新版」。
+    let force_update = if configured_repo.is_some() {
+        guard.app_index.required(current_version)
+    } else {
+        None
+    };
+    let latest = if configured_repo.is_some() && (channel_current || force_update.is_some()) {
+        // 缓存里也再筛一遍归属：`fetch_release` 已经挡过，但状态快照是
+        // 另一个出口，不能假设写缓存的那条路径永远正确。
+        guard.latest.clone().filter(is_oem_release)
     } else {
         None
     };
@@ -674,7 +740,7 @@ fn build_snapshot(current_version: &str) -> Value {
             "expectedSuffixes": installer_suffixes(),
             "expectedName": Value::Null,
         },
-        "repository": guard.app_index.repo,
+        "repository": configured_repo.unwrap_or_default(),
         "sourceRepository": SOURCE_REPO,
         "downloadSupported": asset.is_some(),
         "installerKind": installer_kind(),
@@ -815,6 +881,18 @@ pub async fn client_update_status(app: AppHandle) -> Result<Value, String> {
     Ok(build_snapshot(&current))
 }
 
+/// 没有可用 OEM 更新源时，把检查状态收敛到「无更新」。
+///
+/// 清掉上一轮缓存而不是留着：否则上一次从上游拿到的 `latest` 会继续
+/// 显示成可升级版本，等于从缓存绕过了 OEM 闸门。
+fn mark_no_update_source(guard: &mut State, channels: UpdateChannels) {
+    guard.checking = false;
+    guard.latest = None;
+    guard.latest_channels = Some(channels);
+    guard.checked_at = now_ms();
+    guard.last_error = None;
+}
+
 #[tauri::command]
 pub async fn client_update_check(app: AppHandle) -> Result<Value, String> {
     let current = app.package_info().version.to_string();
@@ -827,9 +905,22 @@ pub async fn client_update_check(app: AppHandle) -> Result<Value, String> {
         guard.checking = true;
         guard.last_attempt_at = now_ms();
     }
+    // 更新源只认 OEM 配置。环境变量为空 / 不是合法 owner/repo 时按
+    // 「无更新源」处理 —— 绝不回退到官网 app.json 里那个可被远端改写的仓库。
+    let Some(repository) = update_repo() else {
+        logging::log(
+            "[ClientUpdate]",
+            "未配置可用的 OEM 更新源，按无更新处理（不会回退到上游仓库）",
+        );
+        {
+            let mut guard = lock();
+            mark_no_update_source(&mut guard, channels);
+        }
+        return Ok(build_snapshot(&current));
+    };
     let index = resolve_app_index().await;
     let required = index.required(&current);
-    let outcome = fetch_release(&index.repo, channels, required.as_ref()).await;
+    let outcome = fetch_release(&repository, channels, required.as_ref()).await;
     {
         let mut guard = lock();
         guard.checking = false;
@@ -958,4 +1049,98 @@ pub async fn client_run_installer(
     force: Option<bool>,
 ) -> Result<Value, String> {
     crate::exit::run_installer_with_options(app, path, restart, force.unwrap_or(false)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn raw_release(tag: &str, name: &str) -> Value {
+        json!({ "tag_name": tag, "name": name, "assets": [] })
+    }
+
+    #[test]
+    fn upstream_release_is_rejected_by_oem_gate() {
+        let upstream = raw_release("v3.6.4", "Agent2API 3.6.4");
+        assert!(!is_oem_release(&upstream));
+        assert!(
+            gate_oem_release(upstream, "unit-test").is_none(),
+            "上游 release 不得成为更新候选"
+        );
+    }
+
+    #[test]
+    fn oem_release_is_accepted() {
+        let oem = raw_release("v3.6.4-oem.2", "OEM 3.6.4-oem.2");
+        let accepted = gate_oem_release(oem, "unit-test").expect("OEM release 应被接受");
+        assert_eq!(accepted["tag_name"], json!("v3.6.4-oem.2"));
+        assert!(!is_prerelease_version(
+            accepted["tag_name"].as_str().unwrap_or("")
+        ));
+    }
+
+    #[test]
+    fn app_index_repo_no_longer_selects_update_source() {
+        let raw = json!({
+            "schema": 1,
+            "app": {
+                "repo": "Agent2Builder/agent2api-releases",
+                "forceUpdate": {
+                    "stable": {
+                        "minimumVersion": "3.6.4-oem.1",
+                        "targetVersion": "3.6.4-oem.2"
+                    }
+                }
+            }
+        });
+        let index = parse_app_index(&raw).expect("官网策略应能解析");
+        let serialized = serde_json::to_value(&index).expect("AppIndex 应可序列化");
+        assert!(
+            serialized.get("repo").is_none(),
+            "官网 app.json 的 repo 必须被丢弃，更新源只能来自 OEM 配置"
+        );
+        assert_eq!(
+            index.force_update.stable.target_version.as_deref(),
+            Some("3.6.4-oem.2"),
+            "非仓库字段（强制更新规则）仍应保留"
+        );
+    }
+
+    #[test]
+    fn missing_update_repo_means_no_update() {
+        // update_repo 返回 None 时 client_update_check 走 mark_no_update_source：
+        // 上一轮缓存（哪怕来自上游）必须被清掉，界面按「无更新」呈现。
+        let mut state = State {
+            latest: Some(json!({ "tag": "3.6.4" })),
+            checking: true,
+            last_error: Some("上一轮残留".to_string()),
+            ..State::default()
+        };
+        mark_no_update_source(&mut state, UpdateChannels { stable: true, beta: false });
+        assert!(state.latest.is_none());
+        assert!(state.last_error.is_none());
+        assert!(!state.checking);
+        assert!(state.checked_at > 0);
+    }
+
+    #[test]
+    fn force_update_target_from_upstream_is_ignored() {
+        let index = parse_app_index(&json!({
+            "schema": 1,
+            "app": {
+                "forceUpdate": {
+                    "stable": {
+                        "minimumVersion": "3.6.6",
+                        "targetVersion": "3.6.6"
+                    }
+                }
+            }
+        }))
+        .expect("官网策略应能解析");
+        assert!(
+            index.required("3.6.4-oem.1").is_none(),
+            "上游 targetVersion 不得把 OEM 客户端引去升级"
+        );
+    }
 }
