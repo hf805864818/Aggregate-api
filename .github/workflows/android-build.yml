@@ -7,8 +7,9 @@ name: android-build
 # platform/android/*.kt 与 capacitor.config.ts 改了都不触发 —— 而 Kotlin
 # 正是这个 job 想守的东西。现在 push 与 PR 用同一份 paths。
 #
-# 注意：本 job 产出的是 Capacitor 外壳 + web 产物，不含本机网关的
-# libagent2api_server.so（native crate 尚未创建）。不要把它当成"本机模式已验证"。
+# 注意：assemble 产出的是 Capacitor 外壳 + web 产物，不含本机网关的
+# libagent2api_server.so —— 那份 .so 由下面的 native-lib 单独编译，且还没进
+# jniLibs。两条 job 都跑绿也不等于"本机模式已验证"。
 #
 # 非阻塞：不在分支保护的 required checks 里；等这条链稳定跑绿若干次再考虑加。
 
@@ -27,6 +28,7 @@ on:
       - 'desktop-tauri/mobile/tsconfig.app.json'
       - 'desktop-tauri/mobile/public/**'
       - 'platform/android/**'
+      - 'platform/native/android/**'
       - '.github/workflows/android-build.yml'
   pull_request:
     branches: [main, beta]
@@ -41,6 +43,7 @@ on:
       - 'desktop-tauri/mobile/tsconfig.app.json'
       - 'desktop-tauri/mobile/public/**'
       - 'platform/android/**'
+      - 'platform/native/android/**'
       - '.github/workflows/android-build.yml'
 
 permissions:
@@ -121,6 +124,137 @@ jobs:
         with:
           name: app-debug-apk
           path: desktop-tauri/mobile/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  # ── 新增：真编一次 libagent2api_server.so ──────────────────────────────
+  # 与上面的 assemble 完全独立：不跑 Gradle、不产出 APK，只回答一个问题 ——
+  # Rust 侧能不能交叉编译出**符号与段对齐都正确**的 arm64 产物。
+  #
+  # 为什么用 --manifest-path 而不是 cd 进 desktop-tauri/src-tauri：
+  # 新 crate 自成 workspace（那边 release 是 panic = "abort"，而 JNI 入口必须
+  # panic = "unwind"，profile 只认 workspace 根，两者不可兼得）。见
+  # platform/native/android/Cargo.toml 与同目录 README.md 第 4 节。
+  #
+  # 跑绿不等于本机模式可用：.so 还没进 app/src/main/jniLibs/arm64-v8a/。
+  native-lib:
+    name: native-lib (libagent2api_server.so · arm64-v8a · 16 KB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust + aarch64-linux-android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # 独立 workspace + 独立 target-dir（见下面 CARGO_TARGET_DIR）
+          workspaces: platform/native/android -> target/android-native
+          key: android-native-arm64
+
+      # 镜像自带的 NDK 版本会变，先 ls 再决定用哪个；没有就按 build-notes 的
+      # r27（27.2.12479018）装一份。r27 支持但不默认 16 KB 页对齐。
+      - name: 定位 NDK（自带优先，缺失时装 r27）
+        id: ndk
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID SDK: $SDK"
+          echo "镜像自带 NDK:"
+          ls "$SDK/ndk" 2>/dev/null || echo "(无 ndk 目录)"
+          NDK=""
+          if [ -d "$SDK/ndk" ]; then
+            NDK=$(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+            echo "::notice::镜像缺完整 NDK，安装 ndk;27.2.12479018"
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+            NDK="$SDK/ndk/27.2.12479018"
+          fi
+          if [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+            echo "::error::NDK toolchain 不存在：$NDK"
+            exit 1
+          fi
+          echo "使用 NDK: $NDK"
+          echo "ndk=$NDK" >> "$GITHUB_OUTPUT"
+
+      - name: 配置交叉编译（API 24 · 16 KB 页对齐）
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${{ steps.ndk.outputs.ndk }}/toolchains/llvm/prebuilt/linux-x86_64"
+          CLANG="$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+          if [ ! -x "$CLANG" ]; then
+            echo "::error::缺链接器 $CLANG"
+            ls "$TOOLCHAIN/bin" | head -n 30
+            exit 1
+          fi
+          echo "ANDROID_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$CLANG" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$TOOLCHAIN/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target/android-native" >> "$GITHUB_ENV"
+          # `24` 是「最低 API 24」，不是 NDK 版本号。
+          "$CLANG" --version | head -n 1
+
+      - name: cargo build（release · aarch64-linux-android）
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-linux-android \
+            --manifest-path platform/native/android/Cargo.toml -p agent2api-android
+
+      - name: 校验产物（三个 JNI 符号 · LOAD 段 16 KB 对齐）
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_TOOLCHAIN"
+          SO="$CARGO_TARGET_DIR/aarch64-linux-android/release/libagent2api_server.so"
+          if [ ! -f "$SO" ]; then
+            echo "::error::产物不存在：$SO"
+            find "$CARGO_TARGET_DIR" -maxdepth 5 -name "*.so" 2>/dev/null || true
+            exit 1
+          fi
+          ls -l "$SO"
+          echo "sha256: $(sha256sum "$SO" | cut -d" " -f1)"
+          file "$SO"
+
+          echo "── JNI 符号（必须是 .dynsym 里的已定义符号）"
+          SYMS=$("$TOOLCHAIN/bin/llvm-nm" -D --defined-only "$SO")
+          echo "$SYMS" | grep -E 'Java_com_agent2api_platform_JniBridge_' || echo "(无匹配)"
+          for sym in start stop isRunning; do
+            PAT="Java_com_agent2api_platform_JniBridge_$sym"
+            if echo "$SYMS" | grep -E "$PAT$" > /dev/null; then
+              echo "OK   $PAT"
+            else
+              echo "::error::缺 JNI 符号 $PAT"
+              exit 1
+            fi
+          done
+
+          echo "── LOAD 段对齐（16 KB 页 = 0x4000）"
+          LOADS=$("$TOOLCHAIN/bin/llvm-readelf" -lW "$SO" | grep -E '^[[:space:]]*LOAD')
+          echo "$LOADS"
+          COUNT=$(echo "$LOADS" | grep -c . || true)
+          if [ "${COUNT:-0}" -lt 1 ]; then
+            echo "::error::解不出 LOAD 段：readelf 输出格式变了？"
+            exit 1
+          fi
+          if echo "$LOADS" | grep -qvE '0x4000[[:space:]]*$'; then
+            echo "::error::存在 LOAD 段 Align 不是 0x4000（16 KB 未生效）"
+            exit 1
+          fi
+          echo "OK   全部 $COUNT 个 LOAD 段 Align 0x4000"
+
+      - name: 上传 libagent2api_server.so
+        uses: actions/upload-artifact@v4
+        with:
+          # 这个名字就是 Kotlin 侧 System.loadLibrary 认的文件名
+          name: libagent2api_server.so
+          path: target/android-native/aarch64-linux-android/release/libagent2api_server.so
           if-no-files-found: error
           overwrite: true
           retention-days: 7
