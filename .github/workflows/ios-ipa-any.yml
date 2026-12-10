@@ -51,7 +51,8 @@ jobs:
         if: steps.probe.outputs.exists == 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: rustup target add aarch64-apple-ios
+      - name: rustup toolchain install 1.92 --profile minimal --target aarch64-apple-ios
+          rustup target add aarch64-apple-ios --toolchain 1.92
         if: steps.probe.outputs.exists == 'true'
         run: |
           rustup target add aarch64-apple-ios

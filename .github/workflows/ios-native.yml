@@ -75,7 +75,10 @@ jobs:
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
 
-      - name: rustup target add aarch64-apple-ios
+      - name: # Rust 1.100 自带 LLVM 23，Xcode 16.4/26.6 的 nm 都读不了它生成的 DWARF 属性。
+          # 这里钉到 1.92（LLVM 版本落在 Apple 工具链能读的范围内）。
+          rustup toolchain install 1.92 --profile minimal --target aarch64-apple-ios
+          rustup target add aarch64-apple-ios --toolchain 1.92
         run: |
           rustup target add aarch64-apple-ios
           rustup target list --installed | grep '^aarch64-apple-ios$'
@@ -93,7 +96,7 @@ jobs:
           key: ios-native-${{ matrix.runner }}
           cache-on-failure: true
 
-      - name: cargo build --release --target aarch64-apple-ios
+      - name: cargo +1.92 build --release --target aarch64-apple-ios
         run: |
           set -eo pipefail
           cargo build --release \
