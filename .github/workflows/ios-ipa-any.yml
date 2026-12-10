@@ -49,7 +49,9 @@ jobs:
       - name: 生成占位桩静态库
         run: |
           set -eo pipefail
-          DEST="desktop-tauri/mobile/ios/App/Frameworks"
+          # Run Script 的 PREBUILT 是 $SRCROOT/App/LocalGateway/libagent2api_server.a，
+          # 必须放这里它才会拷进 $(BUILT_PRODUCTS_DIR) 供 -lagent2api_server 找到。
+          DEST="desktop-tauri/mobile/ios/App/App/LocalGateway"
           mkdir -p "$DEST"
           WORK=$(mktemp -d)
           cat > "$WORK/stub.c" <<'STUB'
