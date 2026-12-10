@@ -516,7 +516,7 @@ fn profiles_write_requires_session_or_unrestricted_key() {
                     StatusCode::FORBIDDEN,
                     "POST /api/profiles（受限 Key）应 403: {body}"
                 );
-                assert_eq!(body["success"], json!(false));
+                // 403 由中间件直接返回，不是 management 信封，故只断言状态码。
 
                 // 写：owner/admin（本机会话）→ 放行并创建成功
                 let session = crate::server::access::local_session::issue()
