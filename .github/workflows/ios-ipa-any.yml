@@ -1,10 +1,24 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 name: ios-ipa-any
 
-# 与 ios-ipa 同一条构建，但用 matrix 同时排两个 macOS 标签（macos-26 / macos-15；
-# macos-14 实测 1 秒内被取消已去掉）：单标签排队 15 分钟就会被取消（本仓库实测多次），
-# 并行两个能显著提高拿到机器的概率。谁先跑完谁出包；其余 job 可手动取消。
+# 与 ios-ipa 同一条构建，但用 matrix 同时排三个 macOS 标签（macos-26 / macos-15 / macos-latest）。
+# 为什么这么排：本仓库 macOS runner 分配率极低。实测 #22–#25 连续 4 次运行、8 条腿全部在排队
+# 约 15 分钟后被 cancelled（steps=0、无 runner 名、无日志），历史上只有 #21 成功过。并行多排标签，
+# 谁先拿到机器谁出包；其余腿被取消不影响已出的 artifact（判红前先看有没有 artifact，别只看结论）。
+#
+# 关于第三个标签 macos-latest —— 已核对，不是随手加的：
+#   · 仓库内没有任何一条运行真的排到过 macos-latest，本仓库没有实测数据，只能按上游标签表判断；
+#   · 按 actions/runner-images 的标签表，`macos-latest` 当前指向 macOS 26 Arm64，即与显式
+#     `macos-26` 是同一个镜像。所以它大概率不会带来新的容量池，价值在于：
+#       a) 多占一个标签队列，碰运气（队列是分开的）；
+#       b) 上游把 `-latest` 挪到新 OS 时自动跟进，不用改本文件。
+#   · 它是「通配标签」，随时可能被上游改指（包括改到 x64 池）。**架构一律以日志为准**：
+#     下面第一条 run 就会打印 runner= / os= / arch=，不要按标签名猜架构。
+#   · 若三条 arm64 标签长期都排不上，真正的另一个池是 x64 镜像（`macos-15-intel` / `macos-26-intel`，
+#     与上面三个是不同镜像）。本次未纳入，留作后续选项。
 
+# 不要加 push / pull_request 触发：每次合并都会变成一次 macOS 排队，而这里的队列本来就拿不到机器。
+# 需要补跑时用 retry-ipa.yml（每 6 小时按需派发）或手动 gh workflow run。
 on:
   workflow_dispatch:
 
@@ -17,11 +31,30 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     strategy:
+      # 三条腿互不牵连：一条被取消/失败，另外两条继续排队。
       fail-fast: false
+      # 三条腿同时进各自的标签队列（默认也是 3，这里写死避免以后加腿时排队变慢）。
+      max-parallel: 3
       matrix:
-        # macos-14 在本仓库实测 1 秒内被取消（label 不可调度），去掉。
-        runner: [macos-26, macos-15]
+        include:
+          # artifact 名与 release.yml 的取件名对齐：只有 App-ipa / App-ipa-macos-15 /
+          # App-ipa-macos-26 三个名字会被 release.yml 取走。
+          - runner: macos-26
+            artifact: App-ipa-macos-26
+          - runner: macos-15
+            artifact: App-ipa-macos-15
+          # macos-latest 腿用 canonical 名 App-ipa：release.yml 取件时按
+          # App-ipa → App-ipa-macos-15 → App-ipa-macos-26 依次尝试，用这个名字，
+          # 即使只有这一条腿排上，release.yml 不改也能取到包。
+          - runner: macos-latest
+            artifact: App-ipa
     steps:
+      # 排队被取消时整条 job 是 steps=0、日志为空、没有 runner 名；下面这一行是
+      # 「真的分配到了 runner」的唯一凭据（也顺便给出真实架构，用来校验 macos-latest 到底排到哪个池）。
+      - name: 记录 runner 身份
+        run: |
+          echo "runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"
+
       - uses: actions/checkout@v4
 
       - name: 安装 Node
@@ -111,7 +144,7 @@ jobs:
       - name: 上传 IPA
         uses: actions/upload-artifact@v4
         with:
-          name: App-ipa-${{ matrix.runner }}
+          name: ${{ matrix.artifact }}
           path: App.ipa
           if-no-files-found: error
           overwrite: true

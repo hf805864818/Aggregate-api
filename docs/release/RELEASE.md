@@ -94,7 +94,7 @@ git push origin HEAD && git push origin oem-v3.6.4-oem.2
 `release.yml` 内部还会**派发**两条（它们没有 tag 触发）：
 
 - `android-build.yml` —— 出 `app-debug-apk`（必需；`assemble` 依赖 `native-lib` 的 `.so`，两个 job 要一起绿）
-- `ios-ipa-any.yml` —— 只在「这个提交上没有可复用的 iOS 运行」时才派发（matrix 并行 `macos-26`/`macos-15`）
+- `ios-ipa-any.yml` —— 只在「这个提交上没有可复用的 iOS 运行」时才派发（matrix 并行 `macos-26`/`macos-15`/`macos-latest`，见 §5.3）
 
 **iOS 队列能复用就复用**：tag 一推 `ios-ipa.yml` 已经在排队，`release.yml` 会先找这个提交上已有的运行直接用，不重复占 macOS 名额。
 
@@ -154,10 +154,10 @@ gh release edit "$TAG" --draft=false
 | 现象 | 原因 | 影响 |
 |---|---|---|
 | iOS job 在 15 分钟内被取消 | 本仓库实测 macOS 标签分配率低（`ios-build.yml` 注释记录 12.5%），`macos-14` 甚至 1 秒内被取消 | IPA 缺失 |
-| `ios-ipa-any` 整体结论 `failure`，但其实已出包 | matrix 两条腿只要有一条失败，整体就算失败 | 别只看结论，要看有没有 artifact |
+| `ios-ipa-any` 整体结论 `failure`，但其实已出包 | matrix 三条腿只要有一条失败/被取消，整体就算失败 | 别只看结论，要看有没有 artifact |
 | `release.mjs` 里 iOS 步骤 `::warning::` | 就是上面的情况 | Release 照常发布，仅缺 IPA |
 
-`release.yml` 对 iOS 的处理是**尽力而为**：先复用已有运行，再派发 `ios-ipa-any.yml`（并行两条标签提高命中率），
+`release.yml` 对 iOS 的处理是**尽力而为**：先复用已有运行，再派发 `ios-ipa-any.yml`（并行三条标签提高命中率），
 取件时逐个尝试 `App-ipa` / `App-ipa-macos-15` / `App-ipa-macos-26`，**matrix 单腿成功也能取到包**。
 取不到就带警告继续，Release 正文里写明缺 IPA —— 不会因为 macOS 排队问题堵死整个发布。
 
@@ -170,7 +170,7 @@ gh release edit "$TAG" --draft=false
 
 ```bash
 TAG=oem-v3.6.4-oem.2
-gh workflow run ios-ipa-any.yml --ref "$TAG"        # 排队两条标签，谁先跑完谁出包
+gh workflow run ios-ipa-any.yml --ref "$TAG"        # 排队三条标签，谁先跑完谁出包
 gh run list --workflow=ios-ipa-any.yml --limit 3    # 等它绿
 
 # 有包了，重投发布：复现同样的产物 + 覆盖上传资产
@@ -209,6 +209,97 @@ gh workflow run release.yml --ref "$TAG" \
 1. **不要重新打 tag**。tag 已指向某个提交，重打会让「已发布的包」和「源码」对不上。
 2. **重投必须带 `--ref <tag>`**。忘了带会检出 `main`，`preflight` 的 HEAD↔tag 校验会直接拦掉（这是故意的护栏）。
 3. **不要删 tag 重推**。真要换代码就发 `oem.N+1`，用新 tag 走一遍。
+
+### 5.3 排队被取消（steps=0）怎么办
+
+**先分清两件事**：`cancelled` 有两种，处置完全不同。
+
+| 判据 | 含义 | 处置 |
+|---|---|---|
+| job 显示 `cancelled`、**steps=0**、无 runner 名、日志为空，且从排队到被取消约 15 分钟 | **从没分配到 runner**，GitHub 侧排队超时 | 重投（§5.3.2 / §5.3.3），不是代码问题 |
+| job 跑起来了（steps>0）但某步 `::error::` 退出 | 真的构建失败 | 按报错修，与 runner 无关 |
+
+`ios-ipa-any.yml` 现在的第一条 run 会打印 `runner=<名字> os=... arch=...`。**日志里有这一行 = 真的拿到了机器**；
+没有这一行（日志整个为空、steps=0）= 排队被取消。看结论之前先看这一行，别把排队问题当成构建问题去查。
+
+#### 5.3.1 现状数据（2026-12-10 实测）
+
+当时矩阵只有两条腿（`macos-26` / `macos-15`）：
+
+| 运行 | 时间（UTC） | `ipa (macos-26)` | `ipa (macos-15)` |
+|---|---|---|---|
+| #25 | 15:33 | cancelled / steps=0 | cancelled / steps=0 |
+| #24 | 14:35 | cancelled / steps=0 | cancelled / steps=0 |
+| #23 | 14:35 | cancelled / steps=0 | cancelled / steps=0 |
+| #22 | 14:17 | cancelled / steps=0 | cancelled / steps=0 |
+| #21 | 05:52 | **success**（15 steps，出了 IPA） | **success**（15 steps，出了 IPA） |
+
+- 连续 4 次运行（#22–#25）、8 条腿，全部在排队 **15 分钟 09 秒**后被取消，一条都没分配。
+- 这 4 次的 workflow 整体结论是 `failure`，但**没有任何一条腿真的跑过** —— 看到 `failure` 先去 `gh run view --json jobs` 确认 steps 数。
+- 只有 #21 成功过，产出 `App-ipa-macos-15` / `App-ipa-macos-26` 两个 artifact。历史上这是极少数命中。
+- 结论：这是**仓库级的 macOS runner 供给问题**（同一时段 `rust-tests` 的 macOS 腿同样被取消，已从矩阵移除），不是本 workflow 写错了。
+
+#### 5.3.2 自动重投：`retry-ipa.yml`
+
+`retry-ipa.yml` 每 6 小时（`0 */6 * * *`，UTC）自动判定一次，**不需要人盯**：
+
+```
+最近一次 ios-ipa-any 运行
+  ├─ 还在排队/执行（status != completed） → 什么都不做（避免叠第二份）
+  ├─ 结论是 success                      → 什么都不做
+  └─ 结论是 failure / cancelled / timed_out
+        └─ 7 天内有没有可用的 App-ipa* artifact？
+              ├─ 有（默认要求来自当前 main head） → 什么都不做，包已经有了
+              └─ 没有                            → 重新派发 ios-ipa-any（--ref main）
+```
+
+设计要点：
+
+- **只补缺，不覆盖**：只要 7 天内已经有可用的 `App-ipa*`，就不再占 macOS 队列。
+- **不叠罗汉**：上一次重投还在排队时，判定直接跳过（第 1 条就不满足）。
+- **默认按 head 严格匹配**：`MATCH_HEAD: 'true'` 要求 artifact 来自**当前 main head** 的运行。这样 main 一推进就会补包；如果你要的是「7 天内有过包就不再管」，把 `retry-ipa.yml` 的 `MATCH_HEAD` 改成 `'false'`。
+- **不触发其它 CI**：`ios-ipa-any.yml` 仍然**只有** `workflow_dispatch`（没有 `push`）。每次合并都排一次 macOS 队只会把队列占满，所以重投职责单独放在 `retry-ipa.yml` 的定时任务里。
+- `schedule` 只在**默认分支（main）**上生效；分支上的 `retry-ipa.yml` 不会自己跑。
+
+手动跑一次（建议先 `dry_run` 看判定）：
+
+```bash
+gh workflow run retry-ipa.yml --ref main -f dry_run=true   # 只打印判定，不派发
+gh workflow run retry-ipa.yml --ref main                   # 真重投
+gh run list --workflow=retry-ipa.yml --limit 3             # 看结果
+```
+
+`force=true` 跳过结论与 artifact 检查（只要没有正在跑的运行就派发），用于「明明有旧包但我就是要新包」：
+
+```bash
+gh workflow run retry-ipa.yml --ref main -f force=true
+```
+
+#### 5.3.3 手动重投
+
+不依赖 `retry-ipa.yml`，直接重跑构建即可（与 §5.2 一致；补 IPA 之后照样要重投 `release.yml` 才会挂到 Release 上）：
+
+```bash
+gh workflow run ios-ipa-any.yml --ref main
+gh run list --workflow=ios-ipa-any.yml --limit 3
+```
+
+矩阵现在三条腿同时排（`max-parallel: 3`、`fail-fast: false`）：
+
+| 标签 | 说明 |
+|---|---|
+| `macos-26` | 显式版本标签 |
+| `macos-15` | 显式版本标签 |
+| `macos-latest` | **通配标签**：上游当前指向 macOS 26 Arm64（与 `macos-26` 同镜像），所以不保证多一个容量池；真实架构以日志里 `arch=` 那行为准 |
+
+**三条腿里任意一条成功就有包**，其余腿被取消不影响 artifact。所以重投后不要因为整体结论是 `failure` 就重投第二遍 —— 先 `gh run view <run-id>` 看有没有 `App-ipa*`。
+
+#### 5.3.4 不要做的事
+
+1. **不要删 tag 重新推**。tag 一推就会再触发 `release.yml` + `ios-ipa.yml`（`push.tags: oem-v*`），在 macOS 队列如此紧张的情况下等于又占一次名额；而且 tag 重指会让「已发布的包」和「源码」对不上（与 §5.2 纪律第 3 条同一条）。
+   要新代码就发 `oem.N+1`，要重投就 `gh workflow run`（本节的命令）。
+2. **不要给 `ios-ipa-any.yml` 加 `push: branches: [main]`**。每次合并都会变成一次排队，队列本来就拿不到机器，只会让真正需要的那次排得更后面。
+3. **不要靠「再推一次代码」来重投**。重投是派发 workflow，不是造一个空提交。
 
 ---
 
@@ -258,7 +349,7 @@ git push origin HEAD
 | `build-android` 报 `libagent2api_server.so` 缺失 | `native-lib` job 失败 | 看 `native-lib` 日志（libclang / NDK 定位），本 workflow 无需改 |
 | 取件报 artifact 不存在 | 构建运行成功但产物已过 7 天保留期 | 重投 `release.yml`，它会重新派发 |
 | `publish` 报「没取到 APK」 | `release-apk` 转存失败 | 看 `build-android` 的「转存给 publish」步骤 |
-| Release 里 IPA 缺失 | macOS runner 没排上 | §5.2 重投，不影响其它资产 |
+| Release 里 IPA 缺失 | macOS runner 没排上 | §5.3 重投（先看 steps 数分排队/真失败），不影响其它资产 |
 | 重投后 Release 变回 draft | 未显式传 `publish=true`，这是防止误替换线上资产的默认行为 | 验收后 `gh release edit "$TAG" --draft=false`，或重投时加 `-f publish=true` |
 | 重投后旧 IPA 不见了 | 本轮没有产出 IPA，`release.yml` 按 `out/*` 清理了多余资产 | 先补跑 `ios-ipa-any.yml`，再重投 release |
 
@@ -273,4 +364,6 @@ git push origin HEAD
 | `scripts/bump-version.mjs` | 9 个文件 / 12 处版本落点（**本轮新增**，本文不改它） |
 | `.github/workflows/release.yml` | tag 校验 → 等 APK/IPA → sha256 → 建 Release（**非 required check**） |
 | `.github/workflows/ios-native.yml` | iOS 静态库 `.a`（`oem-v*` tag / `platform/native/ios/**` 变更时跑，非阻塞） |
+| `.github/workflows/ios-ipa-any.yml` | 未签名 IPA，三标签矩阵（`macos-26`/`macos-15`/`macos-latest`）；只有 `workflow_dispatch`（§5.3） |
+| `.github/workflows/retry-ipa.yml` | 每 6 小时判定一次，缺包时自动重投 `ios-ipa-any`（§5.3.2） |
 | `docs/VERSIONING-NOTES.md` | 版本号规则、tag 命名、iOS/Android 字段差异（既有文档） |
