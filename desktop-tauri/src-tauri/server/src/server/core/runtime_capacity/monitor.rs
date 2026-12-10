@@ -169,7 +169,7 @@ fn cgroup_available_memory(cgroup: &sysinfo::CGroupLimits) -> u64 {
     cgroup.free_memory.saturating_add(reclaimable).min(cgroup.total_memory.saturating_sub(cgroup.rss))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "ios")))]
 fn cgroup_available_memory(cgroup: &sysinfo::CGroupLimits) -> u64 { cgroup.free_memory }
 
 #[cfg(target_os = "linux")]
