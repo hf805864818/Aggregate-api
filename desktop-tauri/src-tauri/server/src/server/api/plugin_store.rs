@@ -2,9 +2,11 @@
 //!
 //! ```text
 //! GET    /api/plugin-store/catalog        → { items: [{ id, name, version, summary, installed,
-//!                                                installedVersion, updateAvailable, verified, source }] }
+//!                                                installedVersion, updateAvailable, verified, source,
+//!                                                permissions, permissionsUnverified }] }
 //! GET    /api/plugin-store/{id}           → { id, name, version, summary, readme, installed,
-//!                                                installedVersion, updateAvailable, verified, permissions }
+//!                                                installedVersion, updateAvailable, verified,
+//!                                                permissions, permissionsUnverified }
 //! POST   /api/plugin-store/{id}/install   body { version? } → { ok, installedVersion }
 //! POST   /api/plugin-store/{id}/update    → { ok, installedVersion }
 //! POST   /api/plugin-store/{id}/rollback  → { ok, installedVersion }
@@ -36,9 +38,15 @@
 //! ── 错误码 ──────────────────────────────────────────────────
 //! 404 目录里没有这个插件；409 状态冲突（已装同版本 / 无更新 / 无回滚点 /
 //! 安装记录过期 / 回滚归档无法核对 / 卸载时入口文件缺失）；400 校验失败
-//! （sha256、签名、归档损坏、版本断言不符、归档超限）；403 无写权限；
+//! （sha256、签名、归档损坏、版本断言不符、归档超限、目录权限少报）；403 无写权限；
 //! 500 安装管线中断。码与整句由 `core::plugin_host::store::StoreError` 给出，
 //! 这里只负责翻译成管理面的错误信封。
+//!
+//! ── permissions 以包内清单为准（S3-04）──────────────────────
+//! 两个读接口的 `permissions` 都由 `store` 解析：已安装时取已安装版本目录里
+//! `wasm.json` 的 `requires`，未安装时才退回目录条目。包内清单读不出来时空数组
+//! 会配 `permissionsUnverified: true` —— 那是「没核对」，不是「没权限」，界面
+//! 不能把两者画成一样。
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
