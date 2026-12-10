@@ -42,10 +42,10 @@ jobs:
       fail-fast: false
       matrix:
         # 显式钉在 macos-26（与构建仓库一致），避开 macos-latest 通配标签在 arm64 池排队过长甚至被取消的问题
-        os: [ubuntu-latest, windows-latest, macos-26]
-        include:
-          - os: macos-26
-            experimental: true
+        # macOS 腿在本仓库长期排队 15 分钟后被取消（12 次里 11 次），而「取消」即使配了
+        # continue-on-error 也会把整条 workflow 判成 failure，掩盖真正的代码问题。
+        # 测试本身是平台无关的；macOS 的编译验证由 ios-build / 桌面端构建负责。
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
         with:
