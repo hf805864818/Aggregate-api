@@ -2,6 +2,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+#[cfg(not(target_os = "ios"))]
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -18,6 +19,7 @@ pub struct Resources {
     pub os_pressure_level: Option<u8>,
 }
 
+#[cfg(not(target_os = "ios"))]
 struct Monitor {
     system: System,
     updated: Instant,
@@ -34,6 +36,14 @@ fn fallback() -> Resources {
     }
 }
 
+#[cfg(target_os = "ios")]
+pub fn sample() -> Resources {
+    // iOS：sysinfo 的 Apple 后端会引用 libc::proc_pidinfo（iOS 没有这个符号），
+    // 内存/CPU 采样在这里降级为静态回退值；容量限制仍由 fallback 的常量兜底。
+    fallback()
+}
+
+#[cfg(not(target_os = "ios"))]
 pub fn sample() -> Resources {
     static MONITOR: OnceLock<Mutex<Monitor>> = OnceLock::new();
     static LAST: OnceLock<RwLock<Resources>> = OnceLock::new();
@@ -70,12 +80,12 @@ pub fn sample() -> Resources {
     monitor.resources
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(target_os = "ios")))]
 fn platform_available_memory(system: &System, total_bytes: u64) -> u64 {
     macos_available_memory(total_bytes).unwrap_or_else(|| system.available_memory())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "ios")))]
 fn platform_available_memory(system: &System, _total_bytes: u64) -> u64 {
     system.available_memory()
 }
