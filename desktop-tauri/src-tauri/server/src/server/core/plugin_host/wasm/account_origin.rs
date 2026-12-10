@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::context::Context;
-use super::super::{self as host, install::{InstalledPack, PackRegistry}};
+// 绝对路径而不是 `super::super`：iOS 静态库构建（Rust 1.92）在
+// `server::core::plugin_host::wasm::account_origin` 里解析不到祖父模块，
+// 报 `no super in ...wasm`，连带 3 处类型推断失败（E0282）。
+use crate::server::core::plugin_host::{self as host, install::{InstalledPack, PackRegistry}};
 use crate::server::config;
 
 pub(crate) const CAPABILITY: &str = "http.account-origin.v1";
