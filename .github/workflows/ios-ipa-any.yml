@@ -178,19 +178,31 @@ jobs:
           RUST_SYSROOT="$(rustc --print sysroot)"
           HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
           TOOLS="$RUST_SYSROOT/lib/rustlib/$HOST_TRIPLE/bin"
+          OBJCOPY="$TOOLS/llvm-objcopy"
+          AR="$TOOLS/llvm-ar"
           BEFORE=$(stat -f%z "$LIB_PATH" 2>/dev/null || stat -c%s "$LIB_PATH")
           echo "before: $BEFORE bytes"
-          if [ -x "$TOOLS/llvm-objcopy" ]; then
-            "$TOOLS/llvm-objcopy" --strip-debug "$LIB_PATH" 2>/dev/null || true
+
+          if [ -x "$OBJCOPY" ] && [ -x "$AR" ]; then
+            WORK=$(mktemp -d)
+            cp "$LIB_PATH" "$WORK/in.a"
+            ( cd "$WORK" && "$AR" x in.a )
+            COUNT=0
+            for obj in "$WORK"/*.o; do
+              [ -f "$obj" ] || continue
+              "$OBJCOPY" --strip-debug "$obj" 2>/dev/null || true
+              COUNT=$((COUNT + 1))
+            done
+            echo "stripped $COUNT archive members"
+            ( cd "$WORK" && rm -f out.a && "$AR" rcs out.a *.o )
+            cp "$WORK/out.a" "$LIB_PATH"
+            rm -rf "$WORK"
+          else
+            echo "::warning::缺少 llvm-objcopy / llvm-ar，无法逐对象剥离"
           fi
-          if [ -x "$TOOLS/llvm-strip" ]; then
-            "$TOOLS/llvm-strip" --strip-debug "$LIB_PATH" 2>/dev/null || true
-          fi
+
           AFTER=$(stat -f%z "$LIB_PATH" 2>/dev/null || stat -c%s "$LIB_PATH")
           echo "after:  $AFTER bytes"
-          if [ "$BEFORE" = "$AFTER" ]; then
-            echo "::warning::调试段剥离后大小未变（工具缺失或不支持归档）；Xcode 可能仍报 DWARF 属性错误"
-          fi
       - name: xcodebuild（未签名）
         working-directory: desktop-tauri/mobile/ios/App
         env:
