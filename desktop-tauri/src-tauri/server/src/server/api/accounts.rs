@@ -74,12 +74,12 @@ use crate::server::ServerState;
 /// （`add_loomy_account`），失败时必须是同一个响应形状与同一条日志格式 ——
 /// 让那边各写一份会让「登录失败」与「添加失败」在界面上长得不一样。
 pub(super) fn store_error(error: AccountStoreError) -> Response {
-    logging::log("[Accounts]", &format!("❌ {}", error.message));
+    logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
     management_error(error.status_code, error.message)
 }
 
 pub(super) fn proxy_error(error: ProxyConfigError) -> Response {
-    logging::log("[Accounts]", &format!("❌ {}", error.message));
+    logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
     management_error(error.status_code, error.message)
 }
 
@@ -202,7 +202,7 @@ async fn add_plugin_account(
     ).await {
         Ok(account) => account,
         Err(error) => {
-            logging::log("[Accounts]", &format!("❌ {}", error.message));
+            logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
             return management_error(error.status_code, error.message);
         }
     };
@@ -257,7 +257,7 @@ async fn add_plugin_account(
             ok_json(result)
         }
         Err(message) => {
-            logging::log("[Accounts]", &format!("❌ {message}"));
+            logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&message)));
             management_error(500, &message)
         }
     }
@@ -1121,7 +1121,7 @@ pub async fn refresh_account(state: &ServerState, body: &Bytes) -> Response {
                     "list": state.store().list_visible_accounts(),
                 })),
                 Err(error) => {
-                    logging::log("[Accounts]", &format!("❌ {}", error.message));
+                    logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
                     management_error(i32::from(error.http_status().as_u16()), error.message)
                 }
             };
@@ -1295,7 +1295,7 @@ pub async fn refresh_account(state: &ServerState, body: &Bytes) -> Response {
             "list": state.store().list_visible_accounts(),
         })),
         Err(error) => {
-            logging::log("[Accounts]", &format!("❌ {}", error.message));
+            logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
             management_error(i32::from(error.http_status().as_u16()), error.message)
         }
     }
@@ -1316,7 +1316,7 @@ async fn refresh_provider_account(state: &ServerState, id: &str, kind: ProviderK
             "list": state.store().list_visible_accounts(),
         })),
         Err(error) => {
-            logging::log("[Accounts]", &format!("❌ {}", error.message));
+            logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
             management_error(i32::from(error.http_status().as_u16()), error.message)
         }
     }

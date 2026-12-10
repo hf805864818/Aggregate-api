@@ -485,7 +485,7 @@ async fn handle_generate(
         }
         Err(error) => {
             let message = error.message.clone();
-            logging::console_line("[Model]", &format!("❌ {message}"));
+            logging::console_line("[Model]", &format!("❌ {}", logging::redact_text(&message)));
             let response = error_response(context, &error, |status, error| {
                 if let Some(response) =
                     native_response::error_response(WireProtocol::Gemini, status, error)

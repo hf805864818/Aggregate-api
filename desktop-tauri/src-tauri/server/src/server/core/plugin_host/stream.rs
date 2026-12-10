@@ -445,7 +445,7 @@ impl RpcStream {
         }
         self.capture_failure(GatewayError::with_status(502, message).with_code("runtime_stream_interrupted"));
         self.ended = true;
-        logging::console_line("[Model]", &format!("❌ {message}"));
+        logging::console_line("[Model]", &format!("❌ {}", logging::redact_text(message)));
         self.telemetry.note_error(message);
         if self.usage.done {
             // 插件自己已经收尾过了：再写一条会让客户端收到两个终止信号
@@ -474,7 +474,7 @@ impl RpcStream {
         }
         self.capture_failure(failure.clone());
         self.ended = true;
-        logging::console_line("[Model]", &failure.message);
+        logging::console_line("[Model]", &logging::redact_text(&failure.message));
         self.telemetry.note_error(&failure.message);
         if !self.usage.done {
             self.pending.push_back(crate::server::core::upstream::sse::sse_frame(&failure.payload()));

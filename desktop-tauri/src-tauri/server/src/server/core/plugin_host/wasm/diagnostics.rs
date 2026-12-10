@@ -222,7 +222,19 @@ impl Invocation {
         data.insert("durationMs".into(), json!(self.started.elapsed().as_millis() as u64));
         data.insert("compute".into(), state.snapshot.clone());
         drop(state);
-        crate::server::logging::log_event(summary.level, "plugin", summary.message, Some(Value::Object(data)));
+        // 事件文案与 data 都可能带出上游原文 / 账号标识：入库前统一过 `logging`
+        // 的脱敏口径（`redact_json_value` 是私有的，这里用「序列化 → redact_text
+        // → 反序列化」拿到同一效果；任何合法 `Value` 都必然能解析回来）。
+        let redacted = serde_json::from_str::<Value>(
+            &crate::server::logging::redact_text(&Value::Object(data).to_string()),
+        )
+        .unwrap_or(Value::Null);
+        crate::server::logging::log_event(
+            summary.level,
+            "plugin",
+            &crate::server::logging::redact_text(summary.message),
+            Some(redacted),
+        );
     }
 }
 
