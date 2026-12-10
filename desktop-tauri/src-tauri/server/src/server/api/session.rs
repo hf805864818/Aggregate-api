@@ -1928,7 +1928,7 @@ pub async fn session_refresh(State(state): State<ServerState>) -> Response {
     match adapter.refresh_access_token(state.store(), &entry.id).await {
         Ok(_) => ok_json(json!({ "session": state.auth().get_status() })),
         Err(error) => {
-            logging::log("[Auth]", &format!("❌ {}", error.message));
+            logging::log("[Auth]", &format!("❌ {}", logging::redact_text(&error.message)));
             use axum::response::IntoResponse;
             error.into_response()
         }

@@ -30,6 +30,12 @@ use super::install::{self, PackRegistry};
 use super::rpc::{HostOptions, RpcAdapter};
 use super::{registry, GatewayCallbacks, Host};
 
+/// 插件通知 payload 落日志前的截断上限（字节）。
+///
+/// 插件可以往 `notify` 里塞任意大的 JSON：整段落日志既撑爆日志表，也让脱敏
+/// 在一条超大字符串上白跑。2 KiB 足够看出「发了什么通知」，再多也没有诊断价值。
+const PAYLOAD_LOG_LIMIT: usize = 2048;
+
 /// 网关侧回调的真实实现：把插件的 `store.*` 接到账号库上。
 ///
 /// ── 形状上的两条约定（改之前先读）────────────────────────────
@@ -383,7 +389,21 @@ impl GatewayCallbacks for StoreCallbacks {
             super::model_sync::notify(&payload);
             return;
         }
-        logging::log("Plugin", &format!("通知 {kind}: {payload}"));
+        // 插件自报的 payload 里可能带着凭据：序列化 → 截断 → 脱敏之后才落日志。
+        // 截断放在脱敏之前：先截断能挡住一条超大 payload 把脱敏正则拖住；代价是
+        // 末段 JSON 可能被切断，`redact_text` 的自由文本分支仍会按 `"key":"value"`
+        // 逐对打码，不会因此整段放过去。
+        let mut text = serde_json::to_string(&payload)
+            .unwrap_or_else(|error| format!("<payload 无法序列化：{error}>"));
+        if text.len() > PAYLOAD_LOG_LIMIT {
+            let mut end = PAYLOAD_LOG_LIMIT;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("…（已截断）");
+        }
+        logging::log("Plugin", &format!("通知 {kind}: {}", logging::redact_text(&text)));
     }
 }
 

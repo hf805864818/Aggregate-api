@@ -1095,7 +1095,7 @@ async fn attempt_queue(
                     "[Upstream]",
                     &format!(
                         "账号 {account_id} 的凭证准备失败（沿用现有 token）: {}",
-                        error.message
+                        logging::redact_text(&error.message)
                     ),
                 ),
             }
@@ -2364,7 +2364,7 @@ pub(super) async fn attempt_custom(
                 // Err 分支顺延），由 `api::chat` / `api::protocol` 记进请求日志。
                 logging::console_line(
                     "[CustomProvider]",
-                    &format!("❌ {}", error.message),
+                    &format!("❌ {}", logging::redact_text(&error.message)),
                 );
                 ctx.telemetry
                     .finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
@@ -2448,7 +2448,7 @@ pub(super) async fn attempt_stateful(
                 "[Upstream]",
                 &format!(
                     "账号 {account_id} 的凭证准备失败（继续尝试转发）: {}",
-                    error.message
+                    logging::redact_text(&error.message)
                 ),
             );
         }
@@ -2590,7 +2590,10 @@ pub(super) async fn attempt_stateful(
         Err(error) => {
             // 只在终端：这条错误会作为 GatewayError 抛回入口，由 `api::chat` /
             // `api::protocol` 记进请求日志（明细的 error 也是同一条文案）。
-            logging::console_line("[Upstream]", &format!("❌ {}", error.message));
+            logging::console_line(
+                "[Upstream]",
+                &format!("❌ {}", logging::redact_text(&error.message)),
+            );
             // 明细定稿：状态码取网关错误的（有状态路径的错误由适配器定档，
             // 502/500/上游码都可能），错误摘要用同一条文案 —— 与列表里
             // 「错误」列显示的是同一个根因。

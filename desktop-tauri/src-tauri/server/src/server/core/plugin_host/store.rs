@@ -28,10 +28,13 @@
 //! 而不带 zip 的版本目录**没有签名可复原**（见 `provenance` 模块头「冷启动不能
 //! 从目录重建原归档真实性」）。所以这里在**验过 sha256、准备充分之后**把归档
 //! 复制一份到 `{config_dir}/plugin-store/archives/{id}/{version}.zip`。回滚用这份
-//! 缓存重新走完整的 `prepare`（内容与签名**重验一遍**）；目录里仍登记着该插件
-//! 时按条目是否声明签名决定是否验签，条目正好是回滚目标版本时再用它的 sha256
-//! 比对缓存字节；条目已不存在时按「必须验签」处理，不静默放行未签名包。缓存
-//! 没了就明确报「回滚点归档不可用」，而不是从目录反推一个包出来。
+//! 缓存重新走完整的 `prepare`（内容与签名**重验一遍**）。校验口径以**回滚目标
+//! 版本**为准，而不是目录当前版本（S3-03 回滚签名口径）：目录条目正好是目标版本时，用它的
+//! sha256 比对缓存字节、按它是否声明签名决定要不要验签；条目版本对不上或根本
+//! 没有条目时，条目不能为该版本背书 —— 拿不到摘要基准就**一律要求验签**，验
+//! 不过直接 409「无法核对回滚目标的内容，请重新安装该版本」，绝不把一段没人
+//! 证明过来源的缓存装上。缓存没了就明确报「回滚点归档不可用」，而不是从目录
+//! 反推一个包出来。
 //!
 //! ── 目录索引的损坏口径 ──────────────────────────────────────
 //! 缺字段的条目**跳过并记日志**，不影响同目录里其它条目（照
@@ -649,10 +652,21 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
         ))
     })?;
     // ── 回滚同样走完整校验，不因为「以前装过」放行（S3-03）────
-    // 目录里仍登记着这个插件时，按条目是否声明签名决定 `require_signed`；
-    // 条目正好是回滚目标版本时，再用它的 sha256 比对缓存字节。目录里已经没有
-    // 这个插件的条目时，摘要无从核对，只能要求归档带有效签名（校验不过就
-    // 409，不静默放行未签名包）。
+    //
+    // 判据必须落在**回滚目标版本**上，而不是目录当前版本。目录条目描述的是
+    // 「目录现在发的是哪一版」，通常正是刚被回滚掉的那一版。原来这里用
+    // 「条目是否声明签名」决定 `require_signed`，而摘要比对只在「条目的版本
+    // 正好等于回滚目标」时才进 —— 于是「目录已升到 2.0.0（不声明签名）→
+    // 回滚到 1.0.0」这条路上，缓存里被换过的 1.0.0 既不验签、摘要也不比对
+    // （版本不同，那一支根本不进）就装上了。
+    //
+    // 现在的口径：
+    //   · 条目版本 == 回滚目标 → 它就是这个版本的外部期望值：用它的 sha256
+    //     比对缓存字节，`require_signed` 听它的声明（条目没声明签名 = 明确
+    //     不要求验签）；
+    //   · 条目版本对不上 / 目录里没有这个插件 → 条目**不能为回滚目标背书**：
+    //     拿不到摘要基准，按最严口径一律要求验签；归档验不过就 409 让用户
+    //     重装该版本，而不是把一段没人证明过来源的缓存装上。
     let entry = find(id);
     let target_entry = entry.as_ref().filter(|entry| entry.version == target);
     if let Some(entry) = target_entry {
@@ -664,17 +678,22 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
             )));
         }
     }
-    let require_signed = match &entry {
-        Some(entry) => entry.signature.is_some(),
-        // 目录里没有这个插件：没有可核对的外部期望值，按「必须验签」处理。
-        None => true,
-    };
-    let catalog_missing = entry.is_none();
+    // 没有版本匹配的目录条目 = 没有摘要基准 → 一律要求验签。
+    let require_signed = target_entry.is_none_or(|entry| entry.signature.is_some());
+    let no_digest_baseline = target_entry.is_none();
     let prepared = prepare_bytes(id, &target, &bytes, require_signed).map_err(|error| {
-        if require_signed && catalog_missing {
+        if no_digest_baseline {
+            // 既没有摘要基准、归档又验不过：这段缓存没有任何可信来源，明确拒绝
+            // 并让用户重装该版本（409 而不是 400 —— 不是「包坏了」，是状态冲突）。
+            let why = match &entry {
+                Some(entry) => {
+                    format!("目录里登记的是 {} 版本，与回滚目标不一致，", entry.version)
+                }
+                None => "目录里已没有该插件的条目，".to_string(),
+            };
             StoreError::conflict(format!(
-                "回滚点归档无法通过真实性校验（{id} {target}）：目录里已没有该插件的条目，\
-                 无法核对摘要，按安全口径要求归档带有效签名。{}",
+                "无法核对回滚目标的内容（{id} {target}）：{why}拿不到该版本的摘要基准，\
+                 归档也没能通过签名校验，按安全口径拒绝回滚。请重新安装该版本后重试。{}",
                 error.message
             ))
         } else {
@@ -782,6 +801,12 @@ mod tests {
     /// 必须是 Wasm：`validate_manifest` 只放行 `wasm32-unknown-unknown` 入口
     /// （旧式本地原生包一律 `LEGACY_REASON` 拒绝）。
     fn pack_zip(id: &str, version: &str) -> Vec<u8> {
+        pack_zip_with(id, version, "{\"abi\":1,\"requires\":[],\"origins\":[]}")
+    }
+
+    /// 同 [`pack_zip`]，但 `wasm.json` 换成给定内容：用来造「id / 版本都对、
+    /// 字节却不是当初验过那一份」的缓存归档（回滚篡改用例）。
+    fn pack_zip_with(id: &str, version: &str, wasm_json: &str) -> Vec<u8> {
         let manifest = proto::PackManifest {
             id: id.to_string(),
             name: format!("商店测试包 {id}"),
@@ -803,7 +828,6 @@ mod tests {
             signature: None,
         };
         let pack_json = serde_json::to_string(&manifest).expect("清单应可序列化");
-        let wasm_json = "{\"abi\":1,\"requires\":[],\"origins\":[]}";
 
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (name, body) in [
@@ -858,6 +882,30 @@ mod tests {
 
     fn plugin_dir(id: &str) -> PathBuf {
         super::super::install::plugins_dir().join(id)
+    }
+
+    /// 只写 `index.json`（不落归档文件）：回滚只读条目的 `sha256` / `signature`
+    /// 两个字段，归档字节一律取自缓存，所以这里不需要、也不该重写商店里的归档。
+    ///
+    /// `signature` 给 `None` = 条目明确不声明签名（回滚时按「不要求验签」处理）。
+    fn write_catalog_entry(id: &str, version: &str, digest: &str, signature: Option<&str>) {
+        let mut entry = json!({
+            "id": id,
+            "name": id,
+            "version": version,
+            "summary": "测试条目",
+            "readme": "# 测试",
+            "archive": format!("{ARCHIVES_DIR}/{id}-{version}.zip"),
+            "sha256": digest,
+            "permissions": ["http.v1"],
+        });
+        if let Some(signature) = signature {
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("signature".to_string(), json!(signature));
+            }
+        }
+        let index = json!({ "plugins": [entry] });
+        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
     }
 
     // ── ② sha256 不匹配 ────────────────────────────────────────
@@ -922,7 +970,14 @@ mod tests {
         let again = runtime.block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await });
         assert_eq!(again.expect_err("没有更新版本必须 409").status, 409);
 
-        // 回滚：装回 1.0.0，并清掉 2.0.0 的版本目录
+        // 回滚：装回 1.0.0，并清掉 2.0.0 的版本目录。
+        //
+        // 回滚前必须先让目录指回 1.0.0：本次收紧之后，回滚只接受「有版本匹配的
+        // 目录条目当摘要基准」或「归档带有效签名」的缓存。本地目录源的测试包
+        // 不带签名，所以这里用前者 —— 也就是「发布方撤回了 2.0.0」这个回滚真正
+        // 合理的时机。摘要取缓存里那一份（它就是当初验过 sha256 的原始字节）。
+        let cached = std::fs::read(archives_dir(id).join("1.0.0.zip")).expect("回滚缓存应存在");
+        write_catalog_entry(id, "1.0.0", &sha256(&cached), None);
         let rolled = runtime.block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await });
         assert_eq!(rolled.expect("回滚应成功"), "1.0.0");
         assert_eq!(installed_status(id).version, "1.0.0", "回滚后 installedVersion 必须是 1.0.0");
@@ -989,24 +1044,108 @@ mod tests {
         // 目录条目声明了签名（归档本身仍是未签名测试包）：回滚必须要求验签，
         // 不能因为缓存里是「以前装过的包」就跳过。
         let cached = std::fs::read(archives_dir(id).join("1.0.0.zip")).expect("回滚缓存应存在");
-        let index = json!({ "plugins": [{
-            "id": id,
-            "name": id,
-            "version": "1.0.0",
-            "summary": "声明签名的测试条目",
-            "readme": "# 测试",
-            "archive": format!("{ARCHIVES_DIR}/{id}-1.0.0.zip"),
-            "sha256": sha256(&cached),
-            "signature": "ed25519:official-2026:deadbeef",
-            "permissions": ["http.v1"],
-        }] });
-        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
+        write_catalog_entry(id, "1.0.0", &sha256(&cached), Some("ed25519:official-2026:deadbeef"));
 
         let error = runtime
             .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await })
             .expect_err("目录声明签名时，未签名归档必须被拒");
         assert_eq!(error.status, 400, "签名校验失败属于 400: {}", error.message);
         assert!(error.message.contains("签名"), "错误要指出签名校验失败: {}", error.message);
+        assert_eq!(installed_status(id).version, "2.0.0", "被拒的回滚不能改动已装版本");
+    }
+
+    /// 回滚签名口径回归：目录升到 2.0.0（条目**不声明签名**）之后回滚到 1.0.0，
+    /// 缓存里的 1.0.0 被换过 → 必须拒绝，且已装版本不变。
+    ///
+    /// 修之前 `require_signed` 取的是「目录条目」（= 2.0.0）的签名声明，
+    /// 2.0.0 不声明签名 → `require_signed = false`；摘要比对又只在
+    /// 「条目版本 == 回滚目标」时才进（2.0.0 != 1.0.0）→ 被换过的 1.0.0
+    /// 既不验签也不比对摘要就装上了。现在没有摘要基准一律要求验签。
+    #[test]
+    fn rollback_rejects_tampered_cache_when_catalog_no_longer_lists_target() {
+        let id = "store-rollback-tampered";
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) =
+            crate::server::db::test_temp::TempDb::open("plugin-store-rollback-tampered");
+        let runtime = crate::test_support::runtime();
+
+        runtime
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+        seed_store(&[(id, "2.0.0", None)]);
+        runtime
+            .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("更新应成功");
+
+        // 换掉缓存里的 1.0.0：id 与版本都对、仍是合法 zip，但字节不是当初
+        // 验过的那一份（wasm 权限清单不同 → 摘要不同）。
+        let cache = archives_dir(id).join("1.0.0.zip");
+        let tampered = pack_zip_with(
+            id,
+            "1.0.0",
+            "{\"abi\":1,\"requires\":[\"http.v1\"],\"origins\":[]}",
+        );
+        std::fs::write(&cache, &tampered).expect("换掉缓存归档");
+
+        // 目录里只有 2.0.0：回滚目标没有任何摘要基准，缓存归档又是未签名的
+        // → 只能拒绝（409），已装版本与回滚点都不能被动过。
+        let error = runtime
+            .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect_err("被换过的未签名缓存必须拒绝回滚");
+        assert_eq!(error.status, 409, "拒绝回滚要用 409: {}", error.message);
+        assert!(
+            error.message.contains("无法核对回滚目标的内容") && error.message.contains("签名"),
+            "错误要说明无法核对内容、签名校验也未通过: {}",
+            error.message
+        );
+        assert_eq!(installed_status(id).version, "2.0.0", "被拒的回滚不能改动已装版本");
+        assert_eq!(
+            record(Some(&db), id).map(|record| record.version).unwrap_or_default(),
+            "2.0.0",
+            "被拒的回滚不能改写回滚点"
+        );
+        assert!(
+            plugin_dir(id).join("2.0.0").exists(),
+            "被拒的回滚不能删掉当前版本的版本目录"
+        );
+    }
+
+    /// 目录条目正好是回滚目标（有摘要基准）时，缓存字节与登记摘要不符也必须拒。
+    ///
+    /// 这一条盖的是「版本匹配」那一支：摘要比对本身要在篡改上真的生效，
+    /// 而不是所有用例都靠「没有基准 → 要求验签」蒙过去。
+    #[test]
+    fn rollback_rejects_tampered_cache_against_matching_catalog_digest() {
+        let id = "store-rollback-tampered-digest";
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) =
+            crate::server::db::test_temp::TempDb::open("plugin-store-rollback-tampered-digest");
+        let runtime = crate::test_support::runtime();
+
+        runtime
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+        seed_store(&[(id, "2.0.0", None)]);
+        runtime
+            .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("更新应成功");
+
+        let cache = archives_dir(id).join("1.0.0.zip");
+        let original = sha256(&std::fs::read(&cache).expect("回滚缓存应存在"));
+        // 目录指回 1.0.0，登记的是**原始**字节的摘要；随后换掉缓存 → 摘要对不上。
+        write_catalog_entry(id, "1.0.0", &original, None);
+        let tampered = pack_zip_with(
+            id,
+            "1.0.0",
+            "{\"abi\":1,\"requires\":[\"http.v1\"],\"origins\":[]}",
+        );
+        std::fs::write(&cache, &tampered).expect("换掉缓存归档");
+
+        let error = runtime
+            .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect_err("摘要与目录登记不一致必须拒绝回滚");
+        assert_eq!(error.status, 409, "摘要不一致要用 409: {}", error.message);
+        assert!(error.message.contains("sha256"), "错误要指出摘要不一致: {}", error.message);
         assert_eq!(installed_status(id).version, "2.0.0", "被拒的回滚不能改动已装版本");
     }
 

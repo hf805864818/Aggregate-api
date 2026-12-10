@@ -1014,7 +1014,10 @@ impl Stream for ForwardStream {
                     // 只在终端：这条原因由下面的 `note_error` 进请求日志
                     // （客户端此时已收到部分内容，HTTP 状态早就是 200，
                     // 只有请求日志的「错误」列能解释「为什么这条是失败的」）。
-                    logging::console_line("[Model]", &format!("❌ {message}"));
+                    logging::console_line(
+                        "[Model]",
+                        &format!("❌ {}", logging::redact_text(&message)),
+                    );
                     // 旁路记账：断流原因要进请求日志（客户端此时已收到部分内容，
                     // HTTP 状态早就是 200，只有这里能解释「为什么这条是失败的」）
                     self.telemetry.note_error(&message);
