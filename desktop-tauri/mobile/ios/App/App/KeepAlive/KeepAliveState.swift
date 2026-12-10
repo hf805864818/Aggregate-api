@@ -13,6 +13,11 @@
 //    degraded          后台，音频掉线未超过宽限，或心跳最近一次失败，正在自愈
 //    disconnected      后台，音频掉线超过宽限，或网关连续多次不可达
 //
+//  A2A-PLATFORM IOS-WEBVIEW-RESILIENCE
+//  额外记两类 WebView 事实：`webcontent 重启`（WebContent 进程被系统回收后重载）与
+//  `内存警告`。它们不是常驻等级的一部分，不进 levelLocked —— 只作为 summary 里的可见计数，
+//  用来区分「用户主动刷新」与「系统杀进程后被动重载」，并给白屏排查留下证据。
+//  计数不随 reset() 清零：reset 表达的是「常驻状态重新计时」，不是「WebView 历史清零」。
 
 import Foundation
 
@@ -60,6 +65,12 @@ final class KeepAliveState {
     private var residentSince: Date
     private var errorText: String?
     private var seq = 0
+    /// WebContent 进程被回收后重载的次数（A2A-PLATFORM IOS-WEBVIEW-RESILIENCE）。
+    private var webContentRestarts = 0
+    /// 最近一次 WebContent 重启时刻，用于 summary 里给「最近多久前」。
+    private var lastWebContentRestartAt: Date?
+    /// 系统内存警告次数。
+    private var memoryWarnings = 0
 
     init(now: Date = Date()) {
         residentSince = now
@@ -92,6 +103,20 @@ final class KeepAliveState {
         lock.lock()
         defer { lock.unlock() }
         return seq
+    }
+
+    /// WebContent 重启次数 + 最近一次时刻（A2A-PLATFORM IOS-WEBVIEW-RESILIENCE）。
+    var webContentRestartSnapshot: (count: Int, lastAt: Date?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (webContentRestarts, lastWebContentRestartAt)
+    }
+
+    /// 系统内存警告次数。
+    var memoryWarningCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return memoryWarnings
     }
 
     // MARK: - 状态迁移
@@ -168,6 +193,22 @@ final class KeepAliveState {
         }
     }
 
+    /// WebContent 进程被回收：计数 + 记时刻。**不**动 level / errorText ——
+    /// 这是 WebView 的事件，不是保活链的失败，混进 errorText 会让「断开」的判据变浑。
+    func noteWebContentRestart(now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        webContentRestarts += 1
+        lastWebContentRestartAt = now
+    }
+
+    /// 系统内存警告：只计数。
+    func noteMemoryWarning() {
+        lock.lock()
+        defer { lock.unlock() }
+        memoryWarnings += 1
+    }
+
     // MARK: - 汇总文本
 
     /// 一行人类可读状态，例：`音频常驻 · 连续 3h12m · 上次心跳 12s 前`。
@@ -180,6 +221,9 @@ final class KeepAliveState {
         let fails = heartbeatFails
         let audioFailStreak = audioFails
         let lastErr = errorText
+        let restarts = webContentRestarts
+        let lastRestart = lastWebContentRestartAt
+        let warnings = memoryWarnings
         lock.unlock()
 
         var parts: [String] = [level.label]
@@ -210,6 +254,20 @@ final class KeepAliveState {
                 parts.append("网关连续 \(fails) 次不可达")
             }
             if let lastErr = lastErr { parts.append(lastErr) }
+        }
+
+        // A2A-PLATFORM IOS-WEBVIEW-RESILIENCE
+        // 有才显示：没被系统杀过进程时，summary 与改动前逐字相同。
+        if restarts > 0 {
+            var segment = "webcontent 重启 \(restarts) 次"
+            if let lastRestart = lastRestart {
+                let ago = KeepAliveState.durationText(now.timeIntervalSince(lastRestart))
+                segment += "（最近 \(ago) 前）"
+            }
+            parts.append(segment)
+        }
+        if warnings > 0 {
+            parts.append("内存警告 \(warnings) 次")
         }
 
         return parts.joined(separator: " · ")

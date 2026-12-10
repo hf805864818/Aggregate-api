@@ -101,6 +101,34 @@ if (pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName)) {
 
 **不做**：静默拉起白名单、用无障碍服务替用户点设置页。这两件事是信任问题，不是技术问题。
 
+## 4.1 不做：开机自启（`RECEIVE_BOOT_COMPLETED`）
+
+**现状核对（2026-12-11）**：宿主
+`desktop-tauri/mobile/android/app/src/main/AndroidManifest.xml` 里**没有**
+`RECEIVE_BOOT_COMPLETED` 权限，也没有任何监听 `android.intent.action.BOOT_COMPLETED` 的
+receiver；本目录的 `manifest-additions.xml` 同样没有（它只有第 3 节那四条权限 + `service` 声明）。
+所以「重启后网关自动回来」这件事现在**不发生**，不是漏配。
+
+**为什么刻意不做**（三条，按重要性排）：
+
+1. **用户预期**：开机自启 = 用户没打开 App，网关就在后台常驻、通知栏常挂一条。
+   Android 13+ 用户没给 `POST_NOTIFICATIONS` 时连这条通知都看不见 —— 变成纯静默常驻。
+   这和本文件开头「把『在线』写在通知栏上，而不是偷偷跑」是同一条线，不能自己绕过去。
+2. **省电与系统配额换不来 7×24**：Doze / App Standby 会掐网络与后台调度；Android 15+
+   的 `dataSync` 前台服务在 24 小时窗口内累计跑满 6 小时会被系统停（第 3 节）。
+   开机拉起只是把「被停」这件事提前发生，不改变上限，还把耗电算在用户头上。
+3. **口径一致**：ADR-001 的常驻等级要求如实展示（第 5 节）。开机自启最容易让 UI 把
+   「进程级 + 系统允许的前台服务」吹成「系统级」，那正是第 5 节明确反对的写法。
+
+**不做的后果（用户可见行为）**：重启或杀进程后网关不会自动回来；`GatewayRuntime.isRunning()`
+返回 `false`，设置页照 `lastError` 展示，用户手动打开 App 才重新拉起。这是当前**设计内**的行为。
+
+**如果将来要做**，先满足三个前置条件，否则只是把「静默失败」藏得更深：
+① 改 `docs/ADR-001-gateway-ownership.md` 与本 PRD 的「不做项」，把结论改成「做」；
+② 定 `POST_NOTIFICATIONS` 的请求时机（现在只在 MainActivity 里申请，开机路径拿不到）；
+③ 第 4 节的电池优化白名单引导入口要先有界面 —— 那条**仍未做**，没有它，开机拉起后
+大概率在几分钟内被厂商 ROM 再杀一次。
+
 ## 5. 与 iOS 音频保活的区别
 
 同一份 ADR，两套机制，根子上不一样：
@@ -194,6 +222,7 @@ dependencies {
 | 服务状态回传 UI | 仍只有 `GatewayRuntime.lastError` + 日志，没有广播/Flow |
 | 电池优化白名单引导入口 | **仍未做**（第 4 节的 UI 入口），所以 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 也没申请 |
 | 真机验证 | **NOT RUN**。没有上过设备；设备侧的 FGS 存活、`127.0.0.1:3065` 联通、6 小时上限都未验证 |
+| 开机自启 | **刻意不做**（见 4.1）：不声明 `RECEIVE_BOOT_COMPLETED`、不注册 `BOOT_COMPLETED` receiver |
 
 ## 10. 端口与目录（单一真相源）
 

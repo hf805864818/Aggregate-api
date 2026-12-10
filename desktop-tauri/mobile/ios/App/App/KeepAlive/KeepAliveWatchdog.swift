@@ -134,6 +134,25 @@ final class KeepAliveWatchdog {
         }
     }
 
+    // MARK: - WebView 低内存事件（A2A-PLATFORM IOS-WEBVIEW-RESILIENCE）
+
+    /// WebContent 进程被系统回收后由桥控制器上报。走 watchdog 的串行队列，与 tick 里的
+    /// 状态读写同一个串行域，避免在别的线程直接碰 `state` 造成读写交错。
+    /// watchdog 没启动（off 档 / 未配网关）时照样记账 —— 这两个计数是给白屏排查用的，
+    /// 与「有没有在常驻」无关。
+    func noteWebContentProcessTerminated() {
+        queue.async { [weak self] in
+            self?.state.noteWebContentRestart()
+        }
+    }
+
+    /// 系统内存警告。同上，只记账。
+    func noteMemoryWarning() {
+        queue.async { [weak self] in
+            self?.state.noteMemoryWarning()
+        }
+    }
+
     // MARK: - tick
 
     private func tick() {
