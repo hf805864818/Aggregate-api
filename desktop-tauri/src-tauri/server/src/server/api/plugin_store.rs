@@ -17,23 +17,26 @@
 //! `{ success: false, error: "…" }`（`errors::management_error`）—— 与
 //! `api::panel` / `api::sidebar_layout` 同一形状，前端照既有 `apiFetch` 解包即可。
 //!
-//! ── 角色校验：为什么是「owner / admin」而仓库里没有 role 字段 ────
-//! 本仓库的身份模型只有三种凭据，没有多用户角色表（唯一的管理员账号在
-//! `access` 里，单人 owner）：
-//!   · 面板管理员会话（`access::session_valid`，桌面壳另外还有进程内签发的
-//!     `local_session_valid`）—— 唯一的管理员账号，即 **owner**；
-//!   · 网关 Key（`model_access::authenticate`）：`KeyScope::is_restricted`
-//!     为假的是**不受限 Key**，等同 **admin**；为真的是受限 Key，只能走模型
-//!     入口，写插件 = 403；
+//! ── 角色校验：为什么是「owner / admin / restricted / anonymous」──
+//! 本仓库没有多用户角色表（唯一的管理员账号在 `access` 里，单人 owner），但有
+//! 四种请求形态。**写操作只认会话**（S3-01）：
+//!   · 面板管理员会话（`access::session_valid`）与桌面壳进程内签发的本机会话
+//!     （`local_session_valid`）—— 唯一的管理员账号，即 **owner**，可写；
+//!   · 网关 Key（`model_access::authenticate`）：只服务模型入口。`KeyScope::
+//!     is_restricted` 为假的是**不受限 Key**（admin），为真的是受限 Key
+//!     （restricted）；两者写插件都 = 403 —— 「有 Key」不等于「有管理面会话」，
+//!     不能用一把能调模型的 Key 换到宿主代码执行；
 //!   · 什么凭据都没有（未注册管理员、也没有任何 Key 的纯本机形态）：
-//!     `require_api_key` 已经把它限制在**回环来源**上，这里跟随同一判据放行，
-//!     否则「刚装好、还没设密码」的本机会连插件商店都打不开。
+//!     `require_api_key` 可能因为请求来自回环而放行**读**，但写一律 403。
+//!     这里**不再**把匿名请求升级成 owner —— 桌面形态下本机任意进程都能伪造
+//!     回环来源，那条升级等于把「装插件 = 宿主代码执行」开放给本机任何进程。
 //! 读（catalog / detail）不做这一层：`require_api_key` 已经挡掉了匿名。
-//! 写（install / update / rollback / delete）必须 owner 或 admin。
+//! 写（install / update / rollback / delete）只认 owner。
 //!
 //! ── 错误码 ──────────────────────────────────────────────────
-//! 404 目录里没有这个插件；409 版本冲突（已装同版本 / 无更新 / 无回滚点）；
-//! 400 校验失败（sha256、签名、归档损坏、版本断言不符）；403 无写权限；
+//! 404 目录里没有这个插件；409 状态冲突（已装同版本 / 无更新 / 无回滚点 /
+//! 安装记录过期 / 回滚归档无法核对 / 卸载时入口文件缺失）；400 校验失败
+//! （sha256、签名、归档损坏、版本断言不符、归档超限）；403 无写权限；
 //! 500 安装管线中断。码与整句由 `core::plugin_host::store::StoreError` 给出，
 //! 这里只负责翻译成管理面的错误信封。
 
@@ -50,14 +53,14 @@ use crate::server::{access, api, ServerState};
 
 // ─── 角色 ───────────────────────────────────────────────────
 
-/// 一次请求在这条路由上的身份。`Anonymous` 只可能出现在「不在 protected 上」
-/// 的极端情况下（中间件已放行但两种凭据都没有），保留它是为了让判据是**完整**的
-/// 三态 + 缺失态，而不是「非 owner 即 admin」这种把未知归到允许里的写法。
+/// 一次请求在这条路由上的身份。`Anonymous` 是「中间件放行了，但两种会话凭据
+/// 都没有」的缺失态：它在读路径上可以存在（回环来源、无 Key 的本机形态），在
+/// 写路径上必须 403。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// 面板管理员会话（唯一管理员账号 = owner）。
+    /// 面板管理员会话或本机壳会话（唯一管理员账号 = owner）。
     Owner,
-    /// 不受限的网关 Key。
+    /// 不受限的网关 Key：能调模型，不能写管理面。
     Admin,
     /// 受限网关 Key：能调模型，不能改管理面。
     Restricted,
@@ -77,17 +80,26 @@ fn classify(has_session: bool, has_local_session: bool, restricted_key: Option<b
     }
 }
 
-/// 只有 owner 与不受限 Key（admin）能写。
+/// 只有面板 / 本机会话（owner）能写。网关 Key 一律不算写权限：Key 是给模型
+/// 调用方的，写插件会落到宿主代码执行，两者不是同一个信任级别。
 fn may_write(role: Role) -> bool {
-    matches!(role, Role::Owner | Role::Admin)
+    matches!(role, Role::Owner)
 }
 
 fn denied_message(role: Role) -> &'static str {
     match role {
-        Role::Restricted => {
-            "受限 API Key 不能写入插件商店：安装 / 更新 / 卸载需要 owner 或 admin 权限。"
+        // 不受限 Key 也走这里：它有模型面权限，但没有管理面会话。
+        Role::Admin => {
+            "网关 API Key 不能写入插件商店：写操作只认面板管理员会话或本机壳会话，请先登录面板再操作。"
         }
-        _ => "插件商店的写入需要 owner / admin 权限：请用管理员账号登录，或使用不受限的网关 Key。",
+        // Restricted 不是死分支：没带会话、只带受限 Key 的请求仍会被 `resolve`
+        // 识别成 Restricted，用这条文案告诉用户是「Key 受限」而不是「没登录」。
+        Role::Restricted => {
+            "受限 API Key 不能写入插件商店：安装 / 更新 / 卸载需要面板管理员会话或本机壳会话。"
+        }
+        // Owner 永远不会走到拒绝分支；这里覆盖 Owner 与 Anonymous，给匿名请求
+        // 一条不区分内部角色的通用文案。
+        _ => "插件商店的写入需要面板管理员会话或本机壳会话：请用管理员账号登录后再操作。",
     }
 }
 
@@ -98,15 +110,7 @@ fn resolve(headers: &HeaderMap) -> Role {
     let restricted = api::model_access::authenticate(headers, "")
         .ok()
         .map(|access| access.scope.as_ref().is_some_and(KeyScope::is_restricted));
-    let role = classify(session, local_session, restricted);
-    if role == Role::Anonymous
-        && crate::server::config::current().active_api_keys().is_empty()
-    {
-        // 与 `require_api_key` 的「无 Key 时只放行回环来源」同一依据：中间件已经
-        // 判过来源，这里不再要求第二张不存在的凭证。
-        return Role::Owner;
-    }
-    role
+    classify(session, local_session, restricted)
 }
 
 fn denied(role: Role) -> Response {
@@ -217,18 +221,40 @@ pub async fn remove(
 mod tests {
     use super::*;
 
-    // ── ① 未授权写入被拒 ──────────────────────────────────────
+    /// 与四个写处理器同样的用法：过闸门后返回成功信封，否则原样返回 403。
+    async fn write_probe(headers: HeaderMap) -> Response {
+        match write_gate(&headers) {
+            Ok(_) => ok_json(serde_json::json!({ "ok": true })),
+            Err(response) => response,
+        }
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}")
+                .parse::<axum::http::HeaderValue>()
+                .expect("Authorization 头应可构造"),
+        );
+        headers
+    }
+
+    // ── ① 匿名写入被拒（S3-01 回归）──────────────────────────
 
     #[test]
-    fn anonymous_cannot_write() {
-        let role = classify(false, false, None);
-        assert_eq!(role, Role::Anonymous);
+    fn anonymous_write_is_forbidden() {
+        // 空请求 = 「无 Key、未登录」的本机请求：中间件可能因回环放行，但写闸门
+        // 不能把它升级成 owner。
+        let role = resolve(&HeaderMap::new());
+        assert_eq!(role, Role::Anonymous, "没有任何凭据就是 Anonymous");
         assert!(!may_write(role), "没有任何凭据不能写");
-        let response = denied(role);
-        assert_eq!(response.status().as_u16(), 403, "无写权限必须是 403");
+
+        let response = crate::test_support::runtime().block_on(write_probe(HeaderMap::new()));
+        assert_eq!(response.status().as_u16(), 403, "匿名写必须 403");
         assert!(
-            denied_message(role).contains("owner"),
-            "403 文案要说清楚需要什么权限: {}",
+            denied_message(role).contains("面板"),
+            "403 文案要说清楚需要面板 / 本机会话: {}",
             denied_message(role)
         );
     }
@@ -248,14 +274,35 @@ mod tests {
     }
 
     #[test]
-    fn owner_and_admin_can_write() {
-        // 面板管理员会话 = owner
+    fn gateway_key_is_not_a_write_credential() {
+        // 不受限 Key 能调模型，但不是管理面会话：写插件同样 403。
+        let role = classify(false, false, Some(false));
+        assert_eq!(role, Role::Admin);
+        assert!(!may_write(role), "网关 Key 不能写插件商店");
+        assert_eq!(denied(role).status().as_u16(), 403);
+        assert!(
+            denied_message(role).contains("Key"),
+            "管理员 Key 的 403 要说明是 Key 不是会话: {}",
+            denied_message(role)
+        );
+    }
+
+    // ── ② 会话写入放行 ────────────────────────────────────────
+
+    #[test]
+    fn session_write_is_allowed() {
+        // 面板会话（等价于 `session_valid == true`）可写。
         assert!(may_write(classify(true, false, None)), "管理员会话应可写");
-        // 桌面壳的进程内会话同样是 owner
+        // 桌面壳的进程内会话同样是 owner。
         assert!(may_write(classify(false, true, None)), "本机会话应可写");
-        // 不受限的网关 Key = admin
-        assert!(may_write(classify(false, false, Some(false))), "不受限 Key 应可写");
-        // 会话 + 受限 Key 同时出现时，会话优先（人比 Key 更可信）
+        // 会话 + 受限 Key 同时出现时，会话优先（人比 Key 更可信）。
         assert_eq!(classify(true, false, Some(true)), Role::Owner);
+
+        // 真的走一遍闸门：本机会话请求应拿到 200 信封，而不是 403。
+        let session = access::local_session::issue().expect("应能签发本机会话");
+        let headers = bearer_headers(&session.access_token);
+        assert_eq!(resolve(&headers), Role::Owner, "Bearer 本机会话应被识别成 owner");
+        let response = crate::test_support::runtime().block_on(write_probe(headers));
+        assert_eq!(response.status().as_u16(), 200, "会话写应通过闸门（处理器回 200）");
     }
 }
