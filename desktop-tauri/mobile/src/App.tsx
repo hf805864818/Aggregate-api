@@ -85,7 +85,8 @@ function ActiveSheetHost() {
 }
 
 export function App() {
-  const { tab, packaged, server, authLost, profiles, profilesStatus, profileWizardOpen } = useStore()
+  const { tab, packaged, server, authLost, authPrompt, profiles, profilesStatus, profileWizardOpen } =
+    useStore()
   const { modePicked, setupPending, pickerOpen } = useOnboarding()
 
   useEffect(() => {
@@ -112,7 +113,10 @@ export function App() {
 
     const sub = cap?.Plugins?.App?.addListener?.('backButton', () => {
       const current = store.getState()
-      if (current.sheet) {
+      if (current.authPrompt) {
+        // 主动补登的那一页要能被返回键关掉：否则进了「登录管理面板」只能靠按钮出来。
+        store.closeAuth()
+      } else if (current.sheet) {
         store.closeSheet()
       } else if (!current.navTabs.includes(current.tab)) {
         store.returnFromSubPage()
@@ -156,6 +160,20 @@ export function App() {
     return (
       <>
         <AuthGateView mode={authLost} />
+        <ConnectionBanner />
+        <ActiveSheetHost />
+        <ToastHost />
+      </>
+    )
+  }
+
+  // 用户主动打开的「登录管理面板」。和上面 authLost 的区别只有一条：这里可以关。
+  // 只用 Key 登录的用户本来拿不到面板会话（插件商店写操作 403），设置页给个入口后
+  // 必须留退路 —— 没有管理员账号的网关，点进去也不该出不来。
+  if (authPrompt) {
+    return (
+      <>
+        <AuthGateView mode='login' onClose={() => store.closeAuth()} />
         <ConnectionBanner />
         <ActiveSheetHost />
         <ToastHost />
