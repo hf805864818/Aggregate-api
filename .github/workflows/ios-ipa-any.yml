@@ -169,6 +169,11 @@ jobs:
       - name: 剥离静态库调试段
         continue-on-error: true
         run: |
+          LIB_PATH="desktop-tauri/mobile/ios/App/Frameworks/libagent2api_server.a"
+          if [ ! -f "$LIB_PATH" ]; then
+            echo "::notice::没有静态库，跳过调试段剥离"
+            exit 0
+          fi
           rustup component add llvm-tools-preview >/dev/null 2>&1 || true
           RUST_SYSROOT="$(rustc --print sysroot)"
           HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
