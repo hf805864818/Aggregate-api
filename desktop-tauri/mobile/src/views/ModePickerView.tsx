@@ -6,6 +6,7 @@ import {
   bootLocalGatewayForOnboarding,
   readLocalGatewayStatus,
   type LocalGatewayStatus,
+  type LocalGatewayUnavailableReason,
 } from '../core/local-gateway'
 import { closeModePicker, markModePicked, markSetupPending } from '../core/onboarding'
 import { isPackaged, nativePlatform } from '../core/servers'
@@ -30,10 +31,13 @@ import { DashboardCard, ListGroup, ListItem, TonalChip } from '../ui/components'
  *   later   稍后：直接进主界面，由 `ConnectionBanner` 挂一条「还没有接入方式」。
  *
  * ── 能不能选本机，是安装包决定的 ─────────────────────────────
- * `available=false` 表示这个包里没有可用的 native 库（Android 缺 .so / ABI 不匹配，
- * iOS 是 IPA 没链上 `libagent2api_server.a`），此时任何 start 都会失败，所以整行
- * 禁用并把原因写在副标题里。两端走的是同一条判断 —— iOS 不是「永不支持」，而是
- * 「这个包装没装」：链了静态库的 IPA 上这一行照常可点，没链的包上写清缺的是哪一份库。
+ * 这里要区分**两种**「不能选」，它们的补救方式完全不同：
+ *   · 插件没注册（`status.supported === false`）：安装包没把 `LocalGateway` 插件编进去，
+ *     iOS 与 Android 都是「这个包不行」，只能换带插件的包；
+ *   · 插件在、库没链上（`status.available === false`）：插件正常应答，缺的是构建链里的
+ *     那份 native 库 —— iOS 是 `libagent2api_server.a`，Android 是 `libagent2api_server.so`。
+ * 混成一句「不支持」会让两种人查错方向，所以文案按 `status.reason` 分。
+ * 两端走的是同一条判断 —— iOS 不是「永不支持」，而是「这个包缺了什么」。
  */
 
 export function ModePickerView() {
@@ -43,10 +47,27 @@ export function ModePickerView() {
 
   const native = isPackaged()
   const platform = nativePlatform()
-  // iOS 与 Android 同一判据：插件在包里、native 库可用。iOS 上 `available`
-  // 等价于「IPA 有没有链上 libagent2api_server.a」，所以不按平台写死。
-  const localReady = native && status?.available === true
+  // iOS 与 Android 同一判据：插件在注册表里（supported），且 native 库可用。
+  // iOS 上 `available` 等价于「IPA 有没有链上 libagent2api_server.a」，不按平台写死。
+  const localReady = native && status?.supported === true && status.available === true
   const localRunning = localReady && status?.running === true
+
+  /**
+   * 不可用原因 → 一句人话。三个原因分别对应三种补救：
+   *   plugin  —— 安装包没把 LocalGateway 插件编进去（换包才有救）；
+   *   library —— 插件在、native 库没链上（iOS 缺 .a，Android 缺 .so）；
+   *   web     —— 网页形态，压根没有本机网关这条路。
+   * 词条要能被 t() 查到，所以这里写字面量，不拼字符串。
+   */
+  const reasonCopy = (reason: LocalGatewayUnavailableReason): string => {
+    if (reason === 'plugin') return t('此安装包未内置本机网关插件')
+    if (reason === 'library') {
+      return platform === 'ios'
+        ? t('本机网关库未链接（libagent2api_server.a）')
+        : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
+    }
+    return t('网页版没有本机网关，请用网关服务器')
+  }
 
   useEffect(() => {
     let alive = true
@@ -62,10 +83,9 @@ export function ModePickerView() {
     if (!native) return t('网页版没有本机网关，请用网关服务器')
     if (!status) return t('正在检查本机网关…')
     if (status.available) return t('在手机上直接跑网关，不需要再找一台服务器')
-    // 不可用的原因按平台说：iOS 缺的是静态库 .a、Android 缺的是动态库 .so，
-    // 两种包的补救方式不同，一句笼统的「不支持」帮不到任何一边的人。
-    if (platform === 'ios') return t('当前安装包未链接内嵌网关')
-    return t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
+    // 两种「不可用」分开说：插件没注册 ≠ 库没链上。补救方式不同，
+    // 一句笼统的「不支持」帮不到任何一边的人。
+    return reasonCopy(status.reason)
   }
 
   const useLocal = async () => {
@@ -90,7 +110,9 @@ export function ModePickerView() {
       return
     }
     setStatus(boot.status)
-    setError(boot.error || LOCAL_GATEWAY_UNSUPPORTED)
+    // 失败原因若已定位到「插件没注册 / 库没链上」，用界面语言说；其余（启动被 native
+    // 拒绝之类）保留原生给的原话，那里往往带错误码，翻译反而丢信息。
+    setError(boot.status.reason ? reasonCopy(boot.status.reason) : boot.error || LOCAL_GATEWAY_UNSUPPORTED)
     setStarting(false)
   }
 

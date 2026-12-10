@@ -131,23 +131,33 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-// A2A-PLATFORM KEEPALIVE-IMPL
-// 插件注册点。
+// A2A-PLATFORM KEEPALIVE-IMPL / LOCAL-GATEWAY
+// 插件注册点 —— 全 App 唯一的桥控制器，也是**唯一**的 rootViewController
+// （`KeepAliveSceneDelegate` 只装这一个；不派生第二个桥控制器）。
 //
 // 为什么要有这个子类：Capacitor 8.5.3 里自定义插件唯一的注册入口是
 // `CAPBridgeViewController.capacitorDidLoad()`（CAPBridgeViewController.swift:164 是 open func，
 // 在 :53 的 loadView 里被调用，早于 viewDidLoad → loadWebView）。注册动作最终落到
 // `JSExport.exportJS` → `WKUserContentController.addUserScript`（JSExport.swift:108），
 // 也就是必须在 WebView 开始导航之前完成，否则本次页面拿不到插件表，
-// JS 侧 `Capacitor.isPluginAvailable('KeepAlive')` 恒为 false。
+// JS 侧 `Capacitor.isPluginAvailable(...)` 恒为 false。
 //
 // 仓库里该 override 写在 ImageSaverPlugin.swift:80-85 的 AppBridgeViewController 上，
 // 那个文件不在本次允许改动范围，所以这里用子类补一次注册：super 保留 ImageSaver /
-// ExternalUrl 原注册，再追加 KeepAlive。
+// ExternalUrl 原注册，再追加 KeepAlive 与 LocalGateway。
+//
+// 为什么两个插件都挂在这一个控制器上：桥控制器有且只有一个能成为根视图，
+// 多派生一层（曾经的 `LocalGatewayBridgeViewController`）就等于把注册动作放进
+// 一个永远不会被实例化的类里 —— 插件恒为未注册，与静态库链没链上无关。
+// 所以注册动作全部收在这一处，`LocalGatewayPlugin.swift` 不再另给桥控制器。
 class KeepAliveBridgeViewController: AppBridgeViewController {
     override func capacitorDidLoad() {
         super.capacitorDidLoad()
         bridge?.registerPluginInstance(KeepAlivePlugin())
+        // A2A-PLATFORM LOCAL-GATEWAY
+        // 本机网关插件。不注册的后果不是「功能降级」，而是首屏「用本机网关」
+        // 永远不可用：JS 侧 `Capacitor.isPluginAvailable('LocalGateway')` 恒为 false。
+        bridge?.registerPluginInstance(LocalGatewayPlugin())
     }
 }
 

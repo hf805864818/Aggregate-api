@@ -6,6 +6,7 @@ import {
   startLocalGateway,
   stopLocalGateway,
   type LocalGatewayStatus,
+  type LocalGatewayUnavailableReason,
 } from '../core/local-gateway'
 import { store } from '../core/store'
 import { nativePlatform } from '../core/servers'
@@ -49,6 +50,13 @@ async function waitForGatewayRunning(initial: LocalGatewayStatus): Promise<Local
  * 为 false 时（老安装包 / 没打 jniLibs / iOS 的 IPA 没链上静态库）按钮直接禁用，
  * 并说明**缺的是哪一份库**；不让用户点了才知道。「跑没跑」看 `running`。
  * iOS 用户在这一节就能确认「这个包只能用网关服务器」，不必再回首装页试一遍。
+ *
+ * ── 两种不可用要分开说 ──────────────────────────────────────
+ *   · 插件没注册（`supported === false`）：这个安装包没把 `LocalGateway` 编进去，
+ *     换包才有救 —— 文案「此安装包未内置本机网关插件」；
+ *   · 插件在、库没链上（`available === false`）：缺的是构建链里那份 native 库，
+ *     iOS 是 `libagent2api_server.a`、Android 是 `libagent2api_server.so`。
+ * 两者混成一句会让用户查错方向，所以按 `status.reason` 分。
  */
 export function LocalGatewaySection() {
   const [status, setStatus] = useState<LocalGatewayStatus | null>(null)
@@ -68,7 +76,7 @@ export function LocalGatewaySection() {
     }
   }, [])
 
-  const ready = status?.available === true
+  const ready = status?.supported === true && status.available === true
   const running = status?.running === true
 
   const handleToggle = async () => {
@@ -102,18 +110,25 @@ export function LocalGatewaySection() {
     }
   }
 
-  // 不可用的原因按平台说：iOS 缺的是静态库 `.a`、Android 缺的是动态库 `.so`，
-  // 两种包的补救方式完全不同，一句笼统的「不支持」帮不到任何一边的人。
-  const missingLibraryNote =
-    nativePlatform() === 'ios'
-      ? t('内嵌网关不可用：当前安装包未链接 libagent2api_server.a，只能用网关服务器。')
-      : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
+  // 不可用的原因按 `status.reason` 说，不按平台猜：
+  //   plugin  —— 这个安装包没内置插件（换包才有救）；
+  //   library —— 插件在、native 库没链上（iOS 缺 .a，Android 缺 .so）。
+  // 两种补救方式完全不同，一句话兜不住，所以分两条词条。
+  const unavailableNote = (reason: LocalGatewayUnavailableReason): string => {
+    if (reason === 'plugin') return t('此安装包未内置本机网关插件')
+    if (reason === 'library') {
+      return nativePlatform() === 'ios'
+        ? t('本机网关库未链接（libagent2api_server.a）')
+        : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
+    }
+    return t('本机网关尚未编入此安装包')
+  }
 
   const subtitle = !status
     ? t('正在读取本机网关状态…')
     : status.available
       ? `${LOCAL_GATEWAY_BASE} · ${status.running ? t('运行中') : t('未启动')}`
-      : missingLibraryNote
+      : unavailableNote(status.reason)
 
   return (
     <>

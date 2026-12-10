@@ -40,18 +40,19 @@
 //  3. **后台保活**：Android 靠前台服务 + WakeLock；iOS 靠 `KeepAlive/`
 //     （静音音频 + watchdog），与本插件正交，互不依赖。
 //
-//  ## 注册点（唯一需要工程外一行改动的地方）
+//  ## 注册点
 //
 //  Capacitor 的插件必须在 WebView 开始导航**之前**注册，否则 JS 侧
 //  `Capacitor.isPluginAvailable('LocalGateway')` 恒为 false —— 这一点在本仓库
-//  `AppDelegate.swift:136-142` 的注释里有同样的结论与代码依据（`JSExport.exportJS`
+//  `AppDelegate.swift` 的注释里有同样的结论与代码依据（`JSExport.exportJS`
 //  → `WKUserContentController.addUserScript`）。
 //
-//  现有链是 AppDelegate → KeepAliveSceneDelegate → KeepAliveBridgeViewController
-//  （`AppDelegate.swift:147-167`），注册动作写在它的 `capacitorDidLoad()` 里。
-//  本文件末尾给出的 `LocalGatewayBridgeViewController` 就是往这条链上再加一环，
-//  但**把它装成根视图需要在 AppDelegate.swift 里换一个类名**（一行）。那一步
-//  不在本文件的改动范围内，见 README 第 6 节。
+//  全 App 只有一个桥控制器：`AppDelegate.swift` 里的 `KeepAliveBridgeViewController`
+//  （`AppBridgeViewController` 的子类，也是唯一的 rootViewController）。它的
+//  `capacitorDidLoad()` 里依次注册 ImageSaver / ExternalUrl（来自 super）、KeepAlive
+//  与本插件。本文件**不**再派生第二个桥控制器：曾经那个
+//  `LocalGatewayBridgeViewController` 从未被装成根视图，于是插件从来没注册上，
+// 已随本次修复删除；多派生一层只会让「谁注册了什么」分散到两处。
 //
 
 import Foundation
@@ -233,23 +234,14 @@ public class LocalGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 }
 
-// MARK: - 注册链
-
-/// 把 `LocalGatewayPlugin` 挂到 Capacitor 注册链上。
-///
-/// Capacitor 只认 `CAPBridgeViewController.capacitorDidLoad()` 这一个注册点
-/// （`AppDelegate.swift:136-152` 有完整依据），而当前的根视图控制器是
-/// `KeepAliveBridgeViewController`。这里再派生一层，`super` 保证
-/// ImageSaver / ExternalUrl / KeepAlive 的注册一个不少。
-///
-/// **启用方式（一行，不在本文件范围内）**：`AppDelegate.swift` 的
-/// `KeepAliveSceneDelegate.scene(_:willConnectTo:options:)` 里把
-/// `KeepAliveBridgeViewController()` 换成 `LocalGatewayBridgeViewController()`。
-/// 不换也不影响编译，只是 JS 侧 `Capacitor.isPluginAvailable('LocalGateway')`
-/// 会一直是 false。
-final class LocalGatewayBridgeViewController: KeepAliveBridgeViewController {
-    override func capacitorDidLoad() {
-        super.capacitorDidLoad()
-        bridge?.registerPluginInstance(LocalGatewayPlugin())
-    }
-}
+// MARK: - 注册
+//
+// 注册动作在 `AppDelegate.swift` 的 `KeepAliveBridgeViewController.capacitorDidLoad()` 里，
+// 与 KeepAlive 并列（那一处是 Capacitor 唯一认的注册点，也是唯一的 rootViewController）。
+//
+// 这里原本有一个 `LocalGatewayBridgeViewController: KeepAliveBridgeViewController`，
+// 注释写着「把根视图换成它即可启用」。它确实编译得过，但**从来没有被装成根视图**：
+// `KeepAliveSceneDelegate` 装的一直是父类。于是插件恒为未注册，JS 侧
+// `Capacitor.isPluginAvailable('LocalGateway')` 恒为 false —— 首屏「用本机网关」
+// 永远点不动，且与 `libagent2api_server.a` 有没有链上无关。该类已删除，
+// 避免「改一行就能启用」的错觉再次出现。

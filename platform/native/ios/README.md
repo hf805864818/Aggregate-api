@@ -306,18 +306,20 @@ cargo build --release --target <triple> -p agent2api-ios   （真库，开发机
 > `Undefined symbols: _SCDynamicStoreCopyProxies` / `_SecItemCopyMatching` 之类，
 > 往这里补对应 framework；报 `ignoring duplicate libraries` 则可以删。见第 8 节。
 
-### 7.5 JS 侧插件注册（唯一还需要工程外一行改动的地方）
+### 7.5 JS 侧插件注册（已接线，无需工程外改动）
 
 Capacitor 只认 `CAPBridgeViewController.capacitorDidLoad()` 一个注册点，且必须在 WebView
-开始导航之前完成（依据见 `App/AppDelegate.swift:136-152` 的注释）。本文件在
-`LocalGatewayPlugin.swift` 末尾提供了 `LocalGatewayBridgeViewController`
-（`KeepAliveBridgeViewController` 的子类，`super` 保留既有全部注册）。
+开始导航之前完成（依据见 `App/AppDelegate.swift` 里 `KeepAliveBridgeViewController` 的注释）。
 
-**启用方式**：`AppDelegate.swift` 的 `KeepAliveSceneDelegate.scene(_:willConnectTo:options:)`
-里把 `KeepAliveBridgeViewController()` 换成 `LocalGatewayBridgeViewController()`。
-不换也能编译，只是 JS 侧 `Capacitor.isPluginAvailable('LocalGateway')` 恒为 `false`。
+全 App 只有一个桥控制器 `KeepAliveBridgeViewController`（`AppBridgeViewController` 的子类，
+也是唯一的 rootViewController）：它在 `capacitorDidLoad()` 里注册 KeepAlive 与 LocalGateway
+两个插件，`ImageSaver` / `ExternalUrl` 由父类 `AppBridgeViewController` 注册。
 
-> 这一行改动在本次任务允许改动的路径之外，所以没有做。
+> 2026-12 修复（`fix/ios-plugin`）：这里原先写的是「把根视图换成
+> `LocalGatewayBridgeViewController()` 即可启用」。那个子类从未被装成根视图，于是插件
+> 恒为未注册 —— JS 侧 `Capacitor.isPluginAvailable('LocalGateway')` 恒为 `false`，首屏
+> 「用本机网关」永远不可用，且与 `libagent2api_server.a` 有没有链上无关。该类已删除，
+> 注册统一收在 `AppDelegate.swift` 一处。
 
 ## 8. 现状与未完成（`NOT RUN`）
 
