@@ -395,6 +395,8 @@
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(BUILT_PRODUCTS_DIR)",
+					"$(SRCROOT)/App/LocalGateway",
+					"$(SRCROOT)/Frameworks",
 				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
@@ -432,6 +434,8 @@
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(BUILT_PRODUCTS_DIR)",
+					"$(SRCROOT)/App/LocalGateway",
+					"$(SRCROOT)/Frameworks",
 				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
