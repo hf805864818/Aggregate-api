@@ -463,6 +463,8 @@ fn profiles_write_requires_session_or_unrestricted_key() {
             crate::test_support::runtime().block_on(async {
                 let harness = Harness::new();
                 harness.key("sk-profiles-reader", &[], &[]);
+                // 受限 Key 必须在建 router 之前登记：router 持的是当时的 Key 表快照。
+                harness.key("sk-profiles-restricted", &[], &["gpt-4o"]);
                 let router = http::router(harness.state.clone());
 
                 // 读：任意已认证（网关 Key）→ 200
@@ -497,7 +499,6 @@ fn profiles_write_requires_session_or_unrestricted_key() {
                 );
 
                 // 写：受限 Key → 403（这才是 S-32 要挡的那一类）
-                harness.key("sk-profiles-restricted", &[], &["gpt-4o"]);
                 let (status, body) = request_json(
                     &router,
                     "POST",
