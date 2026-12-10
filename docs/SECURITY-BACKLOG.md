@@ -53,8 +53,8 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-26 | 自更新仓库名运行时由上游 CDN 决定 | open |
-| S-27 | 无 `.sha256` 生成、无 SHA256SUMS | open |
+| S-26 | 自更新仓库名运行时由上游 CDN 决定 | **mitigated**：默认更新源已钉到本 fork（`core/update/version.rs` 的 `OEM_REPO`，`DEFAULT_REPO = OEM_REPO`），官网策略里的 `repo` 不再被采信（`resolve_repository` 只认 `version::update_repo`：环境变量 → 内置 OEM 仓库）；另加**OEM 归属闸门**（`version::is_oem_release`），不属于 OEM 的 release 一律按「无候选」处理，所以「上游 3.6.4 > 本地 3.6.4-oem.1」不会再把自己升级成上游包。仍存的口子：`AGENT2API_UPDATE_REPO` 环境变量可把更新源指到任意仓库（需运维显式配置） |
+| S-27 | 无 `.sha256` 生成、无 SHA256SUMS | **fixed**：`release.yml` 在 `out/` 里生成标准 `SHA256SUMS`（`sha256sum ./*.apk`，有 IPA 时追加），随 `gh release upload "$TAG" out/* --clobber` 一起上传，Release 正文写明 `sha256sum -c SHA256SUMS` |
 | S-28 | AGPL §5(a) 修改声明 | fixed（NOTICE） |
 | S-29 | AGPL §13 源码入口 | open（About 页改指 fork 仓库） |
 | S-30 | 商标/非官方声明 | open（产品名待定） |
@@ -80,7 +80,7 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-33 | 日志脱敏：新增 `logging::redact`（**S6-04 起**：短于 16 位整串打码，≥16 位只保留后 4 位，不再保留头 4 位）与 `redact_query` / `redact_url` / `redact_text` 三个派生入口；已接入 4 处高风险调用点：入站 query（`http.rs` 的 verbose 请求行）、网页登录 URL（`api/session.rs`）、上游错误体（`core/upstream/error_policy_send.rs`）、模型错误体（`api/chat.rs`、`api/protocol.rs` 两处）。单测：`redact_keeps_tail_four_only`、`redact_masks_short_values_entirely`、`redact_url_masks_userinfo_password_entirely`、`redact_url_masks_userinfo_without_password`、`redact_url_masks_credentials_and_sensitive_query`、`redact_text_masks_bearer_and_prefixed_keys`，以及 S6-01 的六条 JSON 单测（见下方 S-34）。配套只读审计脚本 `scripts/audit-secrets.sh`（扫 `api_key = "..."` / JSON 键值 / `Bearer` / `sk-` / `ghp_`，已排除测试代码；**S6-11 起**由 `compile-check.yml` 的 gates 作业以 `bash` 调用）。**未覆盖**：`log_event` 的结构化 `data` 字段、插件进程 stdout/stderr、`web_shim` 浏览器 console、`debug_traffic`（自带 `[redacted]` 规则，未复用 `logging::redact` 实现） | mitigated（4 个入口已收口；上述四类入口仍靠各自既有规则或不做脱敏） |
+| S-33 | 日志脱敏：新增 `logging::redact`（**S6-04 起**：短于 16 位整串打码，≥16 位只保留后 4 位，不再保留头 4 位）与 `redact_query` / `redact_url` / `redact_text` 三个派生入口；已接入 **6 处**高风险调用点：入站 query（`http.rs` 的 verbose 请求行）、网页登录 URL（`api/session.rs`）、上游错误体（`core/upstream/error_policy_send.rs`）、模型错误体（`api/chat.rs` 一处、`api/protocol.rs` 两处）。单测：`redact_keeps_tail_four_only`、`redact_masks_short_values_entirely`、`redact_url_masks_userinfo_password_entirely`、`redact_url_masks_userinfo_without_password`、`redact_url_masks_credentials_and_sensitive_query`、`redact_text_masks_bearer_and_prefixed_keys`，以及 S6-01 的六条 JSON 单测（见下方 S-34）。配套只读审计脚本 `scripts/audit-secrets.sh`（扫 `api_key = "..."` / JSON 键值 / `Bearer` / `sk-` / `ghp_`，已排除测试代码；**S6-11 起**由 `compile-check.yml` 的 gates 作业以 `bash` 调用）。**未覆盖**：`log_event` 的结构化 `data` 字段、插件进程 stdout/stderr、`web_shim` 浏览器 console、`debug_traffic`（自带 `[redacted]` 规则，未复用 `logging::redact` 实现） | mitigated（6 个入口已收口；上述四类入口仍靠各自既有规则或不做脱敏） |
 
 ### S6 复核缺陷（脱敏与审计脚本收口）
 
@@ -93,10 +93,7 @@
 | S-38 | **S6-05 / S6-06（中）** 审计脚本：豁免标记无条件放行、grep 区分大小写、漏 JSON 形态、`#[cfg(test)]` 后夹属性时排除失效 | **fixed**：①`A2A-SECRETS-ALLOW` 必须带工单号（`A2A-SECRETS-ALLOW(S6-05)` / `(TICKET-123)`），裸标记照常报 finding 并在规则名后标 `allow-marker-without-ticket`；②`grep` 加 `-i`；③新增 `json-key-literal` 规则；④awk 的 pending 状态允许连续属性行，`#[cfg(test)]` + `#[allow(…)]` + `mod tests` 的写法现在能正确整段排除 |
 | S-39 | **S6-11（低）** 审计脚本未接 CI | **fixed**：`compile-check.yml` 的 gates 作业新增一步 `bash scripts/audit-secrets.sh`（**必须 bash**：脚本用了 `read -d ''` 与进程替换，`sh`/dash 会解析失败） |
 
-> ⚠️ **接 CI 后的当前状态**：审计脚本在仓库上实跑为 `FOUND 1` —— 命中
-> `core/plugin_host/wasm/conversation/workbuddy_http/preflight.rs:26` 的**裸**
-> `A2A-SECRETS-ALLOW`（腾讯 HTTPDNS 公开配置 token，不是账号凭据）。
-> 这正是 S6-05 想暴露的那一类：豁免没有工单号。处理方式是给它补一个工单号
-> （`A2A-SECRETS-ALLOW(S6-05)`）或让该行不再命中规则 1；两处都在本次修复的
-> 文件范围之外，所以在那之前 `security gates` 会红。若要临时放行，
-> 把该步改成 `bash scripts/audit-secrets.sh --warn-only`（只报告、恒 exit 0）。
+> 审计脚本接 CI 后唯一那处命中已经收口：`preflight.rs` 的裸
+> `A2A-SECRETS-ALLOW` 补上了工单号（`A2A-SECRETS-ALLOW(S6-05)`），
+> `compile-check` 在 `34994ceb`（2026-12-10）上 `run gates` 与 `audit secrets` 两步都是绿的，
+> `security gates` 不再红。

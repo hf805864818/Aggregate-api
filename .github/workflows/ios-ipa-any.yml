@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 name: ios-ipa-any
 
-# 与 ios-ipa 同一条构建，但用 matrix 同时排三个 macOS 标签：
-# 单标签排队 15 分钟就会被取消（本仓库实测多次），并行三个能显著提高拿到机器的概率。
-# 谁先跑完谁出包；其余 job 可手动取消。
+# 与 ios-ipa 同一条构建，但用 matrix 同时排两个 macOS 标签（macos-26 / macos-15；
+# macos-14 实测 1 秒内被取消已去掉）：单标签排队 15 分钟就会被取消（本仓库实测多次），
+# 并行两个能显著提高拿到机器的概率。谁先跑完谁出包；其余 job 可手动取消。
 
 on:
   workflow_dispatch:

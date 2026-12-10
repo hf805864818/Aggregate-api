@@ -8,7 +8,7 @@
 ## 1 全流程一眼看完
 
 ```
-release.mjs --version 3.6.4-oem.2     改 9 处版本 + 重建前端产物 → 提交 → 打 tag oem-v3.6.4-oem.2
+release.mjs --version 3.6.4-oem.2     改 9 个文件 / 12 处版本 + 重建前端产物 → 提交 → 打 tag oem-v3.6.4-oem.2
         ↓ git push（分支 + tag）
 release.yml（tag 触发）                 校验 tag ↔ 版本 → 等 APK/IPA → sha256 → 建 Release（draft）
         ↓
@@ -35,7 +35,7 @@ git status --porcelain          # 应为空
 node scripts/release.mjs --check
 #    退出码 0 = 可以发；1 = 有 ✗ 项（不一致 / tag 已存在 / 无 git）
 
-# 2. 预演：只打印 9 处 before → after，不写文件
+# 2. 预演：只打印 9 个文件 / 12 处 before → after，不写文件
 node scripts/release.mjs --version 3.6.4-oem.2 --dry-run
 
 # 3. 真发版：改版本 + 提交 + 打 tag（默认不推）
@@ -53,7 +53,7 @@ git push origin oem-v3.6.4-oem.2
 | 校验 semver、必须高于当前版本、默认必须带 `-oem.N` | 不跑 `cargo check` |
 | 前置体检：工作区干净、tag 本地/远端都查重、HEAD 必须在 `origin/main` 历史上 | 默认不 push（要推加 `--push`） |
 | 调 `bump-version.mjs`，随后显式重建前端产物（失败即中止） | 不做任何 force 操作；tag 已存在就失败 |
-| 提交 9 个版本落点 + 重建的 `ui/m`、`ui/sw.js`（提交前断言变脏文件全部在允许集合内） | 不把无关改动卷进发版提交 |
+| 提交 9 个文件 / 12 处版本落点 + 重建的 `ui/m`、`ui/sw.js`（提交前断言变脏文件全部在允许集合内） | 不把无关改动卷进发版提交 |
 
 > **前端产物由脚本重建并提交**：`bump-version.mjs` 只改版本来源；`release.mjs` 会在提交前跑
 > `npm --prefix desktop-tauri/mobile run build`，把 `desktop-tauri/ui/m`、`desktop-tauri/ui/sw.js`
@@ -82,13 +82,14 @@ git push origin HEAD && git push origin oem-v3.6.4-oem.2
 
 ## 3 等构建
 
-推 tag 会**同时**触发三条 workflow：
+推 tag 会**同时**触发四条 workflow：
 
 | workflow | 干什么 | 阻塞发布吗 |
 |---|---|---|
 | `release.yml` | 校验 → 等产物 → sha256 → 建 Release | 本体 |
 | `ios-ipa.yml` | 未签名 IPA（`push.tags: oem-v*` 自带触发） | 不阻塞：缺 IPA 也照发 |
 | `ios-build.yml` | iOS `cargo check` | 不阻塞 |
+| `ios-native.yml` | iOS 静态库 `libagent2api_server.a`（`push.tags: oem-v*` 同样命中） | 不阻塞 |
 
 `release.yml` 内部还会**派发**两条（它们没有 tag 触发）：
 
@@ -229,7 +230,7 @@ gh release delete "$TAG" --yes           # 或直接删掉（tag 保留）
 ```bash
 git tag -d oem-v3.6.4-oem.2                    # 本地删
 git push origin :refs/tags/oem-v3.6.4-oem.2     # 远端删（会连带触发一次 release.yml 失败，忽略即可）
-git revert <chore(release) 那个提交>            # 把 9 处版本号与前端产物一起退回去
+git revert <chore(release) 那个提交>            # 把 9 个文件 / 12 处版本号与前端产物一起退回去
 git push origin HEAD
 ```
 
@@ -237,9 +238,12 @@ git push origin HEAD
 
 ### 6.3 用户已装坏包
 
-**不要**重发同版本号。`Android versionCode` 由 `major*10000+minor*100+patch` 折算，同一核心版本的
-`oem.N` 取值相同（见 `VERSIONING-NOTES.md` §8.1），同 `versionCode` 覆盖安装不会被视为降级；
-iOS 侧 `CFBundleVersion` 必须递增。所以正确做法是**发 `oem.N+1`**，在 Release 正文里写明修了什么、让用户覆盖安装。
+**不要**重发同版本号。`Android versionCode` 现在是
+`(major*10000 + minor*100 + patch) * 100 + oem序号`（见 `VERSIONING-NOTES.md` §8 第 1 条）：
+`3.6.4-oem.1` → `3060401`，`3.6.4-oem.2` → `3060402`。也就是说 **`oem.N` 已经进 code 的低两位**，
+`oem.2 → oem.1` 是**降级**，覆盖安装会被系统拦下（`INSTALL_FAILED_VERSION_DOWNGRADE`），
+同 `versionCode` 也不再出现。iOS 侧 `CFBundleVersion` 同样必须递增。所以正确做法是**发 `oem.N+1`**，
+在 Release 正文里写明修了什么、让用户覆盖安装。
 
 ---
 
@@ -251,7 +255,7 @@ iOS 侧 `CFBundleVersion` 必须递增。所以正确做法是**发 `oem.N+1`**�
 | `preflight` 报「HEAD 不在 tag 上」 | dispatch 忘了 `--ref` | 加 `--ref oem-v<版本>` 重投 |
 | `release.yml` 没被 tag 触发 | tag 名不以 `oem-v` 开头 | 只能手动派发，或重打正确前缀的 tag |
 | `gh release create` 401/403 | 仓库 Settings → Actions → Workflow permissions 不是 "Read and write" | 改成读写，或改用 PAT；本 workflow 已声明 `contents: write`，但仓库级只读设置会覆盖它 |
-| `build-android` 报 `libagent2api_server.so` 缺失 | `native-lib` job 失败 | 看 `native-lib` 日志（libclang / NDK 定位），本 workfow 无需改 |
+| `build-android` 报 `libagent2api_server.so` 缺失 | `native-lib` job 失败 | 看 `native-lib` 日志（libclang / NDK 定位），本 workflow 无需改 |
 | 取件报 artifact 不存在 | 构建运行成功但产物已过 7 天保留期 | 重投 `release.yml`，它会重新派发 |
 | `publish` 报「没取到 APK」 | `release-apk` 转存失败 | 看 `build-android` 的「转存给 publish」步骤 |
 | Release 里 IPA 缺失 | macOS runner 没排上 | §5.2 重投，不影响其它资产 |
@@ -265,6 +269,8 @@ iOS 侧 `CFBundleVersion` 必须递增。所以正确做法是**发 `oem.N+1`**�
 | 文件 | 作用 |
 |---|---|
 | `scripts/release.mjs` | 发版一条龙：校验 → bump → 重建前端产物 → 提交 → tag（`--check` 只校验） |
-| `scripts/bump-version.mjs` | 9 个文件 / 12 处版本落点（既有脚本，本文不改它） |
+| `scripts/lib/release-utils.mjs` | `release.mjs` 的公共工具（semver、tag 查重、git 调用） |
+| `scripts/bump-version.mjs` | 9 个文件 / 12 处版本落点（**本轮新增**，本文不改它） |
 | `.github/workflows/release.yml` | tag 校验 → 等 APK/IPA → sha256 → 建 Release（**非 required check**） |
+| `.github/workflows/ios-native.yml` | iOS 静态库 `.a`（`oem-v*` tag / `platform/native/ios/**` 变更时跑，非阻塞） |
 | `docs/VERSIONING-NOTES.md` | 版本号规则、tag 命名、iOS/Android 字段差异（既有文档） |

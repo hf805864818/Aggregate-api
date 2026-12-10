@@ -10,15 +10,26 @@
 
 - **主线只跟上游稳定 tag**（当前 v3.6.4）；beta 只在 `beta` 分支跟踪，不合并进 main。
 - 上游出新稳定版时：`compare(v3.6.4...新tag)` 取变更面 → 在 `upstream-sync` 上 merge → 解冲突（改动面见下方清单）→ 合并回 main。
-- 我们的改动文件清单（截至 `b87100dc`：**78 个提交 / 78 个文件**，`compare(69152b36...b87100dc)` 实测）：
+- 我们的改动文件清单（截至 `34994ceb`：**175 个提交 / 156 个文件**，`compare(69152b36...34994ceb)` 实测）：
   - Rust：`server/Cargo.toml`、`Cargo.lock`、`core/plugin_host/wasm/compilation.rs`、
     `server/mod.rs`、`access.rs`、`http.rs`、`api/panel.rs`、`api/plugin_desktop_import.rs`、
     `api/plugin_desktop_launch.rs`、`core/account_store/plugin_accounts.rs`、
     `core/plugin_host/{install.rs,lifecycle.rs,ownership.rs,support.rs}`、
     `core/providers/availability.rs`
+  - S3 插件仓库：`api/plugin_store.rs`、`core/plugin_host/store.rs`、`db/schema.rs`（v48：安装记录 + 回滚点）
+  - S4 备份与用量：`api/backup.rs`、`core/backup.rs`、`api/usage_stats.rs`、`request_stats/usage_report.rs`
+  - S6 日志与脱敏：`logging.rs`、`api/record_persist.rs`、`api/profiles.rs`
   - 移动端：`mobile/ios/App/App/Info.plist`、`mobile/android/app/src/main/AndroidManifest.xml`、
     `mobile/android/app/src/main/res/xml/network_security_config.xml`
-  - CI：`.github/workflows/{compile-check.yml,ios-build.yml,lockfile.yml,i18n-check.yml,ios-ipa.yml,ios-ipa-any.yml}`
+  - 原生层（2026-12-10 新增）：`platform/native/android/**`（cdylib + JNI）、
+    `platform/native/ios/**`（staticlib + C ABI）、`platform/README.md`、`platform/release/VERSIONING.md`
+  - 移动端桥（2026-12-10）：`mobile/ios/App/App/KeepAlive/{AudioKeeper,KeepAlivePlugin,
+    KeepAliveState,KeepAliveWatchdog,SilentWav}.swift`、
+    `mobile/ios/App/App/LocalGateway/{LocalGateway,LocalGatewayPlugin}.swift`、
+    `mobile/android/.../platform/{GatewayForegroundService,GatewayRuntime,LocalGatewayPlugin}.kt`、
+    `App.xcodeproj/project.pbxproj`
+  - CI：`.github/workflows/{compile-check.yml,ios-build.yml,ios-native.yml,lockfile.yml,
+    i18n-check.yml,ios-ipa.yml,ios-ipa-any.yml,release.yml,android-build.yml}`
   - S2 新增：`db/schema.rs`（v47）、`core/profiles.rs`、`api/profiles.rs`、
     `core/providers/catalog_cache.rs`（按代分键）、`api/mod.rs`、`core/mod.rs`
   - S2 移动端：`mobile/src/{App.tsx,core/store.ts,core/profiles.ts,
@@ -26,5 +37,7 @@
     views/ProfileSettingsSection.tsx,ui/ProfileHintBanner.tsx,ui/flclash-controls.css}`、
     `i18n/i18n-src/{en,ja,ko,pt-BR}/settings.json`、`ui/m/{mobile.js,mobile.css}`、
     `ui/i18n/combined/*.js`、`ui/sw.js`
+  - 发版链（2026-12-10）：`scripts/release.mjs`、`scripts/lib/release-utils.mjs`、
+    `scripts/bump-version.mjs`、`scripts/audit-secrets.sh`、`docs/release/RELEASE.md`
   - 构建：`android/gradle.properties`、`.github/workflows/android-build.yml`
   - `AGENTS.md` 已还原为上游原文，不在冲突面内。

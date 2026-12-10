@@ -1,13 +1,17 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-# iOS 签名安装 · 后台保活骨架（音频为主 · 定位可选）
+# iOS 签名安装 · 后台保活（音频为主 · 定位可选）
 
-> 位置：`platform/ios/KeepAlive/`（`platform/` 是唯一自有层，见 `platform/README.md`）
+> 位置：`platform/ios/KeepAlive/`（早期参考副本）。**交付实现**在
+> `desktop-tauri/mobile/ios/App/App/KeepAlive/`，比本目录多一份 `KeepAlivePlugin.swift`（Capacitor 桥），
+> 并已由 `App.xcodeproj/project.pbxproj` 接入 target；本目录 4 份 `.swift` 与交付副本同尺寸
+> （`SilentWav.swift` 已逐字节比对一致）。
 > 设计依据：`docs/ADR-001-gateway-ownership.md`
-> 状态：**参考实现（S5 壳重写时接进 Xcode 工程）**。`AppDelegate.swift` 本次未改，接线点在下面第 6 节。
-> 编译 / 真机验证：`NOT RUN` —— 本机无 Xcode、无 iOS 工具链，代码按 iOS 15+ API 契约书写，
-> 保守写法：只用 `AVFoundation` / `UIKit` / `Foundation`，不引用仓库外类型，不引第三方库，
+> 状态：**已落地（2026-12-10）**。桥与 Xcode 接线都在 `mobile/` 下；`AppDelegate.swift` 仍是 Capacitor 默认实现，
+> 保活的启停由桥（`KeepAlivePlugin`）从 JS 侧驱动。
+> 编译 / 真机验证：`NOT RUN` —— 本任务所在主机无 Xcode、无 iOS 工具链；设备侧 8 小时探针、中断重连都未跑。
+> 保守写法：只用 `AVFoundation` / `UIKit` / `Foundation` / `Darwin`，不引用仓库外类型，不引第三方库，
 > `final class` + 单例，所有状态读写都在私有串行队列上。
-> Info.plist 的改动已用 Python `plistlib` 解析验证（见第 7 节）。
+> Info.plist 已用 Python `plistlib` 解析验证（见第 7 节）；**BGTask 相关键并不存在**，见第 7 节的说明。
 
 ---
 
@@ -22,7 +26,7 @@ ADR-001 已经定过调子：**保活只改善体验，不作为正确性前提*
 | TrollStore / 重签 IPA · 音频常驻 | 进程级 | 不恢复 | **不恢复** |
 | 前台 | 仅前台 | — | — |
 
-三档从哪来：`音频常驻` 是本骨架的默认档；`增强常驻` 在它之上叠显著位置变化（`startMonitoringSignificantLocationChanges`），
+三档从哪来：`音频常驻` 是默认档；`增强常驻` 在它之上叠显著位置变化（`startMonitoringSignificantLocationChanges`），
 多一个「被杀后还能被系统叫醒」的能力，代价是定位权限与额外耗电；`关` 即完全不动音频会话。
 
 ## 2. 三档保活
@@ -73,9 +77,13 @@ ADR-001 已经定过调子：**保活只改善体验，不作为正确性前提*
 
 所有类型：`final class` + `static let shared`，私有串行队列，不跨线程读可变状态。
 
-## 6. 接线点（S5 壳重写时做，本次不动 `AppDelegate.swift`）
+交付副本还多一份 `KeepAlivePlugin.swift`（`@objc(KeepAlivePlugin)`、`jsName = "KeepAlive"`，
+方法 `setMode` / `setGateway` / `getMode` / `status`）：JS 侧 `mobile/src/core/keepalive.ts`
+经它驱动保活档位并读 `status`。本目录只收 4 份核心实现。
 
-`desktop-tauri/mobile/ios/App/App/AppDelegate.swift` 现在是 Capacitor 默认实现，本次刻意不碰。
+## 6. 接线点（交付副本的 `KeepAlivePlugin` 已接，`AppDelegate.swift` 不动）
+
+`desktop-tauri/mobile/ios/App/App/AppDelegate.swift` 仍是 Capacitor 默认实现，刻意不碰：保活由桥驱动。
 新壳里要接的位置如下（顺序即依赖顺序）：
 
 1. **加进 target**：把 4 个 `.swift` 文件加进 iOS target 的 Compile Sources（本目录不是在编工程里的路径，
@@ -101,13 +109,18 @@ ADR-001 已经定过调子：**保活只改善体验，不作为正确性前提*
 4. **回前台**（`applicationWillEnterForeground` / `applicationDidBecomeActive`）：
    `KeepAliveWatchdog.shared.bringToForeground()`，UI 读 `KeepAliveWatchdog.shared.summary`。
 5. **退出**（`applicationWillTerminate`）：`KeepAliveWatchdog.shared.stop()`（不要顺手 deactivate 会话）。
-6. **BGTask 注册**（可选，S5 做）：`BGTaskScheduler.shared.register(forTaskWithIdentifier:)`
-   用 `KeepAliveWatchdog.refreshTaskIdentifier` / `KeepAliveWatchdog.processingTaskIdentifier`，
-   与 Info.plist 的 `BGTaskSchedulerPermittedIdentifiers` 逐字一致。**只声明不注册不会触发任何调度**，
+6. **BGTask 注册**（可选，**未做**）：`BGTaskScheduler.shared.register(forTaskWithIdentifier:)`
+   用 `KeepAliveWatchdog.refreshTaskIdentifier` / `KeepAliveWatchdog.processingTaskIdentifier`。
+   ⚠️ **Info.plist 里没有 `BGTaskSchedulerPermittedIdentifiers`**，所以现在即使注册也不会被调度；
+   要启用得先往 plist 加这个键，且键值必须与代码里的标识符逐字一致。
    音频档也不依赖它；这两个 id 是给将来的短刷新 / 长兜底预留的。
 
 UI 展示要求（ADR-001「UI 必须如实展示」）：等级直接取 `KeepAliveWatchdog.shared.summary`，
 不要自己再拼一套文案；`lastError` 走 `AudioKeeper.shared.lastError` 或 `state.lastError`。
+
+> 2026-12-10 更正：上面 6 步里的 2~5 由交付副本的 `KeepAlivePlugin.swift` 承担（它用
+> `AudioKeeper.shared` / `KeepAliveWatchdog.shared` 驱动，不依赖 `AppDelegate.swift`）；
+> 第 6 步（BGTask）仍然没做。
 
 ## 7. `Info.plist` 改动（`desktop-tauri/mobile/ios/App/App/Info.plist`）
 
@@ -118,7 +131,10 @@ UI 展示要求（ADR-001「UI 必须如实展示」）：等级直接取 `KeepA
 | `UIBackgroundModes` | `["audio"]` | 音频常驻必需；`location` 先以注释形式写在数组里，增强档启用时再放出来 |
 | `NSLocationWhenInUseUsageDescription` | 中文说明 | 增强档申请「使用期间」定位时的系统弹窗文案 |
 | `NSLocationAlwaysAndWhenInUseUsageDescription` | 中文说明 | 增强档申请「始终」定位时的弹窗文案（后台拉起依赖它） |
-| `BGTaskSchedulerPermittedIdentifiers` | `["com.agent2api.mobile.refresh", "com.agent2api.mobile.processing"]` | 预留的 BGTask 标识，必须与代码注册字符串逐字一致；重签换 bundle id 时要一起改 |
+
+> ⚠️ **`BGTaskSchedulerPermittedIdentifiers` 并不存在**（2026-12-10 用 `plistlib` 复核：plist 里没有任何
+> `BGTask*` 键，`UIBackgroundModes` 只有 `audio`）。早前文档把它列成「已加的键」是不实陈述，已删。
+> `BGTaskScheduler` 要走通，得先补这个键。
 
 为什么 `location` 先注释：
 
@@ -162,7 +178,7 @@ log show --archive ~/Downloads/sysdiagnose_*/system_logs.logarchive --last 8h \
 
 | 现象 | 含义 | 处理 |
 |---|---|---|
-| `0xdead10cc` | 后台被系统杀，常见原因是进程在后台持有文件锁 / 数据保护文件（SQLite） | 壳在 `applicationDidEnterBackground` 里 checkpoint 并关闭句柄；本骨架不含存储 |
+| `0xdead10cc` | 后台被系统杀，常见原因是进程在后台持有文件锁 / 数据保护文件（SQLite） | 壳在 `applicationDidEnterBackground` 里 checkpoint 并关闭句柄；交付实现不含存储 |
 | `EXC_RESOURCE`（CPU / wakeups） | 后台占用超限 | 收小心跳频率（30s 已很宽松）、别在 tick 里做重活 |
 | `JetsamEvent` 的 `per-process-limit` | 内存超限被杀 | 看壳侧 WebView 与插件内存，与保活无关 |
 | `mediaServicesWereReset` 出现在日志 | 媒体服务被重置，播放中断 | 本模块会自动重建 player；若日志后没有新的播放，查 `lastError` |
@@ -187,7 +203,7 @@ log show --archive ~/Downloads/sysdiagnose_*/system_logs.logarchive --last 8h \
   若将来上架，需要在审核说明里讲清「这是网关控制台，常驻用于保持与局域网网关的连接」。
 - **音量 0.0 的兼容兜底**：个别版本会把「恒为 0 输出」判成无音频、照样挂起进程；
   这时把 `AudioKeeper.shared.playbackVolume` 设成 `0.02`（约 -34 dBFS）再跑 8h 探针，仍不行再试 `0.05`。
-- **网关 `/health` 若要求鉴权**，心跳会连续 401 → 等级落到「断开」。本骨架刻意不往 URL 里塞 key（URL 会进日志），
+- **网关 `/health` 若要求鉴权**，心跳会连续 401 → 等级落到「断开」。实现刻意不往 URL 里塞 key（URL 会进日志），
   要带鉴权请由壳在 `makeSession` 上加 header，或在网关放行 `probe/seq/bg/th/bat` 这类只读探针参数。
 - **`UGDevice` 电池监控**：`Probe.current()` 首次调用会打开 `isBatteryMonitoringEnabled`，进程内一次性开启，不回滚。
 - **模拟器**：音频后台模式行为与真机不同（模拟器没有 jetsam、没有真实路由切换），所有结论以真机为准。
@@ -214,4 +230,4 @@ log show --archive ~/Downloads/sysdiagnose_*/system_logs.logarchive --last 8h \
 | Swift 编译 | **NOT RUN** | 本机无 Xcode；按 iOS 15+ API 契约手写，保守写法（无外部依赖） |
 | 8h 真机探针 | **NOT RUN** | 需要签名安装 + 网关；按第 8.1 节执行 |
 | 中断 / 媒体服务重置回放 | **NOT RUN** | 按第 8.3 节执行 |
-| 单元级字节断言 | **NOT RUN** | 用例写在 8.4，随 S5 壳一起补测试 target |
+| 单元级字节断言 | **NOT RUN** | 用例写在 8.4，尚未建测试 target |
