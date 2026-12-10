@@ -48,7 +48,8 @@ gateway = { package = "agent2api-server", path = "../../../desktop-tauri/src-tau
 # 见 README.md 第 4 节与 5 节（must 设置 LIBCLANG_PATH）。
 
 # ── 自成 workspace：不并入 desktop-tauri/src-tauri ──────────────
-# 那边 workspace 根的 `[profile.release] panic = "abort"`，而 FFI 入口必须
+# 那边 workspace 根的 `[profile.release]
+debug = 0 panic = "abort"`，而 FFI 入口必须
 # `panic = "unwind"` + `catch_unwind` —— panic 绝不能跨过 FFI 边界（iOS 上表现成
 # std::terminate / 进程被 SIGABRT 带走，用户看到的是「点一下启动就闪退」）。
 # Cargo 的 profile 只认 workspace 根，成员 crate 里写 `[profile.*]` 会被忽略；
