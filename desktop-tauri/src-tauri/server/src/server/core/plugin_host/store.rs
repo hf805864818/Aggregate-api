@@ -28,8 +28,10 @@
 //! 而不带 zip 的版本目录**没有签名可复原**（见 `provenance` 模块头「冷启动不能
 //! 从目录重建原归档真实性」）。所以这里在**验过 sha256、准备充分之后**把归档
 //! 复制一份到 `{config_dir}/plugin-store/archives/{id}/{version}.zip`。回滚用这份
-//! 缓存重新走完整的 `prepare`（内容与签名**重验一遍**）；缓存没了就明确报
-//! 「回滚点归档不可用」，而不是从目录反推一个包出来。
+//! 缓存重新走完整的 `prepare`（内容与签名**重验一遍**）；目录里仍登记着该插件
+//! 时按条目是否声明签名决定是否验签，条目正好是回滚目标版本时再用它的 sha256
+//! 比对缓存字节；条目已不存在时按「必须验签」处理，不静默放行未签名包。缓存
+//! 没了就明确报「回滚点归档不可用」，而不是从目录反推一个包出来。
 //!
 //! ── 目录索引的损坏口径 ──────────────────────────────────────
 //! 缺字段的条目**跳过并记日志**，不影响同目录里其它条目（照
@@ -436,11 +438,30 @@ fn delete_record(db: Option<&Db>, id: &str) {
 
 // ─── 归档读取与缓存 ─────────────────────────────────────────
 
-fn read_archive(entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
-    let path = archive_path(&entry.archive)?;
-    let bytes = std::fs::read(&path).map_err(|error| {
+/// 有上限地读归档：先 `metadata().len()` 判 `MAX_PACK_BYTES`，再 `fs::read`。
+///
+/// 为什么不能在 `fs::read` 之后才判：`fs::read` 会按文件大小一次性分配并读入
+/// 内存，一个被换掉/超大的归档会在校验之前先把进程的内存打满（S3-07）。
+fn read_archive_file(path: &Path) -> Result<Vec<u8>, StoreError> {
+    let metadata = std::fs::metadata(path).map_err(|error| {
         StoreError::invalid(format!("读不到归档（{}）：{error}", path.display()))
     })?;
+    if metadata.len() > super::packages::MAX_PACK_BYTES as u64 {
+        return Err(StoreError::invalid(format!(
+            "归档超过 {} MiB 上限（{} 字节）：{}。已拒绝读取。",
+            super::packages::MAX_PACK_BYTES / (1024 * 1024),
+            metadata.len(),
+            path.display()
+        )));
+    }
+    std::fs::read(path).map_err(|error| {
+        StoreError::invalid(format!("读不到归档（{}）：{error}", path.display()))
+    })
+}
+
+fn read_archive(entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
+    let path = archive_path(&entry.archive)?;
+    let bytes = read_archive_file(&path)?;
     let actual = super::install::sha256_hex(&bytes);
     if actual != entry.sha256 {
         return Err(StoreError::invalid(format!(
@@ -470,9 +491,12 @@ fn cache_archive(id: &str, version: &str, bytes: &[u8]) {
 }
 
 /// 取回滚用的归档字节：先看缓存，再看目录里有没有同版本的条目。
+///
+/// 缓存与目录两条路都走 [`read_archive_file`] 的上限检查：回滚归档和安装归档
+/// 一样是外部可写的文件，不能在 `fs::read` 里先吃满内存。
 fn rollback_archive(id: &str, version: &str) -> Option<Vec<u8>> {
     let cached = archives_dir(id).join(format!("{version}.zip"));
-    if let Ok(bytes) = std::fs::read(&cached) {
+    if let Ok(bytes) = read_archive_file(&cached) {
         return Some(bytes);
     }
     let entry = find(id)?;
@@ -601,6 +625,17 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
             "没有「{id}」的安装记录：只能回滚由插件商店装过的版本。"
         ))
     })?;
+    // ── 记录是否还配得上磁盘现状（S3-09）────────────────────
+    // 记录只是回滚点，不是事实来源：用户在文件系统里换过版本 / 删过入口之后，
+    // 拿一条过期记录去回滚会把「另一版」覆盖掉。先对一次 disk 上的版本。
+    let current = installed_status(id);
+    if !current.installed || saved.version != current.version {
+        let on_disk = if current.installed { current.version.as_str() } else { "未安装或入口文件缺失" };
+        return Err(StoreError::conflict(format!(
+            "安装记录已过期（{id}）：记录里的当前版本是 {}，磁盘上是 {on_disk}。请重新安装或更新后再回滚。",
+            if saved.version.trim().is_empty() { "（空）" } else { saved.version.trim() }
+        )));
+    }
     let target = saved.previous_version.trim().to_string();
     if target.is_empty() {
         return Err(StoreError::conflict(format!(
@@ -613,8 +648,39 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
             "回滚点归档不可用（{id} {target}）：缓存已被清理，请重新安装该版本。"
         ))
     })?;
-    // 回滚同样走完整的 prepare：归档内容与签名重验一遍，不因为「以前装过」放行。
-    let prepared = prepare_bytes(id, &target, &bytes, false)?;
+    // ── 回滚同样走完整校验，不因为「以前装过」放行（S3-03）────
+    // 目录里仍登记着这个插件时，按条目是否声明签名决定 `require_signed`；
+    // 条目正好是回滚目标版本时，再用它的 sha256 比对缓存字节。目录里已经没有
+    // 这个插件的条目时，摘要无从核对，只能要求归档带有效签名（校验不过就
+    // 409，不静默放行未签名包）。
+    let entry = find(id);
+    let target_entry = entry.as_ref().filter(|entry| entry.version == target);
+    if let Some(entry) = target_entry {
+        let actual = super::install::sha256_hex(&bytes);
+        if actual != entry.sha256 {
+            return Err(StoreError::conflict(format!(
+                "回滚归档与目录登记的 sha256 不一致（{id} {target}）：目录 {}，缓存 {}。已拒绝回滚。",
+                entry.sha256, actual
+            )));
+        }
+    }
+    let require_signed = match &entry {
+        Some(entry) => entry.signature.is_some(),
+        // 目录里没有这个插件：没有可核对的外部期望值，按「必须验签」处理。
+        None => true,
+    };
+    let catalog_missing = entry.is_none();
+    let prepared = prepare_bytes(id, &target, &bytes, require_signed).map_err(|error| {
+        if require_signed && catalog_missing {
+            StoreError::conflict(format!(
+                "回滚点归档无法通过真实性校验（{id} {target}）：目录里已没有该插件的条目，\
+                 无法核对摘要，按安全口径要求归档带有效签名。{}",
+                error.message
+            ))
+        } else {
+            error
+        }
+    })?;
     let signed = prepared.signed();
     apply_pack(prepared, mode).await?;
     // ── 清理新版本 ───────────────────────────────────────────
@@ -650,11 +716,28 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
 /// `DELETE /api/plugin-store/{id}`：卸载并清掉记录与归档缓存。
 pub(crate) async fn remove(id: &str, db: Option<&Db>) -> Result<(), StoreError> {
     let in_catalog = find(id).is_some();
-    let installed = installed_status(id).installed;
-    if !in_catalog && !installed {
+    // 卸载判据是**注册表**，不是 `installed`（后者还要求入口文件存在）。否则
+    // 入口文件被外部删掉时，`installed == false` 会让卸载变成「返回 200 但
+    // 注册表原样留着」的静默空操作（S3-06）。
+    let packs = super::list_packs();
+    let pack = packs.iter().find(|pack| pack.id == id);
+    if !in_catalog && pack.is_none() {
         return Err(StoreError::not_found(format!("插件商店里没有这个插件：{id}")));
     }
-    if installed {
+    // 先把判据拷出来，避免把 `&PackSummary` 带过下面的 await。
+    let entry_present = pack.map(|pack| pack.entry_present);
+    let installed_version = pack.map(|pack| pack.version.clone());
+    if entry_present == Some(false) {
+        let dir = super::install::plugins_dir().join(id);
+        return Err(StoreError::conflict(format!(
+            "卸载未执行（{id}）：注册表里仍登记着 {} {}，但入口文件不在磁盘上（残留目录 {}）。\
+             包可能被外部删除或移动；请检查该目录，或在处理残留后再重试。",
+            id,
+            installed_version.unwrap_or_default(),
+            dir.display()
+        )));
+    }
+    if entry_present == Some(true) {
         // 卸载同样走既有的 `operations::change`（先停宿主再删目录，见 api::plugins）
         super::operations::change(id.to_string(), super::operations::PackChange::Uninstall)
             .await
@@ -852,6 +935,175 @@ mod tests {
         // 再回滚一次：没有回滚点 → 409
         let twice = runtime.block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await });
         assert_eq!(twice.expect_err("没有回滚点必须 409").status, 409);
+    }
+
+    // ── ⑤ 回滚的签名 / 记录校验（S3-03 / S3-09）──────────────
+
+    #[test]
+    fn rollback_rejects_unsigned_archive_without_catalog_entry() {
+        let id = "store-rollback-unsigned";
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) =
+            crate::server::db::test_temp::TempDb::open("plugin-store-rollback-unsigned");
+        let runtime = crate::test_support::runtime();
+
+        runtime
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+        seed_store(&[(id, "2.0.0", None)]);
+        runtime
+            .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("更新应成功");
+
+        // 目录清空：目标版本 1.0.0 没有任何条目可以核对摘要，缓存里的包又是
+        // 未签名的（测试包不签名）。
+        seed_store(&[]);
+        let error = runtime
+            .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect_err("目录里没有目标版本条目时，未签名归档必须被拒");
+        assert_eq!(error.status, 409, "拒绝回滚要用 409 说明状态冲突: {}", error.message);
+        assert!(
+            error.message.contains("签名") && error.message.contains("目录里已没有"),
+            "错误要说明是目录缺条目导致无法核对签名: {}",
+            error.message
+        );
+        assert_eq!(installed_status(id).version, "2.0.0", "被拒的回滚不能改动已装版本");
+    }
+
+    #[test]
+    fn rollback_rejects_unsigned_archive_when_catalog_requires_signature() {
+        let id = "store-rollback-declared-signature";
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) =
+            crate::server::db::test_temp::TempDb::open("plugin-store-rollback-declared-signature");
+        let runtime = crate::test_support::runtime();
+
+        runtime
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+        seed_store(&[(id, "2.0.0", None)]);
+        runtime
+            .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("更新应成功");
+
+        // 目录条目声明了签名（归档本身仍是未签名测试包）：回滚必须要求验签，
+        // 不能因为缓存里是「以前装过的包」就跳过。
+        let cached = std::fs::read(archives_dir(id).join("1.0.0.zip")).expect("回滚缓存应存在");
+        let index = json!({ "plugins": [{
+            "id": id,
+            "name": id,
+            "version": "1.0.0",
+            "summary": "声明签名的测试条目",
+            "readme": "# 测试",
+            "archive": format!("{ARCHIVES_DIR}/{id}-1.0.0.zip"),
+            "sha256": sha256(&cached),
+            "signature": "ed25519:official-2026:deadbeef",
+            "permissions": ["http.v1"],
+        }] });
+        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
+
+        let error = runtime
+            .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect_err("目录声明签名时，未签名归档必须被拒");
+        assert_eq!(error.status, 400, "签名校验失败属于 400: {}", error.message);
+        assert!(error.message.contains("签名"), "错误要指出签名校验失败: {}", error.message);
+        assert_eq!(installed_status(id).version, "2.0.0", "被拒的回滚不能改动已装版本");
+    }
+
+    #[test]
+    fn rollback_rejects_stale_install_record() {
+        let id = "store-stale-record";
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-stale-record");
+        let runtime = crate::test_support::runtime();
+
+        runtime
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+        seed_store(&[(id, "2.0.0", None)]);
+        runtime
+            .block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("更新应成功");
+
+        // 模拟记录与磁盘脱节：记录声称当前是 9.9.9，磁盘上是 2.0.0。
+        save_record(
+            Some(&db),
+            &InstallRecord {
+                id: id.to_string(),
+                version: "9.9.9".to_string(),
+                previous_version: "1.0.0".to_string(),
+                installed_at: crate::server::logging::now_ms(),
+                verified: false,
+                source: "local".to_string(),
+            },
+        );
+        let error = runtime
+            .block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect_err("记录与磁盘版本不一致必须 409");
+        assert_eq!(error.status, 409, "过期记录要回 409: {}", error.message);
+        assert!(error.message.contains("过期"), "错误要指出安装记录已过期: {}", error.message);
+        assert_eq!(installed_status(id).version, "2.0.0", "被拒的回滚不能改动已装版本");
+    }
+
+    // ── ⑥ 卸载不能静默空操作（S3-06）──────────────────────────
+
+    #[test]
+    fn uninstall_with_missing_entry_is_a_conflict() {
+        let id = "store-missing-entry";
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) =
+            crate::server::db::test_temp::TempDb::open("plugin-store-missing-entry");
+        let runtime = crate::test_support::runtime();
+        runtime
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+
+        let entry = plugin_dir(id).join("1.0.0").join("plugin.wasm");
+        assert!(entry.exists(), "安装后入口文件应在磁盘上");
+        std::fs::remove_file(&entry).expect("删掉入口文件，模拟包被外部破坏");
+
+        let error = runtime
+            .block_on(async { remove(id, Some(&db)).await })
+            .expect_err("入口文件缺失时卸载必须报 409，而不是 200");
+        assert_eq!(error.status, 409, "残留状态要用 409: {}", error.message);
+        assert!(
+            error.message.contains("入口文件") && error.message.contains("残留"),
+            "错误要说明入口缺失与残留: {}",
+            error.message
+        );
+        assert!(
+            super::super::list_packs().iter().any(|pack| pack.id == id),
+            "被拒的卸载不能静默清掉注册表登记"
+        );
+    }
+
+    // ── ⑦ 先判大小再读归档（S3-07）────────────────────────────
+
+    #[test]
+    fn archive_larger_than_limit_is_rejected_before_read() {
+        let relative = "archives/oversize.zip";
+        let path = store_dir().join(relative);
+        std::fs::create_dir_all(path.parent().expect("归档路径应有父目录")).expect("建归档目录");
+        let file = std::fs::File::create(&path).expect("建超限归档");
+        file.set_len(crate::server::core::plugin_host::packages::MAX_PACK_BYTES as u64 + 1)
+            .expect("把归档扩到超限");
+        drop(file);
+
+        let entry = CatalogEntry {
+            id: "oversize".into(),
+            name: "oversize".into(),
+            version: "1.0.0".into(),
+            summary: String::new(),
+            readme: String::new(),
+            archive: relative.into(),
+            sha256: "0".repeat(64),
+            signature: None,
+            permissions: Vec::new(),
+        };
+        let error = read_archive(&entry).expect_err("超过上限的归档必须在读入前被拒");
+        assert_eq!(error.status, 400, "超限属于校验失败: {}", error.message);
+        assert!(error.message.contains("上限"), "错误要说明大小上限: {}", error.message);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
