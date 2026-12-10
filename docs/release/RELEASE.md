@@ -1,0 +1,252 @@
+# OEM 发布操作手册
+
+> 面向本仓库的 OEM 渠道（`3.6.4-oem.N`）。上游正式发版（`v*` tag → 构建仓库）走另一条链路，不在这里。
+> 版本号怎么定、六处落点、tag 命名规则见 [`docs/VERSIONING-NOTES.md`](../VERSIONING-NOTES.md)；本文只讲**怎么发、怎么验、怎么退**。
+
+---
+
+## 1 全流程一眼看完
+
+```
+release.mjs --version 3.6.4-oem.2     改 9 处版本 → 提交 → 打 tag oem-v3.6.4-oem.2
+        ↓ git push（分支 + tag）
+release.yml（tag 触发）                 校验 tag ↔ 版本 → 等 APK/IPA → sha256 → 建 Release（draft）
+        ↓
+验收清单（§4） → 手动 publish Release
+```
+
+三条硬约定：
+
+1. **版本号只由 `scripts/bump-version.mjs` 改**，六处 + 两个 lock + `Info.plist`，手改必漏。
+2. **tag 必须逐字等于 `oem-v<package.json version>`**。`release.yml` 第一步就比这个，不一致直接 fail，不往下走。
+3. **Release 默认是 draft**。tag 推送没有输入参数，一律先建 draft，人工验收后再 publish。
+
+---
+
+## 2 发版
+
+### 2.1 标准路径（推荐）
+
+```bash
+# 0. 在 main（或约定的发版分支）最新 head 上，工作区必须干净
+git status --porcelain          # 应为空
+
+# 1. 先自查：版本是否一致、tag 是否已被占用
+node scripts/release.mjs --check
+#    退出码 0 = 可以发；1 = 有 ✗ 项（不一致 / tag 已存在 / 无 git）
+
+# 2. 预演：只打印 9 处 before → after，不写文件
+node scripts/release.mjs --version 3.6.4-oem.2 --dry-run
+
+# 3. 真发版：改版本 + 提交 + 打 tag（默认不推）
+node scripts/release.mjs --version 3.6.4-oem.2
+
+# 4. 看它打印的后续命令，确认无误后推送
+git push origin <当前分支>
+git push origin oem-v3.6.4-oem.2
+```
+
+`release.mjs` 会做的四件事，以及**不做**的事：
+
+| 做 | 不做 |
+|---|---|
+| 校验 semver、必须高于当前版本、默认必须带 `-oem.N` | 不重编前端产物（`ui/m/mobile.js`、`ui/sw.js`） |
+| 前置体检：工作区干净、tag 本地/远端都查重 | 不跑 `cargo check` |
+| 调 `bump-version.mjs`，并**只允许那 9 个文件变脏**（多一个就中止） | 默认不 push（要推加 `--push`） |
+| 提交（`chore(release): oem-v<版本>`）→ 复核干净 → 打附注 tag | 不做任何 force 操作；tag 已存在就失败 |
+
+> **前端产物必须自己重编**：`bump-version.mjs` 把版本写进了 `mobile.js` 与 `sw.js` 的来源，
+> 但产物要显式重编，否则 CI 的 `frontend-artifacts` 逐字节核对会红：
+> ```bash
+> npm --prefix desktop-tauri/mobile run build
+> git status --porcelain -- desktop-tauri/ui    # 有改动就一并提交，再打 tag
+> ```
+
+### 2.2 手动路径（脚本不可用时）
+
+```bash
+node scripts/bump-version.mjs --version 3.6.4-oem.2
+npm --prefix desktop-tauri/mobile run build
+git add -- package.json desktop-tauri/package.json desktop-tauri/src-tauri/tauri.conf.json \
+            desktop-tauri/src-tauri/Cargo.toml desktop-tauri/src-tauri/server/Cargo.toml \
+            desktop-tauri/mobile/package.json desktop-tauri/mobile/package-lock.json \
+            desktop-tauri/src-tauri/Cargo.lock desktop-tauri/mobile/ios/App/App/Info.plist \
+            desktop-tauri/ui
+git commit -m "chore(release): oem-v3.6.4-oem.2"
+git tag -a oem-v3.6.4-oem.2 -m "OEM 发布 3.6.4-oem.2"
+git push origin HEAD && git push origin oem-v3.6.4-oem.2
+```
+
+手动路径同样要满足 §1 的第 2 条硬约定，否则 `release.yml` 会拦下来。
+
+---
+
+## 3 等构建
+
+推 tag 会**同时**触发三条 workflow：
+
+| workflow | 干什么 | 阻塞发布吗 |
+|---|---|---|
+| `release.yml` | 校验 → 等产物 → sha256 → 建 Release | 本体 |
+| `ios-ipa.yml` | 未签名 IPA（`push.tags: oem-v*` 自带触发） | 不阻塞：缺 IPA 也照发 |
+| `ios-build.yml` | iOS `cargo check` | 不阻塞 |
+
+`release.yml` 内部还会**派发**两条（它们没有 tag 触发）：
+
+- `android-build.yml` —— 出 `app-debug-apk`（必需；`assemble` 依赖 `native-lib` 的 `.so`，两个 job 要一起绿）
+- `ios-ipa-any.yml` —— 只在「这个提交上没有可复用的 iOS 运行」时才派发（matrix 并行 `macos-26`/`macos-15`）
+
+**iOS 队列能复用就复用**：tag 一推 `ios-ipa.yml` 已经在排队，`release.yml` 会先找这个提交上已有的运行直接用，不重复占 macOS 名额。
+
+看进度：
+
+```bash
+gh run list --workflow=release.yml --limit 3
+gh run watch <run-id>                    # 跟着看
+gh run view <run-id> --log-failed        # 只看失败步骤
+```
+
+正常耗时：Android 约 15–40 分钟（`native-lib` 首次编译最久），iOS 排队不可预期（见 §5）。`build-android` job 超时 120 分钟，`publish` 20 分钟。
+
+---
+
+## 4 验收清单
+
+Release 建好后（默认 draft），逐条过一遍：
+
+```bash
+TAG=oem-v3.6.4-oem.2
+gh release view "$TAG" --json isDraft,tagName,assets \
+  --jq '{draft:.isDraft, tag:.tagName, assets:[.assets[].name]}'
+```
+
+- [ ] `tag == oem-v<package.json version>`，且 `tagName` 与预期逐字一致
+- [ ] 资产有 **APK**（`Agent2API-<版本>.apk`）+ **SHA256SUMS**；有 IPA 时还有 `Agent2API-<版本>.ipa`
+- [ ] `release.yml` 的 `preflight` 日志里出现 `✓ tag ... 与 package.json ... 一致`
+- [ ] `build-android` job 绿；`build-ios` 若为红/警告，确认 Release 正文里「IPA 本次缺失」那句是否属实
+- [ ] 下载后校验哈希一致：
+
+```bash
+gh release download "$TAG" -p 'SHA256SUMS' -p '*.apk'
+sha256sum -c SHA256SUMS
+```
+
+- [ ] APK 能装：`adb install -r Agent2API-<版本>.apk`，装完在「关于」里看到的版本号与 tag 一致
+- [ ] 若发了 IPA：它是**未签名**的，需自签（Sideloadly / AltStore / TrollStore）才能装；解包后的 `Info.plist`
+      `CFBundleShortVersionString` 应为 `3.6.4-oem.N`、`CFBundleVersion` 为 `N`
+- [ ] Release 正文的变更摘要是本区间的内容（不是上次的），`feat/fix/docs/ci` 分组正确
+
+全部通过后发布：
+
+```bash
+gh release edit "$TAG" --draft=false
+```
+
+> **注意**：`ios-ipa` 产出的 IPA 是未签名占位桩链接的包（`libagent2api_server.a` 为 stub），
+> 装得上 ≠ iOS 本机网关可用。这一点是仓库既有状态，不是本次发布引入的。
+
+---
+
+## 5 macOS runner 不稳定的已知问题与重投
+
+### 5.1 已知现象
+
+| 现象 | 原因 | 影响 |
+|---|---|---|
+| iOS job 在 15 分钟内被取消 | 本仓库实测 macOS 标签分配率低（`ios-build.yml` 注释记录 12.5%），`macos-14` 甚至 1 秒内被取消 | IPA 缺失 |
+| `ios-ipa-any` 整体结论 `failure`，但其实已出包 | matrix 两条腿只要有一条失败，整体就算失败 | 别只看结论，要看有没有 artifact |
+| `release.mjs` 里 iOS 步骤 `::warning::` | 就是上面的情况 | Release 照常发布，仅缺 IPA |
+
+`release.yml` 对 iOS 的处理是**尽力而为**：先复用已有运行，再派发 `ios-ipa-any.yml`（并行两条标签提高命中率），
+取件时逐个尝试 `App-ipa` / `App-ipa-macos-15` / `App-ipa-macos-26`，**matrix 单腿成功也能取到包**。
+取不到就带警告继续，Release 正文里写明缺 IPA —— 不会因为 macOS 排队问题堵死整个发布。
+
+### 5.2 重投方法
+
+**只补 IPA（推荐）**：直接重跑 tag 上的 iOS 构建，再重投发布把它挂上去。
+
+```bash
+TAG=oem-v3.6.4-oem.2
+gh workflow run ios-ipa-any.yml --ref "$TAG"        # 排队两条标签，谁先跑完谁出包
+gh run list --workflow=ios-ipa-any.yml --limit 3    # 等它绿
+
+# 有包了，重投发布：复现同样的产物 + 覆盖上传资产
+gh workflow run release.yml --ref "$TAG" \
+  -f version=3.6.4-oem.2 -f draft=true
+```
+
+重投时 `release.yml` 会**复用**刚跑成功的那次 iOS 运行（同提交 + 已成功），不会重复排队。
+
+**只重发 Release（构建都在、只是 Release 建歪了）**：
+
+```bash
+gh release delete "$TAG" --yes        # 只删 Release，不动 tag
+gh workflow run release.yml --ref "$TAG" -f version=3.6.4-oem.2 -f draft=true
+```
+
+若 Release 已存在，`release.yml` 不会重建，而是**覆盖上传资产**（`gh release upload --clobber`）——
+所以只补 IPA 时也可以直接重投 `release.yml`，资产会被补齐。
+
+**重投的三条纪律**：
+
+1. **不要重新打 tag**。tag 已指向某个提交，重打会让「已发布的包」和「源码」对不上。
+2. **重投必须带 `--ref <tag>`**。忘了带会检出 `main`，`preflight` 的 HEAD↔tag 校验会直接拦掉（这是故意的护栏）。
+3. **不要删 tag 重推**。真要换代码就发 `oem.N+1`，用新 tag 走一遍。
+
+---
+
+## 6 回滚
+
+按「退到哪一层」分三种，从轻到重：
+
+### 6.1 只撤 Release（最常见）
+
+包有问题、想把人挡住，别动 tag：
+
+```bash
+gh release edit "$TAG" --draft=true      # 退回 draft，对外不可见
+gh release delete "$TAG" --yes           # 或直接删掉（tag 保留）
+```
+
+### 6.2 撤版本号（发了 tag 但还没人装）
+
+```bash
+git tag -d oem-v3.6.4-oem.2                    # 本地删
+git push origin :refs/tags/oem-v3.6.4-oem.2     # 远端删（会连带触发一次 release.yml 失败，忽略即可）
+git revert <chore(release) 那个提交>            # 把 9 处版本号退回去
+git push origin HEAD
+```
+
+> 远端删 tag 后，`release.yml` 可能留下一个 draft Release，去 Releases 页面删掉。
+
+### 6.3 用户已装坏包
+
+**不要**重发同版本号。`Android versionCode` 由 `major*10000+minor*100+patch` 折算，同一核心版本的
+`oem.N` 取值相同（见 `VERSIONING-NOTES.md` §8.1），同 `versionCode` 覆盖安装不会被视为降级；
+iOS 侧 `CFBundleVersion` 必须递增。所以正确做法是**发 `oem.N+1`**，在 Release 正文里写明修了什么、让用户覆盖安装。
+
+---
+
+## 7 排错表
+
+| 症状 | 判定 | 处置 |
+|---|---|---|
+| `preflight` 报「tag 与 package.json 版本不一致」 | 版本落点没同步干净 | 本地跑 `node scripts/release.mjs --check` 看是哪一处，补齐后发新 tag |
+| `preflight` 报「HEAD 不在 tag 上」 | dispatch 忘了 `--ref` | 加 `--ref oem-v<版本>` 重投 |
+| `release.yml` 没被 tag 触发 | tag 名不以 `oem-v` 开头 | 只能手动派发，或重打正确前缀的 tag |
+| `gh release create` 401/403 | 仓库 Settings → Actions → Workflow permissions 不是 "Read and write" | 改成读写，或改用 PAT；本 workflow 已声明 `contents: write`，但仓库级只读设置会覆盖它 |
+| `build-android` 报 `libagent2api_server.so` 缺失 | `native-lib` job 失败 | 看 `native-lib` 日志（libclang / NDK 定位），本 workfow 无需改 |
+| 取件报 artifact 不存在 | 构建运行成功但产物已过 7 天保留期 | 重投 `release.yml`，它会重新派发 |
+| `publish` 报「没取到 APK」 | `release-apk` 转存失败 | 看 `build-android` 的「转存给 publish」步骤 |
+| Release 里 IPA 缺失 | macOS runner 没排上 | §5.2 重投，不影响其它资产 |
+
+---
+
+## 8 本手册覆盖的文件
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/release.mjs` | 发版一条龙：校验 → bump → 提交 → tag（`--check` 只校验） |
+| `scripts/bump-version.mjs` | 9 个文件 / 12 处版本落点（既有脚本，本文不改它） |
+| `.github/workflows/release.yml` | tag 校验 → 等 APK/IPA → sha256 → 建 Release（**非 required check**） |
+| `docs/VERSIONING-NOTES.md` | 版本号规则、tag 命名、iOS/Android 字段差异（既有文档） |

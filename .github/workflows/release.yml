@@ -1,0 +1,496 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: release
+
+# OEM 渠道发布：校验 tag ↔ 版本 → 等 APK/IPA → 算 sha256 → 建 GitHub Release。
+#
+# ⚠️ 非阻塞：本 workflow 只在 oem-v* tag 推送与手动派发时运行，不进任何分支保护的
+#    required checks（也不能进 —— 它在 PR 上根本不触发）。它红了就重投，不拦开发。
+#
+# ── 触发 ────────────────────────────────────────────────────────
+#   push:       tags: ['oem-v*']          主路径：release.mjs 打完 tag 一推就发。
+#   workflow_dispatch                     重投路径：输入 version + draft，
+#                                         必须用 --ref oem-v<version> 派发（见 docs/release/RELEASE.md §5）。
+#
+# ── 与既有 workflow 的关系（别改错）─────────────────────────────
+#   · ios-ipa.yml、ios-build.yml 自带 push.tags: ['oem-v*'] —— tag 一推，iOS 已经在排队。
+#     本 workflow **不重复占用 macOS 队列**：先找这个提交上已有的 ios-ipa / ios-ipa-any 运行，
+#     找到就复用，找不到才派发 ios-ipa-any.yml（matrix 同时排两条 macOS 标签，命中率高于单条）。
+#   · android-build.yml 没有 tag 触发，只能由本 workflow 派发（它的 assemble 依赖 native-lib
+#     产出的 libagent2api_server.so，两条 job 必须一起跑）。
+#   · 产物名以那两个 workflow 为准：App-ipa / App-ipa-macos-<标签> / app-debug-apk。
+#     那边的 upload-artifact 名字一改，这里就要跟着改（build-ios / build-android 的取件循环）。
+#
+# ── 产物与校验 ──────────────────────────────────────────────────
+#   out/Agent2API-<version>.apk    必需（debug 签名）
+#   out/Agent2API-<version>.ipa    尽力而为（未签名；macOS runner 不稳，缺了也照发）
+#   out/SHA256SUMS                 sha256sum -c 可直接校验
+
+on:
+  push:
+    tags: ['oem-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（不带 oem-v 前缀，与 package.json 逐字一致，例如 3.6.4-oem.2）'
+        required: true
+        type: string
+      draft:
+        description: '建为 draft（不自动公开）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write   # gh release create / upload
+  actions: write    # 派发其它 workflow + 读运行状态与产物（write 含 read）
+
+# 同一个 tag 重投时不要并发跑两份发布；但也不要取消前一份（它可能正在建 Release）。
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # ── 1. 闸门：tag 与 package.json 版本必须逐字一致 ─────────────────
+  preflight:
+    name: 校验 tag ↔ 版本
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      draft: ${{ steps.check.outputs.draft }}
+    steps:
+      - name: 检出触发 ref
+        uses: actions/checkout@v4
+        with:
+          # 全历史 + 全 tag：publish 要按 tag 区间生成变更摘要
+          fetch-depth: 0
+
+      - name: 校验 tag 与 package.json 版本一致
+        id: check
+        env:
+          # 用 github.event.inputs 而不是 inputs：push 触发时它一定存在（只是为空），
+          # 不依赖 inputs 上下文在非 dispatch 事件下的取值行为。
+          DISPATCH_VERSION: ${{ github.event.inputs.version || '' }}
+          DISPATCH_DRAFT: ${{ github.event.inputs.draft || '' }}
+        run: |
+          set -euo pipefail
+
+          # ── 触发方式决定 tag 从哪来
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            if [ -z "${DISPATCH_VERSION:-}" ]; then
+              echo "::error::workflow_dispatch 必须提供 version 输入"
+              exit 1
+            fi
+            TAG="oem-v${DISPATCH_VERSION}"
+          fi
+
+          case "$TAG" in
+            oem-v*) ;;
+            *) echo "::error::tag 必须以 oem-v 开头，实际：${TAG}"; exit 1 ;;
+          esac
+
+          # ── tag 必须已存在，且当前 HEAD 就停在它的提交上
+          #    （dispatch 忘了带 --ref 时会检出 main，这一步就是那个护栏）
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" > /dev/null; then
+            echo "::error::tag ${TAG} 在本仓库不存在；workflow_dispatch 请用 --ref ${TAG} 派发"
+            exit 1
+          fi
+          HEAD_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          if [ "$HEAD_SHA" != "$TAG_SHA" ]; then
+            echo "::error::当前 HEAD(${HEAD_SHA}) 不在 tag ${TAG}(${TAG_SHA}) 上；请用 --ref ${TAG} 派发"
+            exit 1
+          fi
+
+          # ── 核心断言：tag == oem-v + package.json 的 version
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          EXPECTED_TAG="oem-v${PKG_VERSION}"
+          if [ "$TAG" != "$EXPECTED_TAG" ]; then
+            echo "::error::tag 与 package.json 版本不一致：tag=${TAG}，package.json=${PKG_VERSION}（期望 ${EXPECTED_TAG}）"
+            echo "::error::版本落点没同步干净：先跑 node scripts/release.mjs --check 看是哪一处"
+            exit 1
+          fi
+          echo "✓ tag ${TAG} 与 package.json ${PKG_VERSION} 一致（提交 ${HEAD_SHA}）"
+
+          case "$PKG_VERSION" in
+            *-oem.*) echo "✓ 版本带 -oem.N 后缀" ;;
+            *) echo "::warning::版本 ${PKG_VERSION} 不带 -oem.N 后缀，产物名与客户端更新判断都可能不符合 OEM 渠道约定" ;;
+          esac
+
+          # ── draft 默认值：tag 推送没有输入，一律先建 draft（不自动公开）
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            DRAFT_VALUE="true"
+          else
+            DRAFT_VALUE="${DISPATCH_DRAFT:-true}"
+          fi
+
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "draft=${DRAFT_VALUE}" >> "$GITHUB_OUTPUT"
+
+      - name: 概要
+        if: always()
+        env:
+          TAG_VALUE: ${{ steps.check.outputs.tag }}
+          VERSION_VALUE: ${{ steps.check.outputs.version }}
+          DRAFT_VALUE: ${{ steps.check.outputs.draft }}
+        run: |
+          {
+            echo "### 发布前校验"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 触发 | ${GITHUB_EVENT_NAME} |"
+            echo "| tag | ${TAG_VALUE:-（未通过）} |"
+            echo "| 版本 | ${VERSION_VALUE:-（未通过）} |"
+            echo "| draft | ${DRAFT_VALUE:-（未通过）} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── 2. Android APK（主产物，必须成功）──────────────────────────
+  build-android:
+    name: 构建 APK
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      WF: android-build.yml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 派发 android-build 并等待
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+
+          # 派发前先记下这个提交上已有的运行 id：派发后只认"新出现的那一个"，
+          # 免得抢到一个更早的旧运行。
+          BEFORE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/runs?head_sha=${SHA}&per_page=30" \
+            --jq '[.workflow_runs[].id] | join(" ")' || true)"
+
+          echo "▸ 派发 ${WF} @ ${TAG}（${SHA}）"
+          gh workflow run "$WF" --ref "$TAG"
+
+          RUN_ID=""
+          for _ in $(seq 1 30); do
+            sleep 10
+            for id in $(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${WF}/runs?head_sha=${SHA}&per_page=30" \
+              --jq '.workflow_runs[].id' 2>/dev/null || true); do
+              case " ${BEFORE} " in
+                *" ${id} "*) continue ;;
+              esac
+              RUN_ID="$id"
+              break
+            done
+            if [ -n "${RUN_ID}" ]; then break; fi
+          done
+          if [ -z "${RUN_ID}" ]; then
+            echo "::error::派发后 5 分钟仍没看到 ${WF} 的运行"
+            exit 1
+          fi
+          echo "运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          echo "run_id=${RUN_ID}" >> "$GITHUB_ENV"
+
+          if ! gh run watch "$RUN_ID" --exit-status --interval 30; then
+            echo "::error::android-build 失败"
+            gh run view "$RUN_ID" --log-failed || true
+            exit 1
+          fi
+
+      - name: 取回 APK
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" -n app-debug-apk -D dist/android
+          APK="$(find dist/android -name '*.apk' -print -quit)"
+          if [ -z "$APK" ]; then
+            echo "::error::android-build 成功但 artifact app-debug-apk 里没有 .apk"
+            exit 1
+          fi
+          echo "APK: ${APK}（$(stat -c%s "$APK") bytes）"
+
+      - name: 转存给 publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apk
+          path: dist/android
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── 3. iOS IPA（尽力而为：macOS runner 分配不稳，缺了也照发）────
+  build-ios:
+    name: 构建 IPA（macOS · 尽力而为）
+    needs: preflight
+    # 真正的构建在 macOS runner 上；这个 job 只在 ubuntu 上做派发/等待/取件。
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 复用或派发 iOS 构建并取件
+        # 这一步失败不拦发布：IPA 是可选产物。重投方法见 docs/release/RELEASE.md §5。
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+
+          # 挑一个值得跟踪的运行：还在排队的、或已经成功的（同提交 = 同代码）。
+          pick() {
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/$1/runs?head_sha=${SHA}&per_page=30" \
+              --jq '[.workflow_runs[] | select(.status != "completed" or .conclusion == "success")]
+                    | sort_by(.created_at) | reverse | .[0].id // empty' 2>/dev/null || true
+          }
+
+          RUN_ID="$(pick ios-ipa.yml)"
+          if [ -n "${RUN_ID}" ]; then
+            echo "▸ 复用 ios-ipa.yml 的运行 ${RUN_ID}（tag 推送已自动触发，不再多占 macOS 队列）"
+          else
+            RUN_ID="$(pick ios-ipa-any.yml)"
+            if [ -n "${RUN_ID}" ]; then
+              echo "▸ 复用 ios-ipa-any.yml 的运行 ${RUN_ID}"
+            fi
+          fi
+
+          if [ -z "${RUN_ID}" ]; then
+            echo "▸ 没有可复用的运行，派发 ios-ipa-any.yml（matrix 并行 macos-26 / macos-15）"
+            BEFORE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ios-ipa-any.yml/runs?head_sha=${SHA}&per_page=30" \
+              --jq '[.workflow_runs[].id] | join(" ")' || true)"
+            gh workflow run ios-ipa-any.yml --ref "$TAG"
+            for _ in $(seq 1 30); do
+              sleep 10
+              for id in $(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ios-ipa-any.yml/runs?head_sha=${SHA}&per_page=30" \
+                --jq '.workflow_runs[].id' 2>/dev/null || true); do
+                case " ${BEFORE} " in
+                  *" ${id} "*) continue ;;
+                esac
+                RUN_ID="$id"
+                break
+              done
+              if [ -n "${RUN_ID}" ]; then break; fi
+            done
+          fi
+
+          if [ -z "${RUN_ID}" ]; then
+            echo "::warning::没拿到 iOS 运行的 id，本次 Release 不含 IPA"
+            exit 0
+          fi
+
+          echo "▸ 跟踪运行 ${RUN_ID}"
+          # matrix 里只要有一条腿成功就有 IPA；整体结论为 failure 时不要立刻放弃取件。
+          if ! gh run watch "$RUN_ID" --exit-status --interval 30; then
+            echo "::warning::iOS 构建未全绿（可能是 matrix 单腿失败或 runner 未分配），继续尝试取件"
+          fi
+
+          mkdir -p dist/ios
+          for name in App-ipa App-ipa-macos-15 App-ipa-macos-26; do
+            if gh run download "$RUN_ID" -n "$name" -D "dist/ios/${name}" 2>/dev/null; then
+              echo "✓ 取到 artifact：${name}"
+            fi
+          done
+
+          IPA="$(find dist/ios -name '*.ipa' -print -quit || true)"
+          if [ -z "${IPA}" ]; then
+            echo "::warning::没取到 IPA（macOS runner 未分配或构建失败）。重投：gh workflow run ios-ipa-any.yml --ref ${TAG}"
+            exit 0
+          fi
+          echo "IPA: ${IPA}（$(stat -c%s "$IPA") bytes）"
+
+      - name: 转存给 publish
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ipa
+          path: dist/ios
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ── 4. 算 sha256 + 建 Release ─────────────────────────────────
+  publish:
+    name: sha256 + Release
+    needs: [preflight, build-android, build-ios]
+    # iOS 缺席不影响发布（正文里会写明）；APK 缺席就不发 —— 不能发一个没有安装包的 Release。
+    if: always() && needs.preflight.result == 'success' && needs.build-android.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      DRAFT: ${{ needs.preflight.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 取回 APK（必需）
+        uses: actions/download-artifact@v4
+        with:
+          name: release-apk
+          path: dist/apk
+
+      - name: 取回 IPA（可选）
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-ipa
+          path: dist/ios
+
+      - name: 归一化文件名 + SHA256SUMS + 变更摘要
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          APK="$(find dist/apk -name '*.apk' -print -quit)"
+          if [ -z "$APK" ]; then
+            echo "::error::没取到 APK"
+            exit 1
+          fi
+          cp "$APK" "out/Agent2API-${VERSION}.apk"
+          echo "APK → out/Agent2API-${VERSION}.apk（$(stat -c%s "$APK") bytes）"
+
+          IPA=""
+          if [ -d dist/ios ]; then
+            IPA="$(find dist/ios -name '*.ipa' -print -quit || true)"
+          fi
+          if [ -n "$IPA" ]; then
+            cp "$IPA" "out/Agent2API-${VERSION}.ipa"
+            echo "IPA → out/Agent2API-${VERSION}.ipa（$(stat -c%s "$IPA") bytes）"
+          else
+            echo "::warning::本次没有 IPA；Release 只含 APK。重投见 docs/release/RELEASE.md §5"
+          fi
+
+          # SHA256SUMS：标准 sha256sum 格式，去掉 ./ 前缀，用户可直接 sha256sum -c 校验
+          (
+            cd out
+            sha256sum ./*.apk > SHA256SUMS
+            if [ -n "$IPA" ]; then sha256sum ./*.ipa >> SHA256SUMS; fi
+            sed -i 's#\./##' SHA256SUMS
+            cat SHA256SUMS
+          )
+
+          # 变更摘要：上一个 oem-v* tag 到本 tag，按 feat/fix/docs/ci 分组
+          PREV="$(git tag --list 'oem-v*' --sort=-v:refname | grep -v -x -F "$TAG" | head -n1 || true)"
+          if [ -n "$PREV" ]; then
+            echo "变更区间：${PREV}..${TAG}"
+            git log --no-merges --pretty=format:'%s' "${PREV}..${TAG}" > commits.txt || true
+          else
+            echo "没有更早的 oem tag，取最近 100 条提交"
+            git log --no-merges --pretty=format:'%s' -n 100 "$TAG" > commits.txt || true
+          fi
+
+          python3 - <<'PY' > changelog.md
+          import re
+
+          raw = open('commits.txt', encoding='utf-8').read().splitlines()
+          buckets = {'feat': [], 'fix': [], 'docs': [], 'ci': [], '其他': []}
+          pattern = re.compile(r'^(feat|fix|docs|ci)(\([^)]*\))?!?:\s*')
+
+          for line in raw:
+              text = line.strip()
+              if not text:
+                  continue
+              if text.startswith('chore(release)'):
+                  continue
+              hit = pattern.match(text)
+              key = hit.group(1) if hit else '其他'
+              buckets[key].append(text[hit.end():] if hit else text)
+
+          print('### 变更')
+          for key in ('feat', 'fix', 'docs', 'ci', '其他'):
+              items = buckets[key]
+              if not items:
+                  continue
+              print('')
+              print('**%s**' % key)
+              print('')
+              for item in items:
+                  print('- %s' % item)
+          PY
+
+          {
+            echo "## Agent2API ${VERSION}（OEM 渠道）"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 版本 | \`${VERSION}\` |"
+            echo "| tag | \`${TAG}\` |"
+            echo "| 提交 | \`$(git rev-parse HEAD)\` |"
+            echo "| 触发 | ${GITHUB_EVENT_NAME} |"
+            echo "| 构建 | $(date -u '+%Y-%m-%d %H:%M UTC') |"
+            echo ""
+            cat changelog.md
+            echo ""
+            echo "### 产物"
+            echo ""
+            echo "| 文件 | 字节 |"
+            echo "|---|---:|"
+            for f in out/*; do
+              echo "| \`$(basename "$f")\` | $(stat -c%s "$f") |"
+            done
+            echo ""
+            echo "校验：\`sha256sum -c SHA256SUMS\`"
+            echo ""
+            echo "### 安装"
+            echo ""
+            echo "- **APK**：\`adb install -r Agent2API-${VERSION}.apk\`（debug 签名，覆盖安装需同签名）"
+            if [ -n "$IPA" ]; then
+              echo "- **IPA**：未签名，需自行重签后安装（Sideloadly / AltStore / TrollStore）"
+            else
+              echo "- **IPA**：本次缺失（macOS runner 未分配或构建失败），重投见 \`docs/release/RELEASE.md\` §5"
+            fi
+          } > body.md
+
+          echo "──── body.md ────"
+          cat body.md
+
+      - name: 创建或更新 Release
+        run: |
+          set -euo pipefail
+
+          EXTRA=()
+          if [ "${DRAFT}" = "true" ]; then
+            EXTRA+=(--draft)
+          fi
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # 重投：Release 已存在，覆盖资产即可（不改标题与正文）
+            echo "▸ Release ${TAG} 已存在，覆盖上传资产"
+            gh release upload "$TAG" out/* --clobber
+          else
+            echo "▸ 创建 Release ${TAG}（draft=${DRAFT}）"
+            gh release create "$TAG" ${EXTRA[@]+"${EXTRA[@]}"} \
+              --title "Agent2API ${VERSION}（OEM）" \
+              --notes-file body.md \
+              out/*
+          fi
+
+          gh release view "$TAG" --json url,isDraft,tagName,assets \
+            --jq '"✓ release: \(.url)  draft=\(.isDraft)  assets=\([.assets[].name] | join(", "))"'
+
+      - name: 概要
+        if: always()
+        run: |
+          {
+            echo "### 发布结果"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 版本 | ${VERSION} |"
+            echo "| tag | ${TAG} |"
+            echo "| draft | ${DRAFT} |"
+            echo "| APK 构建 | ${{ needs.build-android.result }} |"
+            echo "| IPA 构建 | ${{ needs.build-ios.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ needs.build-ios.result }}" != "success" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> iOS 构建未成功，本次 Release 可能缺 IPA。重投：\`gh workflow run release.yml --ref ${TAG} -f version=${VERSION} -f draft=true\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
