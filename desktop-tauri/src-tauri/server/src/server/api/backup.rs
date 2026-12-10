@@ -52,8 +52,15 @@ pub async fn export_document(State(state): State<ServerState>) -> Response {
         return errors::management_error(503, "数据库不可用，无法导出配置备份");
     };
     let accounts = state.store().list_visible_accounts();
+    // `list_visible_accounts()` 返回的是 JSON 值（数组），`backup::export` 要的是切片。
+    // 形状不对时按「没有账号」处理：导出照样产出，只是 accounts 段为空，
+    // 比整个接口 500 更有用。
+    let accounts_array = accounts
+        .as_array()
+        .map(|items| items.as_slice())
+        .unwrap_or(&[]);
     let raw_config = crate::server::config::current();
-    let document = match backup::export(db, &accounts, raw_config.raw()) {
+    let document = match backup::export(db, accounts_array, raw_config.raw()) {
         Ok(document) => document,
         Err(message) => return errors::management_error(500, message),
     };
