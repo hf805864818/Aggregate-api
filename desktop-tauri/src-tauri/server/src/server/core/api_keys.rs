@@ -174,6 +174,30 @@ fn parse_max_concurrent_tolerant(value: Option<&Value>) -> Option<u32> {
     }
 }
 
+/// 一条落盘的 Key 记录（`kv.apiKeys` 数组里的对象）是否**带模型侧限制**。
+///
+/// 判据与 `KeyScope::is_restricted()` 逐条对齐：`allowedProviders` /
+/// `allowedModels` 非空、`usageLimit` 生效（四项上限至少一个正数）、
+/// `maxConcurrent` 为正整数。解析容错完全复用本模块的读侧口径
+/// (`string_list` / `KeyUsageLimit::from_value` / `parse_max_concurrent_tolerant`)：
+/// 读不出来的字段一律按「不限制」—— 与读侧「缺失 = 不限制」的既有语义一致，
+/// 也避免把一条旧记录误判成受限后错误降权。
+///
+/// 唯一的消费者是 schema v51 迁移（`db::schema::v51_demote_restricted_admin_api_keys`）：
+/// v50 把缺 `role` 的老 Key 一律补成 `admin`，受限的那批因此在升级后拿到了
+/// 管理面权限；v51 用它把「admin 且受限」的条目降回 `user`。放在本模块而不是
+/// 抄进迁移里，是为了让「什么算受限」只有这一处定义 —— 迁移与运行时判定
+/// 分叉会让白名单 / 限额的语义在两处漂移。
+pub fn key_object_is_restricted(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    !string_list(object.get("allowedProviders")).is_empty()
+        || !string_list(object.get("allowedModels")).is_empty()
+        || KeyUsageLimit::from_value(object.get("usageLimit")).is_some()
+        || parse_max_concurrent_tolerant(object.get("maxConcurrent")).is_some()
+}
+
 /// 「有一把网关 Key 解不开」的**进程级一次性**告警。
 ///
 /// ── 为什么必须限流成一条 ────────────────────────────────────
