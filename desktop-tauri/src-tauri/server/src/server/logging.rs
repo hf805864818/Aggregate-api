@@ -20,6 +20,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{TimeZone, Utc};
+use regex::Regex;
 use serde_json::Value;
 
 use crate::server::db::Db;
@@ -330,20 +331,40 @@ pub fn store_ref() -> Option<&'static LogStore> {
     store()
 }
 
-/// 日志脱敏：保留前 4 与后 4 个**字符**，其余替换为 `*`。
+/// 尾部可见位的起始长度：短于此值的凭据整段打码。
 ///
-/// 长度不足 9 个字符时无法既保留两端又不泄露全文，此时整串打码 —— 短密钥
-/// （如 8 位口令）本来就不该在日志里留下任何一位。按字符切分而不是按字节，
-/// 中文或 emoji 密钥因此不会被切在 UTF-8 边界上。
+/// 8 太松 —— 9–13 位的口令/密钥按「前 4 后 4」只剩 1–5 个 `*`，等于把原文
+/// 摆在日志里（示例：9 位的 `user:pass` 里 `pass` 四位全露）。16 是常见
+/// 平台密钥的最短形态（`sk-` + 12、`ghp_` + 36 都远长于此），取它作分界。
+const MIN_TAIL_KEEP_LEN: usize = 16;
+
+/// 整段打码，字符数不变。
+///
+/// 保持长度是有意的：排障时「这个字段到底有没有值、有多长」是有用线索，
+/// 而 `*` 的个数不带任何原文信息。按字符而不是字节数生成，
+/// 中文或 emoji 不会被切在 UTF-8 边界上。
+fn mask_all(value: &str) -> String {
+    "*".repeat(value.chars().count())
+}
+
+/// 日志脱敏：短于 [`MIN_TAIL_KEEP_LEN`] 整串打码，否则只保留**后 4** 位。
+///
+/// ── 为什么是「只留尾」而不是「留头留尾」────────────────────────
+/// 头 4 位泄露的是**密钥类型**（`sk-l…` / `ghp_…` / `AKIA…`），对排障没有
+/// 帮助，却让「这是哪家平台的哪一类 Key」直接落到日志里。后 4 位是脱敏里
+/// 唯一值得留的辨识度：足够让人把日志里的值和设置页里那几把 Key 对上号，
+/// 又不足以还原。
+///
+/// 长度不变（短值全是 `*`，长值 `*` 的个数 = 原长度 - 4），
+/// 见 [`mask_all`] 对「为什么保持长度」的说明。
 pub fn redact(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     match chars.len() {
         0 => String::new(),
-        len if len <= 8 => "*".repeat(len),
+        len if len < MIN_TAIL_KEEP_LEN => mask_all(value),
         len => {
-            let head: String = chars[..4].iter().collect();
             let tail: String = chars[len - 4..].iter().collect();
-            format!("{head}{}{tail}", "*".repeat(len - 8))
+            format!("{}{tail}", "*".repeat(len - 4))
         }
     }
 }
@@ -407,6 +428,14 @@ pub fn redact_url(url: &str) -> String {
     out
 }
 
+/// URL 里的 `scheme://user:password@host` 段脱敏。
+///
+/// 用户名与口令**分开处理**：整串一起走 [`redact`] 时，`user:pass` 只有 9 个
+/// 字符，落在「短值」区间之外的老口径（保留前 4 后 4）下会把口令四位全露出来。
+/// 口令没有「辨识度」需求（不像 Key 的后 4 位要跟设置页对号），所以整段打码，
+/// 一位不留；用户名走通用 [`redact`]，与其它字段保持同一口径。
+///
+/// `rsplit_once('@')` 而不是 `split_once`：口令里可以含 `@`，host 里不行。
 fn redact_userinfo(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
@@ -423,10 +452,21 @@ fn redact_userinfo(url: &str) -> String {
     format!(
         "{}://{}@{}{}",
         &url[..scheme_end],
-        redact(userinfo),
+        redact_userinfo_pair(userinfo),
         host,
         &rest[authority_end..]
     )
+}
+
+/// `user:password` → 用户名走 [`redact`]，口令**整段**打码。
+///
+/// 没有 `:` 时整串按用户名处理（`https://token@host` 这类形态：那一段就是
+/// 凭据本身，`redact` 的短值全遮正好覆盖）。
+fn redact_userinfo_pair(userinfo: &str) -> String {
+    match userinfo.split_once(':') {
+        Some((user, password)) => format!("{}:{}", redact(user), mask_all(password)),
+        None => redact(userinfo),
+    }
 }
 
 fn secret_prefix(token: &str) -> bool {
@@ -468,7 +508,11 @@ fn redact_token(token: &str, after_bearer: bool) -> (String, bool) {
 
 /// 自由文本脱敏：`Bearer <token>`、`key=<value>` 与常见密钥前缀逐 token
 /// 打码，空白与换行原样保留（上游错误体常是多行文本）。
-pub fn redact_text(text: &str) -> String {
+///
+/// 这是 [`redact_text`] 的兜底分支：只认「空白分隔 + `=` + 裸前缀」三种形态，
+/// 对 JSON 无效（`{"api_key":"sk-…"}` 是一个完整 token，既没有 `=` 也不以
+/// `sk-` 开头）。结构化文本必须先走 JSON 分支。
+fn redact_free_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut token = String::new();
     let mut after_bearer = false;
@@ -492,8 +536,115 @@ pub fn redact_text(text: &str) -> String {
     out
 }
 
+/// 文本脱敏的唯一入口：先按 JSON 解析，失败再走自由文本。
+///
+/// ── 为什么必须先试 JSON（S6-01）──────────────────────────────
+/// 上游错误体、账号导出、抓包回放里最常见的是 JSON，而自由文本分支对它
+/// 是**空操作**：`{"api_key":"sk-…"}` 与 `"Authorization": "Bearer …"`
+/// 都是「一个不含空白的 token」，既不命中 `name=value` 也不命中裸前缀，
+/// 于是整段原样进了日志。按 JSON 解析成功后递归按 key 名打码，才覆盖得住
+/// 这两种最常见的形态。
+///
+/// 解析失败不等于「不是 JSON」——带前缀、被截断、多条拼接的 JSON 很常见，
+/// 所以自由文本分支之后再叠一道 [`redact_json_pairs`] 正则兜底。
+///
+/// 解析成功时输出是**重新序列化**的紧凑 JSON：格式会变（缩进没了），
+/// 内容只少不多 —— 日志里要的是能读，不是逐字节还原原文。
+pub fn redact_text(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => serde_json::to_string(&redact_json_value(&value))
+            // 只有极端嵌套才会序列化失败；退回自由文本，绝不原样输出。
+            .unwrap_or_else(|_| redact_free_text(text)),
+        Err(_) => redact_json_pairs(&redact_free_text(text)),
+    }
+}
+
+/// 递归按 key 名脱敏（大小写不敏感，后缀变体一并通过 [`sensitive_param`] 覆盖：
+/// `api_key` / `accessToken` / `client_secret` / `x-api-key` 都算命中）。
+///
+/// 三条口径：
+///   - 敏感 key → 值整体按凭据处理（[`redact_sensitive`]）；
+///   - 普通 key 的**字符串**值仍过一遍 [`redact_free_text`]：错误体里常见
+///     `{"message":"invalid key sk-…"}`，key 名无害但值里带着密钥；
+///   - 数字 / 布尔 / null 原样保留 —— 它们不是凭据形态，而 `{"code":401}`
+///     这类诊断字段抹掉之后人就查不出错因了。
+fn redact_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| {
+                    let redacted = if sensitive_param(key) {
+                        redact_sensitive(item)
+                    } else {
+                        redact_json_value(item)
+                    };
+                    (key.clone(), redacted)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
+        // 字符串值可能是**二次编码的 JSON**（`{"detail":"{\"api_key\":\"sk-…\"}"}`
+        // 在代理链里很常见）：只看外层 key 名会整段放过去，所以再解一层。
+        // 只对对象 / 数组再递归，字符串标量走自由文本 —— 否则 `"\"abc\""`
+        // 这种「合法 JSON 字符串」会无限套娃。
+        Value::String(text) => {
+            let rendered = match serde_json::from_str::<Value>(text) {
+                Ok(inner) if inner.is_object() || inner.is_array() => {
+                    serde_json::to_string(&redact_json_value(&inner))
+                        .unwrap_or_else(|_| redact_free_text(text))
+                }
+                _ => redact_free_text(text),
+            };
+            Value::String(rendered)
+        }
+        other => other.clone(),
+    }
+}
+
+/// 敏感 key 下的值：字符串打码，数组 / 对象递归且**叶子一律**按凭据处理
+/// （`{"password":{"raw":"…"}}` 这类嵌套不该因为内层 key 名字无害就漏掉）。
+/// 非字符串标量原样保留，理由同 [`redact_json_value`]。
+fn redact_sensitive(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact(text)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_sensitive).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), redact_sensitive(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// `"name": "value"` 的正则兜底：文本整体不是合法 JSON（带前缀、被截断、
+/// 多条拼接）时，按「引号键 + 冒号 + 引号值」逐对匹配，敏感键只替换值。
+///
+/// 只兜底，不承担主路径：正则认不出嵌套层级，也认不出结构，能做的是
+/// 「别让最常见的形态漏过去」。值允许转义序列（`(?:[^"\\]|\\.)*`），
+/// 否则带 `\"` 的值整对匹配不上，等于漏检。
+fn redact_json_pairs(text: &str) -> String {
+    static PAIR: OnceLock<Regex> = OnceLock::new();
+    let pattern = PAIR.get_or_init(|| {
+        Regex::new(r#""([A-Za-z0-9_.\-]+)"\s*:\s*"((?:[^"\\]|\\.)*)""#)
+            .expect("JSON 键值对正则是写死的常量，编译失败只可能是笔误")
+    });
+    pattern
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let key = &caps[1];
+            if sensitive_param(key) {
+                format!("\"{key}\":\"{}\"", redact(&caps[2]))
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned()
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::{infer_level, redact, redact_text, redact_url};
 
     /// 一条**完全成功**的账号导入汇总（`failed == 0`），取自生产库里的真实文案。
@@ -536,28 +687,61 @@ mod tests {
         );
     }
 
-    /// S-33：`redact` 的合同 —— 保留前 4 后 4，其余全 `*`，长度不变。
+    // ── S6-04：只留尾部 4 位，阈值抬到 16 ───────────────────────
+
+    /// `redact` 的合同：≥16 位只留**后 4** 位（头一位不留），长度不变。
     #[test]
-    fn redact_keeps_first_and_last_four() {
+    fn redact_keeps_tail_four_only() {
         let masked = redact("sk-live-1234567890abcdef");
-        assert!(masked.starts_with("sk-l"), "前 4 位应保留: {masked}");
-        assert!(masked.ends_with("cdef"), "后 4 位应保留: {masked}");
+        assert_eq!(masked, "********************cdef", "只应保留后 4 位: {masked}");
+        assert!(!masked.contains("sk-l"), "头部（密钥类型）不得保留: {masked}");
         assert_eq!(masked.chars().count(), 24, "脱敏不得改变长度: {masked}");
         assert_eq!(
             masked.chars().filter(|ch| *ch == '*').count(),
-            16,
-            "中段应全部为 *: {masked}"
+            20,
+            "除后 4 位外应全为 *: {masked}"
         );
     }
 
-    /// 短值无法保留两端又不泄露全文，因此整串打码；临界长度 9 仍按 4/4 切。
+    /// 16 位是分界：15 位整串打码，16 位才留后 4 位。
+    ///
+    /// 老口径是 `len <= 8` 才全遮、其余「前 4 后 4」，于是 9–13 位的口令
+    /// 只剩 1–5 个 `*`，等于把原文摆在日志里 —— 这个区间的密钥/口令必须一位不留。
     #[test]
     fn redact_masks_short_values_entirely() {
         assert_eq!(redact(""), "");
         assert_eq!(redact("abc"), "***");
         assert_eq!(redact("12345678"), "********");
-        assert_eq!(redact("123456789"), "1234*6789");
-        assert_eq!(redact("密钥abcdefgh"), "密钥ab**efgh");
+        // 9 位（`user:pass` 里的口令就是 4 位时最容易漏的那种形态）
+        assert_eq!(redact("123456789"), "*********");
+        assert_eq!(redact("密钥abcdefgh"), "**********");
+        // 15 位仍全遮
+        assert_eq!(redact("123456789012345"), "***************");
+        // 16 位刚好进入「留后 4 位」
+        assert_eq!(redact("1234567890123456"), "************3456");
+    }
+
+    // ── S6-03：userinfo 里的口令整段打码 ────────────────────────
+
+    /// 用户名与口令分开处理：口令整段打码，一位不留。
+    #[test]
+    fn redact_url_masks_userinfo_password_entirely() {
+        let masked = redact_url("https://alice:s3cr3t-Pa55@example.com:8443/dav");
+        assert!(!masked.contains("s3cr3t"), "口令不得原样出现: {masked}");
+        assert!(!masked.contains("Pa55"), "口令尾部不得保留: {masked}");
+        assert!(!masked.contains("alice"), "用户名同样按凭据处理: {masked}");
+        assert!(
+            masked.contains("@example.com:8443/dav"),
+            "host / 端口 / 路径应保留: {masked}"
+        );
+    }
+
+    /// 没有口令段时（`https://token@host`）整段按凭据打码。
+    #[test]
+    fn redact_url_masks_userinfo_without_password() {
+        let masked = redact_url("https://ghp_abcdefghijklmnopqrstuvwxyz012345@example.com/x");
+        assert!(!masked.contains("ghp_"), "无口令的 userinfo 同样不得原样出现: {masked}");
+        assert!(masked.contains("@example.com/x"), "host 与路径应保留: {masked}");
     }
 
     /// URL 里的 userinfo 与敏感查询参数必须打码，普通参数保持不变。
@@ -567,6 +751,7 @@ mod tests {
             "https://user:pass@example.com/v1?key=secret-value&state=oauth-state-123&model=gpt-4o#access_token=abc12345",
         );
         assert!(!masked.contains("user:pass"), "userinfo 不得原样出现: {masked}");
+        assert!(!masked.contains("pass"), "口令不得原样出现: {masked}");
         assert!(!masked.contains("secret-value"), "key 值不得原样出现: {masked}");
         assert!(!masked.contains("abc12345"), "fragment 令牌不得原样出现: {masked}");
         assert!(!masked.contains("oauth-state-123"), "OAuth state 不得原样出现: {masked}");
@@ -585,6 +770,97 @@ mod tests {
         assert!(!text.contains("secret-value"), "key 值泄露: {text}");
         assert!(!text.contains("sk-1234567890abcdefgh"), "sk- 前缀密钥泄露: {text}");
         assert!(text.contains('\n'), "换行应原样保留: {text}");
+    }
+
+    // ── S6-01：JSON 形态（老实现对它是空操作）────────────────────
+
+    /// 压缩 JSON：整段只有一个 token，既无 `=` 也不以 `sk-` 开头，
+    /// 老实现原样输出。这条钉住「必须按 key 名脱敏」。
+    #[test]
+    fn redact_text_masks_compact_json() {
+        let text = redact_text(r#"{"api_key":"sk-live-1234567890abcdef"}"#);
+        assert!(!text.contains("sk-live-1234567890abcdef"), "JSON 里的密钥泄露: {text}");
+        let value: Value = serde_json::from_str(&text).expect("脱敏后仍应是合法 JSON");
+        let masked = value["api_key"].as_str().expect("key 值应仍是字符串");
+        assert!(masked.starts_with('*'), "值应被打码: {masked}");
+        assert!(masked.ends_with("cdef"), "后 4 位应保留: {masked}");
+    }
+
+    /// 带空格的 JSON：结构里有空白时同样要按 key 名脱敏。
+    #[test]
+    fn redact_text_masks_spaced_json() {
+        let text = redact_text(
+            r#"{ "api_key": "sk-live-1234567890abcdef", "model": "gpt-4o", "status": "ok" }"#,
+        );
+        assert!(!text.contains("sk-live-1234567890abcdef"), "密钥泄露: {text}");
+        let value: Value = serde_json::from_str(&text).expect("脱敏后仍应是合法 JSON");
+        assert_eq!(value["model"], "gpt-4o", "非敏感字段应保留: {text}");
+        assert_eq!(value["status"], "ok", "非敏感字段应保留: {text}");
+    }
+
+    /// 嵌套对象：外层 key 名字无害，内层的 `authorization` / `code` 照样要打码。
+    #[test]
+    fn redact_text_masks_nested_json() {
+        let text = redact_text(
+            r#"{"error":{"authorization":"Bearer abcdefghijklmnop","code":"oauth-code-abcdefgh"},"meta":{"access_token":"tok-1234567890abcdef"}}"#,
+        );
+        assert!(!text.contains("abcdefghijklmnop"), "嵌套 Authorization 泄露: {text}");
+        assert!(!text.contains("oauth-code-abcdefgh"), "嵌套 code 泄露: {text}");
+        assert!(!text.contains("tok-1234567890abcdef"), "嵌套 token 泄露: {text}");
+        let value: Value = serde_json::from_str(&text).expect("脱敏后仍应是合法 JSON");
+        assert!(
+            value["error"]["authorization"]
+                .as_str()
+                .expect("值应仍是字符串")
+                .starts_with('*'),
+            "嵌套 authorization 应被打码: {text}"
+        );
+    }
+
+    /// Bearer 令牌藏在**普通 key** 的值里：key 名不敏感，值仍要过自由文本分支。
+    #[test]
+    fn redact_text_masks_bearer_token_in_json_value() {
+        let text = redact_text(r#"{"message":"upstream said Bearer abcdefghijklmnop is invalid"}"#);
+        assert!(
+            !text.contains("abcdefghijklmnop"),
+            "普通 key 的值里的 Bearer 也要打码: {text}"
+        );
+        assert!(text.contains("upstream said"), "非敏感文案应保留: {text}");
+    }
+
+    /// 整体不是合法 JSON（带前缀 / 括号没闭合）时，靠正则兜底配对打码。
+    #[test]
+    fn redact_text_masks_json_pairs_inside_prose() {
+        let text = redact_text(
+            "upstream 400: {\"api_key\": \"sk-live-1234567890abcdef\", \"model\": \"gpt-4o\"",
+        );
+        assert!(
+            !text.contains("sk-live-1234567890abcdef"),
+            "非完整 JSON 的键值对也要打码: {text}"
+        );
+        assert!(text.contains("upstream 400"), "前缀文案应保留: {text}");
+        assert!(text.contains("\"model\""), "非敏感键应原样保留: {text}");
+    }
+
+    /// 数字 / 布尔不是凭据形态：`{"code":401}` 抹掉就查不出错因了，必须保留。
+    #[test]
+    fn redact_text_keeps_numeric_diagnostic_fields() {
+        let text = redact_text(r#"{"error":{"code":401,"message":"unauthorized"}}"#);
+        assert!(text.contains("401"), "诊断用的数字字段应保留: {text}");
+        assert!(text.contains("unauthorized"), "普通文案应保留: {text}");
+    }
+
+    /// 二次编码的 JSON（字符串里又是一段 JSON）同样要脱敏。
+    #[test]
+    fn redact_text_masks_double_encoded_json() {
+        let text = redact_text(
+            r#"{"detail":"{\"api_key\":\"sk-live-1234567890abcdef\"}","status":"failed"}"#,
+        );
+        assert!(
+            !text.contains("sk-live-1234567890abcdef"),
+            "二次编码的 JSON 里密钥泄露: {text}"
+        );
+        assert!(text.contains("status"), "非敏感字段应保留: {text}");
     }
 }
 

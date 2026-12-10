@@ -453,11 +453,11 @@ async fn request_json_headers(
 /// 同一判定）。断言直接打在 HTTP 状态码上：读 200、普通角色写 403、
 /// owner 写落到 handler 成功路径。
 #[test]
-fn profiles_read_is_authenticated_write_requires_owner() {
+fn profiles_write_requires_session_or_unrestricted_key() {
     crate::test_support::isolated(
         concat!(
             module_path!(),
-            "::profiles_read_is_authenticated_write_requires_owner"
+            "::profiles_write_requires_session_or_unrestricted_key"
         ),
         || {
             crate::test_support::runtime().block_on(async {
@@ -476,7 +476,8 @@ fn profiles_read_is_authenticated_write_requires_owner() {
                 .await;
                 assert_eq!(status, StatusCode::OK, "GET /api/profiles 应 200: {body}");
 
-                // 写：普通角色 → 403（在进入 handler 前被 guard 拦下）
+                // 写：不受限 Key → 放行（S6-07 的新契约：不受限 Key 视作 admin，
+                // 兼容模式与脚本自动化沿用这条通道）
                 let (status, body) = request_json(
                     &router,
                     "POST",
@@ -491,8 +492,28 @@ fn profiles_read_is_authenticated_write_requires_owner() {
                 .await;
                 assert_eq!(
                     status,
+                    StatusCode::OK,
+                    "POST /api/profiles（不受限 Key）应 200: {body}"
+                );
+
+                // 写：受限 Key → 403（这才是 S-32 要挡的那一类）
+                harness.key("sk-profiles-restricted", &[], &["gpt-4o"]);
+                let (status, body) = request_json(
+                    &router,
+                    "POST",
+                    "/api/profiles",
+                    "sk-profiles-restricted",
+                    Some(json!({
+                        "kind": "gateway",
+                        "gatewayUrl": "http://127.0.0.1:2",
+                        "label": "restricted"
+                    })),
+                )
+                .await;
+                assert_eq!(
+                    status,
                     StatusCode::FORBIDDEN,
-                    "POST /api/profiles 应 403: {body}"
+                    "POST /api/profiles（受限 Key）应 403: {body}"
                 );
                 assert_eq!(body["success"], json!(false));
 

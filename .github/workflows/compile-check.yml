@@ -34,3 +34,13 @@ jobs:
         env:
           A2A_GATES_STRICT: '1'
         run: sh scripts/security-gates.sh
+      - name: audit secrets
+        # S6-11：把 S-33 的只读审计接进 required check，否则它只是一份没人跑的
+        # 本地脚本。严格模式：命中即红（豁免必须写成 `A2A-SECRETS-ALLOW(S6-05)`）。
+        #
+        # **必须用 bash 而不是 sh**：脚本里用了 `read -d ''`（bash 扩展）与进程
+        # 替换 `< <(...)`。Ubuntu 上 `sh` 是 dash，实测会在 `read -d` 处报
+        # `Illegal option -d`、再在进程替换处报 `Syntax error: redirection
+        # unexpected`，退出码 2 且**一条 finding 都报不出来** —— 日志上看起来像
+        # 恰好发现了问题，实际是解释器不兼容，排查会往完全错误的方向走。
+        run: bash scripts/audit-secrets.sh
