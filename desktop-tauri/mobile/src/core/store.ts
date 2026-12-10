@@ -72,6 +72,9 @@ export type SheetState =
   | { kind: 'notifications' }
   | { kind: 'oauth' }
   | { kind: 'pricing'; provider?: string; model?: string; pricing?: import('./pricing').ModelPricingInfo | null }
+  // 插件商店是整屏覆盖层（列表 → 详情两级），不是底部抽屉：这里只登记「开没开」，
+  // 列表与详情的选中态留在这个组件内部，按 esc/返回逐级退出。
+  | { kind: 'plugin-store' }
   | null
 
 export type ToastItem = {
