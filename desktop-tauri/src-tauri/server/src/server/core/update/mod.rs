@@ -69,6 +69,22 @@ const INDEX_RETRY_MS: i64 = 60 * 60 * 1000;
 /// 一致；后端定时检查（scheduled_tasks）拿不到 Tauri 句柄，用这一份自足。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 「未配置 OEM 更新源」的进程内一次性提示。
+///
+/// [`UpdateManager::build_check_result`] 会被状态轮询反复调用，每轮都打日志
+/// 会把更新日志刷满；这里只报一次，够运维在日志里找到根因。
+static OEM_FEED_NOTICE: std::sync::Once = std::sync::Once::new();
+
+/// 更新源不可用时打一行说明（进程内只打一次）。
+fn notice_oem_feed_missing(reason: &str) {
+    OEM_FEED_NOTICE.call_once(|| {
+        logging::log(
+            "[Update]",
+            &format!("未配置 OEM 更新源：{reason}；本次检查不把任何非 OEM 版本当作可升级目标"),
+        );
+    });
+}
+
 // ─── 下载任务状态 ───────────────────────────────────────────
 
 /// 下载任务（对应 Node 版闭包里的 `task` 对象）。
@@ -146,7 +162,10 @@ pub struct UpdateManager {
 impl UpdateManager {
     pub fn new(directory: PathBuf) -> Self {
         let app_index = index::cached();
-        let repository = app_index.repo.clone();
+        // 初始更新源只认 OEM 配置（环境变量 → 内置 OEM 仓库）。缓存里的
+        // `app_index.repo` 可能来自官网策略（历史上可以是上游发布仓库），
+        // 因此不作为初值 —— 否则进程刚起来的那一轮就可能去上游找版本。
+        let repository = version::update_repo().unwrap_or_else(|| DEFAULT_REPO.to_string());
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 task: None,
@@ -178,7 +197,14 @@ impl UpdateManager {
         self.lock().index_checked_at = 0;
     }
 
-    /// 更新策略只从官网取得，每五分钟刷新一次。
+    /// 强制更新策略只从官网取得，每五分钟刷新一次。
+    ///
+    /// ── 仓库名不再由官网决定 ────────────────────────────────────
+    /// 官网策略里带 `repo`，过去直接采信：远端把仓库改成上游发布仓库，
+    /// OEM 客户端就去上游找版本（再配合只比 semver 的候选筛选，直接把自己
+    /// 升级成上游包）。现在仓库名只认 [`version::update_repo`]
+    /// （环境变量 → 内置 OEM 仓库）；官网策略照常刷新，但只管强制更新要求，
+    /// 管不到更新源。
     async fn resolve_repository(&self) -> String {
         let current = self.repository();
         let now = logging::now_ms();
@@ -188,15 +214,26 @@ impl UpdateManager {
             guard.index_checked_at = now;
         }
         let resolved = index::resolve().await;
-        let repository = resolved.repo.clone();
+        // 没有可用 OEM 更新源时显式报错，并退回内置 OEM 仓库（大概率 404，
+        // 于是按「无更新」安全失败），而不是去用官网改指的那个仓库。
+        let repository = version::update_repo().unwrap_or_else(|| {
+            notice_oem_feed_missing("环境变量 AGENT2API_UPDATE_REPO 为空或不是 owner/repo");
+            DEFAULT_REPO.to_string()
+        });
+        // 官网把源改指到别的仓库（典型是上游发布仓库）时忽略，并留一行日志。
+        let redirected = !resolved.repo.is_empty() && resolved.repo != repository;
         let changed = {
             let mut guard = self.lock();
             let changed = guard.repository != repository;
             guard.repository = repository.clone();
+            // 强制更新规则仍随官网刷新 —— 它与「更新源在哪」是两件事
             guard.app_index = resolved;
             changed
         };
-        if changed { logging::verbose("[Update]", &format!("更新源仓库改为 {repository}（来自官网更新策略）")); }
+        if redirected {
+            logging::log("[Update]", &format!("忽略更新源改指（非 OEM 仓库），OEM 版本只从 {repository} 取更新"));
+        }
+        if changed { logging::verbose("[Update]", &format!("更新源仓库改为 {repository}（OEM 固定）")); }
         repository
     }
 
@@ -229,6 +266,24 @@ impl UpdateManager {
         };
         let channels = config::update_channels();
         let force_update = self.force_update(current_version);
+        // ── OEM 归属闸门 ───────────────────────────────────────────
+        // 不属于 OEM 的发布不进后续任何计算：`latestVersion` / `hasUpdate` /
+        // 资产一律按「无候选」处理。这是「上游 3.6.4 > 本地 3.6.4-oem.1」
+        // 那条路径收口的地方 —— `compare_versions` 只回答谁大，它不认识
+        // 「这一版是不是我们的」。`pick_listed_release` 已挡列表挑选，这里
+        // 再挡一遍单对象入口：正式通道走 `/releases/latest`、强制更新走指定
+        // 版本，两者都不经过列表。
+        let latest = match latest {
+            Some(release) if version::is_oem_release(&release) => Some(release),
+            Some(_) => {
+                notice_oem_feed_missing("当前更新源的 release 不归属 OEM");
+                None
+            }
+            None => {
+                notice_oem_feed_missing("当前更新源没有可用的 OEM release（releases 为空或未配置）");
+                None
+            }
+        };
         let latest = latest.filter(|release| {
             let prerelease = release["prerelease"] == true
                 || version::is_prerelease_version(release["tag"].as_str().unwrap_or(""));
@@ -483,9 +538,15 @@ impl UpdateManager {
 static GLOBAL: std::sync::OnceLock<UpdateManager> = std::sync::OnceLock::new();
 
 /// 更新检查的排期按仓库隔离，缓存里的版本比较仍使用当前二进制版本。
+///
+/// 兜底分支与 [`UpdateManager::new`] 取同一个仓库来源（[`version::update_repo`]）：
+/// 否则设了 `AGENT2API_UPDATE_REPO` 时，「GLOBAL 已装入 / 未装入」两条路径会
+/// 落在两个不同的键上，同一个更新源被排期两次。
 pub fn global_check_key() -> String {
-    GLOBAL.get().map(UpdateManager::check_key)
-        .unwrap_or_else(|| format!("updateCheck:website:{DEFAULT_REPO}"))
+    GLOBAL.get().map(UpdateManager::check_key).unwrap_or_else(|| {
+        let repository = version::update_repo().unwrap_or_else(|| DEFAULT_REPO.to_string());
+        format!("updateCheck:website:{repository}")
+    })
 }
 
 pub fn required_update() -> Option<Value> {
