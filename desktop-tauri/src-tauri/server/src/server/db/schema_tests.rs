@@ -79,6 +79,57 @@ fn migration_failure_does_not_advance_the_version_and_can_be_retried() {
     assert_eq!(version(&conn), SCHEMA_VERSION);
 }
 
+/// `SCHEMA_VERSION` 必须**恰好**等于「有迁移臂的最大版本号」。
+///
+/// 这条用例是 P2（`apply_version` 静默漏臂）的常驻警报。它不复制一份版本清单
+/// ——清单会自己过期，那正是要防的东西——而是按**真实升级路径**逐版跑一遍：
+/// 每跑到一版都要求 `apply_version` 返回 `Ok`。于是：
+///   - 谁把 [`SCHEMA_VERSION`] 抬到 52 却没写 `52 => …`，用例在这一版红；
+///   - 谁把兜底改回 `Ok(())`，末尾那句「超出版本必须报错」会红。
+/// 两半合起来正好是「版本号与最大迁移臂编号相等」这个不变式。
+///
+/// 为什么逐版跑而不是在 `match` 里数臂：数臂要读源码，而这里要的是**行为**
+/// 证据——每一版都真的能落地（也顺带覆盖 v14 那种「有据的空操作」：它有自己
+/// 那条臂，返回 `Ok(())`，不走兜底）。
+#[test]
+fn every_schema_version_up_to_schema_version_has_its_own_arm() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cleaned = 0;
+    for v in 1..=SCHEMA_VERSION {
+        apply_version(&conn, v, &mut cleaned).unwrap_or_else(|error| {
+            panic!("v{v} 没有迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）：{error}")
+        });
+    }
+    // 高出版本号的必须被拒：这是「`_` 不再静默 Ok」的直接断言。
+    // 少了它，一双「抬版本号 + 漏臂」的组合又会回到旧行为（0 DDL + 版本号照推）。
+    assert!(
+        apply_version(&conn, SCHEMA_VERSION + 1, &mut cleaned).is_err(),
+        "SCHEMA_VERSION + 1 必须报错，否则漏臂会被静默吞掉"
+    );
+}
+
+/// 未知版本号落到 `_` 分支时，必须是 `Err`，且**不写任何东西**。
+///
+/// 与上一条互补：上一条验「1..=SCHEMA_VERSION 都有臂」，这条验「之外的一律
+/// 拒绝」。`migrate` 在事务里调 `apply_version`，错误会让整个版本事务回滚，
+/// 于是 `user_version` 不推进、下次启动干净重试（而不是带着错位的库继续跑）。
+#[test]
+fn unknown_schema_version_is_rejected_instead_of_silently_succeeding() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cleaned = 0;
+    let error = apply_version(&conn, SCHEMA_VERSION + 1, &mut cleaned)
+        .expect_err("未知版本必须返回 Err");
+    // 错误信息要能指认是哪个版本漏了臂（Db::open 会把这句原话带进启动日志）。
+    let message = error.to_string();
+    let missing = (SCHEMA_VERSION + 1).to_string();
+    assert!(
+        message.contains(missing.as_str()) && message.contains("迁移臂"),
+        "错误信息应指认漏臂的版本号，实际是：{message}"
+    );
+    // 没有事务包裹时它也一个字节都不动：调用方看到 Err 后库保持原样。
+    assert_eq!(version(&conn), 0);
+}
+
 /// 造一个 v49 库，并把一段 `apiKeys` JSON 放进 `kv`（v50 / v51 测试的公共前置）。
 fn v49_db_with_api_keys(api_keys: &str) -> Connection {
     let conn = Connection::open_in_memory().unwrap();
