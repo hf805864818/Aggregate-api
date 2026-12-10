@@ -23,7 +23,7 @@ fn policy() -> NetworkPolicy {
         backup_origin: BACKUP.into(),
         http_dns: Some(HttpDnsPolicy {
             // 腾讯 HTTPDNS 客户端 token（公开配置，不是账号凭据）
-            token: "719980335".into(), // A2A-SECRETS-ALLOW
+            token: "719980335".into(), // A2A-SECRETS-ALLOW(S6-05)
             bootstrap_ips: vec!["119.29.29.99".into(), "119.28.28.99".into()],
         }),
         fallback_addresses: vec!["162.14.3.241".into()],
