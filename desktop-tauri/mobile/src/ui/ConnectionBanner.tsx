@@ -4,6 +4,7 @@ import {
   probeMobileBackend,
   useMobileConnection,
 } from '../core/network'
+import { openModePicker } from '../core/onboarding'
 import { useStore } from '../core/store'
 import { GlyphIcon } from './icons'
 
@@ -11,7 +12,25 @@ export function ConnectionBanner() {
   const { packaged, server } = useStore()
   const conn = useMobileConnection()
 
-  if ((packaged && !server) || !conn.visible || conn.dismissed) {
+  // 首装页选了「稍后」：一台服务器都没有。这时既不白屏、也不假装在等连接，
+  // 用同一条横幅把人领回接入选页。
+  if (packaged && !server) {
+    return (
+      <div className='fc-conn-banner-wrap' role='status' aria-live='polite'>
+        <div className='fc-conn-banner is-warning'>
+          <GlyphIcon name='alert' size={16} />
+          <span className='fc-conn-text'>{t('还没有接入方式，请先选择')}</span>
+          <div className='fc-conn-actions'>
+            <button type='button' className='fc-conn-retry' onClick={openModePicker}>
+              {t('去选择')}
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (!conn.visible || conn.dismissed) {
     return null
   }
 

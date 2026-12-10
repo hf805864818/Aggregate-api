@@ -166,6 +166,51 @@ export async function stopLocalGateway(): Promise<LocalGatewayStatus> {
 }
 
 /**
+ * ── 首装页：提交启动，再等到真的在跑 ─────────────────────────
+ * 门禁页（`ModePickerView`）按 1.5s 一轮、最多 10s 轮询 `status()`。比设置页
+ * 的 5s 宽，因为首装没有别的路可走：早判失败只会把人推去填服务器地址。
+ *
+ * 失败不抛异常，而是把最后读到的状态与 `lastError` 一起交回页面 —— 抛出去
+ * 调用方只能拿到一句话，页面还需要 `running` / `available` 决定按钮形态。
+ */
+export const ONBOARDING_POLL_MS = 1500
+export const ONBOARDING_TIMEOUT_MS = 10000
+
+export type LocalGatewayBoot = {
+  /** 真的进了运行态 */
+  ok: boolean
+  /** 最后读到的状态（失败时页面据此决定是禁用还是重试） */
+  status: LocalGatewayStatus
+  /** 给用户看的一句话；ok 时为 '' */
+  error: string
+}
+
+export async function bootLocalGatewayForOnboarding(): Promise<LocalGatewayBoot> {
+  if (!isPackaged()) {
+    return { ok: false, status: unavailable(), error: LOCAL_GATEWAY_UNSUPPORTED }
+  }
+  let started: LocalGatewayStartResult
+  try {
+    started = await startLocalGateway()
+  } catch (error) {
+    return { ok: false, status: unavailable(), error: friendly(error) }
+  }
+  // 库没加载上：start 被拒是必然的，别让用户等 10 秒。
+  if (!started.available) {
+    return { ok: false, status: started, error: started.lastError || LOCAL_GATEWAY_UNSUPPORTED }
+  }
+  if (started.running) return { ok: true, status: started, error: '' }
+  const deadline = Date.now() + ONBOARDING_TIMEOUT_MS
+  let status: LocalGatewayStatus = started
+  while (!status.running && Date.now() < deadline) {
+    await sleep(ONBOARDING_POLL_MS)
+    status = await readLocalGatewayStatus(true)
+  }
+  if (status.running) return { ok: true, status, error: '' }
+  return { ok: false, status, error: status.lastError || '本机网关没有启动成功' }
+}
+
+/**
  * 「先确保本机网关在跑」——S2 的 local 档案连接走这里。
  * 不可用（没编进包 / 库没加载上）或等不到运行态时抛错，调用方把消息上屏即可。
  */
