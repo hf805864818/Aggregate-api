@@ -1,4 +1,4 @@
-import { ApiError, apiCall } from './client'
+import { ApiError, apiCall, readPanelAuth } from './client'
 import { t } from './i18n'
 
 /**
@@ -20,7 +20,7 @@ import { t } from './i18n'
  * ── 错误为什么按状态码归族 ──────────────────────────────────────
  * 四个状态码对应四件不同的事，用户要做的动作也不同：
  *   400 请求参数不被接受 —— 界面构造错了，刷新重来
- *   403 没有商店权限     —— 权限问题，重试没用
+ *   403 没有写权限       —— 缺面板会话或用了受限 Key，去登录（重试没用）
  *   404 插件不存在/下架  —— 目录过期，刷新列表
  *   409 状态已变化       —— 别人（或另一个端）先动了，刷新再操作
  * 统一成「插件操作失败」会把上面四种差别吃掉。文案键集中在 PLUGIN_STORE_ERROR_KEYS，
@@ -80,6 +80,22 @@ export type PluginStoreFailure = {
   detail: string
   /** HTTP 状态码；网络层失败为 0。 */
   status: number
+  /**
+   * 这次失败是不是「再登录一次就能解决」：401 / 403 都属于这一类。
+   * 界面据此显示「去登录」，而不是只甩一句「没有权限」。
+   */
+  needsLogin: boolean
+}
+
+/* ─── 会话可用性 ───────────────────────────────────────── */
+
+/**
+ * 插件商店的写操作（安装 / 更新 / 回滚 / 卸载）只认**面板会话**：
+ * 网关侧写入口有自己的角色校验，只用 API Key 的手机端会被 403 挡下。
+ * 所以界面在进入时读一次「有没有会话」，没有就把写按钮置灰并引导去登录。
+ */
+export function hasPanelSession(): boolean {
+  return Boolean(readPanelAuth()?.access)
 }
 
 /* ─── 错误文案键 ───────────────────────────────────────── */
@@ -90,7 +106,9 @@ export type PluginStoreFailure = {
  */
 export const PLUGIN_STORE_ERROR_KEYS: Record<PluginStoreErrorKind, string> = {
   'bad-request': '插件商店无法接受这次请求，请刷新后重试',
-  forbidden: '当前账号没有插件商店的管理权限',
+  // 403 不再说「没有管理权限」：只用 Key 的手机端被挡下来时，那句话既不对
+  // （Key 本身是有效的）也没给出路（要的是面板会话）。见 pluginStoreErrorText。
+  forbidden: '需要管理员会话才能执行插件安装或更新，请用管理员账号登录',
   'not-found': '插件不存在或已下架，请刷新列表',
   conflict: '插件状态已变化，请刷新后重试',
   auth: '网关登录状态已失效，请重新登录',
@@ -103,14 +121,20 @@ export const PLUGIN_STORE_ERROR_KEYS: Record<PluginStoreErrorKind, string> = {
  *
  * 这里每个 `t()` 都写字面量而不是 `t(PLUGIN_STORE_ERROR_KEYS[kind])`：i18n 扫描器
  * （`desktop-tauri/i18n/scan.mjs`）只认字面量首参，写成查表会让这几个键扫不到，
- * 在词典体检里变成孤儿键。两条分支必须保持与上面表格同值。
+ * 在词典体检里变成孤儿键。表格里 forbidden 那一行与这里的默认分支必须同值。
+ *
+ * `detail` 只用来区分「受限 Key」和「会话缺失」：网关对受限 Key 的 403 原文是
+ * 「受限 API Key 不能访问管理接口，请使用管理员会话登录」，两条路给用户的动作不同
+ * （换一把 Key / 去登录），所以不能合并成一句「没有权限」。
  */
-export function pluginStoreErrorText(kind: PluginStoreErrorKind): string {
+export function pluginStoreErrorText(kind: PluginStoreErrorKind, detail = ''): string {
   switch (kind) {
     case 'bad-request':
       return t('插件商店无法接受这次请求，请刷新后重试')
     case 'forbidden':
-      return t('当前账号没有插件商店的管理权限')
+      return detail.includes('受限')
+        ? t('这把 Key 是受限 Key，不能管理插件，请用管理员账号登录')
+        : t('需要管理员会话才能执行插件安装或更新，请用管理员账号登录')
     case 'not-found':
       return t('插件不存在或已下架，请刷新列表')
     case 'conflict':
@@ -157,9 +181,11 @@ export function describePluginStoreError(error: unknown): PluginStoreFailure {
   return {
     kind,
     messageKey: PLUGIN_STORE_ERROR_KEYS[kind],
-    message: pluginStoreErrorText(kind),
+    message: pluginStoreErrorText(kind, detail),
     detail,
     status,
+    // 401 是会话过期，403 是没有写权限（Key 不够 / 受限 Key）——两条都靠「去登录」解决。
+    needsLogin: status === 401 || status === 403,
   }
 }
 
