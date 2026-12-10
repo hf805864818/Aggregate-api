@@ -66,6 +66,10 @@ pub mod tool_image_admin;
 pub mod tool_images;
 mod tool_image_results;
 mod image_input;
+// 配置备份 / 恢复：**不含密钥**的 JSON 文档（接入方式 + 服务器地址 + 白名单设置）。
+// `GET /api/backup/export` 导出，`POST /api/backup/import` 按 body 形状分流 —— 带
+// format 的走本模块，不带的原样转交下面的整库恢复；两条通道的分工见该文件模块头
+pub mod backup;
 // 整库备份 / 恢复（设置页「整库备份 / 恢复」，SQL 文本形态；核心在
 // `db::backup`，替换语义与账号 JSON 导入的 merge 是两条独立通道）
 pub mod backup_api;
