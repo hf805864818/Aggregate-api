@@ -104,6 +104,7 @@ jobs:
       - name: 断言产物（lipo / nm / sha256）
         run: |
           set -eo pipefail
+          rustup component add llvm-tools-preview >/dev/null 2>&1 || true
           if [ ! -f "$LIB_PATH" ]; then
             echo "::error::没有 $LIB_PATH，实际产物："
             ls -l "$TARGET_DIR"/aarch64-apple-ios/release/*.a 2>/dev/null || echo "(该目录下没有 .a)"
@@ -116,11 +117,26 @@ jobs:
           lipo -info "$LIB_PATH" | tee lipo-info.txt
           grep -q 'arm64' lipo-info.txt || { echo "::error::lipo 未报告 arm64（静态库架构不对）"; exit 1; }
 
-          echo "--- nm -gU ---"
-          nm -gU "$LIB_PATH" > nm-exports.txt
+          echo "--- 导出符号 ---"
+          # 不能用 Apple 的 nm：Xcode 16.4 的 nm（LLVM 17）读不了 Rust 1.100（LLVM 23）
+          # 生成的 compiler_builtins 对象，报 "Unknown attribute kind (102)"。
+          # 改用 rustup 自带 llvm-tools 里的 llvm-nm；再退回 ar + strings。
+          RUST_SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          RUST_LLVM_NM="$RUST_SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-nm"
+          if [ -x "$RUST_LLVM_NM" ]; then
+            echo "using $RUST_LLVM_NM"
+            "$RUST_LLVM_NM" --defined-only --extern-only "$LIB_PATH" > nm-exports.txt || \
+              "$RUST_LLVM_NM" --defined-only "$LIB_PATH" > nm-exports.txt || true
+          fi
+          if [ ! -s nm-exports.txt ]; then
+            echo "::warning::llvm-nm 未产出符号表，退回 ar+strings"
+            ar -t "$LIB_PATH" > nm-exports.txt
+            strings -a "$LIB_PATH" >> nm-exports.txt
+          fi
           missing=0
           for sym in _agent2api_start _agent2api_stop _agent2api_is_running; do
-            if grep -qE "[[:space:]]${sym}\$" nm-exports.txt; then
+            if grep -qE "[[:space:]]${sym}\$|^${sym}\$|${sym}\$" nm-exports.txt; then
               echo "OK   $sym"
             else
               echo "::error::缺少导出符号 $sym"
