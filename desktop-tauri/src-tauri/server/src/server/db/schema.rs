@@ -411,7 +411,18 @@ pub fn is_reserved(key: &str) -> bool {
 /// 的判定** —— 装了什么是磁盘上的版本目录与 `plugins.json` 说了算
 /// （`plugin_host::list_packs`），否则用户在文件系统里删掉包目录之后界面会
 /// 继续显示「已安装」。同理，卸载会删行，装成功才写行。
-pub const SCHEMA_VERSION: i64 = 48;
+///
+/// ── 版本 49：安装记录补「回滚归档摘要」（[`V49_SCHEMA`]）──────────────
+/// 回滚要能回答一个问题：「缓存里这份字节，是不是当初装的那份」。上一版只有
+/// 两条基准 —— 目录条目的 sha256（且只有条目正好是回滚目标版本时才比得上）
+/// 与归档自带的签名。目录一升级（这个包只剩新版本，或者整个下架），第一条就
+/// 没了，未签名的包因此**再也回滚不了**，只能重装：这是功能收缩，不是安全
+/// 收益。这一列把基准挪到本机安装时算出的那份上：`install` / `update` 成功时
+/// 写入**回滚点归档**的 sha256，`rollback` 先用它比对缓存字节；为空（v48 及
+/// 更早写下的行）才退回目录条目摘要，两边都没有才要求签名。`ADD COLUMN` 没有
+/// `IF NOT EXISTS`，所以 v49 先查 `PRAGMA table_info(plugin_store_installs)`
+/// 再决定加不加（与 v45 / v46 同一写法）。
+pub const SCHEMA_VERSION: i64 = 49;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1026,6 +1037,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_active ON profiles(active) WHERE 
 /// 访问模式只有两种：按主键 `id` 取一行（回滚）、按 `id` 删一行（卸载）。
 /// 两者都走主键索引；`installed_at` 目前没有列表查询会用到，多建一个索引只是
 /// 让每次安装多写一次 B 树。
+///
+/// （v49 起这张表多一列 `archive_sha256`：回滚时比对缓存归档字节用的摘要
+/// 基准，见 [`V49_SCHEMA`]。）
 const V48_SCHEMA: &str = "
 -- ── plugin_store_installs：插件商店的安装记录（只记版本与回滚点）──────
 CREATE TABLE IF NOT EXISTS plugin_store_installs (
@@ -1036,6 +1050,29 @@ CREATE TABLE IF NOT EXISTS plugin_store_installs (
   verified         INTEGER NOT NULL DEFAULT 0,
   source           TEXT NOT NULL DEFAULT ''
 );
+";
+
+/// ── 版本 49：安装记录补「回滚归档摘要」`archive_sha256`─────────────
+///
+/// 回滚只做一件事：把 `previous_version` 的归档再装一遍。那份归档来自
+/// `plugin-store/archives/{id}/{previous}.zip` 缓存，而缓存是本机可写文件 ——
+/// 没有可信基准就只能退回「目录条目摘要 / 归档签名」，目录一升级（这个包只剩
+/// 新版本、或者整个下架）两条兜底同时失效，未签名的包再也回滚不了。
+///
+/// 这一列就是补上的那个基准：`install` / `update` 成功写记录时，把**回滚点
+/// 归档**的 sha256 一起写进来（首装 / 回滚后没有回滚点，则写本次装上的归档
+/// 摘要，供下一次更新接续成新的回滚点）；`rollback` 拿它比对缓存字节。空串
+/// 表示「这行是 v48 及更早写的，没有摘要」，回滚退回目录条目摘要，再没有才
+/// 要求签名。
+///
+/// 为什么不像别的版本那样直接 `execute_batch`：SQLite 的
+/// `ALTER TABLE ... ADD COLUMN` **不支持** `IF NOT EXISTS`（见 V2_SCHEMA 的
+/// 说明）。版本号本来能保证只跑一次，但 v45 / v46 已经立下了「先查
+/// `pragma_table_info` 再补列」的写法 —— 它对「版本号已经是 49、列却因为中途
+/// 失败没加上」的库也能自愈，代价只是一次 PRAGMA 查询，所以这里跟随那两版。
+const V49_SCHEMA: &str = "
+-- ── plugin_store_installs 补回滚归档摘要（schema v49）─────────────
+ALTER TABLE plugin_store_installs ADD COLUMN archive_sha256 TEXT NOT NULL DEFAULT '';
 ";
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -1228,8 +1265,29 @@ fn apply_version(
         // v48：plugin_store_installs 插件商店安装记录（回滚点，见 V48_SCHEMA）。
         // 新表用 CREATE IF NOT EXISTS，幂等。
         48 => conn.execute_batch(V48_SCHEMA),
+        // v49：安装记录补回滚归档摘要（见 V49_SCHEMA 与 v49 的 helper）。
+        // ALTER 没有 IF NOT EXISTS，helper 里先查 PRAGMA 再加。
+        49 => v49_upgrade_install_archive_digest(conn),
         _ => Ok(()),
     }
+}
+
+/// 版本 49：为 `plugin_store_installs` 补 `archive_sha256`（回滚归档摘要）。
+///
+/// 查 `pragma_table_info` 而不是直接 `ALTER`：`ADD COLUMN` 不支持
+/// `IF NOT EXISTS`，而「版本号已经推上去、列却没加上」的库（迁移事务提交前
+/// 进程被杀、或用户手工拷过库文件）在下次启动时不该被一句
+/// `duplicate column name` 挡在门外。加过就返回 `Ok(())`，迁移照常推进版本号。
+fn v49_upgrade_install_archive_digest(conn: &Connection) -> rusqlite::Result<()> {
+    let has_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('plugin_store_installs') WHERE name = 'archive_sha256'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_column > 0 {
+        return Ok(());
+    }
+    conn.execute_batch(V49_SCHEMA)
 }
 
 /// 版本 46：为 `requests` 补齐上下游 request id 两列（请求日志的请求 ID 列与详情）。
