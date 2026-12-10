@@ -1,0 +1,71 @@
+[package]
+name = "agent2api-ios"
+version = "3.6.4-oem.1"
+description = "Agent2API iOS 本机模式 —— 内嵌网关的 staticlib（libagent2api_server.a）"
+authors = ["Agent2API"]
+# 与仓库其它 crate（desktop-tauri/src-tauri、server/、platform/native/android）一致。
+edition = "2021"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+repository = "https://github.com/aimod-cc/Agent2API"
+publish = false
+
+# ── 为什么 lib 名是 agent2api_server ────────────────────────────
+# 产物文件名必须逐字是 libagent2api_server.a：
+#   · App.xcodeproj 的 Run Script 按这个名字把 .a 拷进 $(BUILT_PRODUCTS_DIR)；
+#   · 目标上的 OTHER_LDFLAGS 写的是 `-lagent2api_server`（`-l<name>` 找 `lib<name>.a`）。
+# 改一个字符就是链接期的 "library not found for -lagent2api_server"。
+# staticlib 的产物名固定为 `lib<lib.name>.a`，所以 lib.name 只能叫这个。
+#
+# 网关本体的 crate（依赖）把自己的 lib 名也叫 agent2api_server。同名会让
+# 「extern 预导入」里出现一个与自己同名的条目 —— 读起来含糊，于是依赖那侧
+# 用 `package = "agent2api-server"` 重命名成 agent2api_gateway（见下），
+# 两边名字彻底分开：本 crate 叫 agent2api_server（只为文件名），依赖在源码里
+# 叫 agent2api_gateway。
+#
+# ── 为什么是 staticlib 而不是 cdylib ───────────────────────────
+# iOS 不允许 App 加载自己签名之外的动态库（App Store 审核 + 未签名 IPA 重签
+# 后的代码签名一致性都过不去）。所以要静态链进主二进制，产物必须是
+# `.a`。crate-type 只能是 staticlib。
+[lib]
+name = "agent2api_server"
+crate-type = ["staticlib"]
+
+[dependencies]
+# 网关本体：与桌面端 / headless 二进制 / Android .so 链接的是**同一个 lib**，
+# 本 crate 只做 C ABI 薄壳 + 生命周期，不复制任何业务逻辑。相对路径按仓库实际结构：
+#   platform/native/ios/src/lib.rs
+#     ../../../desktop-tauri/src-tauri/server
+gateway = { package = "agent2api-server", path = "../../../desktop-tauri/src-tauri/server" }
+
+# ── 为什么这里**没有** rquickjs-sys 那条 target 依赖 ──────────────
+# 对照 Android：`platform/native/android/Cargo.toml` 里必须自己补一条
+#   [target.'cfg(target_os = "android")'.dependencies]
+#   rquickjs-sys = { version = "=0.14.0", features = ["bindgen"] }
+# 因为 server/Cargo.toml 只给 **iOS** 开了 bindgen。iOS 正是那条已覆盖的目标，
+# 所以这里不需要重复声明（重复声明不会错，但会让 feature 归属看起来有两处）。
+# 前提：iOS 构建时 rquickjs-sys 要现场跑 bindgen，需要 libclang ——
+# 见 README.md 第 4 节与 5 节（must 设置 LIBCLANG_PATH）。
+
+# ── 自成 workspace：不并入 desktop-tauri/src-tauri ──────────────
+# 那边 workspace 根的 `[profile.release] panic = "abort"`，而 FFI 入口必须
+# `panic = "unwind"` + `catch_unwind` —— panic 绝不能跨过 FFI 边界（iOS 上表现成
+# std::terminate / 进程被 SIGABRT 带走，用户看到的是「点一下启动就闪退」）。
+# Cargo 的 profile 只认 workspace 根，成员 crate 里写 `[profile.*]` 会被忽略；
+# 两者不可兼得，所以本 crate 单开一个 workspace（自己的 Cargo.lock / profile），
+# 用 `--manifest-path` 构建。
+# 代价：多一份 Cargo.lock（不入库），收益：不动任何既有构建配置。
+[workspace]
+
+[profile.release]
+# 必须是 unwind（见上）。显式写出来而不是吃默认值：默认值会随 Cargo 与未来
+# 并入别的 workspace 而变，而这条是 FFI 安全的前提，不能"碰巧成立"。
+panic = "unwind"
+# 与 Android 那侧同量级的体积优化，但**不开 LTO**：依赖树里有 wasmtime /
+# cranelift，thin-LTO 会把 CI 的链接时间从分钟级推到十几分钟，而 staticlib
+# 的分段只影响体积、不影响 FFI 语义。
+opt-level = 2
+lto = false
+codegen-units = 16
+# 只去调试信息，保留符号表 —— CI 要用 `nm -gU` / `llvm-nm` 断言三个 C 符号还在。
+strip = "debuginfo"

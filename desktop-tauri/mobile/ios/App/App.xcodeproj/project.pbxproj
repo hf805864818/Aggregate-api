@@ -23,6 +23,9 @@
 		A2A0C1E3000000000000AA02 /* KeepAliveWatchdog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E3000000000000AA01 /* KeepAliveWatchdog.swift */; };
 		A2A0C1E4000000000000AA02 /* SilentWav.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E4000000000000AA01 /* SilentWav.swift */; };
 		A2A0C1E5000000000000AA02 /* KeepAlivePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C1E5000000000000AA01 /* KeepAlivePlugin.swift */; };
+// A2A-PLATFORM LOCAL-GATEWAY
+		A2A0C3E1000000000000AA02 /* LocalGateway.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C3E1000000000000AA01 /* LocalGateway.swift */; };
+		A2A0C3E2000000000000AA02 /* LocalGatewayPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C3E2000000000000AA01 /* LocalGatewayPlugin.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -44,6 +47,9 @@
 		A2A0C1E3000000000000AA01 /* KeepAliveWatchdog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAliveWatchdog.swift; sourceTree = "<group>"; };
 		A2A0C1E4000000000000AA01 /* SilentWav.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SilentWav.swift; sourceTree = "<group>"; };
 		A2A0C1E5000000000000AA01 /* KeepAlivePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAlivePlugin.swift; sourceTree = "<group>"; };
+// A2A-PLATFORM LOCAL-GATEWAY
+		A2A0C3E1000000000000AA01 /* LocalGateway.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalGateway.swift; sourceTree = "<group>"; };
+		A2A0C3E2000000000000AA01 /* LocalGatewayPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalGatewayPlugin.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -90,6 +96,8 @@
 				50B271D01FEDC1A000F3C39B /* public */,
 				// A2A-PLATFORM IOS-WIRE
 				A2A0C1E0000000000000AA01 /* KeepAlive */,
+				// A2A-PLATFORM LOCAL-GATEWAY
+				A2A0C3E0000000000000AA01 /* LocalGateway */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -107,6 +115,16 @@
 			path = KeepAlive;
 			sourceTree = "<group>";
 		};
+// A2A-PLATFORM LOCAL-GATEWAY
+		A2A0C3E0000000000000AA01 /* LocalGateway */ = {
+			isa = PBXGroup;
+			children = (
+				A2A0C3E1000000000000AA01 /* LocalGateway.swift */,
+				A2A0C3E2000000000000AA01 /* LocalGatewayPlugin.swift */,
+			);
+			path = LocalGateway;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -117,6 +135,7 @@
 				504EC3001FED79650016851F /* Sources */,
 				504EC3011FED79650016851F /* Frameworks */,
 				504EC3021FED79650016851F /* Resources */,
+				A2A0C3E9000000000000AA01 /* Build libagent2api_server.a */,
 			);
 			buildRules = (
 			);
@@ -183,6 +202,24 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		A2A0C3E9000000000000AA01 /* Build libagent2api_server.a */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build libagent2api_server.a";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# A2A-PLATFORM LOCAL-GATEWAY\n#\n# 把 libagent2api_server.a 准备到 $(BUILT_PRODUCTS_DIR)，供 -lagent2api_server 链接。\n# 三个来源，按优先级：\n#   1. App/LocalGateway/libagent2api_server.a  —— CI 的 ipa job 单独编好后放进来（真库）\n#   2. 现场 cargo build --release --target <triple> -p agent2api-ios   （真库，需 Rust 工具链）\n#   3. 占位桩                                   —— 两者都没有时现编，只为让链接过得去\n#\n# 本脚本**永不**让构建失败（全程 exit 0，失败只打 warning）：没有 Rust 工具链\n# 不该阻塞一个只想打包 UI 的人。第 3 条走上时的语义是「库没链上」，由\n# LocalGateway.swift 在运行时 dlsym 到 agent2api_is_placeholder_stub 后把\n# available 判成 false —— 失败从\"编译炸掉\"变成\"运行时可见的不可用\"。\n\nset -u\n\nnote() { echo \"note: [a2a-local-gateway] $*\"; }\nwarn() { echo \"warning: [a2a-local-gateway] $*\"; }\n\nDEST=\"$BUILT_PRODUCTS_DIR/libagent2api_server.a\"\nPREBUILT=\"$SRCROOT/App/LocalGateway/libagent2api_server.a\"\nREPO_ROOT=\"$(cd \"$SRCROOT/../../../../\" && pwd)\"\nMANIFEST=\"$REPO_ROOT/platform/native/ios/Cargo.toml\"\n\nmkdir -p \"$BUILT_PRODUCTS_DIR\" || true\n\n# ── 1) 预置真库 ──────────────────────────────────────────────────────\nif [ -f \"$PREBUILT\" ]; then\n  if cp -f \"$PREBUILT\" \"$DEST\"; then\n    note \"使用预置真库：$PREBUILT\"\n    exit 0\n  fi\n  warn \"拷贝预置真库失败：$PREBUILT\"\nfi\n\n# ── 2) 目标三元组 ────────────────────────────────────────────────────\n# 模拟器与真机的 Rust triple 不同，链错了是\n# \"building for iOS Simulator, but linking in object file built for iOS\"。\nTRIPLE=\"\"\ncase \"${PLATFORM_NAME:-}\" in\n  iphoneos)\n    TRIPLE=\"aarch64-apple-ios\"\n    ;;\n  iphonesimulator)\n    case \" ${ARCHS:-arm64} \" in\n      *\" arm64 \"*)  TRIPLE=\"aarch64-apple-ios-sim\" ;;\n      *\" x86_64 \"*) TRIPLE=\"x86_64-apple-ios\" ;;\n    esac\n    ;;\nesac\n\n# ── 3) 现场 cargo ────────────────────────────────────────────────────\nif [ -z \"$TRIPLE\" ]; then\n  warn \"未识别 PLATFORM_NAME=${PLATFORM_NAME:-<unset>}，跳过本机编译\"\nelif [ ! -f \"$MANIFEST\" ]; then\n  warn \"找不到 $MANIFEST，跳过本机编译\"\nelif ! command -v cargo >/dev/null 2>&1; then\n  warn \"没有 cargo（未安装 Rust 工具链），跳过本机编译\"\nelse\n  TARGET_DIR=\"${CARGO_TARGET_DIR:-$REPO_ROOT/platform/native/ios/target}\"\n  note \"cargo build --release --target $TRIPLE -p agent2api-ios\"\n  if cargo build --release --target \"$TRIPLE\" --manifest-path \"$MANIFEST\" -p agent2api-ios; then\n    if cp -f \"$TARGET_DIR/$TRIPLE/release/libagent2api_server.a\" \"$DEST\"; then\n      note \"本机编译产物已就位：$DEST\"\n      exit 0\n    fi\n    warn \"cargo 成功但找不到 $TARGET_DIR/$TRIPLE/release/libagent2api_server.a\"\n  else\n    warn \"cargo build 失败（属 Rust 侧问题，不是 Xcode 构建配置问题）\"\n  fi\nfi\n\n# ── 4) 占位桩 ────────────────────────────────────────────────────────\nSTUB_DIR=\"$DERIVED_FILE_DIR/a2a-local-gateway-stub\"\nmkdir -p \"$STUB_DIR\" || true\ncat > \"$STUB_DIR/stub.c\" <<'A2A_STUB'\n#include <stdbool.h>\n#include <stdint.h>\n\n/* 占位桩：没有真库时让链接过得去，运行期一律失败 / 未运行。\n   LocalGateway.swift 用 dlsym 找到 agent2api_is_placeholder_stub 后把\n   available 判成 false，UI 因此不会谎报\"本机网关可用\"。 */\nint agent2api_is_placeholder_stub = 1;\n\nint32_t agent2api_start(const char *home, const char *ui, uint16_t port) {\n    (void)home;\n    (void)ui;\n    (void)port;\n    return -100;\n}\n\nint32_t agent2api_stop(void) {\n    return 0;\n}\n\nbool agent2api_is_running(void) {\n    /* 读一次标记：保留这个引用，-dead_strip 才不会把标记符号摘掉，\n       否则 dlsym 查不到、占位桩会被误判成真库。 */\n    volatile int keep = agent2api_is_placeholder_stub;\n    (void)keep;\n    return false;\n}\nA2A_STUB\n\nSDK_PATH=\"${SDKROOT:-$(xcrun --sdk \"${PLATFORM_NAME:-iphoneos}\" --show-sdk-path 2>/dev/null)}\"\nSTUB_ARCH=\"arm64\"\ncase \" ${ARCHS:-arm64} \" in\n  *\" x86_64 \"*) STUB_ARCH=\"x86_64\" ;;\nesac\n\nrm -f \"$DEST\" || true\nif xcrun clang -arch \"$STUB_ARCH\" -isysroot \"$SDK_PATH\" -O2 -c \"$STUB_DIR/stub.c\" -o \"$STUB_DIR/stub.o\" \\\n   && xcrun libtool -static -o \"$DEST\" \"$STUB_DIR/stub.o\"; then\n  warn \"本机网关使用占位桩（未找到真库）：运行时 available=false，功能不可用。\"\nelse\n  warn \"占位桩编译失败：-lagent2api_server 预计会链接失败。\"\nfi\n\nexit 0\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		504EC3001FED79650016851F /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -197,6 +234,9 @@
 				A2A0C1E3000000000000AA02 /* KeepAliveWatchdog.swift in Sources */,
 				A2A0C1E4000000000000AA02 /* SilentWav.swift in Sources */,
 				A2A0C1E5000000000000AA02 /* KeepAlivePlugin.swift in Sources */,
+				// A2A-PLATFORM LOCAL-GATEWAY
+				A2A0C3E1000000000000AA02 /* LocalGateway.swift in Sources */,
+				A2A0C3E2000000000000AA02 /* LocalGatewayPlugin.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -351,6 +391,22 @@
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(BUILT_PRODUCTS_DIR)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lagent2api_server",
+					"-lc++",
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					SystemConfiguration,
+				);
 			};
 			name = Debug;
 		};
@@ -372,6 +428,22 @@
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(BUILT_PRODUCTS_DIR)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lagent2api_server",
+					"-lc++",
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					SystemConfiguration,
+				);
 			};
 			name = Release;
 		};
