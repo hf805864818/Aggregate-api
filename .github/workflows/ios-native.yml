@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: ios-native
+
+# 编出 iOS 静态库 libagent2api_server.a（aarch64-apple-ios），供 App 内嵌网关链接。
+#
+# 契约（crate 由 platform/native/ios 维护，本 workflow 只编不改）：
+#   - 清单：platform/native/ios/Cargo.toml，crate-type 含 staticlib
+#   - 产物：target/ios-native/aarch64-apple-ios/release/libagent2api_server.a
+#   - 导出 C ABI：agent2api_start / agent2api_stop / agent2api_is_running
+#
+# 触发：手动 / oem-v* tag / main 上 platform/native/ios/** 变更（crate 一落地就自测）。
+# 非阻塞：macOS runner 在本仓库分配率很低（排队 15 分钟被取消是常态），
+# 本 workflow 不进任何 required checks。macos-26 只是补位，它红/被取消不影响 macos-15 的产物。
+#
+# 注意：crate 未落地时本 workflow **显式失败**（::error:: + exit 1），不静默跳过 ——
+# 静默跳过会让人误以为"静态库已经编过了"。
+
+on:
+  workflow_dispatch:
+
+  push:
+    tags: ['oem-v*']
+    branches: [main]
+    # 只在 crate 落地/变更时自动跑；不含本文件自身，避免合并本 workflow 时先红一次
+    paths:
+      - 'platform/native/ios/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-native-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CRATE_MANIFEST: platform/native/ios/Cargo.toml
+  TARGET_DIR: target/ios-native
+  LIB_PATH: target/ios-native/aarch64-apple-ios/release/libagent2api_server.a
+
+jobs:
+  staticlib:
+    name: staticlib (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    # 依赖链里有整个网关（rquickjs + tokio + hyper），冷编译比 check 重得多，给足时间
+    timeout-minutes: 45
+    # macos-26 是补位标签：它失败/被取消只当参考信号，不判红整条流水线。
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-15 是权威产物，artifact 名就是契约里的 libagent2api_server.a
+          - runner: macos-15
+            artifact: libagent2api_server.a
+            experimental: false
+          # macos-26 同名会撞 artifact，加后缀；多一份产物不亏
+          - runner: macos-26
+            artifact: libagent2api_server.a-macos-26
+            experimental: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查 crate 是否落地（缺失即失败，不静默跳过）
+        run: |
+          if [ ! -f "$CRATE_MANIFEST" ]; then
+            echo "::error file=$CRATE_MANIFEST::找不到 $CRATE_MANIFEST —— platform/native/ios 还没落地，无法产出 libagent2api_server.a。本 workflow 只编静态库，缺 crate 时显式失败，不静默跳过。"
+            find platform -maxdepth 4 -name Cargo.toml 2>/dev/null || true
+            exit 1
+          fi
+          echo "crate 清单：$CRATE_MANIFEST"
+          sed -n '1,40p' "$CRATE_MANIFEST"
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: rustup target add aarch64-apple-ios
+        run: |
+          rustup target add aarch64-apple-ios
+          rustup target list --installed | grep '^aarch64-apple-ios$'
+
+      - name: bindgen sysroot（crate 用到 bindgen 时需要，与 ios-build.yml 一致）
+        run: |
+          SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=--target=arm64-apple-ios -isysroot $SYSROOT" >> "$GITHUB_ENV"
+
+      - name: 缓存 cargo（纯优化，失败不影响产物）
+        continue-on-error: true
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: platform/native/ios -> ../../../target/ios-native
+          key: ios-native-${{ matrix.runner }}
+          cache-on-failure: true
+
+      - name: cargo build --release --target aarch64-apple-ios
+        run: |
+          set -eo pipefail
+          cargo build --release \
+            --target aarch64-apple-ios \
+            --manifest-path "$CRATE_MANIFEST" \
+            --target-dir "$TARGET_DIR"
+
+      - name: 断言产物（lipo / nm / sha256）
+        run: |
+          set -eo pipefail
+          if [ ! -f "$LIB_PATH" ]; then
+            echo "::error::没有 $LIB_PATH，实际产物："
+            ls -l "$TARGET_DIR"/aarch64-apple-ios/release/*.a 2>/dev/null || echo "(该目录下没有 .a)"
+            exit 1
+          fi
+          ls -lh "$LIB_PATH"
+          shasum -a 256 "$LIB_PATH" | tee lib-sha256.txt
+
+          echo "--- lipo -info ---"
+          lipo -info "$LIB_PATH" | tee lipo-info.txt
+          grep -q 'arm64' lipo-info.txt || { echo "::error::lipo 未报告 arm64（静态库架构不对）"; exit 1; }
+
+          echo "--- nm -gU ---"
+          nm -gU "$LIB_PATH" > nm-exports.txt
+          missing=0
+          for sym in _agent2api_start _agent2api_stop _agent2api_is_running; do
+            if grep -qE "[[:space:]]${sym}\$" nm-exports.txt; then
+              echo "OK   $sym"
+            else
+              echo "::error::缺少导出符号 $sym"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "--- 实际导出符号（前 40 行）---"
+            head -n 40 nm-exports.txt
+            exit 1
+          fi
+
+      - name: 写入 job summary
+        if: always()
+        run: |
+          {
+            echo "### ios-native · ${{ matrix.runner }}"
+            echo
+            echo "- crate: \`$CRATE_MANIFEST\`"
+            echo "- 产物: \`$LIB_PATH\`"
+            echo "- artifact: \`${{ matrix.artifact }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f lib-sha256.txt ]; then echo "- sha256: \`$(cut -d' ' -f1 lib-sha256.txt)\`" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: 上传 libagent2api_server.a
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/ios-native/aarch64-apple-ios/release/libagent2api_server.a
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7

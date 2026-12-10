@@ -4,6 +4,11 @@ name: ios-ipa-any
 # 与 ios-ipa 同一条构建，但用 matrix 同时排三个 macOS 标签：
 # 单标签排队 15 分钟就会被取消（本仓库实测多次），并行三个能显著提高拿到机器的概率。
 # 谁先跑完谁出包；其余 job 可手动取消。
+#
+# 阶段 1（内嵌网关）：native job 先把 libagent2api_server.a 编出来，ipa job 取回它，
+# 放到 desktop-tauri/mobile/ios/App/Frameworks/ 并把 LIBRARY_SEARCH_PATHS 指过去。
+# platform/native/ios crate 还没落地、或静态库编不出来时，整条链**不阻断出包**：
+# 只把 available 置 false，日志与 job summary 里明说，未签名 IPA 照常产出。
 
 on:
   workflow_dispatch:
@@ -11,10 +16,96 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CRATE_MANIFEST: platform/native/ios/Cargo.toml
+  NATIVE_TARGET_DIR: target/ios-native
+  NATIVE_LIB: target/ios-native/aarch64-apple-ios/release/libagent2api_server.a
+  # 与 App 侧约定的落点：Xcode 的 SRCROOT 就是 desktop-tauri/mobile/ios/App
+  NATIVE_FRAMEWORKS_DIR: desktop-tauri/mobile/ios/App/Frameworks
+
 jobs:
+  # 只负责尽量把静态库准备好；失败不阻断 ipa（本 job continue-on-error + ipa 的 if: always()）。
+  native:
+    name: native-lib (aarch64-apple-ios)
+    runs-on: macos-15
+    # ipa 要等本 job 结束才开跑，上限别开太大；超时也只会让 IPA 降级，不会卡死整条链
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查 crate 是否落地
+        id: probe
+        run: |
+          if [ -f "$CRATE_MANIFEST" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "crate 已落地：$CRATE_MANIFEST"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$CRATE_MANIFEST 不存在 → 跳过静态库构建，IPA 将 available=false（阶段 1 允许）"
+          fi
+
+      - name: 安装 Rust 工具链
+        if: steps.probe.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: rustup target add aarch64-apple-ios
+        if: steps.probe.outputs.exists == 'true'
+        run: |
+          rustup target add aarch64-apple-ios
+          rustup target list --installed | grep '^aarch64-apple-ios$'
+
+      - name: bindgen sysroot（crate 用到 bindgen 时需要）
+        if: steps.probe.outputs.exists == 'true'
+        run: |
+          SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=--target=arm64-apple-ios -isysroot $SYSROOT" >> "$GITHUB_ENV"
+
+      - name: 缓存 cargo（纯优化，失败不影响产物）
+        if: steps.probe.outputs.exists == 'true'
+        continue-on-error: true
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: platform/native/ios -> ../../../target/ios-native
+          key: ios-native
+          cache-on-failure: true
+
+      - name: 构建静态库
+        id: build
+        if: steps.probe.outputs.exists == 'true'
+        run: |
+          set -eo pipefail
+          cargo build --release \
+            --target aarch64-apple-ios \
+            --manifest-path "$CRATE_MANIFEST" \
+            --target-dir "$NATIVE_TARGET_DIR"
+          ls -lh "$NATIVE_LIB"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: 静态库自检（只记录，不阻断）
+        if: steps.build.outputs.built == 'true'
+        run: |
+          lipo -info "$NATIVE_LIB" || true
+          nm -gU "$NATIVE_LIB" | grep '_agent2api_' || echo "::warning::静态库里没看到 agent2api_* 符号"
+
+      - name: 上传 libagent2api_server.a
+        if: steps.build.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: libagent2api_server.a
+          path: target/ios-native/aarch64-apple-ios/release/libagent2api_server.a
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
   ipa:
     name: ipa (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    # native 失败/被取消都照常出包；静态库缺失只影响 available
+    needs: [native]
+    if: always()
     timeout-minutes: 50
     strategy:
       fail-fast: false
@@ -46,20 +137,69 @@ jobs:
         working-directory: desktop-tauri/mobile
         run: npx cap sync ios
 
+      - name: 取回静态库（缺失不阻断）
+        id: fetchlib
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: libagent2api_server.a
+          path: ${{ runner.temp }}/native-lib
+
+      - name: 放置静态库并判定 available
+        id: native-lib
+        env:
+          FETCH_OUTCOME: ${{ steps.fetchlib.outcome }}
+        run: |
+          set -eo pipefail
+          mkdir -p "$NATIVE_FRAMEWORKS_DIR"
+          LIB="$(find "$RUNNER_TEMP/native-lib" -type f -name 'libagent2api_server.a' 2>/dev/null | head -n 1 || true)"
+          if [ -n "$LIB" ] && lipo -info "$LIB" 2>/dev/null | grep -q 'arm64'; then
+            cp -f "$LIB" "$NATIVE_FRAMEWORKS_DIR/libagent2api_server.a"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "静态库就位：$NATIVE_FRAMEWORKS_DIR/libagent2api_server.a"
+            lipo -info "$NATIVE_FRAMEWORKS_DIR/libagent2api_server.a"
+            nm -gU "$NATIVE_FRAMEWORKS_DIR/libagent2api_server.a" | grep '_agent2api_' || echo "::warning::静态库里没看到 agent2api_* 符号"
+            echo "### 内嵌网关静态库: available=true" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::libagent2api_server.a 不可用（crate 未落地 / 编译失败 / artifact 缺失；download-artifact=$FETCH_OUTCOME）→ 本次 IPA available=false，不链接内嵌网关，出包流程继续"
+            echo "### 内嵌网关静态库: available=false（阶段 1 允许，IPA 不含内嵌网关）" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: xcodebuild（未签名）
         working-directory: desktop-tauri/mobile/ios/App
+        env:
+          NATIVE_AVAILABLE: ${{ steps.native-lib.outputs.available }}
         run: |
-          xcodebuild \
-            -project App.xcodeproj \
-            -scheme App \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
+          set -eo pipefail
+          build() {
+            xcodebuild \
+              -project App.xcodeproj \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              "$@" \
+              build
+          }
+
+          if [ "$NATIVE_AVAILABLE" = "true" ]; then
+            echo "链接内嵌网关：LIBRARY_SEARCH_PATHS=\$(SRCROOT)/Frameworks OTHER_LDFLAGS=-lagent2api_server"
+            if build "LIBRARY_SEARCH_PATHS=\$(SRCROOT)/Frameworks" "OTHER_LDFLAGS=-lagent2api_server"; then
+              exit 0
+            fi
+            # 静态库把链接搞挂了也不能没有 IPA：去掉链接参数重试一次
+            echo "::warning::带内嵌网关链接参数构建失败 → 去掉链接参数重试一次（本次 IPA 降级为不含内嵌网关）"
+            echo "### 内嵌网关: 链接参数导致 xcodebuild 失败，已降级重试" >> "$GITHUB_STEP_SUMMARY"
             build
+          else
+            echo "内嵌网关不可用：不带链接参数，按原样出未签名 IPA"
+            build
+          fi
 
       - name: 打包 IPA
         run: |
@@ -81,6 +221,26 @@ jobs:
           unzip -p App.ipa "Payload/App.app/Info.plist" > /tmp/Info.plist
           plutil -p /tmp/Info.plist | grep -q "UIBackgroundModes" || { echo "::error::缺 UIBackgroundModes"; exit 1; }
           unzip -l App.ipa | grep -q "Payload/App.app/public/index.html" || { echo "::error::缺 web 产物"; exit 1; }
+
+      - name: 断言内嵌网关（阶段 1 允许缺失）
+        env:
+          NATIVE_AVAILABLE: ${{ steps.native-lib.outputs.available }}
+        run: |
+          set -eo pipefail
+          APP_BIN="Payload/App.app/App"
+          [ -f "$APP_BIN" ] || { echo "::error::IPA 里没有 $APP_BIN"; exit 1; }
+          SYMS="$(nm -gU "$APP_BIN" 2>/dev/null || true)"
+          if printf '%s\n' "$SYMS" | grep -q '_agent2api_start'; then
+            echo "内嵌网关已链接"
+            printf '%s\n' "$SYMS" | grep '_agent2api_'
+            echo "### 内嵌网关: 已链接（nm 命中）" >> "$GITHUB_STEP_SUMMARY"
+          elif strings -a "$APP_BIN" | grep -q 'agent2api_start'; then
+            echo "内嵌网关已链接（nm 未命中：Release 已 strip 符号表，strings 命中）"
+            echo "### 内嵌网关: 已链接（strings 命中）" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::未检出 agent2api_start（available=${NATIVE_AVAILABLE}）：阶段 1 允许，本 IPA 未链接内嵌网关"
+            echo "### 内嵌网关: 未链接（available=${NATIVE_AVAILABLE}，阶段 1 允许）" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: 上传 IPA
         uses: actions/upload-artifact@v4
