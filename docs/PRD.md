@@ -14,21 +14,21 @@
 
 ## P0 核心
 - [x] F1 账号管理：列表/筛选/批量/启停/详情/限流/导入导出 —— `api/accounts{,_list,_batch,_sort,_usage,_export}.rs` + `core/account_store`（76 文件）+ 单测
-- [x] F2 模型管理：列表/定价/别名/映射/启用开关/在线测试 —— `api/model_manage.rs`、`model_pricing.rs`、`model_meta.rs`、`model_rules.rs`、`model_test.rs`
+- [x] F2 模型管理：列表/定价/别名/映射/启用开关/在线测试 —— `api/model_manage.rs`、`model_pricing.rs`、`model_meta.rs`、`model_test.rs` + `core/model_rules`
 - [x] F3 网关 Key：增删改/用量/限额 —— `api/keys_api.rs` + `core/key_usage.rs` + `db/schema_api_key_usage.sql`
 - [x] F4 请求与日志：列表/详情/清空/级别/实时 —— `api/logs_api.rs`、`debug_api.rs`、`live_progress.rs` + `ui/css/page-{logs,requests}.css`
 - [x] F5 设置：网关连接/监控/外观/更新/数据库/OAuth/密码 —— `api/config_api.rs`、`panel_oauth.rs` + `ui/css/page-settings.css` + `docs/reset-admin.md`
 - [ ] F6 双形态：本机/远程 + 首装引导 + 切换 + 数据隔离 —— **部分**：远程档案（`/api/profiles*`）、首装向导、`g{generation}` 缓存隔离已落地；`kind=local` 仍是显式占位（见下方「S2 进度」已知缺口）
-- [x] F7 插件商店：提供商/网页提供商/脚本插件（安装/更新/启停/诊断） —— `core/plugin_host`（363 文件）+ `ui/plugins-script-catalog` 一族 + `docs/plugin-development.md`
+- [x] F7 插件商店：提供商/网页提供商/脚本插件（安装/更新/启停/诊断） —— `core/plugin_host`（363 文件）+ `ui-shared/plugins-script-*.tsx` 一族 + `docs/plugin-development.md`
 - [x] F8 插件宿主：6 端点 + Worker 客户端（Magpie 可装可跑） —— `api/plugin_{store,login,tasks,permissions,...}.rs` + Magpie 社区分发源（218 处引用）
 
 ## P1 全量
 - [ ] F9 Routing 工作台（8 子页） —— 工作台本体已落地（`ui/css/page-routing-workbench.css` + `i18n/*/routing.json`「路由工作台」）；**「8 子页」未逐项核对**，子页清单需 UI 走查后回填
 - [x] F10 维护面板 —— `api/maintenance.rs` + `core/maintenance` + `ui-shared/maintenance-*.tsx`
 - [x] F11 云同步（预设/上传/下载/冲突） —— `core/cloud_sync`（11 文件，含 `manifest.rs` 版本兼容校验）+ `api/cloud_sync.rs` + 单测
-- [ ] F12 备份/恢复/导出/导入/数据存储/重置库 —— **部分**：备份/恢复（`api/backup_api.rs`、`core/backup`）、账号导出/导入（`accounts_export.rs`、`import_sources.rs`）已落地；**「数据存储 / 重置库」无独立入口**（全仓仅本 PRD 提到），待评估
+- [ ] F12 备份/恢复/导出/导入/数据存储/重置库 —— **部分**：备份/恢复（`api/backup_api.rs`、`core/backup.rs`）、账号导出/导入（`accounts_export.rs`、`import_sources.rs`）已落地；**「数据存储 / 重置库」无独立入口**（全仓仅本 PRD 提到），待评估
 - [x] F13 自定义提供商 —— `core/custom_providers` + `api/custom_providers.rs` + `ui/custom-provider-ui.js`
-- [x] F14 转发 —— `core/egress` + `api/external.rs`；账号级转发不发送鉴权头（`i18n/*/account-settings.json`）
+- [x] F14 转发 —— `core/upstream`（69 文件）+ `api/chat.rs`（流式透传 / 非流式聚合）；账号级转发不发送鉴权头（`i18n/*/account-settings.json`）
 - [x] F15 Prompt 管理 —— `core/prompt` + `api/prompt.rs`、`prompt_rules.rs`
 - [x] F16 脱敏 —— `core/privacy`（15 文件）+ `core/sanitize` + `db/schema_privacy_redaction.sql`
 - [x] F17 账号限流/熔断可视化 —— `core/limiter`（8 文件）+ `core/runtime_capacity` + 账号「熔断中 · 剩余 {n} 秒」文案
