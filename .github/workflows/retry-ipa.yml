@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: retry-ipa
+
+# 目的：macOS runner 长期拿不到机器（排队约 15 分钟被 cancelled、steps=0），不用人盯，
+# 自动重投 ios-ipa-any。手动也能用：gh workflow run retry-ipa.yml --ref main
+#
+# 派发条件（全部满足才派发）：
+#   1. ios-ipa-any 在 main 上最近一次运行 status == completed（还在排队/执行中就等它）；
+#   2. 该次结论是 failure / cancelled / timed_out —— 即「没出包」或「根本没跑起来」；
+#   3. 7 天内没有「可用」的 App-ipa* artifact：
+#        默认 MATCH_HEAD=true 时要求 artifact 来自当前 main head 的运行（旧 head 打的包
+#        不算当前主线的交付物，否则主线推进后就再也不会补包）；
+#        改成 'false' 则退回字面规则「7 天内有未过期的 App-ipa* 即可」。
+# 任一条不满足 → 打印原因并 exit 0，不重投、不占 macOS 队列。
+#
+# 为什么不会无限叠加：派发出去的运行只要还在排队/执行，第 1 条就不满足，下次调度自动跳过。
+# 频率：schedule 每 6 小时一次（4 次/天）；schedule 只在默认分支（main）上生效。
+#
+# 派发方式与 release.yml 一致：gh workflow run + 内置 GITHUB_TOKEN（用 GITHUB_TOKEN 派发
+# workflow_dispatch 是允许的；被禁的是用 GITHUB_TOKEN 触发的 push/pull_request 事件）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只做判定并打印结论，不派发'
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: '跳过结论与 artifact 检查（只要没有正在跑的运行就派发）'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # UTC。每 6 小时一次：00:00 / 06:00 / 12:00 / 18:00
+    - cron: '0 */6 * * *'
+
+permissions:
+  # 读运行/artifact + gh workflow run 派发，都只需要 actions 写权限；
+  # 不碰仓库内容，contents 只读即可。
+  actions: write
+  contents: read
+
+# 两次调度撞车时排队等，不并发（并发会让两次判定都基于同一份旧状态，容易重复派发）。
+concurrency:
+  group: retry-ipa
+  cancel-in-progress: false
+
+env:
+  WORKFLOW: ios-ipa-any.yml
+  BASE_REF: main
+  # 'true' = artifact 必须来自当前 main head 的运行；'false' = 只要 7 天内有过 App-ipa* 就算数。
+  MATCH_HEAD: 'true'
+  # artifact 的有效期窗口（天），和 ios-ipa-any.yml 的 retention-days 对齐。
+  LOOKBACK_DAYS: '7'
+
+jobs:
+  decide:
+    name: 判定是否需要重投
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      should_dispatch: ${{ steps.decide.outputs.should_dispatch }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - name: 记录触发方式
+        run: |
+          echo "trigger=$GITHUB_EVENT_NAME actor=$GITHUB_ACTOR repo=$GITHUB_REPOSITORY"
+          echo "dry_run=${{ inputs.dry_run }} force=${{ inputs.force }}"
+
+      - name: 判定
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          say() { printf '%s\n' "$*"; }
+          # 判定结果一律以 outputs 交给下一个 step，本 step 自身永远成功（exit 0），
+          # 这样「不该重投」不会把 workflow 画成红。
+          emit() {
+            local dispatch="$1" reason="$2"
+            {
+              echo "should_dispatch=${dispatch}"
+              echo "reason=${reason}"
+            } >> "${GITHUB_OUTPUT:-/dev/null}"
+            say "▸ 判定：should_dispatch=${dispatch} reason=${reason}"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### retry-ipa 判定"
+                echo ''
+                echo "- 是否派发：**${dispatch}**"
+                echo "- 原因：${reason}"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          }
+
+          # schedule 触发时 inputs 为空，FORCE/DRY_RUN 会是空串，统一按 false 处理（配合 set -u）。
+          FORCE="${FORCE:-false}"
+          if [ "${FORCE}" = "true" ]; then
+            say "▸ force=true：跳过结论与 artifact 检查，仍要求当前没有在跑的运行"
+          fi
+
+          # ── 1. main 上最近一次 ios-ipa-any 运行 ────────────────────────────
+          LAST_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW}/runs?branch=${BASE_REF}&per_page=1")"
+          if [ "$(jq -r '.total_count // 0' <<<"${LAST_JSON}")" = "0" ]; then
+            emit false "main 上还没有 ${WORKFLOW} 的运行记录，交给人工首跑"
+          fi
+
+          IFS=$'\t' read -r RUN_ID RUN_NUM RUN_STATUS RUN_CONCL RUN_SHA RUN_URL < <(
+            jq -r '.workflow_runs[0] | [ (.id|tostring), (.run_number|tostring), .status, (.conclusion // "null"), .head_sha, .html_url ] | @tsv' <<<"${LAST_JSON}"
+          )
+          if [ -z "${RUN_ID:-}" ]; then
+            emit false "取不到最近一次运行的字段（接口返回异常），不盲目重投"
+          fi
+          say "▸ 最近一次运行：#${RUN_NUM} id=${RUN_ID} status=${RUN_STATUS} conclusion=${RUN_CONCL}"
+          say "  head=${RUN_SHA} ${RUN_URL}"
+
+          # 还在排队（是对 runner 的排队，不是 iOS 构建完成）——不要叠加第二份。
+          if [ "${RUN_STATUS}" != "completed" ]; then
+            emit false "最近一次运行仍在 ${RUN_STATUS}（排队或执行中），不叠加派发"
+          fi
+
+          case "${RUN_CONCL}" in
+            failure|cancelled|timed_out)
+              say "▸ 结论 ${RUN_CONCL}：视作「没出包」，继续查 artifact" ;;
+            *)
+              if [ "${FORCE}" != "true" ]; then
+                emit false "最近一次结论是 ${RUN_CONCL}（不是 failure/cancelled/timed_out），无需重投"
+              fi
+              say "▸ force=true：忽略结论 ${RUN_CONCL}" ;;
+          esac
+
+          # ── 2. 当前 main head ────────────────────────────────────────────
+          MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BASE_REF}" --jq '.object.sha')"
+          say "▸ 当前 ${BASE_REF} head=${MAIN_SHA}"
+
+          # ── 3. 7 天内是否已有可用的 App-ipa* artifact ──────────────────────
+          CUTOFF="$(date -u -d "${LOOKBACK_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)"
+          say "▸ artifact 窗口：>= ${CUTOFF}（${LOOKBACK_DAYS} 天）"
+
+          # 名称前缀 App-ipa 覆盖 App-ipa / App-ipa-macos-15 / App-ipa-macos-26 / App-ipa-macos-latest。
+          # artifacts 接口不支持前缀过滤，取最近几页本地筛。
+          ARTS="$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.name | startswith("App-ipa")) | select(.expired == false)
+                    | [ .name, .created_at, ((.workflow_run.head_sha) // "") ] | @tsv' || true
+          )"
+
+          if [ -z "${ARTS}" ]; then
+            say "▸ 没有任何未过期的 App-ipa* artifact"
+          else
+            say "▸ 未过期的 App-ipa* artifact："
+            while IFS=$'\t' read -r A_NAME A_CREATED A_SHA; do
+              [ -n "${A_NAME}" ] || continue
+              VERDICT="过期窗口外"
+              if [[ "${A_CREATED}" > "${CUTOFF}" || "${A_CREATED}" == "${CUTOFF}" ]]; then
+                if [ "${MATCH_HEAD}" = "true" ]; then
+                  if [ "${A_SHA}" = "${MAIN_SHA}" ]; then VERDICT="可用（同 head）"; else VERDICT="head 不匹配"; fi
+                else
+                  VERDICT="可用（${LOOKBACK_DAYS} 天内，未校验 head）"
+                fi
+              fi
+              say "  - ${A_NAME} created=${A_CREATED} head=${A_SHA:-?} → ${VERDICT}"
+            done <<<"${ARTS}"
+          fi
+
+          USABLE="$(
+            awk -F'\t' -v cutoff="${CUTOFF}" -v head="${MAIN_SHA}" -v mh="${MATCH_HEAD}" '
+              $2 >= cutoff {
+                if (mh == "true") { if ($3 == head) n++ } else { n++ }
+              }
+              END { print n+0 }
+            ' <<<"${ARTS:-}"
+          )"
+          say "▸ 可用 artifact 数：${USABLE}"
+
+          if [ "${USABLE}" -gt 0 ] && [ "${FORCE}" != "true" ]; then
+            emit false "${LOOKBACK_DAYS} 天内已有可用的 App-ipa* artifact（${USABLE} 个），不重投"
+          fi
+
+          emit true "最近一次 ${WORKFLOW} 结论 ${RUN_CONCL}，且 ${LOOKBACK_DAYS} 天内没有可用的 App-ipa* artifact（match_head=${MATCH_HEAD}）"
+
+  dispatch:
+    name: 重投 ios-ipa-any
+    needs: decide
+    # schedule 触发时 inputs 上下文为空，这里只认 workflow_dispatch 下的 dry_run。
+    if: needs.decide.outputs.should_dispatch == 'true' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 派发并确认新运行出现
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "▸ 判定原因：${{ needs.decide.outputs.reason }}"
+
+          BEFORE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW}/runs?per_page=30" \
+            --jq '[.workflow_runs[].id] | join(" ")' || true)"
+
+          gh workflow run "${WORKFLOW}" --ref "${BASE_REF}"
+          echo "▸ 已派发 ${WORKFLOW} --ref ${BASE_REF}，等待新运行出现"
+
+          NEW_ID=""
+          for _ in $(seq 1 30); do
+            sleep 10
+            for id in $(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW}/runs?per_page=30" \
+              --jq '.workflow_runs[].id' 2>/dev/null || true); do
+              case " ${BEFORE} " in
+                *" ${id} "*) continue ;;
+              esac
+              NEW_ID="${id}"
+              break
+            done
+            if [ -n "${NEW_ID}" ]; then break; fi
+          done
+
+          if [ -z "${NEW_ID}" ]; then
+            echo "::warning::已调用派发接口，但 300 秒内没看到新运行；可能是 GitHub 侧延迟，去 Actions 页面确认"
+            exit 0
+          fi
+
+          echo "▸ 新运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${NEW_ID}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### 已重投 ios-ipa-any"
+              echo ''
+              echo "- 新运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${NEW_ID}"
+              echo "- 原因：${{ needs.decide.outputs.reason }}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
