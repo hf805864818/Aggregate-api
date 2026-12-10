@@ -98,6 +98,22 @@ export function KeepAliveSection() {
             </>
           }
         />
+        {status ? (
+          <ListItem
+            icon='link'
+            title={t('网关地址')}
+            subtitle={
+              status.gatewayBaseConfigured
+                ? t('已配置，保活心跳会使用当前网关')
+                : t('先在下面选一台网关，保活心跳才会启动')
+            }
+            trailing={
+              <TonalChip tone={status.gatewayBaseConfigured ? 'success' : 'warning'}>
+                {status.gatewayBaseConfigured ? t('已配置') : t('未配置')}
+              </TonalChip>
+            }
+          />
+        ) : null}
         {status?.summary ? (
           <ListItem icon='activity' title={t('保活状态')} subtitle={status.summary} />
         ) : null}
