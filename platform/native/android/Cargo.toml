@@ -1,0 +1,56 @@
+[package]
+name = "agent2api-android"
+version = "3.6.4-oem.1"
+description = "Agent2API Android 本机模式 —— 内嵌网关的 JNI cdylib（libagent2api_server.so）"
+authors = ["Agent2API"]
+# 与仓库其它 crate（desktop-tauri/src-tauri、server/）一致。
+edition = "2021"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+repository = "https://github.com/aimod-cc/Agent2API"
+homepage = "https://github.com/aimod-cc/Agent2API"
+publish = false
+
+# ── 为什么 lib 名是 agent2api_server ────────────────────────────
+# 产物文件名必须逐字是 libagent2api_server.so：Kotlin 侧
+# `System.loadLibrary("agent2api_server")`（desktop-tauri/mobile/.../GatewayRuntime.kt
+# 的 LIBRARY_NAME）按这个名字 dlopen，改一个字符就是 UnsatisfiedLinkError。
+# cdylib 的产物名固定为 `lib<lib.name>.so`，所以 lib.name 只能叫这个。
+#
+# 网关本体的 crate（依赖）把自己的 lib 名也叫 agent2api_server。同名会让
+# 「extern 预导入」里出现一个与自己同名的条目 —— 读起来含糊，于是依赖那侧
+# 用 `package = "agent2api-server"` 重命名成 agent2api_gateway（见下），
+# 两边名字彻底分开：本 crate 叫 agent2api_server（只为文件名），依赖在源码里
+# 叫 agent2api_gateway。
+[lib]
+name = "agent2api_server"
+crate-type = ["cdylib"]
+
+[dependencies]
+# 网关本体：与桌面端 / headless 二进制链接的是**同一个 lib**，本 crate 只做
+# JNI 薄壳 + 生命周期，不复制任何业务逻辑。相对路径按仓库实际结构：
+#   platform/native/android/src/lib.rs
+#     ../../../desktop-tauri/src-tauri/server
+gateway = { package = "agent2api-server", path = "../../../desktop-tauri/src-tauri/server" }
+
+# ── 自成 workspace：不并入 desktop-tauri/src-tauri ──────────────
+# 那边 workspace 根的 `[profile.release] panic = "abort"`，而 cdylib 的 JNI
+# 入口必须 `panic = "unwind"` + `catch_unwind` —— panic 绝不能跨过 FFI 边界
+# （ART 上表现成未捕获异常，前台服务直接崩）。Cargo 的 profile 只认 workspace
+# 根，成员 crate 里写 `[profile.*]` 会被忽略；两者不可兼得，所以本 crate 单开
+# 一个 workspace（自己的 Cargo.lock / profile），用 `--manifest-path` 构建。
+# 代价：多一份 Cargo.lock（不入库），收益：不动任何既有构建配置。
+[workspace]
+
+[profile.release]
+# 必须是 unwind（见上）。这里显式写出来而不是吃默认值：默认值会随 Cargo 与
+# 未来并入别的 workspace 而变，而这条是 JNI 安全的前提，不能"碰巧成立"。
+panic = "unwind"
+# 与桌面端 release 档同量级的体积优化，但**不开 LTO**：本 crate 的依赖树里有
+# wasmtime / cranelift，thin-LTO 会把 CI 的链接时间从分钟级推到十几分钟，
+# 而 cdylib 的分段只影响体积、不影响 JNI 语义。
+opt-level = 2
+lto = false
+codegen-units = 16
+# 只去调试信息，保留 .dynsym —— CI 要用 `llvm-nm -D` 断言三个 JNI 符号还在。
+strip = "debuginfo"
