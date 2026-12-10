@@ -2017,7 +2017,9 @@ pub async fn auth_login(State(_state): State<ServerState>, body: Bytes) -> Respo
         );
     }
     logging::log("[Login]", "请在浏览器中打开以下链接并完成登录：");
-    logging::console_line("[Login]", &format!("  {}", start.url));
+    // S-33：登录 URL 的查询串可能带 state / code_challenge / 一次性令牌，
+    // 控制台与日志文件都只落脱敏后的形态。
+    logging::console_line("[Login]", &format!("  {}", logging::redact_url(&start.url)));
     logging::log("[Login]", "登录完成后本网关将自动获取并保存 token…");
 
     let interval = Duration::from_millis(start.poll_interval_ms.max(1_000));

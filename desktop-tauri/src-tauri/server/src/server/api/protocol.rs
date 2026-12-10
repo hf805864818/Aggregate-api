@@ -440,7 +440,7 @@ async fn responses_endpoint_inner(
             let message = error.message.clone();
             // 只在终端：`error_response` 会把同一条 message 记进请求日志
             // （见 `api::chat` 同名分支的说明）。
-            logging::console_line("[Model]", &format!("❌ {message}"));
+            logging::console_line("[Model]", &format!("❌ {}", logging::redact_text(&message)));
             let response = error_response(context, &error, |status, error| {
                 if let Some(response) = native_response::error_response(WireProtocol::Responses, status, error) { return response; }
                 let code = anthropic::responses_error_code(status);
@@ -654,7 +654,7 @@ pub async fn messages_endpoint(
             let message = error.message.clone();
             // 只在终端：`error_response` 会把同一条 message 记进请求日志
             // （见 `api::chat` 同名分支的说明）。
-            logging::console_line("[Model]", &format!("❌ {message}"));
+            logging::console_line("[Model]", &format!("❌ {}", logging::redact_text(&message)));
             let response = error_response(context, &error, |status, error| {
                 if let Some(response) = native_response::error_response(WireProtocol::Anthropic, status, error) { return response; }
                 anthropic_error_response_with_status(status, error)

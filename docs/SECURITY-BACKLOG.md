@@ -74,4 +74,10 @@
 | ID | 项 | 状态 |
 |---|---|---|
 | S-31 | 档案密钥复用 `SecretScope::Accounts` 密钥域（未单独开域，轮换账号密钥会同时影响档案密钥） | accepted（crypto 加域时拆分） |
-| S-32 | `/api/profiles*` 走面板认证，但**不校验**调用者是否有权改写接入方式（单管理员形态下等价） | open（多用户形态前必须补） |
+| S-32 | `/api/profiles*` 走面板认证，但**不校验**调用者是否有权改写接入方式（单管理员形态下等价） | **fixed**：读=任意已认证（面板/本机会话或有效网关 Key；受限 Key 仍按 `require_api_key` 既有规则拒绝管理面），写=owner/admin（面板管理员会话或桌面壳本机会话）。判定集中在 `server/src/server/api/profiles.rs` 的 `guard`/`resolve_actor`，路由经 `api::profiles::router()` 挂载；单测 `profiles_read_is_authenticated_write_requires_owner`（读 200、普通角色写 403、owner 写放行） |
+
+## 新增（S6 · 移动端与日志安全收口）
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-33 | 日志脱敏：新增 `logging::redact`（保留前 4 后 4，其余 `*`）与 `redact_query` / `redact_url` / `redact_text` 三个派生入口；已接入 4 处高风险调用点：入站 query（`http.rs` 的 verbose 请求行）、网页登录 URL（`api/session.rs`）、上游错误体（`core/upstream/error_policy_send.rs`）、模型错误体（`api/chat.rs`、`api/protocol.rs` 两处）。单测：`redact_keeps_first_and_last_four`、`redact_masks_short_values_entirely`、`redact_url_masks_credentials_and_sensitive_query`、`redact_text_masks_bearer_and_prefixed_keys`。配套只读审计脚本 `scripts/audit-secrets.sh`（扫 `api_key = "..."` / `Bearer` / `sk-` / `ghp_`，已排除测试代码；本地实跑 CLEAN，可接 CI）。**未覆盖**：`log_event` 的结构化 `data` 字段、插件进程 stdout/stderr、`web_shim` 浏览器 console、`debug_traffic`（自带 `[redacted]` 规则，未复用 `logging::redact` 实现） | mitigated（4 个入口已收口；上述四类入口仍靠各自既有规则或不做脱敏） |

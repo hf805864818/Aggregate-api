@@ -452,15 +452,9 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/accounts/", any(api::accounts::accounts_entry))
         .route("/api/accounts/{*rest}", any(api::accounts::accounts_entry))
         // A2A-PLATFORM S2：双形态档案（列表 / 新建 / 修改 / 删除 / 激活）
-        .route(
-            "/api/profiles",
-            get(api::profiles::list_profiles).post(api::profiles::create_profile),
-        )
-        .route(
-            "/api/profiles/{id}",
-            post(api::profiles::update_profile).delete(api::profiles::delete_profile),
-        )
-        .route("/api/profiles/{id}/activate", post(api::profiles::activate_profile))
+        // S-32：读写分级（读=任意已认证，写=owner/admin）在子路由的
+        // `profiles::guard` 里统一判定，这里只负责挂载。
+        .merge(api::profiles::router())
         // ── Agent（本机 AI 客户端的配置接管）──
         // 全部固定路径：客户端的 id 走 body（与代理池同一约定，理由见
         // api::proxies 的模块头 —— 通配段会与 404 兜底互相干扰）。
@@ -1367,7 +1361,13 @@ async fn cors(request: Request, next: Next) -> Response {
     // ——只有开了 AGENT2API_VERBOSE=1（旧名 WORKBUDDY_VERBOSE 仍可读）才入库，
     // 普通启动只是控制台多一行
     if logging::is_verbose() && !path.starts_with("/v1/") && !path.starts_with("/v1beta/") {
-        let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+        // S-33：query 里可能出现 `?key=` / `?token=`（Gemini 与图片下载都用
+        // 过查询串传凭据），入日志前统一按参数名脱敏。
+        let query = request
+            .uri()
+            .query()
+            .map(|q| format!("?{}", logging::redact_query(q)))
+            .unwrap_or_default();
         logging::verbose("[HTTP]", &format!("← {method} {path}{query}"));
     }
 
