@@ -15,6 +15,7 @@ import {
   type ProfileEntry,
   type ProfileKind,
 } from '../core/profiles'
+import { clearModePicked, openModePicker } from '../core/onboarding'
 import { store, useStore } from '../core/store'
 import {
   BottomSheet,
@@ -261,10 +262,15 @@ export function ProfileSettingsSection() {
       <ListGroup>
         <ListItem
           icon='repeat'
-          title={t('重新选择接入方式')}
-          subtitle={t('重新打开首装向导，选择这台设备怎么接入。')}
+          title={t('重新选择连接方式')}
+          subtitle={t('回到首装页，重新选「用本机网关」还是「用网关服务器」。')}
           chevron
-          onClick={() => store.openProfileWizard()}
+          onClick={() => {
+            // 清掉「已经选过」的标记，再硬打开首装页：已配好服务器的设备也能回到
+            // 「本机 / 网关服务器」这一步重新决定，而不是只能换地址。
+            clearModePicked()
+            openModePicker()
+          }}
         />
       </ListGroup>
 

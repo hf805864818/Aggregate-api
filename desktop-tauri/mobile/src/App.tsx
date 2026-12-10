@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { useOnboarding } from './core/onboarding'
 import { store, useStore } from './core/store'
 import { ConnectionBanner } from './ui/ConnectionBanner'
 import { ProfileHintBanner } from './ui/ProfileHintBanner'
@@ -15,6 +16,7 @@ import { KeysView } from './views/KeysView'
 import { ModelsView } from './views/ModelsView'
 import { NavCustomizerSheet } from './views/NavCustomizerSheet'
 import { ProfileOnboardingView } from './views/ProfileOnboardingView'
+import { ModePickerView } from './views/ModePickerView'
 import { RoutingView } from './views/RoutingView'
 import { ScheduledView } from './views/ScheduledView'
 import {
@@ -80,6 +82,7 @@ function ActiveSheetHost() {
 
 export function App() {
   const { tab, packaged, server, authLost, profiles, profilesStatus, profileWizardOpen } = useStore()
+  const { modePicked, setupPending, pickerOpen } = useOnboarding()
 
   useEffect(() => {
     if (server?.base) {
@@ -121,7 +124,21 @@ export function App() {
     }
   }, [])
 
-  if (packaged && !server) {
+  // 首装二选一：还没配任何服务器、也没做过选择时，先问「本机网关 / 网关服务器」，
+  // 而不是直接甩出地址表单。选过之后（agent2api.modePicked = '1'）不再重复拦。
+  // pickerOpen 优先：设置页「重新选择连接方式」要在已配置服务器时也能盖住主界面。
+  if (pickerOpen || (packaged && !server && !modePicked)) {
+    return (
+      <>
+        <ModePickerView />
+        <ActiveSheetHost />
+        <ToastHost />
+      </>
+    )
+  }
+
+  // 在首装页选了「用网关服务器」但还没填地址：交回原来的地址 + Key 表单。
+  if (packaged && !server && setupPending) {
     return (
       <>
         <ServerSetupView />
