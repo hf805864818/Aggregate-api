@@ -404,7 +404,14 @@ pub fn is_reserved(key: &str) -> bool {
 /// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
 /// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
 /// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
-pub const SCHEMA_VERSION: i64 = 47;
+///
+/// ── 版本 48：插件商店的安装记录（回滚点）（[`V48_SCHEMA`]）─────────
+/// 只记「这个包现在装的是哪个版本、从哪个版本升上来的」，供 `POST
+/// /api/plugin-store/{id}/rollback` 把上一版装回来。**这张表不参与「已装清单」
+/// 的判定** —— 装了什么是磁盘上的版本目录与 `plugins.json` 说了算
+/// （`plugin_host::list_packs`），否则用户在文件系统里删掉包目录之后界面会
+/// 继续显示「已安装」。同理，卸载会删行，装成功才写行。
+pub const SCHEMA_VERSION: i64 = 48;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -997,6 +1004,40 @@ CREATE INDEX IF NOT EXISTS idx_profiles_created ON profiles(created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_active ON profiles(active) WHERE active = 1;
 ";
 
+/// ── 版本 48：插件商店的安装记录（回滚点）────────────────────────
+///
+/// 一行一个包，六个字段就是「回滚需要知道的全部」：
+///   · `version`：**由插件商店装上的**当前版本（磁盘上的真相仍是
+///     `plugins/<id>/<version>/`，见 `plugin_host::list_packs`）；
+///   · `previous_version`：上一版，回滚时被装回来的就是它；空串 = 没有回滚点
+///     （首装，或已经回滚过一次用掉了）；
+///   · `installed_at`：毫秒时间戳，与 `InstalledPack.installed_at` 同一时钟；
+///   · `verified`：这次安装是否过了签名校验（`0/1`，界面显示可信度用）；
+///   · `source`：安装来源标识；本切片只有 `local`（本地目录源），将来加远端
+///     源时在这里区分，不改表结构。
+///
+/// ── 为什么不在表里存「已装清单」──────────────────────────────
+/// 已装清单的唯一真相是磁盘：`plugins/<id>/<version>/` 存不存在、入口文件在不在
+/// （`PackSummary.entry_present`）。把清单也落一张表就会有两份真相 —— 用户手动
+/// 删掉包目录后，按表渲染的界面会显示一个装不了的「已安装」。所以这张表只在
+/// 「装完 / 回滚完」写、「卸载」删，读取只发生在回滚那一条路径上。
+///
+/// ── 为什么单独一个索引都没有 ────────────────────────────────
+/// 访问模式只有两种：按主键 `id` 取一行（回滚）、按 `id` 删一行（卸载）。
+/// 两者都走主键索引；`installed_at` 目前没有列表查询会用到，多建一个索引只是
+/// 让每次安装多写一次 B 树。
+const V48_SCHEMA: &str = "
+-- ── plugin_store_installs：插件商店的安装记录（只记版本与回滚点）──────
+CREATE TABLE IF NOT EXISTS plugin_store_installs (
+  id               TEXT PRIMARY KEY,
+  version          TEXT NOT NULL DEFAULT '',
+  previous_version TEXT NOT NULL DEFAULT '',
+  installed_at     INTEGER NOT NULL DEFAULT 0,
+  verified         INTEGER NOT NULL DEFAULT 0,
+  source           TEXT NOT NULL DEFAULT ''
+);
+";
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if current == SCHEMA_VERSION {
@@ -1184,6 +1225,9 @@ fn apply_version(
         45 => v45_upgrade_local_direct_device_cols(conn),
         46 => v46_upgrade_request_ids(conn),
         47 => conn.execute_batch(V47_SCHEMA),
+        // v48：plugin_store_installs 插件商店安装记录（回滚点，见 V48_SCHEMA）。
+        // 新表用 CREATE IF NOT EXISTS，幂等。
+        48 => conn.execute_batch(V48_SCHEMA),
         _ => Ok(()),
     }
 }

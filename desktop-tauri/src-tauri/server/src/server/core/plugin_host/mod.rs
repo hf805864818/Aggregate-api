@@ -58,6 +58,10 @@ pub(crate) mod rpc_cache;
 pub mod schedules;
 pub mod script;
 pub mod settings;
+// 插件商店（本地目录源）：目录索引 / 归档校验 / 安装·更新·回滚 的编排。
+// 写盘与登记仍走 `packages` + `operations`，这里只补「来源、校前校验、回滚点」，
+// 见该文件模块头
+pub(crate) mod store;
 mod stream;
 mod stream_events;
 pub(crate) use stream_events::StreamEvents;

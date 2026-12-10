@@ -1,0 +1,946 @@
+//! 插件商店（**本地目录**来源）：目录索引、归档校验、安装 / 更新 / 回滚。
+//!
+//! ── 这一层不另写安装实现 ──────────────────────────────────────
+//! 写盘与登记的唯一实现仍是 [`super::packages`]（解包 → 验签 → 版本目录 →
+//! `plugins.json`）与 [`super::operations::install_prepared`]（宿主切换 +
+//! 新版本起不来时的事务性回滚）。本模块只做三件它不做的事：
+//!   1. **来源**：从 `{config_dir}/plugin-store/index.json` 读出「有什么包、哪个
+//!      归档、期望的 sha256」；
+//!   2. **装前校验**：归档字节的 sha256 必须等于目录登记值，不等就**连解包都
+//!      不做**（`packages::prepare` 根本不会被调用，磁盘上不会出现任何新文件）；
+//!   3. **回滚点**：装完之后记一行 `plugin_store_installs`，回滚时按它把
+//!      `previous_version` 装回来，并删掉被回滚掉的那个版本目录。
+//!
+//! ── 为什么 sha256 要在 `prepare` 之前自己算 ────────────────
+//! `packages::prepare` 算出的摘要记在注册表里供展示，但它**不拿它和任何外部
+//! 期望值比**（下载链路是 `update::download` 自己校验摘要）。商店的期望值来自
+//! `index.json`，所以这一跳只能在这里补。放在 `prepare` 之前还有个实际好处：
+//! 校验失败的请求连 `.staging/` 都不会创建。
+//!
+//! ── 已装清单以磁盘为准，表只记回滚点 ────────────────────────
+//! `installed` / `installedVersion` 一律取自 [`super::list_packs`]（它读
+//! `plugins.json` + 版本目录 + 入口文件是否真的在），**不读** `plugin_store_installs`。
+//! 理由：用户在文件系统里删掉一个包目录之后，界面不能继续显示「已安装」。
+//! 表里那行只在回滚时被读，装完/回滚完/卸载完才写。
+//!
+//! ── 回滚为什么需要归档缓存 ──────────────────────────────────
+//! `packages` 提交成功后会删掉 `.previous-*` 备份目录（只保留多版本目录本身），
+//! 而不带 zip 的版本目录**没有签名可复原**（见 `provenance` 模块头「冷启动不能
+//! 从目录重建原归档真实性」）。所以这里在**验过 sha256、准备充分之后**把归档
+//! 复制一份到 `{config_dir}/plugin-store/archives/{id}/{version}.zip`。回滚用这份
+//! 缓存重新走完整的 `prepare`（内容与签名**重验一遍**）；缓存没了就明确报
+//! 「回滚点归档不可用」，而不是从目录反推一个包出来。
+//!
+//! ── 目录索引的损坏口径 ──────────────────────────────────────
+//! 缺字段的条目**跳过并记日志**，不影响同目录里其它条目（照
+//! `PackRegistry::load` 的既有取向：配置坏了不该让整页不可用）；`index.json`
+//! 本身不是合法 JSON 时按空目录处理，同样只记日志。这条口径让「文件被手改坏」
+//! 退化成一个空商店，而不是一次 500。——`skipped` 计数会带进目录响应的日志行，
+//! 排障时能看出「不是真的没有插件」。
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::server::db::Db;
+use crate::server::logging;
+
+use super::install::PackSummary;
+
+/// 目录索引的文件名（相对商店目录）。
+const INDEX_FILE: &str = "index.json";
+/// 归档缓存目录名（相对商店目录）。
+const ARCHIVES_DIR: &str = "archives";
+/// 覆盖商店目录的环境变量（与 `AGENT2API_PROXY_HOME` 同一取向：只做整体覆盖）。
+const STORE_DIR_ENV: &str = "AGENT2API_PLUGIN_STORE_DIR";
+
+/// 商店错误：`status` 直接对应 HTTP 码（404 / 409 / 400 / 403 / 500）。
+///
+/// ── 为什么是一条扁平结构而不是 enum ────────────────────────
+/// 每条错误都同时需要「给界面看的整句」与「该回哪个码」，enum 的每个变体都要
+/// 再带一份同样的 String；扁平结构让 api 层只写一处 `error.status`。
+pub(crate) struct StoreError {
+    pub status: i32,
+    pub message: String,
+}
+
+impl StoreError {
+    fn not_found(message: impl Into<String>) -> Self {
+        Self { status: 404, message: message.into() }
+    }
+    fn conflict(message: impl Into<String>) -> Self {
+        Self { status: 409, message: message.into() }
+    }
+    fn invalid(message: impl Into<String>) -> Self {
+        Self { status: 400, message: message.into() }
+    }
+    fn internal(message: impl Into<String>) -> Self {
+        Self { status: 500, message: message.into() }
+    }
+}
+
+/// 安装动作落到磁盘的那一步走哪条实现。
+///
+/// 生产只有 [`ApplyMode::Activate`]；`RegistryOnly` 是给单测用的同一份写盘 +
+/// 登记实现（`PreparedPack::install`），它不起宿主进程，因此在没有账号库的
+/// 测试进程里也能跑完整的「版本目录 + 注册表」事务。两者共用
+/// `packages::install_pending_inner`，差别只在「起不起宿主、启动失败要不要回滚」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApplyMode {
+    Activate,
+    #[cfg(test)]
+    RegistryOnly,
+}
+
+// ─── 路径 ───────────────────────────────────────────────────
+
+/// 商店目录：`AGENT2API_PLUGIN_STORE_DIR` 覆盖，否则 `{config_dir}/plugin-store`。
+pub(crate) fn store_dir() -> PathBuf {
+    match std::env::var(STORE_DIR_ENV) {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
+        _ => crate::paths::config_dir().join("plugin-store"),
+    }
+}
+
+fn index_path() -> PathBuf {
+    store_dir().join(INDEX_FILE)
+}
+
+fn archives_dir(id: &str) -> PathBuf {
+    store_dir().join(ARCHIVES_DIR).join(id)
+}
+
+/// 把目录里的 `archive` 字段解析成**商店目录内**的绝对路径。
+///
+/// ── 为什么必须挡越界 ────────────────────────────────────────
+/// `index.json` 是本机文件，但它同样可能在同步盘/共享目录里被换掉。放行任意
+/// 绝对路径等于「商店可以把机器上任何 zip 当成插件装进来」，而安装动作会
+/// 起子进程 —— 这个边界不该由一条字符串决定。所以只接受商店目录内的路径
+/// （相对写法按商店目录解析，绝对写法也必须落在里面）。
+fn archive_path(archive: &str) -> Result<PathBuf, StoreError> {
+    if archive.trim().is_empty() {
+        return Err(StoreError::invalid("目录条目的 archive 为空"));
+    }
+    let raw = Path::new(archive);
+    if raw.components().any(|part| matches!(part, Component::ParentDir)) {
+        return Err(StoreError::invalid(format!(
+            "归档路径不能包含 ..（{archive}）：插件商店只认商店目录内的归档"
+        )));
+    }
+    let root = absolutely(store_dir());
+    let candidate = if raw.is_absolute() { raw.to_path_buf() } else { store_dir().join(raw) };
+    let candidate = absolutely(candidate);
+    if !candidate.starts_with(&root) {
+        return Err(StoreError::invalid(format!(
+            "归档路径不在插件商店目录内（{archive}）：请把归档放在 {} 下",
+            root.display()
+        )));
+    }
+    Ok(candidate)
+}
+
+/// `std::path::absolute` 的薄封装：失败时退回原路径（后续 `starts_with` 自会拒绝）。
+fn absolutely(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+// ─── 目录索引 ───────────────────────────────────────────────
+
+/// 目录里的一个条目（已通过字段校验）。
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub summary: String,
+    pub readme: String,
+    /// 相对（或落在商店目录内的绝对）归档路径，未经 `archive_path` 解析。
+    pub archive: String,
+    /// 期望的归档 sha256（小写 64 位十六进制）。
+    pub sha256: String,
+    /// 条目自带的签名声明：有值就要求归档里的 `pack.json` 验签通过。
+    pub signature: Option<String>,
+    pub permissions: Vec<String>,
+}
+
+fn text_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    object.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 一条目录条目 → 结构；缺必需字段返回 `None`（调用方跳过，不 panic）。
+///
+/// 必需字段：`id` / `version` / `archive` / `sha256`。其余（name / summary /
+/// readme / signature / permissions）缺失时取安全默认值。
+fn entry_from_value(value: &Value) -> Option<CatalogEntry> {
+    let object = value.as_object()?;
+    let id = text_field(object, "id")?;
+    let version = text_field(object, "version")?;
+    let archive = text_field(object, "archive")?;
+    let sha256 = text_field(object, "sha256")?.to_ascii_lowercase();
+    if !is_sha256_hex(&sha256) {
+        logging::log(
+            "PluginStore",
+            &format!("目录条目「{id}」的 sha256 不是 64 位十六进制，已跳过"),
+        );
+        return None;
+    }
+    // 包 id 的字符集与 `packages::prepare` 的判据一致：先把明显不合法的挡在目录层，
+    // 免得用户点「安装」才看到错误。
+    if id.len() > 128
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        logging::log("PluginStore", &format!("目录条目 id「{id}」不合法（只允许小写字母/数字/连字符），已跳过"));
+        return None;
+    }
+    let permissions = object
+        .get("permissions")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    Some(CatalogEntry {
+        name: text_field(object, "name").unwrap_or_else(|| id.clone()),
+        summary: text_field(object, "summary").unwrap_or_default(),
+        readme: object.get("readme").and_then(Value::as_str).unwrap_or_default().to_string(),
+        signature: text_field(object, "signature"),
+        permissions,
+        id,
+        version,
+        archive,
+        sha256,
+    })
+}
+
+/// 读整个目录。文件不存在 = 没配置商店（空目录）；文件损坏 = 空目录 + 日志。
+pub(crate) fn catalog() -> Vec<CatalogEntry> {
+    let path = index_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            logging::log("PluginStore", &format!("读不到目录索引（{}）：{error}", path.display()));
+            return Vec::new();
+        }
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            logging::log("PluginStore", &format!("目录索引不是合法 JSON，按空目录处理：{error}"));
+            return Vec::new();
+        }
+    };
+    let Some(items) = value.get("plugins").and_then(Value::as_array) else {
+        logging::log("PluginStore", "目录索引缺少 plugins 数组，按空目录处理");
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    for item in items {
+        match entry_from_value(item) {
+            Some(entry) if seen.insert(entry.id.clone()) => out.push(entry),
+            Some(entry) => {
+                skipped += 1;
+                logging::log("PluginStore", &format!("目录里 id「{}」重复，后一条已跳过", entry.id));
+            }
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        logging::log("PluginStore", &format!("目录里有 {skipped} 条条目缺字段或不合法，已跳过"));
+    }
+    out
+}
+
+/// 按 id 找一条。找不到即 404（**目录里没有**这个包）。
+pub(crate) fn find(id: &str) -> Option<CatalogEntry> {
+    catalog().into_iter().find(|entry| entry.id == id)
+}
+
+// ─── 已装状态（以磁盘为准）──────────────────────────────────
+
+struct InstalledStatus {
+    installed: bool,
+    version: String,
+    verified: bool,
+}
+
+fn status_of(packs: &[PackSummary], id: &str) -> InstalledStatus {
+    match packs.iter().find(|pack| pack.id == id) {
+        Some(pack) if pack.entry_present => InstalledStatus {
+            installed: true,
+            version: pack.version.clone(),
+            verified: pack.signed,
+        },
+        _ => InstalledStatus { installed: false, version: String::new(), verified: false },
+    }
+}
+
+fn installed_status(id: &str) -> InstalledStatus {
+    status_of(&super::list_packs(), id)
+}
+
+fn update_available(catalog_version: &str, installed_version: &str) -> bool {
+    crate::server::core::update::compare_versions(catalog_version, installed_version) == Some(1)
+}
+
+fn item_json(entry: &CatalogEntry, packs: &[PackSummary]) -> Value {
+    let status = status_of(packs, &entry.id);
+    let has_update = status.installed && update_available(&entry.version, &status.version);
+    json!({
+        "id": entry.id,
+        "name": entry.name,
+        "version": entry.version,
+        "summary": entry.summary,
+        "installed": status.installed,
+        // 未安装时是空串而不是 null：与 `plugin_store_installs` 各列的空串口径
+        // 一致，界面判 `installed` 决定要不要读它。
+        "installedVersion": status.version,
+        "updateAvailable": has_update,
+        "verified": status.verified,
+        // 本切片只有 local 目录来源；将来加远端源时这里会出现其它取值。
+        "source": "local",
+    })
+}
+
+/// `GET /api/plugin-store/catalog` 的 data：`{ items: [...] }`。
+pub(crate) fn catalog_json() -> Value {
+    let packs = super::list_packs();
+    let items: Vec<Value> = catalog().iter().map(|entry| item_json(entry, &packs)).collect();
+    json!({ "items": items })
+}
+
+/// `GET /api/plugin-store/{id}` 的 data。目录里没有 → 404。
+pub(crate) fn detail_json(id: &str) -> Result<Value, StoreError> {
+    let entry = find(id).ok_or_else(|| {
+        StoreError::not_found(format!("插件商店里没有这个插件：{id}"))
+    })?;
+    let packs = super::list_packs();
+    let status = status_of(&packs, &entry.id);
+    let has_update = status.installed && update_available(&entry.version, &status.version);
+    Ok(json!({
+        "id": entry.id,
+        "name": entry.name,
+        "version": entry.version,
+        "summary": entry.summary,
+        "readme": entry.readme,
+        "installed": status.installed,
+        "installedVersion": status.version,
+        "updateAvailable": has_update,
+        "verified": status.verified,
+        "permissions": entry.permissions,
+    }))
+}
+
+// ─── 安装记录（`plugin_store_installs`）─────────────────────
+
+/// 一行安装记录。`previous_version` 是**当前版本的回滚点**；空串表示没有。
+///
+/// 字段与 `plugin_store_installs` 的列一一对应。当前只有 `version` /
+/// `previous_version` 被回滚路径读回，其余四列只写不读（它们是这张表的
+/// 可观测性字段：`installed_at` / `verified` / `source` 供排障与将来界面展示，
+/// 现在没有消费方）—— 所以整体放行 `dead_code`，而不是删列。
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InstallRecord {
+    pub id: String,
+    pub version: String,
+    pub previous_version: String,
+    pub installed_at: i64,
+    pub verified: bool,
+    pub source: String,
+}
+
+/// 读一行。库不可用 → `None`（解不出回滚点，不是致命错误）。
+pub(crate) fn record(db: Option<&Db>, id: &str) -> Option<InstallRecord> {
+    let db = db?;
+    let queried = db.with(|conn| {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT id, version, previous_version, installed_at, verified, source \
+             FROM plugin_store_installs WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(InstallRecord {
+                    id: row.get(0)?,
+                    version: row.get(1)?,
+                    previous_version: row.get(2)?,
+                    installed_at: row.get(3)?,
+                    verified: row.get::<_, i64>(4)? != 0,
+                    source: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+    });
+    match queried {
+        Some(Ok(Some(record))) => Some(record),
+        Some(Err(error)) => {
+            logging::log("PluginStore", &format!("读安装记录失败（{id}）：{error}"));
+            None
+        }
+        _ => None,
+    }
+}
+
+/// 写一行（覆盖）。库不可用只记日志 —— 包已经装好了，丢的只是一次回滚点，
+/// 不该因此把成功的安装报成失败。
+fn save_record(db: Option<&Db>, record: &InstallRecord) {
+    let Some(db) = db else {
+        logging::log("PluginStore", &format!("数据库不可用，未记录「{}」的回滚点", record.id));
+        return;
+    };
+    let written = db.with(|conn| {
+        conn.execute(
+            "INSERT INTO plugin_store_installs \
+                (id, version, previous_version, installed_at, verified, source) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(id) DO UPDATE SET \
+                version = excluded.version, \
+                previous_version = excluded.previous_version, \
+                installed_at = excluded.installed_at, \
+                verified = excluded.verified, \
+                source = excluded.source",
+            rusqlite::params![
+                record.id,
+                record.version,
+                record.previous_version,
+                record.installed_at,
+                i64::from(record.verified),
+                record.source,
+            ],
+        )
+    });
+    if let Some(Err(error)) = written {
+        logging::log("PluginStore", &format!("写安装记录失败（{}）：{error}", record.id));
+    }
+}
+
+fn delete_record(db: Option<&Db>, id: &str) {
+    let Some(db) = db else { return };
+    let deleted = db.with(|conn| {
+        conn.execute("DELETE FROM plugin_store_installs WHERE id = ?1", [id])
+    });
+    if let Some(Err(error)) = deleted {
+        logging::log("PluginStore", &format!("删安装记录失败（{id}）：{error}"));
+    }
+}
+
+// ─── 归档读取与缓存 ─────────────────────────────────────────
+
+fn read_archive(entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
+    let path = archive_path(&entry.archive)?;
+    let bytes = std::fs::read(&path).map_err(|error| {
+        StoreError::invalid(format!("读不到归档（{}）：{error}", path.display()))
+    })?;
+    let actual = super::install::sha256_hex(&bytes);
+    if actual != entry.sha256 {
+        return Err(StoreError::invalid(format!(
+            "归档 sha256 与目录登记不一致：目录登记 {}，实际 {}。已拒绝安装，磁盘上没有写入任何文件。",
+            entry.sha256, actual
+        )));
+    }
+    Ok(bytes)
+}
+
+/// 把**已验过摘要**的归档复制一份到缓存目录，供回滚使用。失败只记日志。
+fn cache_archive(id: &str, version: &str, bytes: &[u8]) {
+    let dir = archives_dir(id);
+    let path = dir.join(format!("{version}.zip"));
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join(format!("{version}.zip.tmp"));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)
+    };
+    if let Err(error) = write() {
+        logging::log(
+            "PluginStore",
+            &format!("归档缓存写入失败（{id} {version}）：{error}；该版本将无法回滚"),
+        );
+    }
+}
+
+/// 取回滚用的归档字节：先看缓存，再看目录里有没有同版本的条目。
+fn rollback_archive(id: &str, version: &str) -> Option<Vec<u8>> {
+    let cached = archives_dir(id).join(format!("{version}.zip"));
+    if let Ok(bytes) = std::fs::read(&cached) {
+        return Some(bytes);
+    }
+    let entry = find(id)?;
+    if entry.version == version {
+        return read_archive(&entry).ok();
+    }
+    None
+}
+
+// ─── 安装 / 更新 / 回滚 ─────────────────────────────────────
+
+/// 校验归档字节并让 `packages` 完成解包 + 验签，**还没落盘到 `plugins/`**。
+fn prepare_bytes(
+    id: &str,
+    version: &str,
+    bytes: &[u8],
+    require_signed: bool,
+) -> Result<super::packages::PreparedPack, StoreError> {
+    super::packages::prepare(bytes, Some(id), Some(version), require_signed).map_err(|error| {
+        // 目录里声明了签名时，失败原因多半就在验签这一跳（`provenance` 的错误
+        // 文案是通用的「包不完整/超限/路径歧义」）。这里把那一层说清楚，用户
+        // 才知道该找发布者重签，而不是去怀疑自己的网络。
+        if require_signed {
+            StoreError::invalid(format!(
+                "签名校验未通过：包内容与签名不匹配，或签名算法 / key_id 不在本版本信任列表里（{error}）"
+            ))
+        } else {
+            StoreError::invalid(format!("插件包校验未通过：{error}"))
+        }
+    })
+}
+
+async fn apply_pack(
+    prepared: super::packages::PreparedPack,
+    mode: ApplyMode,
+) -> Result<(), StoreError> {
+    let outcome = match mode {
+        ApplyMode::Activate => super::operations::install_prepared(prepared).await.map(|_| ()),
+        #[cfg(test)]
+        ApplyMode::RegistryOnly => prepared.install().map(|_| ()),
+    };
+    outcome.map_err(StoreError::invalid)
+}
+
+/// 装一个已经解析好的目录条目；`previous` 是要记下的回滚点。
+async fn install_entry(
+    entry: &CatalogEntry,
+    previous: String,
+    db: Option<&Db>,
+    mode: ApplyMode,
+) -> Result<String, StoreError> {
+    let bytes = read_archive(entry)?;
+    let require_signed = entry.signature.is_some();
+    let prepared = prepare_bytes(&entry.id, &entry.version, &bytes, require_signed)?;
+    let signed = prepared.signed();
+    // 先缓存再落盘：落盘成功之后这份归档就是回滚的唯一来源。
+    cache_archive(&entry.id, &entry.version, &bytes);
+    apply_pack(prepared, mode).await?;
+    save_record(
+        db,
+        &InstallRecord {
+            id: entry.id.clone(),
+            version: entry.version.clone(),
+            previous_version: previous,
+            installed_at: logging::now_ms(),
+            verified: signed,
+            source: "local".to_string(),
+        },
+    );
+    Ok(entry.version.clone())
+}
+
+/// `POST /api/plugin-store/{id}/install`，body 可带 `{ version }`。
+///
+/// `version` 是**断言**而不是选择：本切片的目录一个包只有一个版本，断言与登记
+/// 不一致就 409（让「界面看的是旧目录」立刻暴露，而不是静默装成另一个版本）。
+pub(crate) async fn install(
+    id: &str,
+    requested_version: Option<&str>,
+    db: Option<&Db>,
+    mode: ApplyMode,
+) -> Result<String, StoreError> {
+    let entry = find(id).ok_or_else(|| StoreError::not_found(format!("插件商店里没有这个插件：{id}")))?;
+    if let Some(version) = requested_version.map(str::trim).filter(|v| !v.is_empty()) {
+        if version != entry.version {
+            return Err(StoreError::conflict(format!(
+                "目录里只有 {} 的 {} 版本，不能安装 {version}。请刷新目录后重试。",
+                entry.id, entry.version
+            )));
+        }
+    }
+    let status = installed_status(id);
+    if status.installed && status.version == entry.version {
+        return Err(StoreError::conflict(format!(
+            "已安装 {} 的 {} 版本；要换版本请用更新（升级）或先卸载。",
+            entry.id, entry.version
+        )));
+    }
+    let previous = if status.installed { status.version.clone() } else { String::new() };
+    install_entry(&entry, previous, db, mode).await
+}
+
+/// `POST /api/plugin-store/{id}/update`：只接受**严格更新**的版本。
+pub(crate) async fn update(id: &str, db: Option<&Db>, mode: ApplyMode) -> Result<String, StoreError> {
+    let entry = find(id).ok_or_else(|| StoreError::not_found(format!("插件商店里没有这个插件：{id}")))?;
+    let status = installed_status(id);
+    if !status.installed {
+        return Err(StoreError::conflict(format!(
+            "还没有安装 {}：请先安装，再谈更新。",
+            entry.id
+        )));
+    }
+    if !update_available(&entry.version, &status.version) {
+        return Err(StoreError::conflict(format!(
+            "已是最新版本（{}）：目录里没有比它更新的版本（当前目录登记 {}）。",
+            status.version, entry.version
+        )));
+    }
+    install_entry(&entry, status.version.clone(), db, mode).await
+}
+
+/// `POST /api/plugin-store/{id}/rollback`：装回 `previous_version`，清掉新版本目录。
+pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Result<String, StoreError> {
+    let saved = record(db, id).ok_or_else(|| {
+        StoreError::conflict(format!(
+            "没有「{id}」的安装记录：只能回滚由插件商店装过的版本。"
+        ))
+    })?;
+    let target = saved.previous_version.trim().to_string();
+    if target.is_empty() {
+        return Err(StoreError::conflict(format!(
+            "「{id}」当前版本（{}）没有可回滚的上一版。",
+            saved.version
+        )));
+    }
+    let bytes = rollback_archive(id, &target).ok_or_else(|| {
+        StoreError::conflict(format!(
+            "回滚点归档不可用（{id} {target}）：缓存已被清理，请重新安装该版本。"
+        ))
+    })?;
+    // 回滚同样走完整的 prepare：归档内容与签名重验一遍，不因为「以前装过」放行。
+    let prepared = prepare_bytes(id, &target, &bytes, false)?;
+    let signed = prepared.signed();
+    apply_pack(prepared, mode).await?;
+    // ── 清理新版本 ───────────────────────────────────────────
+    // 这一步必须在登记指向 target **之后**做：先删后装的话，装失败就只剩一个
+    // 半成品状态（目录没了、注册表还指着它）。
+    let superseded = saved.version.trim().to_string();
+    if !superseded.is_empty() && superseded != target {
+        let dir = super::install::plugins_dir().join(id).join(&superseded);
+        if dir.exists() {
+            if let Err(error) = super::install::remove_dir_retrying(&dir) {
+                logging::log(
+                    "PluginStore",
+                    &format!("回滚成功，但清理旧版本目录 {} 失败：{error}", dir.display()),
+                );
+            }
+        }
+    }
+    // 回滚点被消费掉：再回滚一次没有意义（会朝反方向走），所以清空。
+    save_record(
+        db,
+        &InstallRecord {
+            id: id.to_string(),
+            version: target.clone(),
+            previous_version: String::new(),
+            installed_at: logging::now_ms(),
+            verified: signed,
+            source: "local".to_string(),
+        },
+    );
+    Ok(target)
+}
+
+/// `DELETE /api/plugin-store/{id}`：卸载并清掉记录与归档缓存。
+pub(crate) async fn remove(id: &str, db: Option<&Db>) -> Result<(), StoreError> {
+    let in_catalog = find(id).is_some();
+    let installed = installed_status(id).installed;
+    if !in_catalog && !installed {
+        return Err(StoreError::not_found(format!("插件商店里没有这个插件：{id}")));
+    }
+    if installed {
+        // 卸载同样走既有的 `operations::change`（先停宿主再删目录，见 api::plugins）
+        super::operations::change(id.to_string(), super::operations::PackChange::Uninstall)
+            .await
+            .map_err(gateway_error)?;
+    }
+    delete_record(db, id);
+    let cache = archives_dir(id);
+    if cache.exists() {
+        if let Err(error) = std::fs::remove_dir_all(&cache) {
+            logging::log("PluginStore", &format!("清理归档缓存失败（{id}）：{error}"));
+        }
+    }
+    Ok(())
+}
+
+/// `GatewayError` → `StoreError`：保留它的状态码与整句。
+fn gateway_error(error: crate::server::errors::GatewayError) -> StoreError {
+    let status = error.status_code;
+    let message = error.message;
+    match status {
+        404 => StoreError::not_found(message),
+        409 => StoreError::conflict(message),
+        400 => StoreError::invalid(message),
+        403 => StoreError { status: 403, message },
+        _ => StoreError::internal(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use agent2api_provider_protocol as proto;
+    use serde_json::json;
+
+    use super::*;
+
+    // ── 测试脚手架 ─────────────────────────────────────────────
+
+    /// 造一个**能通过 `packages::prepare` 的最小 Wasm 包**。
+    ///
+    /// 必须是 Wasm：`validate_manifest` 只放行 `wasm32-unknown-unknown` 入口
+    /// （旧式本地原生包一律 `LEGACY_REASON` 拒绝）。
+    fn pack_zip(id: &str, version: &str) -> Vec<u8> {
+        let manifest = proto::PackManifest {
+            id: id.to_string(),
+            name: format!("商店测试包 {id}"),
+            version: version.to_string(),
+            protocol: proto::PROTOCOL_VERSION,
+            providers: vec![proto::PackProvider {
+                id: proto::ProviderId::new("demo-store"),
+                label: "Demo".to_string(),
+                order: 0,
+                default_enabled: true,
+            }],
+            entry: std::collections::BTreeMap::from([(
+                crate::server::core::plugin_host::wasm::manifest::TARGET.to_string(),
+                "plugin.wasm".to_string(),
+            )]),
+            icons: None,
+            ui: Vec::new(),
+            homepage: None,
+            signature: None,
+        };
+        let pack_json = serde_json::to_string(&manifest).expect("清单应可序列化");
+        let wasm_json = "{\"abi\":1,\"requires\":[],\"origins\":[]}";
+
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, body) in [
+            ("pack.json", pack_json.as_bytes()),
+            ("wasm.json", wasm_json.as_bytes()),
+            ("plugin.wasm", b"\0asm\x01\0\0\0".as_slice()),
+        ] {
+            // 每个条目现造 options：不依赖 `SimpleFileOptions` 是否 `Copy`
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file(name, options).expect("写包文件");
+            writer.write_all(body).expect("写包内容");
+        }
+        writer.finish().expect("收尾").into_inner()
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        super::super::install::sha256_hex(bytes)
+    }
+
+    /// 把归档落进商店目录，并写一份 index.json（`archive` 用相对路径）。
+    ///
+    /// `tamper` 是「目录里登记的错误摘要」：给出时就用它当 `sha256`，
+    /// 用来构造「归档被换过」的用例。
+    fn seed_store(entries: &[(&str, &str, Option<&str>)]) {
+        let root = store_dir();
+        std::fs::create_dir_all(root.join(ARCHIVES_DIR)).expect("建商店目录");
+        let mut plugins = Vec::new();
+        for &(id, version, tamper) in entries {
+            let bytes = pack_zip(id, version);
+            let digest = match tamper {
+                Some(fake) => fake.to_string(),
+                None => sha256(&bytes),
+            };
+            let relative = format!("{ARCHIVES_DIR}/{id}-{version}.zip");
+            let path = root.join(&relative);
+            std::fs::write(&path, &bytes).expect("写归档");
+            plugins.push(json!({
+                "id": id,
+                "name": format!("{id} 包"),
+                "version": version,
+                "summary": "测试条目",
+                "readme": "# 测试",
+                "archive": relative,
+                "sha256": digest,
+                "permissions": ["http.v1"],
+            }));
+        }
+        let index = json!({ "plugins": plugins });
+        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
+    }
+
+    fn plugin_dir(id: &str) -> PathBuf {
+        super::super::install::plugins_dir().join(id)
+    }
+
+    // ── ② sha256 不匹配 ────────────────────────────────────────
+
+    #[test]
+    fn sha256_mismatch_is_rejected_and_nothing_is_written() {
+        let fake = "0".repeat(64);
+        seed_store(&[("store-bad-digest", "1.0.0", Some(fake.as_str()))]);
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-digest");
+
+        let outcome = crate::test_support::runtime().block_on(async {
+            install("store-bad-digest", None, Some(&db), ApplyMode::RegistryOnly).await
+        });
+
+        let error = outcome.expect_err("sha256 不一致必须被拒");
+        assert_eq!(error.status, 400, "校验失败要回 400");
+        assert!(error.message.contains("sha256"), "错误里要写清楚是摘要不一致: {}", error.message);
+
+        // 不落盘：没有版本目录、没有暂存目录残留、注册表里也没有这一条
+        assert!(!plugin_dir("store-bad-digest").exists(), "校验失败不能创建插件目录");
+        assert!(
+            !super::super::install::plugins_dir().join(".staging").exists(),
+            "校验失败不能留下暂存目录"
+        );
+        assert!(
+            super::super::list_packs().iter().all(|pack| pack.id != "store-bad-digest"),
+            "校验失败不能出现在注册表里"
+        );
+        assert!(record(Some(&db), "store-bad-digest").is_none(), "校验失败不能写安装记录");
+    }
+
+    // ── ③ 安装 → 更新 → 回滚 ───────────────────────────────────
+
+    #[test]
+    fn install_update_rollback_moves_installed_version() {
+        let id = "store-cycle";
+        // 目录里先只有 1.0.0，装完之后把目录换成 2.0.0 模拟「发布新版本」。
+        seed_store(&[(id, "1.0.0", None)]);
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-cycle");
+        let runtime = crate::test_support::runtime();
+
+        let installed = runtime.block_on(async {
+            install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await
+        });
+        assert_eq!(installed.expect("安装应成功"), "1.0.0");
+        assert_eq!(installed_status(id).version, "1.0.0", "磁盘上应装的是 1.0.0");
+        assert!(installed_status(id).installed, "安装后应算已装");
+        let first = record(Some(&db), id).expect("应记下安装记录");
+        assert_eq!(first.version, "1.0.0");
+        assert_eq!(first.previous_version, "", "首装没有回滚点");
+
+        // 换目录：2.0.0 就位
+        seed_store(&[(id, "2.0.0", None)]);
+        let updated = runtime.block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await });
+        assert_eq!(updated.expect("更新应成功"), "2.0.0");
+        assert_eq!(installed_status(id).version, "2.0.0", "更新后磁盘上应是 2.0.0");
+        let second = record(Some(&db), id).expect("更新后应刷新安装记录");
+        assert_eq!(second.version, "2.0.0");
+        assert_eq!(second.previous_version, "1.0.0", "回滚点应是上一版");
+
+        // 再更新一次：目录还是 2.0.0 → 409（不是「静默成功」）
+        let again = runtime.block_on(async { update(id, Some(&db), ApplyMode::RegistryOnly).await });
+        assert_eq!(again.expect_err("没有更新版本必须 409").status, 409);
+
+        // 回滚：装回 1.0.0，并清掉 2.0.0 的版本目录
+        let rolled = runtime.block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await });
+        assert_eq!(rolled.expect("回滚应成功"), "1.0.0");
+        assert_eq!(installed_status(id).version, "1.0.0", "回滚后 installedVersion 必须是 1.0.0");
+        assert!(!plugin_dir(id).join("2.0.0").exists(), "回滚要清掉新版本的版本目录");
+        assert!(plugin_dir(id).join("1.0.0").exists(), "回滚要保留目标版本的版本目录");
+        let third = record(Some(&db), id).expect("回滚后应刷新安装记录");
+        assert_eq!(third.version, "1.0.0");
+        assert_eq!(third.previous_version, "", "回滚点已被消费");
+
+        // 再回滚一次：没有回滚点 → 409
+        let twice = runtime.block_on(async { rollback(id, Some(&db), ApplyMode::RegistryOnly).await });
+        assert_eq!(twice.expect_err("没有回滚点必须 409").status, 409);
+    }
+
+    #[test]
+    fn install_when_requested_version_is_stale_is_a_conflict() {
+        seed_store(&[("store-version-pin", "2.0.0", None)]);
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-pin");
+        let outcome = crate::test_support::runtime().block_on(async {
+            install("store-version-pin", Some("1.5.0"), Some(&db), ApplyMode::RegistryOnly).await
+        });
+        assert_eq!(outcome.expect_err("版本对不上必须 409").status, 409);
+        assert!(!plugin_dir("store-version-pin").exists(), "版本冲突不能落盘");
+    }
+
+    #[test]
+    fn unknown_id_is_not_found() {
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-missing");
+        let detail = detail_json("no-such-plugin");
+        assert_eq!(detail.expect_err("目录里没有必须 404").status, 404);
+        let outcome = crate::test_support::runtime().block_on(async {
+            install("no-such-plugin", None, Some(&db), ApplyMode::RegistryOnly).await
+        });
+        assert_eq!(outcome.expect_err("目录里没有必须 404").status, 404);
+    }
+
+    // ── ④ 目录条目损坏 ────────────────────────────────────────
+
+    #[test]
+    fn corrupt_catalog_entries_are_skipped_without_panicking() {
+        let root = store_dir();
+        std::fs::create_dir_all(&root).expect("建商店目录");
+        let index = json!({
+            "plugins": [
+                // 缺 archive / sha256
+                { "id": "broken-missing", "name": "缺字段", "version": "1.0.0" },
+                // 缺 id
+                { "version": "1.0.0", "archive": "a.zip", "sha256": "00" },
+                // sha256 不是 64 位十六进制
+                { "id": "broken-digest", "version": "1.0.0", "archive": "b.zip", "sha256": "zz" },
+                // id 字符集非法
+                { "id": "Broken/Id", "version": "1.0.0", "archive": "c.zip", "sha256": "00" },
+                // 完全不是对象
+                "not-an-object",
+                // 一条好的
+                {
+                    "id": "fine",
+                    "name": "正常条目",
+                    "version": "1.0.0",
+                    "summary": "ok",
+                    "archive": "archives/fine.zip",
+                    "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+                }
+            ]
+        });
+        std::fs::write(index_path(), serde_json::to_string(&index).unwrap()).expect("写索引");
+
+        let entries = catalog();
+        assert_eq!(entries.len(), 1, "只应留下一条合法条目");
+        assert_eq!(entries[0].id, "fine");
+        assert!(find("broken-missing").is_none(), "缺字段的条目不能被当成存在");
+        assert!(detail_json("broken-missing").is_err(), "缺字段条目的详情要 404 而不是 panic");
+        // 目录响应照样能出（空 items 也是合法响应）
+        let body = catalog_json();
+        assert!(body["items"].is_array());
+    }
+
+    #[test]
+    fn unreadable_or_malformed_index_is_an_empty_catalog() {
+        let root = store_dir();
+        std::fs::create_dir_all(&root).expect("建商店目录");
+        assert!(catalog().is_empty(), "索引不存在 = 空目录（不是错误）");
+        std::fs::write(index_path(), "{ this is not json").expect("写坏索引");
+        assert!(catalog().is_empty(), "坏索引 = 空目录（不是 panic / 500）");
+        std::fs::write(index_path(), "{\"plugins\": 42}").expect("写错形状");
+        assert!(catalog().is_empty(), "plugins 不是数组 = 空目录");
+    }
+
+    #[test]
+    fn archive_outside_the_store_is_rejected() {
+        let entry = CatalogEntry {
+            id: "escape".into(),
+            name: "escape".into(),
+            version: "1.0.0".into(),
+            summary: String::new(),
+            readme: String::new(),
+            archive: "../../etc/passwd".into(),
+            sha256: "0".repeat(64),
+            signature: None,
+            permissions: Vec::new(),
+        };
+        let error = read_archive(&entry).expect_err("越界归档必须被拒");
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains(".."), "错误要指出越界: {}", error.message);
+    }
+}
