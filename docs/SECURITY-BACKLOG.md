@@ -74,10 +74,29 @@
 | ID | 项 | 状态 |
 |---|---|---|
 | S-31 | 档案密钥复用 `SecretScope::Accounts` 密钥域（未单独开域，轮换账号密钥会同时影响档案密钥） | accepted（crypto 加域时拆分） |
-| S-32 | `/api/profiles*` 走面板认证，但**不校验**调用者是否有权改写接入方式（单管理员形态下等价） | **fixed**：读=任意已认证（面板/本机会话或有效网关 Key；受限 Key 仍按 `require_api_key` 既有规则拒绝管理面），写=owner/admin（面板管理员会话或桌面壳本机会话）。判定集中在 `server/src/server/api/profiles.rs` 的 `guard`/`resolve_actor`，路由经 `api::profiles::router()` 挂载；单测 `profiles_read_is_authenticated_write_requires_owner`（读 200、普通角色写 403、owner 写放行） |
+| S-32 | `/api/profiles*` 走面板认证，但**不校验**调用者是否有权改写接入方式（单管理员形态下等价） | **fixed**：判定集中在 `server/src/server/api/profiles.rs` 的 `guard` / `resolve_actor` / `may_proceed`，路由经 `api::profiles::router()` 挂载。**读写分级（S6-07 修订）**：读 = 任意已认证；**写 = 面板管理员会话 / 桌面壳本机会话，或不受限网关 Key**（`KeyScope` 为空或未设任何限制，含兼容模式下 `AGENT2API_PROXY_API_KEY` 预置的环境变量 Key）——兼容模式没有管理员会话，脚本拿的就是那把 Key，只认会话会把它挡死。受限 Key（`KeyScope::is_restricted`）仍 403，与 `http::require_api_key` 里那条 `management_access_denied` 同一口径。单测：`may_proceed_matrix`（会话 / 不受限 Key 读写全通，受限 Key 只读）与 `restricted_denial_mentions_the_key_not_the_login` |
 
 ## 新增（S6 · 移动端与日志安全收口）
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-33 | 日志脱敏：新增 `logging::redact`（保留前 4 后 4，其余 `*`）与 `redact_query` / `redact_url` / `redact_text` 三个派生入口；已接入 4 处高风险调用点：入站 query（`http.rs` 的 verbose 请求行）、网页登录 URL（`api/session.rs`）、上游错误体（`core/upstream/error_policy_send.rs`）、模型错误体（`api/chat.rs`、`api/protocol.rs` 两处）。单测：`redact_keeps_first_and_last_four`、`redact_masks_short_values_entirely`、`redact_url_masks_credentials_and_sensitive_query`、`redact_text_masks_bearer_and_prefixed_keys`。配套只读审计脚本 `scripts/audit-secrets.sh`（扫 `api_key = "..."` / `Bearer` / `sk-` / `ghp_`，已排除测试代码；本地实跑 CLEAN，可接 CI）。**未覆盖**：`log_event` 的结构化 `data` 字段、插件进程 stdout/stderr、`web_shim` 浏览器 console、`debug_traffic`（自带 `[redacted]` 规则，未复用 `logging::redact` 实现） | mitigated（4 个入口已收口；上述四类入口仍靠各自既有规则或不做脱敏） |
+| S-33 | 日志脱敏：新增 `logging::redact`（**S6-04 起**：短于 16 位整串打码，≥16 位只保留后 4 位，不再保留头 4 位）与 `redact_query` / `redact_url` / `redact_text` 三个派生入口；已接入 4 处高风险调用点：入站 query（`http.rs` 的 verbose 请求行）、网页登录 URL（`api/session.rs`）、上游错误体（`core/upstream/error_policy_send.rs`）、模型错误体（`api/chat.rs`、`api/protocol.rs` 两处）。单测：`redact_keeps_tail_four_only`、`redact_masks_short_values_entirely`、`redact_url_masks_userinfo_password_entirely`、`redact_url_masks_userinfo_without_password`、`redact_url_masks_credentials_and_sensitive_query`、`redact_text_masks_bearer_and_prefixed_keys`，以及 S6-01 的六条 JSON 单测（见下方 S-34）。配套只读审计脚本 `scripts/audit-secrets.sh`（扫 `api_key = "..."` / JSON 键值 / `Bearer` / `sk-` / `ghp_`，已排除测试代码；**S6-11 起**由 `compile-check.yml` 的 gates 作业以 `bash` 调用）。**未覆盖**：`log_event` 的结构化 `data` 字段、插件进程 stdout/stderr、`web_shim` 浏览器 console、`debug_traffic`（自带 `[redacted]` 规则，未复用 `logging::redact` 实现） | mitigated（4 个入口已收口；上述四类入口仍靠各自既有规则或不做脱敏） |
+
+### S6 复核缺陷（脱敏与审计脚本收口）
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-34 | **S6-01（高）** `redact_text` 对 JSON 是空操作：按空白切 token 找 `=` / 裸前缀，`{"api_key":"sk-…"}` 与 `"Authorization": "Bearer …"` 原样输出 | **fixed**：`redact_text` 先 `serde_json::from_str` 解析，成功则 `redact_json_value` 递归按 key 名脱敏（复用 `sensitive_param` 的谓词，大小写不敏感、覆盖 `api_key` / `accessToken` / `client-secret` 等前后缀变体；普通 key 的字符串值再过一遍自由文本分支，抓 `{"message":"… sk-…"}`）；解析失败退回自由文本 + `redact_json_pairs` 正则兜底 `"name": "value"`。单测：`redact_text_masks_compact_json`、`redact_text_masks_spaced_json`、`redact_text_masks_nested_json`、`redact_text_masks_bearer_token_in_json_value`、`redact_text_masks_json_pairs_inside_prose`、`redact_text_masks_double_encoded_json`、`redact_text_keeps_numeric_diagnostic_fields` |
+| S-35 | **S6-02（高）** 脱敏只做在 console，落库仍是原文：`record_persist` 把 `fallback_error` 与 attempt 的 error 原样写进 `requests.error` / `attemptDetails.error` | **fixed**：落库前统一过 `logging::redact_text`（`stored_attempt_details` 逐条、`persist` 的 error 赋值处先脱敏再截断）。`raw_request` / `raw_response` **不动**：它们是调试原文，只在 `debug_traffic::enabled()` 且 `request_log_enabled` 同时打开时采集（默认都关），落库处已注明「未脱敏、仅调试开关下存」。单测：`stored_attempt_error_is_redacted`、`fallback_error_is_redacted_before_store`、`stored_attempt_error_keeps_plain_text` |
+| S-36 | **S6-03（中）** `redact_userinfo` 把 `user:pass` 整串按 4/4 打码，9 字符时口令四位全露 | **fixed**：按 `:` 拆开——用户名走 `redact`，口令整段打码（一位不留）。单测：`redact_url_masks_userinfo_password_entirely`、`redact_url_masks_userinfo_without_password`（`https://token@host` 形态）。**注意**：老单测 `redact_url_masks_credentials_and_sensitive_query` 的 `!contains("user:pass")` 在过去是靠「userinfo 里恰好有 `:` 分隔」侥幸通过的，现在补了一条 `!contains("pass")` 直接钉口令本身 |
+| S-37 | **S6-04（中）** 9–13 位密钥近乎全露：阈值 8 太松，`123456789` → `1234*6789` | **fixed**：`< 16` 整串打码，`≥ 16` **只**保留后 4 位（不再保留头 4 位——头部泄露的是密钥类型）。长度仍不变。单测：`redact_keeps_tail_four_only`、`redact_masks_short_values_entirely`（含 15/16 位的分界断言） |
+| S-38 | **S6-05 / S6-06（中）** 审计脚本：豁免标记无条件放行、grep 区分大小写、漏 JSON 形态、`#[cfg(test)]` 后夹属性时排除失效 | **fixed**：①`A2A-SECRETS-ALLOW` 必须带工单号（`A2A-SECRETS-ALLOW(S6-05)` / `(TICKET-123)`），裸标记照常报 finding 并在规则名后标 `allow-marker-without-ticket`；②`grep` 加 `-i`；③新增 `json-key-literal` 规则；④awk 的 pending 状态允许连续属性行，`#[cfg(test)]` + `#[allow(…)]` + `mod tests` 的写法现在能正确整段排除 |
+| S-39 | **S6-11（低）** 审计脚本未接 CI | **fixed**：`compile-check.yml` 的 gates 作业新增一步 `bash scripts/audit-secrets.sh`（**必须 bash**：脚本用了 `read -d ''` 与进程替换，`sh`/dash 会解析失败） |
+
+> ⚠️ **接 CI 后的当前状态**：审计脚本在仓库上实跑为 `FOUND 1` —— 命中
+> `core/plugin_host/wasm/conversation/workbuddy_http/preflight.rs:26` 的**裸**
+> `A2A-SECRETS-ALLOW`（腾讯 HTTPDNS 公开配置 token，不是账号凭据）。
+> 这正是 S6-05 想暴露的那一类：豁免没有工单号。处理方式是给它补一个工单号
+> （`A2A-SECRETS-ALLOW(S6-05)`）或让该行不再命中规则 1；两处都在本次修复的
+> 文件范围之外，所以在那之前 `security gates` 会红。若要临时放行，
+> 把该步改成 `bash scripts/audit-secrets.sh --warn-only`（只报告、恒 exit 0）。

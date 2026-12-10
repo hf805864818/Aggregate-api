@@ -4,6 +4,15 @@ use crate::server::request_stats::{AttemptDetail, LimiterEvent, NewRequestEntry,
 
 use super::pipeline::{truncate_chars, RecordContext, ERROR_SUMMARY_CHARS};
 
+/// 落库前的错误文案脱敏（S6-02）。
+///
+/// 控制台那条通道一直走 `logging::redact_text`，但**落库**这条路没走 ——
+/// 上游把 Key 写进错误体时，请求日志页里就是明文。所有进 `error` 列的文案
+/// 统一从这里过，避免下次再出现「某个分支忘了脱敏」。
+fn redact_error(text: &str) -> String {
+    logging::redact_text(text)
+}
+
 pub(super) fn stored_attempt_details(list: &[usage::AttemptDetail]) -> Vec<AttemptDetail> {
     list.iter()
         .map(|item| AttemptDetail {
@@ -20,7 +29,9 @@ pub(super) fn stored_attempt_details(list: &[usage::AttemptDetail]) -> Vec<Attem
             response_at: item.response_at,
             finished_at: item.finished_at,
             status: item.status,
-            error: item.error.clone(),
+            // S6-02：attempt 的 error 也是上游原文（`invalid key sk-…`），
+            // 同样不能原样进库。
+            error: item.error.as_deref().map(redact_error),
             retries: item.retries.iter().map(|retry| RetryEvent {
                 reason: retry.reason.clone(),
                 status: retry.status,
@@ -104,6 +115,11 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
         (None, None, "non_stream".to_string())
     };
     let error = snapshot.error.clone().or(fallback_error).map(|text| {
+        // S6-02：**先脱敏再截断**。反过来（先截断）有两个坏处：
+        //   ① 错误体被截在半路就不再是合法 JSON，`redact_text` 只能退到
+        //      自由文本 + 正则兜底那一档，按 key 名的结构化脱敏整个失效；
+        //   ② 截断点落在密钥中间时，剩下的半截前缀仍足以暴露密钥类型。
+        let text = redact_error(&text);
         if context.raw_request.is_some() || context.raw_response.is_some()
             || context.telemetry.capture().is_some() || crate::server::core::debug_traffic::enabled()
         {
@@ -166,6 +182,14 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
     });
     context.stats.record_with_limiter(entry, limiter_event);
     // 正文独立提交，排障数据写入失败不能撤销明细与额度。
+    //
+    // ⚠️ raw_request / raw_response 是**未脱敏的原文**，这里刻意不过
+    // `logging::redact_text`：脱敏之后就不是原文，预览对话 / 复现上游畸形响应
+    // 这两条用途同时失效。它们的安全边界在采集侧不在落库侧 ——
+    // `pipeline::raw::capture_raw_body` 要求 `debug_traffic::enabled()` 且
+    // `request_log_enabled` 同时打开才会返回 `Some`，默认两者都是关的，
+    // 即「仅调试开关下存」。反过来也要认：一旦打开这两个开关，
+    // 请求日志页里就能看到带密钥的完整正文。
     context.stats.store_raw(
         &snapshot.id,
         context.started_at,
@@ -184,4 +208,58 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
             snapshot.cache_read_tokens,
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{redact_error, stored_attempt_details, usage};
+
+    /// S6-02：attempt 的 error 是上游原文（`invalid key sk-…`），落库前必须脱敏。
+    ///
+    /// 控制台那条路（`logging::redact_text`）早就收口了，漏的是往请求日志库里
+    /// 写的那条 —— 面板的「请求日志」页能直接看到这几个字段。
+    #[test]
+    fn stored_attempt_error_is_redacted() {
+        let raw: usage::AttemptDetail = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "error": "upstream rejected: invalid key sk-live-1234567890abcdef",
+        }))
+        .expect("AttemptDetail 其余字段都有 serde default，这段 JSON 应当反序列化成功");
+
+        let stored = stored_attempt_details(&[raw]);
+        let error = stored[0].error.as_deref().unwrap_or_default();
+        assert!(
+            !error.contains("sk-live-1234567890abcdef"),
+            "落库的 attempt error 里仍有明文密钥: {error}"
+        );
+        assert!(error.contains("invalid key"), "非敏感部分应原样保留: {error}");
+    }
+
+    /// S6-02：兜底 error 走的是另一条赋值（`snapshot.error.or(fallback_error)`），
+    /// 同样要在落库前过一遍脱敏。JSON 形态正是老实现对它空操作的那种。
+    #[test]
+    fn fallback_error_is_redacted_before_store() {
+        let stored = redact_error("请求失败: {\"api_key\":\"sk-live-1234567890abcdef\"}");
+        assert!(
+            !stored.contains("sk-live-1234567890abcdef"),
+            "落库的 error 里仍有明文密钥: {stored}"
+        );
+        assert!(stored.contains("请求失败"), "前缀文案应保留: {stored}");
+    }
+
+    /// 非敏感的 attempt error 不该被改动（脱敏不能变成「把错误信息抹平」）。
+    #[test]
+    fn stored_attempt_error_keeps_plain_text() {
+        let raw: usage::AttemptDetail = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "error": "HTTP 502 Bad Gateway（上游超时）",
+        }))
+        .expect("这段 JSON 应当反序列化成功");
+
+        let stored = stored_attempt_details(&[raw]);
+        assert_eq!(
+            stored[0].error.as_deref(),
+            Some("HTTP 502 Bad Gateway（上游超时）"),
+        );
+    }
 }
