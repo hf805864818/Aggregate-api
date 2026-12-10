@@ -35,22 +35,22 @@ fn text(payload: &Value, field: &str) -> Option<String> {
 /// `/api/profiles*` 的路由：读写共用一套认证，写路径再按角色收紧。
 ///
 /// A2A-PLATFORM S-32：列表与详情是「任意已认证即可读」，新增 / 修改 /
-/// 删除 / 激活是「会话持有人或**不受限**网关 Key」。判定都在这一个 guard
+/// 删除 / 激活是「会话持有人或**管理员**网关 Key」。判定都在这一个 guard
 /// 里，避免各 handler 各写一份后逐渐分叉。
 ///
-/// ── S6-07：写权限为什么不能只认会话 ────────────────────────
+/// ── S6-07 / S-40：写权限为什么不能只认会话 ────────────────
 /// 老口径是「写 = 会话」，把**兼容模式**打断了：那种部署由
 /// `AGENT2API_PROXY_API_KEY` 预置一把环境变量 Key、不注册管理员，脚本与
 /// 桌面壳都拿这把 Key 调管理面（`http::require_api_key` 明确把它算作这类
 /// 部署的管理凭证，见那里「未注册闸门」的例外说明）。只认会话时这些脚本
 /// 一改接入方式就 403，而它们根本没有会话可拿。
 ///
-/// 新口径与 `api::plugin_store` 的角色模型对齐（同一份「人比 Key 更可信」）：
-///   · 面板管理员会话 / 桌面壳本机会话 → owner，读写全通；
-///   · **不受限**网关 Key（`KeyScope::is_restricted` 为假，含环境变量 Key
-///     这种 `scope == None` 的形态）→ admin，读写全通；
-///   · 受限 Key → 只能读。受限 Key 的设计意图就是「能调模型、不能改管理面」，
-///     `http::require_api_key` 那条 403 与这里同一口径。
+/// 新口径按**显式角色**（schema v50）：
+///   · 面板管理员会话 / 桌面壳本机会话 → OwnerOrAdmin，读写全通；
+///   · `role=admin` 网关 Key（含环境变量 Key 这种 `scope == None` 的形态）
+///     → OwnerOrAdmin，读写全通；
+///   · `role=user` → 只能读。它本来就是「只用来调模型」的凭证，不再因为
+///     「恰好没设白名单 / 限额」而拿到写权限（S-40 修的就是这条推导）。
 pub fn router() -> Router<ServerState> {
     Router::new()
         .route("/api/profiles", get(list_profiles).post(create_profile))
@@ -65,17 +65,16 @@ pub fn router() -> Router<ServerState> {
 /// 调用者在 `/api/profiles*` 上的角色。
 ///
 /// - [`ProfileActor::OwnerOrAdmin`]：面板管理员会话（网页登录 cookie /
-///   `x-panel-token`）或桌面壳进程内签发的本机会话 —— 与 `api::panel`
-///   依赖的会话判定同源（`access::session_valid`），不另立一套身份。
-/// - [`ProfileActor::Authenticated`]：**不受限**的网关 Key（`KeyScope` 为空或
-///   未设任何限制）。Key 是「程序」的凭证，兼容模式下它同时是管理凭证。
-/// - [`ProfileActor::Restricted`]：受限 Key —— 能调模型、能读接入方式，
-///   不能改写。
+///   `x-panel-token`）、桌面壳进程内签发的本机会话，或 `role=admin` 的网关 Key
+///   （含 `scope = None` 的环境变量 Key，见 `key_scope::effective_role`）。
+///   读写全通。
+/// - [`ProfileActor::UserKey`]：`role=user` 的网关 Key —— 只能调模型、读接入方式，
+///   不能改写。写请求在 `http::require_api_key` 已先拦一次，这里再判一次，
+///   保证单独挂载 `profiles::router()` 的测试 / 内部调用也拿到同一结论。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileActor {
     OwnerOrAdmin,
-    Authenticated,
-    Restricted,
+    UserKey,
 }
 
 /// 解析本轮调用者的角色。`None` = 没有可识别的凭证。
@@ -85,9 +84,14 @@ pub(crate) fn resolve_actor(headers: &HeaderMap) -> Option<ProfileActor> {
     }
     model_access::authenticate(headers, "")
         .ok()
-        .map(|access| match access.scope.as_ref() {
-            Some(scope) if scope.is_restricted() => ProfileActor::Restricted,
-            _ => ProfileActor::Authenticated,
+        .map(|access| {
+            // 环境变量 Key 的 scope 是 None → effective_role 判 admin；
+            // 显式角色只看 entry.role，不再参考白名单 / 限额（S-40）。
+            if crate::server::core::key_scope::effective_role(access.scope.as_ref()).is_admin() {
+                ProfileActor::OwnerOrAdmin
+            } else {
+                ProfileActor::UserKey
+            }
         })
 }
 
@@ -96,23 +100,23 @@ pub(crate) fn resolve_actor(headers: &HeaderMap) -> Option<ProfileActor> {
 /// 抽出来是为了能脱离 HTTP 直接单测（判据本身的正确性不该依赖起一个 router）。
 fn may_proceed(actor: ProfileActor, write: bool) -> bool {
     match actor {
-        ProfileActor::OwnerOrAdmin | ProfileActor::Authenticated => true,
-        ProfileActor::Restricted => !write,
+        ProfileActor::OwnerOrAdmin => true,
+        ProfileActor::UserKey => !write,
     }
 }
 
-/// 写权限不足时的 403 文案。区分「受限 Key」与「没凭证」，否则用户拿着
-/// 一把受限 Key 只会看到「请登录」，而登录并不是他要的答案。
+/// 写权限不足时的 403 文案。区分「只读 Key」与「没凭证」，否则用户拿着一把
+/// 只读 Key 只会看到「请登录」，而登录并不是他要的答案。
 fn denied_message(actor: ProfileActor) -> &'static str {
     match actor {
-        ProfileActor::Restricted => {
-            "受限 API Key 不能新增、修改、删除或激活接入方式；请使用管理员会话或不受限的网关 Key"
+        ProfileActor::UserKey => {
+            "只读 API Key（role=user）不能新增、修改、删除或激活接入方式；请使用管理员会话或 role=admin 的网关 Key"
         }
-        _ => "需要管理员会话或不受限的网关 Key 才能改写接入方式",
+        ProfileActor::OwnerOrAdmin => "需要管理员会话或 role=admin 的网关 Key 才能改写接入方式",
     }
 }
 
-/// S-32 / S6-07 的判定本体：读=任意已认证，写=会话或不受限 Key。
+/// S-32 / S6-07 / S-40 的判定本体：读=任意已认证，写=会话或 `role=admin` Key。
 ///
 /// 按 HTTP 方法分级而不是按路径分级：新增路由时只要挂在 [`router`] 上就
 /// 自动继承同一套规则，不会出现「新加的写接口忘了加校验」。
@@ -232,29 +236,26 @@ pub async fn activate_profile(
 mod tests {
     use super::{denied_message, may_proceed, ProfileActor};
 
-    /// S6-07：写权限的判据矩阵。
+    /// S6-07 / S-40：写权限的判据矩阵。
     ///
-    /// 关键的一行是 `Authenticated`（不受限 Key）**能写** —— 兼容模式下没有
-    /// 管理员会话，脚本拿的就是这把 Key。老口径把它和受限 Key 一起挡掉，
-    /// 等于兼容模式改不了接入方式。
+    /// 关键的一行是 `OwnerOrAdmin`（会话或 `role=admin` Key）**能写** ——
+    /// 兼容模式下没有管理员会话，脚本拿的就是那把预置 Key。老口径把
+    /// 「没有限制的 Key」也当管理员，S-40 起改成显式角色，`role=user` 只读。
     #[test]
     fn may_proceed_matrix() {
-        // 面板 / 本机会话：读写全通
-        assert!(may_proceed(ProfileActor::OwnerOrAdmin, false), "会话应可读");
-        assert!(may_proceed(ProfileActor::OwnerOrAdmin, true), "会话应可写");
-        // 不受限网关 Key：读写全通（兼容模式 / 桌面壳脚本）
-        assert!(may_proceed(ProfileActor::Authenticated, false), "不受限 Key 应可读");
-        assert!(may_proceed(ProfileActor::Authenticated, true), "不受限 Key 应可写");
-        // 受限 Key：只能读
-        assert!(may_proceed(ProfileActor::Restricted, false), "受限 Key 仍应可读");
-        assert!(!may_proceed(ProfileActor::Restricted, true), "受限 Key 不得写接入方式");
+        // 面板 / 本机会话 / role=admin Key：读写全通
+        assert!(may_proceed(ProfileActor::OwnerOrAdmin, false), "管理员应可读");
+        assert!(may_proceed(ProfileActor::OwnerOrAdmin, true), "管理员应可写");
+        // role=user：只能读
+        assert!(may_proceed(ProfileActor::UserKey, false), "只读 Key 仍应可读");
+        assert!(!may_proceed(ProfileActor::UserKey, true), "只读 Key 不得写接入方式");
     }
 
-    /// 403 文案要指出「Key 受限」而不是「没登录」——用户该做的事完全不同。
+    /// 403 文案要指出「Key 只读」而不是「没登录」——用户该做的事完全不同。
     #[test]
-    fn restricted_denial_mentions_the_key_not_the_login() {
-        let message = denied_message(ProfileActor::Restricted);
-        assert!(message.contains("受限"), "应说明是 Key 受限: {message}");
+    fn user_key_denial_mentions_the_key_not_the_login() {
+        let message = denied_message(ProfileActor::UserKey);
+        assert!(message.contains("role=user"), "应说明是 Key 角色受限: {message}");
         assert!(!message.contains("登录"), "不该把人引到登录页: {message}");
     }
 }

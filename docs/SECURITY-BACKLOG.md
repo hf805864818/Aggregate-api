@@ -97,3 +97,55 @@
 > `A2A-SECRETS-ALLOW` 补上了工单号（`A2A-SECRETS-ALLOW(S6-05)`），
 > `compile-check` 在 `34994ceb`（2026-12-10）上 `run gates` 与 `audit secrets` 两步都是绿的，
 > `security gates` 不再红。
+
+## 新增（S-40 · API Key 显式角色）
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-40 | **「一把没设任何限制的网关 Key」= 管理员**：`KeyScope::is_restricted()` 只看 provider/model 白名单、用量限额、并发上限；新建 Key 这四项默认全空 → 判为 unrestricted → 能改 profiles，还能进 `/api/keys`、`/api/config`、`/api/accounts`（这三处没有二次闸门）。终端用户手里那种「只用来调模型」的 Key 实际拿到了管理面 | **fixed**：API Key 增加**显式角色**（schema **v50**），管理面准入只认会话或 `role=admin` 的 Key。 |
+
+### 权限矩阵（S-40，与 `core::key_scope` 模块头同步维护）
+
+| 身份 | 模型端点 | `/api/profiles` 读 | `/api/profiles` 写 | `/api/plugin-store/*` 读 | `/api/plugin-store/*` 写 | `/api/keys`、`/api/config`、`/api/accounts` | 其余 `/api/*` |
+|---|---|---|---|---|---|---|---|
+| 管理员会话（面板 cookie / `x-panel-token` / 桌面壳本机会话） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `role=admin` 的网关 Key | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 环境变量 Key（`AGENT2API_PROXY_API_KEY`，视为 admin） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `role=user` 的网关 Key（新建默认） | ✅ | ✅ | **403** | ✅ | **403** | **403** | **403** |
+
+判定点（三处，口径一致，都读 `key_scope::effective_role`）：
+- `http::require_api_key`：按方法与路径收紧（`user_key_may_access` 是 `role=user`
+  在管理面上的**全部**例外：模型端点 + `/api/profiles` 读 + `/api/plugin-store/*` 读）；
+- `api::profiles::guard`：写 = 会话或 `role=admin`；
+- `api::plugin_store`：写 = 会话或 `role=admin`（`role=user` 与匿名都 403）。
+另外 `api::panel_events::authorized` 与 `api::plugin_desktop_launch::resolve_caller`
+也从「没限制」改成「显式 admin」。
+
+### 迁移与兼容
+
+- schema **v50**：`kv.apiKeys` 里每条老 Key 补 `"role":"admin"`（**不是** `ALTER TABLE`——
+  本仓库的 Key 注册表是 `kv` 里的 JSON 数组，`schema_api_key_usage.sql` 只是按 key id 的
+  用量台账）。幂等：已有 `role` 的条目一个字节都不动。
+- 读侧兜底：`role` 缺失 / 未知值 → `admin`（配置文件形态、旧备份恢复都可能没有这一列）。
+- 新建缺省 `user`（`api::keys_api::create_key`），UI 上给「权限」选择，默认「仅调用模型」。
+
+### 显式取舍
+
+- **环境变量 Key = admin**：兼容模式下（`AGENT2API_PROXY_API_KEY` 预置、不注册管理员）
+  脚本与桌面壳拿这把 Key 调管理面，判成 user 会把它挡死。代价是「拿到环境变量 Key
+  等于拿到管理员」，运维必须把它当管理员凭证保管。
+- **`role=admin` 的 Key 可写插件商店**：写插件 = 宿主代码执行，而本轮矩阵把
+  `role=admin` 与管理员会话定为同级。旧版写插件只认会话，这是一处**放松**，
+  换来的是矩阵的一致性（否则「管理面读写全通」要开第二份例外清单）。
+
+### 单测（Rust，未在本次环境运行，见 REPORT 的 `NOT RUN`）
+
+- `core::key_scope` 判据：`effective_role(None) == Admin`（环境变量 Key）
+- `db::schema_tests::v50_backfills_admin_role_for_existing_keys_without_touching_their_fields`
+  （老 Key → admin、已有 role 不被打回、其余字段不变、重跑幂等）
+- `api::profiles::tests::may_proceed_matrix` / `user_key_denial_mentions_the_key_not_the_login`
+- `api::plugin_store::tests::user_key_cannot_write` / `admin_key_is_a_write_credential` /
+  `anonymous_write_is_forbidden` / `session_write_is_allowed`
+- `api::keys_api::tests::key_roles_gate_management_surface`（新建默认 user、user 对
+  profiles 读 200 / 写 403、keys·config·accounts 全 403、plugin-store 只读、admin 全通）
+- `api::keys_api::tests::env_key_is_admin_for_management_surface`

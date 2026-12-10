@@ -131,5 +131,9 @@
   "； 修改后立即生效，本程序自身会自动使用第一把启用的 Key。每把 Key 可单独限制": "; as alterações entram em vigor imediatamente, e este próprio programa usará automaticamente a primeira Key habilitada. Cada Key pode restringir individualmente ",
   "；一把启用的 Key 都没有时不鉴权。": "",
   "；修改后立即生效。模型测试、助手和日活保活必须选择 Key，受限 Key 不能访问管理接口。每把 Key 可单独限制": "; as alterações têm efeito imediato. Testes de modelo, assistente e manutenção diária exigem uma Key selecionada. Keys restritas não acessam endpoints de gerenciamento. Cada Key pode restringir individualmente ",
-  "；当前必须带 Key。": "; uma Key habilitada é obrigatória."
+  "；当前必须带 Key。": "; uma Key habilitada é obrigatória.",
+  "仅调用模型": "Somente chamadas de modelo",
+  "管理员": "Administrador",
+  "仅调模型": "Somente modelo",
+  "仅调用模型的 Key 只能调用模型接口，不能访问管理面；管理员 Key 可读写全部管理接口。": "Chaves somente de modelo podem chamar apenas os endpoints de modelo e não acessam a API de gerenciamento; chaves de administrador têm acesso total de leitura e gravação à API de gerenciamento."
 }

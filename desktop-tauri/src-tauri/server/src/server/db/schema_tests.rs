@@ -79,6 +79,54 @@ fn migration_failure_does_not_advance_the_version_and_can_be_retried() {
     assert_eq!(version(&conn), SCHEMA_VERSION);
 }
 
+/// v50：老 Key 没有 `role` 键，迁移必须把它们显式写成 `admin`，且保留其余字段。
+///
+/// 仓库里的 Key 注册表是 `kv.apiKeys` 的 JSON（不是 SQL 表），所以这版迁移是
+/// 数据迁移而不是 ALTER TABLE —— 断言直接读回 `kv` 里的 JSON。
+#[test]
+fn v50_backfills_admin_role_for_existing_keys_without_touching_their_fields() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cleaned = 0;
+    for old in 1..=49 {
+        apply_version(&conn, old, &mut cleaned).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 49).unwrap();
+    let original = r#"[
+        {"id":"k-old","name":"老 Key","key":"enc1:old","enabled":true,"createdAt":1,
+         "allowedProviders":["workbuddy"],"allowedModels":["gpt-4o"]},
+        {"id":"k-new","name":"已显式","key":"enc1:new","enabled":false,"createdAt":2,"role":"user"}
+    ]"#;
+    conn.execute(
+        "INSERT INTO kv(key, value) VALUES ('apiKeys', ?1)",
+        [original],
+    )
+    .unwrap();
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 50);
+
+    let stored: String = conn
+        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let keys = parsed.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["role"], "admin", "老 Key 必须迁移为 admin");
+    assert_eq!(keys[0]["name"], "老 Key");
+    assert_eq!(keys[0]["key"], "enc1:old");
+    assert_eq!(keys[0]["allowedProviders"][0], "workbuddy");
+    assert_eq!(keys[0]["createdAt"], 1);
+    assert_eq!(keys[1]["role"], "user", "已有 role 的条目不被打回 admin");
+
+    // 幂等：再跑一次，值一个字节都不变
+    let before = stored.clone();
+    migrate(&conn).unwrap();
+    let after: String = conn
+        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(before, after, "v50 重跑应为空操作");
+}
+
 #[test]
 fn v39_summary_index_upgrade_covers_report_queries_and_preserves_results() {
     let conn = Connection::open_in_memory().unwrap();

@@ -17,6 +17,11 @@ import {
   InputGroupText,
   Label,
   MultiSelect,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -37,6 +42,7 @@ import {
   stringList,
   toast,
   type KeyEntry,
+  type KeyRole,
   type KeysPayload,
   type ProviderOption,
 } from './keys-types'
@@ -90,6 +96,10 @@ export function KeyModal({ target, providers, modelsByProvider, onClose, onSaved
 
   const [currentTarget, setCurrentTarget] = React.useState<KeyEntry | null>(target)
   const [name, setName] = React.useState(target?.name ?? '')
+  // 新建默认「仅调用模型」（最小权限）；老 Key 没有 role 时按 admin 展示
+  const [role, setRole] = React.useState<KeyRole>(() =>
+    target ? (target.role === 'user' ? 'user' : 'admin') : 'user',
+  )
   const [keyValue, setKeyValue] = React.useState('')
   const [revealCurrentKey, setRevealCurrentKey] = React.useState(false)
   const [copiedCurrent, setCopiedCurrent] = React.useState(false)
@@ -244,6 +254,7 @@ export function KeyModal({ target, providers, modelsByProvider, onClose, onSaved
       if (editingId) {
         const next = await api.updateKey(editingId, {
           name: name.trim(),
+          role,
           allowedProviders,
           allowedModels,
           maxConcurrent: parsedConc.value,
@@ -259,6 +270,7 @@ export function KeyModal({ target, providers, modelsByProvider, onClose, onSaved
       const next = await api.createKey({
         name: name.trim(),
         key: trimmedKey || undefined,
+        role,
         allowedProviders,
         allowedModels,
         maxConcurrent: parsedConc.value,
@@ -419,6 +431,30 @@ export function KeyModal({ target, providers, modelsByProvider, onClose, onSaved
                   </div>
                 </div>
               ) : null}
+            </div>
+
+            <div className='keys-field'>
+              <Label htmlFor='key-role' className='keys-field-label'>{t('权限')}</Label>
+              <Select
+                value={role}
+                onValueChange={value => {
+                  setRole(value === 'admin' ? 'admin' : 'user')
+                  clearStatus()
+                }}
+              >
+                <SelectTrigger id='key-role' className='w-full'>
+                  <SelectValue>
+                    {role === 'admin' ? t('管理员') : t('仅调用模型')}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='user'>{t('仅调用模型')}</SelectItem>
+                  <SelectItem value='admin'>{t('管理员')}</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className='keys-hint-line'>
+                {t('仅调用模型的 Key 只能调用模型接口，不能访问管理面；管理员 Key 可读写全部管理接口。')}
+              </p>
             </div>
           </DialogSection>
 

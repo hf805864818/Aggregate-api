@@ -11,7 +11,6 @@ use crate::server::{
     access::{self, local_session},
     api::model_access,
     core::{
-        key_scope::KeyScope,
         plugin_host::wasm::desktop_launch::{
             self,
             operations::{PrepareSelection, Selection},
@@ -126,12 +125,8 @@ fn source(peer: SocketAddr, headers: &HeaderMap) -> Result<Caller, String> {
             return Ok(Caller::Remote(RemoteCaller::PanelAdmin));
         }
         if let Ok(model_access) = model_access::authenticate(headers, "") {
-            if model_access
-                .scope
-                .as_ref()
-                .is_some_and(KeyScope::is_restricted)
-            {
-                return Err("受限 API Key 不能执行远程服务器切号，请使用管理员登录".into());
+            if !crate::server::core::key_scope::effective_role(model_access.scope.as_ref()).is_admin() {
+                return Err("只读 API Key（role=user）不能执行远程服务器切号，请使用管理员登录或 role=admin 的 Key".into());
             }
             let key_tag = format!(
                 "{}:{}:{}",

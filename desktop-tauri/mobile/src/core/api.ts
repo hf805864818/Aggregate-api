@@ -1,4 +1,4 @@
-﻿import { apiCall } from './client'
+import { apiCall } from './client'
 import { locale } from './i18n'
 import type { UsageQueryRow } from '../../../ui-shared/usage-query-state'
 import type { UsageQuerySettings } from '../../../ui-shared/usage-query-settings'
@@ -724,6 +724,8 @@ export type KeyUsageSnapshot = {
   exceededReason?: string | null
 }
 
+export type GatewayKeyRole = 'user' | 'admin'
+
 export type GatewayKey = {
   id?: string
   name?: string
@@ -731,6 +733,8 @@ export type GatewayKey = {
   masked?: string
   enabled?: boolean
   createdAt?: number
+  /** 显式角色；老 Key 迁移为 admin，新 Key 默认 user */
+  role?: GatewayKeyRole
   allowedProviders?: string[]
   allowedModels?: string[]
   maxConcurrent?: number | null
@@ -753,6 +757,7 @@ export function fetchKeys(signal?: AbortSignal): Promise<KeysPayload> {
 export function createKey(payload: {
   name: string
   key?: string
+  role?: GatewayKeyRole
   allowedProviders: string[]
   allowedModels: string[]
   maxConcurrent?: number | null
@@ -766,6 +771,7 @@ export function updateKey(
   patch: {
     name?: string
     enabled?: boolean
+    role?: GatewayKeyRole
     allowedProviders?: string[]
     allowedModels?: string[]
     maxConcurrent?: number | null

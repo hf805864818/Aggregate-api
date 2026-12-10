@@ -1,15 +1,21 @@
 //! 网关 API Key 管理（网关 Key 页）：
 //!
-//! - `GET    /api/keys`          → `{keys: [{id,name,key,masked,enabled,createdAt,
+//! - `GET    /api/keys`          → `{keys: [{id,name,key,masked,enabled,createdAt,role,
 //!                                  allowedProviders,allowedModels}], authRequired,
 //!                                  providers, modelsByProvider}`
-//! - `POST   /api/keys`          `{name?, key?, allowedProviders?, allowedModels?}` 新增；
-//!                               key 留空自动生成
-//! - `PATCH  /api/keys/{id}`     `{name?, enabled?, allowedProviders?, allowedModels?}`
+//! - `POST   /api/keys`          `{name?, key?, role?, allowedProviders?, allowedModels?}`
+//!                               新增；key 留空自动生成，role 缺省 `user`
+//! - `PATCH  /api/keys/{id}`     `{name?, enabled?, role?, allowedProviders?, allowedModels?}`
 //! - `DELETE /api/keys/{id}`
 //!
 //! 写接口都返回最新列表。明文 key 随列表返回：这是本机管理界面，用户要能随时复制
 //! 某把 Key 给某个客户端；掩码只用于列表折叠展示。
+//!
+//! ── 角色（schema v50）────────────────────────────────────────
+//! 创建接口的 `role` 只接受 `"user"` / `"admin"`，缺省 `user`（最小权限）；
+//! 列表与 `created` 都回 `role`，供界面显示徽标。PATCH 的 `role` 是三态：
+//! 键缺失 = 不改，`null` = 不改（与其它字段的「null 清空」不同 —— 角色没有
+//! 「清空」语义，删掉角色等于回退到 admin，那是提权不是清空）。
 //!
 //! ── R9：可用提供商 / 可用模型（参考 OmniProxy）──────────────────
 //! 两个白名单数组随记录读写，**空数组 = 不限制**（语义与字段说明见
@@ -37,6 +43,7 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use serde_json::{json, Value};
 
+use crate::server::core::key_scope::KeyRole;
 use crate::server::core::{api_keys, key_usage};
 use crate::server::errors;
 use crate::server::http::{ok_json, parse_body};
@@ -256,6 +263,29 @@ fn parse_max_concurrent(
     }
 }
 
+/// 从请求体里读取 `role`（三态：键缺失 / `null` → `Ok(None)` 不动；
+/// 合法字符串 → `Ok(Some(role))`；其它 → 400）。
+///
+/// 新建与 PATCH 共用：新建时调用方把 `None` 落成 `User`（最小权限），
+/// PATCH 时 `None` 表示保持原角色。**不接受把角色清空**：角色没有三值状态，
+/// 删掉角色只能回退成 admin，那是提权而不是清空。
+fn parse_role(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Option<KeyRole>, Response> {
+    let Some(value) = object.get("role") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(errors::management_error(400, "role 必须是 \"user\" 或 \"admin\""));
+    };
+    KeyRole::parse(text)
+        .map(Some)
+        .ok_or_else(|| errors::management_error(400, "role 必须是 \"user\" 或 \"admin\""))
+}
+
 /// GET /api/keys
 pub async fn list_keys(State(state): State<ServerState>) -> Response {
     match crate::server::core::blocking::run(move || list_json(&state)).await {
@@ -290,9 +320,15 @@ pub async fn create_key(State(state): State<ServerState>, body: Bytes) -> Respon
         Ok(value) => value.flatten(),
         Err(response) => return response,
     };
+    // 缺省 user：终端用户拿到的 Key 只该能调模型；需要管理面的调用方显式选 admin
+    let role = match parse_role(&object) {
+        Ok(value) => value.unwrap_or(KeyRole::User),
+        Err(response) => return response,
+    };
     match api_keys::add(
         name,
         key,
+        role,
         allowed_providers,
         allowed_models,
         usage_limit,
@@ -342,6 +378,10 @@ pub async fn update_key(State(state): State<ServerState>, Path(id): Path<String>
         Ok(value) => value,
         Err(response) => return response,
     };
+    let role = match parse_role(&object) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     if let Some(false) = enabled {
         // 停用受与删除同一道约束：它同样会让「启用的 Key」归零
         if let Err(response) = guard_last_active_key(&api_keys::list(), &id, "停用") {
@@ -356,6 +396,7 @@ pub async fn update_key(State(state): State<ServerState>, Path(id): Path<String>
         allowed_models,
         usage_limit,
         max_concurrent,
+        role,
     ) {
         Ok(entry) => {
             logging::log_with_level(
@@ -500,7 +541,7 @@ mod tests {
                         Method::POST,
                         "/api/keys",
                         None,
-                        Some(json!({ "name": "管理 Key" })),
+                        Some(json!({ "name": "管理 Key", "role": "admin" })),
                     )
                     .await;
                     assert_eq!(st, StatusCode::OK);
@@ -738,7 +779,7 @@ mod tests {
                         Method::POST,
                         "/api/keys",
                         None,
-                        Some(json!({ "name": "管理 Key" })),
+                        Some(json!({ "name": "管理 Key", "role": "admin" })),
                     )
                     .await;
                     assert_eq!(st, StatusCode::OK);
@@ -879,6 +920,208 @@ mod tests {
                         .unwrap();
                     assert!(cleared["maxConcurrent"].is_null());
 
+                    key_usage::install(None);
+                });
+            },
+        );
+    }
+
+    /// S-40：显式角色必须真正决定管理面准入。
+    ///
+    /// 覆盖矩阵：新建缺省 user、user 对 profiles 读/写、keys/config/accounts
+    /// 全 403、plugin-store 只读、admin Key 全通。环境变量 Key 见下一条。
+    #[test]
+    fn key_roles_gate_management_surface() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::key_roles_gate_management_surface"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let dir = tempfile::tempdir().expect("创建临时目录失败");
+                    let db = Db::open(&dir.path().join("agent2api.db")).expect("打开库失败");
+                    config::init(Some(db.clone()));
+                    key_usage::install(Some(db.clone()));
+
+                    let store = AccountStore::with_db(Some(db.clone()));
+                    let auth = AuthService::new(store.clone());
+                    let billing = BillingService::new(auth.clone());
+                    let stats = Arc::new(RequestStats::with_db(Some(db.clone()), Retention::default));
+                    let state = ServerState {
+                        port: 0,
+                        panel_port: None,
+                        host: "127.0.0.1".parse().unwrap(),
+                        local_panel: false,
+                        config_dir: dir.path().to_path_buf(),
+                        ui_dir: None,
+                        ui_assets: None,
+                        login: LoginService::new(store.clone()),
+                        upstream: UpstreamService::new(store.clone(), auth.clone()),
+                        auto_checkin: AutoCheckin::new(store.clone(), billing.clone()),
+                        update: UpdateManager::new(dir.path().join("updates")),
+                        store,
+                        auth,
+                        billing,
+                        request_stats: stats,
+                        advertisements: crate::server::core::advertisements::AdvertisementCache::new(Some(db.clone())),
+                        docs: crate::server::core::docs::DocsCache::new(Some(db.clone())),
+                        panel_events_stop: tokio_util::sync::CancellationToken::new(),
+                        drain_cutoff: tokio_util::sync::CancellationToken::new(),
+                        db: Some(db.clone()),
+                        upgrade_pending: Arc::new(AtomicBool::new(false)),
+                        startup_maintenance: Arc::new(AtomicBool::new(false)),
+                    };
+                    let router = http::router(state);
+
+                    // 1. 首个 Key 走引导路径（无 Key 时回环可创建），显式 admin
+                    let (st, _, res) = call_json(
+                        &router,
+                        Method::POST,
+                        "/api/keys",
+                        None,
+                        Some(json!({ "name": "管理员 Key", "role": "admin" })),
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::OK, "引导创建管理员 Key 失败: {res}");
+                    assert_eq!(res["data"]["created"]["role"], "admin");
+                    let admin_key = res["data"]["created"]["key"].as_str().unwrap().to_string();
+
+                    // 2. 新建缺省 role = user
+                    let (st, _, res) = call_json(
+                        &router,
+                        Method::POST,
+                        "/api/keys",
+                        Some(&admin_key),
+                        Some(json!({ "name": "终端用户 Key" })),
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::OK);
+                    assert_eq!(res["data"]["created"]["role"], "user", "新建 Key 必须默认最小权限");
+                    let user_key = res["data"]["created"]["key"].as_str().unwrap().to_string();
+
+                    // 3. user：profiles 可读
+                    let (st, _, _) = call_json(&router, Method::GET, "/api/profiles", Some(&user_key), None).await;
+                    assert_eq!(st, StatusCode::OK, "role=user 应能读接入方式");
+
+                    // 4. user：profiles 写 403
+                    let (st, _, body) = call_json(
+                        &router,
+                        Method::POST,
+                        "/api/profiles",
+                        Some(&user_key),
+                        Some(json!({ "kind": "gateway", "label": "越权", "gatewayUrl": "http://127.0.0.1:1" })),
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::FORBIDDEN, "role=user 不得写接入方式");
+                    assert_eq!(body["error"]["code"], "management_access_denied");
+
+                    // 5. user：keys / config / accounts 一律 403
+                    for path in ["/api/keys", "/api/config", "/api/accounts"] {
+                        let (st, _, body) = call_json(&router, Method::GET, path, Some(&user_key), None).await;
+                        assert_eq!(st, StatusCode::FORBIDDEN, "role=user 不应访问 {path}");
+                        assert_eq!(body["error"]["code"], "management_access_denied", "{path}");
+                    }
+
+                    // 6. user：plugin-store 只读
+                    let (st, _, _) = call_json(
+                        &router,
+                        Method::GET,
+                        "/api/plugin-store/catalog",
+                        Some(&user_key),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::OK, "role=user 应能读插件目录");
+                    let (st, _, body) = call_json(
+                        &router,
+                        Method::POST,
+                        "/api/plugin-store/demo/install",
+                        Some(&user_key),
+                        Some(json!({})),
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::FORBIDDEN, "role=user 不得安装插件");
+                    assert_eq!(body["error"]["code"], "management_access_denied");
+
+                    // 7. admin Key：管理面读写全通
+                    let (st, _, _) = call_json(&router, Method::GET, "/api/keys", Some(&admin_key), None).await;
+                    assert_eq!(st, StatusCode::OK, "role=admin 应能读 keys");
+                    let (st, _, _) = call_json(&router, Method::GET, "/api/config", Some(&admin_key), None).await;
+                    assert_eq!(st, StatusCode::OK, "role=admin 应能读 config");
+                    let (st, _, _) = call_json(&router, Method::GET, "/api/accounts", Some(&admin_key), None).await;
+                    assert_eq!(st, StatusCode::OK, "role=admin 应能读 accounts");
+                    let (st, _, _) = call_json(
+                        &router,
+                        Method::POST,
+                        "/api/profiles",
+                        Some(&admin_key),
+                        Some(json!({ "kind": "gateway", "label": "管理员建", "gatewayUrl": "http://127.0.0.1:1" })),
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::OK, "role=admin 应能写接入方式");
+                    // 写到插件商店的请求应越过 403 闸门落到「插件不存在」404
+                    let (st, _, _) = call_json(
+                        &router,
+                        Method::DELETE,
+                        "/api/plugin-store/no-such-plugin",
+                        Some(&admin_key),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::NOT_FOUND, "role=admin 应通过插件写入闸门（随后是 404）");
+
+                    key_usage::install(None);
+                });
+            },
+        );
+    }
+
+    /// 环境变量 Key 没有 `KeyScope`，必须按 admin 处理（兼容既有部署的显式取舍）。
+    #[test]
+    fn env_key_is_admin_for_management_surface() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::env_key_is_admin_for_management_surface"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    std::env::set_var("AGENT2API_PROXY_API_KEY", "sk-a2a-env-admin-fixture");
+                    let dir = tempfile::tempdir().expect("创建临时目录失败");
+                    let db = Db::open(&dir.path().join("agent2api.db")).expect("打开库失败");
+                    config::init(Some(db.clone()));
+                    key_usage::install(Some(db.clone()));
+
+                    let store = AccountStore::with_db(Some(db.clone()));
+                    let auth = AuthService::new(store.clone());
+                    let billing = BillingService::new(auth.clone());
+                    let stats = Arc::new(RequestStats::with_db(Some(db.clone()), Retention::default));
+                    let state = ServerState {
+                        port: 0,
+                        panel_port: None,
+                        host: "127.0.0.1".parse().unwrap(),
+                        local_panel: false,
+                        config_dir: dir.path().to_path_buf(),
+                        ui_dir: None,
+                        ui_assets: None,
+                        login: LoginService::new(store.clone()),
+                        upstream: UpstreamService::new(store.clone(), auth.clone()),
+                        auto_checkin: AutoCheckin::new(store.clone(), billing.clone()),
+                        update: UpdateManager::new(dir.path().join("updates")),
+                        store,
+                        auth,
+                        billing,
+                        request_stats: stats,
+                        advertisements: crate::server::core::advertisements::AdvertisementCache::new(Some(db.clone())),
+                        docs: crate::server::core::docs::DocsCache::new(Some(db.clone())),
+                        panel_events_stop: tokio_util::sync::CancellationToken::new(),
+                        drain_cutoff: tokio_util::sync::CancellationToken::new(),
+                        db: Some(db.clone()),
+                        upgrade_pending: Arc::new(AtomicBool::new(false)),
+                        startup_maintenance: Arc::new(AtomicBool::new(false)),
+                    };
+                    let router = http::router(state);
+                    let env_key = "sk-a2a-env-admin-fixture";
+                    let (st, _, body) = call_json(&router, Method::GET, "/api/keys", Some(env_key), None).await;
+                    assert_eq!(st, StatusCode::OK, "环境变量 Key 应视为 admin: {body}");
+                    let (st, _, _) = call_json(&router, Method::GET, "/api/config", Some(env_key), None).await;
+                    assert_eq!(st, StatusCode::OK, "环境变量 Key 应能读 config");
+                    std::env::remove_var("AGENT2API_PROXY_API_KEY");
                     key_usage::install(None);
                 });
             },

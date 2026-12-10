@@ -60,7 +60,7 @@
 //! 后加固定键名时**必须**回来核对一次：撞名的代价是用户的配置或状态被静默
 //! 覆盖，而两处代码离得很远（一个在本文件，一个在使用方）。
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 #[cfg(test)]
 #[path = "schema_tests.rs"]
@@ -422,7 +422,23 @@ pub fn is_reserved(key: &str) -> bool {
 /// 更早写下的行）才退回目录条目摘要，两边都没有才要求签名。`ADD COLUMN` 没有
 /// `IF NOT EXISTS`，所以 v49 先查 `PRAGMA table_info(plugin_store_installs)`
 /// 再决定加不加（与 v45 / v46 同一写法）。
-pub const SCHEMA_VERSION: i64 = 49;
+///
+/// ── 版本 50：网关 Key 补显式角色（`role`）──────────────────────
+/// 目标：把「没设任何限制的 Key = 管理员」这条推导换成显式角色。新建 Key 默认
+/// `user`（最小权限），管理面写操作只认会话或 `role=admin` 的 Key。
+///
+/// **落点与题面不同，这里必须说清**：本仓库的 Key 注册表不是 SQL 表，而是
+/// `kv` 表里 `apiKeys` 这个键的 JSON 数组（`core::api_keys` 模块头；`schema_api_key_usage.sql`
+/// 只是按 key id 记的用量台账，不是注册表）。因此 v50 不是 `ALTER TABLE api_keys`，
+/// 而是**对 `kv.apiKeys` 做一次 JSON 数据迁移**：逐条补 `"role":"admin"`。
+/// 不另建一张与配置重复的 `api_keys` 表 —— 那会引入双写与不一致，而角色必须
+/// 跟 Key 记录一起被备份 / 导出 / 恢复。
+///
+/// 默认 `admin` 是**兼容性要求**：存量 Key 升级前都能管管理面，迁移不能把它们
+/// 静默降权（终端用户的模型调用会 401、脚本会 403）。新建走显式值，缺省
+/// `user` 在 `api::keys_api` 落地；读侧对缺失 `role` 的条目仍兜底成 `admin`
+/// （配置文件形态 / 旧备份恢复都可能没有这一列）。
+pub const SCHEMA_VERSION: i64 = 50;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1268,8 +1284,49 @@ fn apply_version(
         // v49：安装记录补回滚归档摘要（见 V49_SCHEMA 与 v49 的 helper）。
         // ALTER 没有 IF NOT EXISTS，helper 里先查 PRAGMA 再加。
         49 => v49_upgrade_install_archive_digest(conn),
+        // v50：网关 Key 补显式角色（对 kv.apiKeys 的 JSON 数据迁移，见
+        // SCHEMA_VERSION 的 v50 段；不是 ALTER TABLE）。
+        50 => v50_upgrade_api_key_roles(conn),
         _ => Ok(()),
     }
+}
+
+/// 版本 50：给 `kv.apiKeys` 里每条老 Key 补 `"role":"admin"`。
+///
+/// 幂等：已经有 `role` 的条目一个字节都不改；没有 `apiKeys` 键（全新库 / 从没
+/// 配过 Key）直接返回。解析失败**不阻断迁移**：配置 JSON 坏掉时让启动继续
+/// （读侧本来就会退回「没有 Key」的空表），而不是把用户挡在门外；下一次保存
+/// 会以合法形态覆盖它。
+fn v50_upgrade_api_key_roles(conn: &Connection) -> rusqlite::Result<()> {
+    let stored: Option<String> = conn
+        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&stored) else {
+        return Ok(());
+    };
+    let Some(items) = value.as_array_mut() else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for item in items {
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        if !object.contains_key("role") {
+            object.insert("role".to_string(), serde_json::json!("admin"));
+            changed = true;
+        }
+    }
+    if changed {
+        conn.execute(
+            "UPDATE kv SET value = ?1 WHERE key = 'apiKeys'",
+            [value.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 /// 版本 49：为 `plugin_store_installs` 补 `archive_sha256`（回滚归档摘要）。

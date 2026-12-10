@@ -131,5 +131,9 @@
   "； 修改后立即生效，本程序自身会自动使用第一把启用的 Key。每把 Key 可单独限制": "; changes take effect immediately, and this app itself automatically uses the first enabled key. Each key can restrict ",
   "；一把启用的 Key 都没有时不鉴权。": "",
   "；修改后立即生效。模型测试、助手和日活保活必须选择 Key，受限 Key 不能访问管理接口。每把 Key 可单独限制": "; changes take effect immediately. Model tests, the assistant, and daily keepalive must use a selected Key. Restricted Keys cannot access management endpoints. Each Key can separately restrict ",
-  "；当前必须带 Key。": "; an enabled Key is required."
+  "；当前必须带 Key。": "; an enabled Key is required.",
+  "仅调用模型": "Model access only",
+  "管理员": "Administrator",
+  "仅调模型": "Model only",
+  "仅调用模型的 Key 只能调用模型接口，不能访问管理面；管理员 Key 可读写全部管理接口。": "Model-only keys can call model endpoints but cannot access the management API; administrator keys have full read/write access to the management API."
 }
