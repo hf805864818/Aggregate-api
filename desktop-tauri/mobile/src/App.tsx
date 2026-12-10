@@ -28,6 +28,7 @@ import {
 } from './views/SettingsSheets'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
+import { PluginStoreView } from './views/PluginStoreView'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
@@ -66,6 +67,9 @@ function ActiveSheetHost() {
       return <NotificationSheet onClose={close} />
     case 'oauth':
       return <OauthSheet onClose={close} />
+    case 'plugin-store':
+      // 整屏覆盖层，不走 BottomSheet：商店是列表 → 详情两级，抽屉高度压不住。
+      return <PluginStoreView onClose={close} />
     case 'pricing':
       return (
         <PricingSheet

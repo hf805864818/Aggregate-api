@@ -1,0 +1,604 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { t } from '../core/i18n'
+import {
+  describePluginStoreError,
+  fetchPluginCatalog,
+  fetchPluginDetail,
+  installPlugin,
+  isRetriableFailure,
+  rollbackPlugin,
+  uninstallPlugin,
+  updatePlugin,
+  type PluginStoreDetail,
+  type PluginStoreFailure,
+  type PluginStoreItem,
+} from '../core/plugin-store'
+import { store } from '../core/store'
+import {
+  CommonScaffold,
+  EmptyBlock,
+  ListGroup,
+  ListItem,
+  TonalChip,
+  TonalIconButton,
+} from '../ui/components'
+import { GlyphIcon } from '../ui/icons'
+
+/**
+ * S3 插件商店 —— 手机端界面（列表 + 详情）。
+ *
+ * ── 为什么整屏覆盖而不是 BottomSheet ────────────────────────────
+ * 商店是「目录 → 详情」两级，详情里还有 README 与权限清单；塞进底部抽屉会让
+ * 抽屉高度和内容互相拉扯。这里用 `position: fixed` 覆盖层，内部仍是
+ * `CommonScaffold`，所以顶部栏、返回手势与其它页面完全一致。
+ *
+ * ── 权限为什么要单独一路数据 ────────────────────────────────────
+ * 目录接口只保证 `id/name/version/summary/installed/installedVersion/
+ * updateAvailable/verified/source`，**不含 permissions**。可权限恰恰是装之前
+ * 最该看的东西，藏到详情里等于默认用户不会看。所以列表这边对「目录没带权限」
+ * 的条目补读一次详情，把权限数量提到行首角标（见 `probePermissions`）。
+ * 补读有上限，不为一屏列表打上百个请求。
+ *
+ * ── 动作的状态机 ────────────────────────────────────────────────
+ * 同一时刻只允许一个动作在跑（`busy` 只有一个），按钮全部禁用 —— 商店的
+ * 安装/更新/回滚/卸载改的是同一份磁盘状态，允许并发只会把服务端推到 409。
+ * 动作成功后重拉目录与详情：`installedVersion` 只有服务端知道，本地改状态
+ * 迟早和服务端对不上。
+ */
+
+/** 补读权限的上限：一屏列表最多这么多条，超出的等用户点进详情再看。 */
+const PERMISSION_PROBE_LIMIT = 24
+/** 补读并发的详情请求数。 */
+const PERMISSION_PROBE_CONCURRENCY = 3
+
+type ActionKind = 'install' | 'update' | 'rollback' | 'uninstall'
+
+type BusyState = { id: string; kind: ActionKind } | null
+
+function isAbort(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError'
+}
+
+function busyLabel(kind: ActionKind): string {
+  switch (kind) {
+    case 'install':
+      return t('安装中…')
+    case 'update':
+      return t('更新中…')
+    case 'rollback':
+      return t('回滚中…')
+    default:
+      return t('卸载中…')
+  }
+}
+
+/** `source` 是服务端给的枚举串，已知值翻成文案，未知值原样显示。 */
+function sourceLabel(source: string): string {
+  if (!source) return ''
+  if (source === 'builtin') return t('内置')
+  if (source === 'local') return t('本地')
+  if (source === 'registry' || source === 'remote' || source === 'store') return t('插件源')
+  return source
+}
+
+export function PluginStoreView({ onClose }: { onClose: () => void }) {
+  const [items, setItems] = useState<PluginStoreItem[]>([])
+  const [loading, setLoading] = useState(true)
+  const [listError, setListError] = useState<PluginStoreFailure | null>(null)
+
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [detail, setDetail] = useState<PluginStoreDetail | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailError, setDetailError] = useState<PluginStoreFailure | null>(null)
+
+  const [busy, setBusy] = useState<BusyState>(null)
+  const [actionError, setActionError] = useState<PluginStoreFailure | null>(null)
+  const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
+  const [readmeOpen, setReadmeOpen] = useState(false)
+
+  /** id → 权限清单。目录带来的直接用，没带的靠补读填。 */
+  const [permissionsById, setPermissionsById] = useState<Record<string, PluginStoreItem['permissions']>>({})
+  const probedRef = useRef<Set<string>>(new Set())
+
+  const selectedItem = selectedId ? items.find(item => item.id === selectedId) || null : null
+
+  /* ─── 目录 ───────────────────────────────────────────── */
+
+  const loadCatalog = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true)
+    setListError(null)
+    try {
+      const next = await fetchPluginCatalog(signal)
+      if (signal?.aborted) return
+      setItems(next)
+    } catch (error) {
+      if (isAbort(error)) return
+      setListError(describePluginStoreError(error))
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadCatalog(controller.signal)
+    return () => controller.abort()
+  }, [loadCatalog])
+
+  /**
+   * 目录的最新快照。
+   *
+   * 详情 effect 只以 `selectedId` 为依赖（目录一刷新就重读详情会和服务端多打一轮），
+   * 但详情回来时要拿目录里的 `source` 兜底，所以走 ref 取当次最新值，不进依赖数组。
+   */
+  const itemsRef = useRef<PluginStoreItem[]>([])
+  useEffect(() => {
+    itemsRef.current = items
+  }, [items])
+
+  /* ─── 详情 ───────────────────────────────────────────── */
+
+  useEffect(() => {
+    if (!selectedId) {
+      setDetail(null)
+      setDetailError(null)
+      setDetailLoading(false)
+      setReadmeOpen(false)
+      return
+    }
+    const controller = new AbortController()
+    setDetailLoading(true)
+    setDetailError(null)
+    setActionError(null)
+    setConfirmUninstall(null)
+    setReadmeOpen(false)
+    void fetchPluginDetail(selectedId, controller.signal)
+      .then(next => {
+        if (controller.signal.aborted) return
+        // 详情接口不带 `source`（只有目录带）。不补一下，列表上写的「本地」会在详情里
+        // 凭空消失，看起来像两个数据源。用当前条目的来源兜住。
+        const fallbackSource = itemsRef.current.find(item => item.id === next.id)?.source || ''
+        setDetail({ ...next, source: next.source || fallbackSource })
+        if (next.permissions.length > 0) {
+          setPermissionsById(prev => ({ ...prev, [next.id]: next.permissions }))
+        }
+      })
+      .catch(error => {
+        if (isAbort(error) || controller.signal.aborted) return
+        setDetailError(describePluginStoreError(error))
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setDetailLoading(false)
+      })
+    return () => controller.abort()
+  }, [selectedId])
+
+  /* ─── 权限补读 ───────────────────────────────────────── */
+
+  useEffect(() => {
+    const targets = items
+      .filter(item => item.permissions.length === 0 && !probedRef.current.has(item.id))
+      .slice(0, PERMISSION_PROBE_LIMIT)
+    if (targets.length === 0) return
+
+    const controller = new AbortController()
+    let cancelled = false
+    const queue = [...targets]
+
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const next = queue.shift()
+        if (!next || cancelled) return
+        probedRef.current.add(next.id)
+        try {
+          const fetched = await fetchPluginDetail(next.id, controller.signal)
+          if (cancelled) return
+          if (fetched.permissions.length > 0) {
+            setPermissionsById(prev => ({ ...prev, [fetched.id]: fetched.permissions }))
+          }
+        } catch {
+          // 补读只为列表角标：失败就退回「详情里再看」，不弹错误、不打断列表。
+        }
+      }
+    }
+
+    void Promise.all(
+      Array.from({ length: PERMISSION_PROBE_CONCURRENCY }, () => worker()),
+    )
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [items])
+
+  /* ─── 动作 ───────────────────────────────────────────── */
+
+  const runAction = async (kind: ActionKind, item: PluginStoreItem): Promise<void> => {
+    if (busy) return
+    setBusy({ id: item.id, kind })
+    setActionError(null)
+    try {
+      if (kind === 'install') {
+        await installPlugin(item.id, item.version || undefined)
+        store.toast(t('已安装 {name}', { name: item.name }), 'success')
+      } else if (kind === 'update') {
+        await updatePlugin(item.id)
+        store.toast(t('已更新 {name}', { name: item.name }), 'success')
+      } else if (kind === 'rollback') {
+        await rollbackPlugin(item.id)
+        store.toast(t('已回滚 {name}', { name: item.name }), 'success')
+      } else {
+        await uninstallPlugin(item.id)
+        store.toast(t('已卸载 {name}', { name: item.name }), 'success')
+      }
+      setConfirmUninstall(null)
+      await loadCatalog()
+      if (selectedId === item.id) {
+        const refreshed = await fetchPluginDetail(item.id).catch(() => null)
+        if (refreshed) setDetail(refreshed)
+      }
+    } catch (error) {
+      if (isAbort(error)) return
+      const failure = describePluginStoreError(error)
+      setActionError(failure)
+      store.toast(failure.message, 'danger')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  /* ─── 渲染：权限角标 ─────────────────────────────────── */
+
+  const permissionCountOf = (item: PluginStoreItem): number => {
+    const known = permissionsById[item.id]
+    return (known || item.permissions).length
+  }
+
+  const renderPermissionBadge = (item: PluginStoreItem, compact: boolean) => {
+    const count = permissionCountOf(item)
+    if (count === 0) return null
+    return (
+      <span className={`fc-plugin-perm-chip ${compact ? 'is-compact' : ''}`}>
+        <GlyphIcon name='shield' size={compact ? 11 : 12} />
+        <span>{t('{count} 项权限', { count })}</span>
+      </span>
+    )
+  }
+
+  /* ─── 渲染：列表 ─────────────────────────────────────── */
+
+  const renderList = () => {
+    if (listError) {
+      return (
+        <EmptyBlock
+          icon='alert'
+          title={listError.message}
+          description={listError.detail || undefined}
+          action={
+            isRetriableFailure(listError) ? (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                disabled={loading}
+                onClick={() => void loadCatalog()}
+              >
+                {t('重试')}
+              </button>
+            ) : null
+          }
+        />
+      )
+    }
+    if (loading && items.length === 0) {
+      return <EmptyBlock icon='cube' title={t('正在读取插件目录…')} />
+    }
+    if (items.length === 0) {
+      return (
+        <EmptyBlock
+          icon='cube'
+          title={t('插件目录还是空的')}
+          description={t('网关还没有公布任何可安装的插件')}
+          action={
+            <button
+              type='button'
+              className='fc-btn is-tonal is-sm is-pill'
+              onClick={() => void loadCatalog()}
+            >
+              {t('刷新')}
+            </button>
+          }
+        />
+      )
+    }
+    return (
+      <ListGroup>
+        {items.map(item => {
+          const pending = busy && busy.id === item.id ? busy.kind : null
+          return (
+            <button
+              key={item.id}
+              type='button'
+              className='fc-plugin-row'
+              onClick={() => setSelectedId(item.id)}
+            >
+              <div className='fc-plugin-row-head'>
+                <span className='fc-plugin-row-name'>{item.name}</span>
+                {item.version ? <span className='fc-plugin-row-version'>v{item.version}</span> : null}
+                {item.verified ? (
+                  <TonalChip tone='success'>{t('已验证')}</TonalChip>
+                ) : (
+                  // 未验证用中性色：后端的 verified 是「已装包的签名状态」，没装的
+                  // 插件必然是 false —— 给它 warning 色等于把「还没装」说成「签名有问题」。
+                  <TonalChip>{t('未验证')}</TonalChip>
+                )}
+              </div>
+              {item.summary ? <div className='fc-plugin-row-summary'>{item.summary}</div> : null}
+              <div className='fc-plugin-row-foot'>
+                {renderPermissionBadge(item, true)}
+                {item.source ? (
+                  <span className='fc-plugin-row-source'>{sourceLabel(item.source)}</span>
+                ) : null}
+                <span className='fc-plugin-row-state'>
+                  {pending ? (
+                    <span className='fc-plugin-pending'>{busyLabel(pending)}</span>
+                  ) : item.updateAvailable && item.installedVersion ? (
+                    <TonalChip tone='primary'>
+                      {t('可更新 {from} → {to}', {
+                        from: item.installedVersion,
+                        to: item.version || '—',
+                      })}
+                    </TonalChip>
+                  ) : item.installed ? (
+                    <TonalChip tone='success'>
+                      {item.installedVersion
+                        ? t('已安装 {version}', { version: item.installedVersion })
+                        : t('已安装')}
+                    </TonalChip>
+                  ) : (
+                    <span className='fc-plugin-row-installable'>{t('可安装')}</span>
+                  )}
+                </span>
+                <GlyphIcon name='chevron-right' size={15} />
+              </div>
+            </button>
+          )
+        })}
+      </ListGroup>
+    )
+  }
+
+  /* ─── 渲染：详情 ─────────────────────────────────────── */
+
+  const renderDetail = () => {
+    const item = detail || selectedItem
+    if (!item) return <EmptyBlock icon='cube' title={t('插件已不在目录里')} />
+
+    const permissions = (detail?.permissions.length ? detail.permissions : permissionsById[item.id]) || item.permissions
+    const readme = detail?.readme || ''
+    const pending = busy && busy.id === item.id ? busy.kind : null
+    const disabled = Boolean(busy)
+
+    return (
+      <>
+        <div className='fc-plugin-hero'>
+          <div className='fc-plugin-hero-head'>
+            <span className='fc-plugin-row-name is-large'>{item.name}</span>
+            {item.version ? <span className='fc-plugin-row-version'>v{item.version}</span> : null}
+          </div>
+          <div className='fc-plugin-hero-chips'>
+            {item.verified ? (
+              <TonalChip tone='success'>{t('已验证')}</TonalChip>
+            ) : (
+              <TonalChip>{t('未验证')}</TonalChip>
+            )}
+            {item.installed ? (
+              <TonalChip tone='primary'>
+                {item.installedVersion
+                  ? t('已安装 {version}', { version: item.installedVersion })
+                  : t('已安装')}
+              </TonalChip>
+            ) : null}
+            {item.updateAvailable ? <TonalChip tone='warning'>{t('有新版本')}</TonalChip> : null}
+            {item.source ? <TonalChip>{sourceLabel(item.source)}</TonalChip> : null}
+          </div>
+          {item.summary ? <div className='fc-plugin-hero-summary'>{item.summary}</div> : null}
+        </div>
+
+        {detailLoading ? (
+          <div className='fc-plugin-note'>{t('正在读取插件详情…')}</div>
+        ) : null}
+
+        {detailError ? (
+          <div className='fc-plugin-error'>
+            <GlyphIcon name='alert' size={14} />
+            <div>
+              <div>{detailError.message}</div>
+              {detailError.detail ? <div className='fc-plugin-error-detail'>{detailError.detail}</div> : null}
+            </div>
+          </div>
+        ) : null}
+
+        <div className='fc-plugin-actions'>
+          {item.installed ? (
+            <>
+              {item.updateAvailable ? (
+                <button
+                  type='button'
+                  className='fc-btn is-primary is-sm is-pill'
+                  disabled={disabled}
+                  onClick={() => void runAction('update', item)}
+                >
+                  {pending === 'update' ? t('更新中…') : t('更新')}
+                </button>
+              ) : (
+                <button
+                  type='button'
+                  className='fc-btn is-tonal is-sm is-pill'
+                  disabled
+                  title={t('已经是最新版本')}
+                >
+                  {t('已是最新')}
+                </button>
+              )}
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                disabled={disabled}
+                onClick={() => void runAction('rollback', item)}
+              >
+                {pending === 'rollback' ? t('回滚中…') : t('回滚')}
+              </button>
+              {confirmUninstall === item.id ? (
+                <>
+                  <button
+                    type='button'
+                    className='fc-btn is-danger is-sm is-pill'
+                    disabled={disabled}
+                    onClick={() => void runAction('uninstall', item)}
+                  >
+                    {pending === 'uninstall' ? t('卸载中…') : t('确认卸载')}
+                  </button>
+                  <button
+                    type='button'
+                    className='fc-btn is-sm is-pill'
+                    disabled={disabled}
+                    onClick={() => setConfirmUninstall(null)}
+                  >
+                    {t('取消')}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type='button'
+                  className='fc-btn is-danger is-sm is-pill'
+                  disabled={disabled}
+                  onClick={() => setConfirmUninstall(item.id)}
+                >
+                  {t('卸载')}
+                </button>
+              )}
+            </>
+          ) : (
+            <button
+              type='button'
+              className='fc-btn is-primary is-sm is-pill'
+              disabled={disabled}
+              onClick={() => void runAction('install', item)}
+            >
+              {pending === 'install' ? t('安装中…') : t('安装')}
+            </button>
+          )}
+        </div>
+
+        {actionError ? (
+          <div className='fc-plugin-error'>
+            <GlyphIcon name='alert' size={14} />
+            <div>
+              <div>{actionError.message}</div>
+              {actionError.detail ? (
+                <div className='fc-plugin-error-detail'>{actionError.detail}</div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        <div className='fc-plugin-perm-block'>
+          <div className='fc-plugin-block-head'>
+            <span className='fc-plugin-block-title'>
+              <GlyphIcon name='shield' size={14} />
+              {t('权限')}
+            </span>
+            <span className='fc-plugin-block-count'>
+              {permissions.length > 0 ? t('共 {count} 项', { count: permissions.length }) : t('未声明')}
+            </span>
+          </div>
+          {permissions.length === 0 ? (
+            <div className='fc-plugin-note'>{t('这个插件没有声明任何权限')}</div>
+          ) : (
+            <>
+              <div className='fc-plugin-note'>
+                {t('以下是插件向宿主声明的能力标识，安装前逐条确认能接受。')}
+              </div>
+              <ul className='fc-plugin-perm-list'>
+                {permissions.map(permission => (
+                  <li key={permission.id} className='fc-plugin-perm-item'>
+                    <span className='fc-plugin-perm-bullet'>
+                      <GlyphIcon name='shield' size={12} />
+                    </span>
+                    <div className='fc-plugin-perm-body'>
+                      {/* 能力标识本身（`http.v1` 这类）是服务端声明的原文，照抄不改写：
+                          它是清单里逐字比对的那一项，翻译过的名字反而对不上号。 */}
+                      <div className='fc-plugin-perm-label fc-mono'>{permission.label}</div>
+                      {permission.detail ? (
+                        <div className='fc-plugin-perm-detail'>{permission.detail}</div>
+                      ) : null}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+
+        {readme ? (
+          <div className='fc-plugin-readme-block'>
+            <button
+              type='button'
+              className='fc-plugin-block-head is-button'
+              onClick={() => setReadmeOpen(open => !open)}
+            >
+              <span className='fc-plugin-block-title'>
+                <GlyphIcon name='terminal' size={14} />
+                {t('说明文档')}
+              </span>
+              <span className='fc-plugin-block-count'>
+                {readmeOpen ? t('收起') : t('展开')}
+                <GlyphIcon name={readmeOpen ? 'chevron-down' : 'chevron-right'} size={13} />
+              </span>
+            </button>
+            {readmeOpen ? (
+              <div className='fc-plugin-readme'>{readme}</div>
+            ) : (
+              <div className='fc-plugin-readme is-clamped' onClick={() => setReadmeOpen(true)}>
+                {readme}
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        <ListItem
+          icon='cube'
+          title={t('插件 ID')}
+          subtitle={item.id}
+          trailing={<span className='fc-mono'>{item.version ? `v${item.version}` : ''}</span>}
+        />
+      </>
+    )
+  }
+
+  const title = selectedItem || detail ? (detail?.name || selectedItem?.name || t('插件商店')) : t('插件商店')
+
+  const scaffold = (
+    <div className='fc-plugin-store-overlay'>
+      <CommonScaffold
+        title={title}
+        onBack={selectedId ? () => setSelectedId(null) : onClose}
+        actions={
+          selectedId ? null : (
+            <TonalIconButton
+              icon='refresh'
+              label={loading ? t('读取中') : t('刷新')}
+              disabled={loading}
+              onClick={() => void loadCatalog()}
+            />
+          )
+        }
+      >
+        {selectedId ? renderDetail() : renderList()}
+      </CommonScaffold>
+    </div>
+  )
+
+  return typeof document !== 'undefined' ? createPortal(scaffold, document.body) : scaffold
+}
