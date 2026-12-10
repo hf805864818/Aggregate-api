@@ -8,6 +8,7 @@ import {
   type LocalGatewayStatus,
 } from '../core/local-gateway'
 import { store } from '../core/store'
+import { nativePlatform } from '../core/servers'
 import { ListGroup, ListItem, SectionHeader, TonalChip } from '../ui/components'
 
 /** 启动请求被接受后按这个间隔读 status()；2.5s 一次，5s 内没起来就如实报超时。 */
@@ -38,15 +39,16 @@ async function waitForGatewayRunning(initial: LocalGatewayStatus): Promise<Local
 }
 
 /**
- * 设置页「本机网关」一节（Android）。
+ * 设置页「本机网关」一节（Android / iOS，两端同一份插件契约）。
  *
  * ── 不自动启动 ──────────────────────────────────────────────
  * 只在用户点「启动」时调 `LocalGateway.start(...)`。理由很实在：跑起来就是常驻
  * 进程 + 3065 端口监听，用户没点过就开，等于替他做了个耗电决定。
  *
  * ── available 是「编没编进去」，不是「跑没跑」 ────────────────
- * 为 false 时（老安装包 / 没打 jniLibs / iOS）按钮直接禁用，并说明原因；
- * 不让用户点了才知道。「跑没跑」看 `running`。
+ * 为 false 时（老安装包 / 没打 jniLibs / iOS 的 IPA 没链上静态库）按钮直接禁用，
+ * 并说明**缺的是哪一份库**；不让用户点了才知道。「跑没跑」看 `running`。
+ * iOS 用户在这一节就能确认「这个包只能用网关服务器」，不必再回首装页试一遍。
  */
 export function LocalGatewaySection() {
   const [status, setStatus] = useState<LocalGatewayStatus | null>(null)
@@ -100,11 +102,18 @@ export function LocalGatewaySection() {
     }
   }
 
+  // 不可用的原因按平台说：iOS 缺的是静态库 `.a`、Android 缺的是动态库 `.so`，
+  // 两种包的补救方式完全不同，一句笼统的「不支持」帮不到任何一边的人。
+  const missingLibraryNote =
+    nativePlatform() === 'ios'
+      ? t('内嵌网关不可用：当前安装包未链接 libagent2api_server.a，只能用网关服务器。')
+      : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
+
   const subtitle = !status
     ? t('正在读取本机网关状态…')
     : status.available
       ? `${LOCAL_GATEWAY_BASE} · ${status.running ? t('运行中') : t('未启动')}`
-      : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
+      : missingLibraryNote
 
   return (
     <>

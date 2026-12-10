@@ -30,9 +30,10 @@ import { DashboardCard, ListGroup, ListItem, TonalChip } from '../ui/components'
  *   later   稍后：直接进主界面，由 `ConnectionBanner` 挂一条「还没有接入方式」。
  *
  * ── 能不能选本机，是安装包决定的 ─────────────────────────────
- * `available=false` 表示这个包里没打进 native 库（缺 .so 或 ABI 不匹配），
- * 此时任何 start 都会失败，所以整行禁用并把原因写在副标题里；iOS 没有内嵌
- * 网关，文案单独说清楚，别让人以为是「装坏了」。
+ * `available=false` 表示这个包里没有可用的 native 库（Android 缺 .so / ABI 不匹配，
+ * iOS 是 IPA 没链上 `libagent2api_server.a`），此时任何 start 都会失败，所以整行
+ * 禁用并把原因写在副标题里。两端走的是同一条判断 —— iOS 不是「永不支持」，而是
+ * 「这个包装没装」：链了静态库的 IPA 上这一行照常可点，没链的包上写清缺的是哪一份库。
  */
 
 export function ModePickerView() {
@@ -42,8 +43,9 @@ export function ModePickerView() {
 
   const native = isPackaged()
   const platform = nativePlatform()
-  // iOS 目前没有内嵌网关：即便将来插件名对上了，也不在本版的可用范围内。
-  const localReady = native && platform === 'android' && status?.available === true
+  // iOS 与 Android 同一判据：插件在包里、native 库可用。iOS 上 `available`
+  // 等价于「IPA 有没有链上 libagent2api_server.a」，所以不按平台写死。
+  const localReady = native && status?.available === true
   const localRunning = localReady && status?.running === true
 
   useEffect(() => {
@@ -58,9 +60,11 @@ export function ModePickerView() {
 
   const localHint = (): string => {
     if (!native) return t('网页版没有本机网关，请用网关服务器')
-    if (platform === 'ios') return t('iOS 本机网关尚未支持，请用网关服务器')
     if (!status) return t('正在检查本机网关…')
     if (status.available) return t('在手机上直接跑网关，不需要再找一台服务器')
+    // 不可用的原因按平台说：iOS 缺的是静态库 .a、Android 缺的是动态库 .so，
+    // 两种包的补救方式不同，一句笼统的「不支持」帮不到任何一边的人。
+    if (platform === 'ios') return t('当前安装包未链接内嵌网关')
     return t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
   }
 
@@ -135,7 +139,7 @@ export function ModePickerView() {
                   ) : localRunning ? (
                     <TonalChip tone='success'>{t('运行中')}</TonalChip>
                   ) : localReady || !status ? undefined : (
-                    <TonalChip tone='warning'>{t('尚未支持')}</TonalChip>
+                    <TonalChip tone='warning'>{t('不可用')}</TonalChip>
                   )
                 }
                 chevron={localReady && !starting}
