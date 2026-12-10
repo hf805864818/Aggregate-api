@@ -1589,11 +1589,40 @@ fn attach_cors(headers: &mut axum::http::HeaderMap) {
     }
 }
 
+/// `role=user` 的 Key 在管理面上的**全部**例外。
+///
+/// 只有两类：模型端点本身（由 `model_access::is_model_endpoint` 定义），以及
+/// 两条只读入口 —— `/api/profiles` 读、`/api/plugin-store/*` 读。其余管理面
+/// （keys / config / accounts / logs / routing / update …）一律 403。
+///
+/// 为什么按方法而不是按路径细分：新增的写接口只要挂在 `/api/*` 上就自动被
+/// 拒绝，不会出现「新加的写接口忘了加校验」；只读例外也必须是 GET/HEAD/OPTIONS，
+/// 同一路径的 POST/PATCH/DELETE 仍然落到 403。
+fn user_key_may_access(method: &Method, path: &str) -> bool {
+    if api::model_access::is_model_endpoint(path) {
+        return true;
+    }
+    let read = matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS);
+    read && (path == "/api/profiles"
+        || path == "/api/profiles/"
+        || path.starts_with("/api/plugin-store/"))
+}
+
 /// 模型调用必须携带有效网关 Key，管理员会话不能代替模型鉴权。
-/// 管理接口另认可管理员会话；受限 Key 没有管理权限。
-/// `/v1/models` 是独立的只读探针：不带 Key 可读取，携带 Key 时必须有效。
+/// 管理接口另认可管理员会话或 `role=admin` 的网关 Key。
+///
+/// ── 角色闸门（schema v50）─────────────────────────────────────
+/// 一把 `role=user` 的 Key 只能调模型端点，外加两条只读管理面：
+/// `/api/profiles`（读）与 `/api/plugin-store/*`（只读）。其余 `/api/*`
+/// 一律 403 —— 尤其是 `/api/keys`、`/api/config`、`/api/accounts`，它们
+/// 没有各自的二次闸门，必须在这里拦住。判据是**显式角色**，不再是历史上
+/// 的「没设限制 = 管理员」（后者让默认 Key 直接拿到管理面，见 S-40）。
+///
+/// `role=admin` 与管理员会话读写全通；环境变量 Key 走 `scope = None`，
+/// `key_scope::effective_role` 把它判成 admin（兼容既有部署的显式取舍）。
 async fn require_api_key(mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
+    let method = request.method().clone();
     if path.starts_with("/v1/") {
         // `GET /v1/responses` 是 WebSocket 握手入口（或返回 426 的普通探针），
         // 握手阶段只验 Key 有效性，不预占单次调用的用量租约；每轮真实
@@ -1650,10 +1679,13 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     let panel_session = crate::server::access::session_valid(request.headers());
     if !panel_session {
         if let Some(access) = &model_access {
-            let restricted = access.scope.as_ref().is_some_and(crate::server::core::key_scope::KeyScope::is_restricted);
-            if restricted && !api::model_access::is_model_endpoint(&path) {
-                return errors::GatewayError::with_status(403, "受限 API Key 不能访问管理接口，请使用管理员会话登录")
-                    .with_code("management_access_denied").payload_response();
+            let role = crate::server::core::key_scope::effective_role(access.scope.as_ref());
+            if !role.is_admin() && !user_key_may_access(&method, &path) {
+                return errors::GatewayError::with_status(
+                    403,
+                    "该 API Key 是只读角色（role=user），只能调用模型接口；管理面写操作请使用管理员会话或 role=admin 的 Key",
+                )
+                .with_code("management_access_denied").payload_response();
             }
         }
     }

@@ -324,6 +324,15 @@ function KeysPage() {
               <span className='keys-name-text' title={k.name || t('未命名')}>
                 {k.name || t('未命名')}
               </span>
+              {k.role === 'admin' ? (
+                <Badge shape='tag' variant='brand' className='px-1.5 text-[10px]'>
+                  {t('管理员')}
+                </Badge>
+              ) : (
+                <Badge shape='tag' variant='outline' className='px-1.5 text-[10px]'>
+                  {t('仅调模型')}
+                </Badge>
+              )}
               {!enabled ? (
                 <Badge shape='tag' variant='outline' className='px-1.5 text-[10px]'>
                   {t('已停用')}

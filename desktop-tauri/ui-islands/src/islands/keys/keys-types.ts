@@ -5,6 +5,8 @@ export type UsageLimitMode = 'none' | UsageLimitMetric
 export type LimitPeriodKey = 'daily' | 'weekly' | 'monthly' | 'total'
 export type TokenUnit = 'unit' | 'wan' | 'yi'
 export type KeyStatusFilter = 'all' | 'enabled' | 'disabled' | 'limited'
+/** 网关 Key 的显式角色；schema v50 起落盘字段，缺省 user（老 Key 迁移为 admin）。 */
+export type KeyRole = 'user' | 'admin'
 
 export const MAX_KEY_CONCURRENT = 10_000
 export const CONCURRENCY_PRESETS: readonly (number | null)[] = [null, 1, 3, 5, 10]
@@ -40,6 +42,8 @@ export type KeyEntry = {
   masked?: string
   enabled?: boolean
   createdAt?: number
+  /** 显式角色；后端老 Key 迁移为 admin，新 Key 默认 user */
+  role?: KeyRole
   allowedProviders?: string[]
   allowedModels?: string[]
   /** 同一时刻最多并发请求数；null 或 0 = 不限制 */
@@ -66,6 +70,7 @@ export type KeysBridge = {
   createKey(payload: {
     name: string
     key?: string
+    role: KeyRole
     allowedProviders: string[]
     allowedModels: string[]
     maxConcurrent?: number | null
@@ -76,6 +81,7 @@ export type KeysBridge = {
     patch: {
       name?: string
       enabled?: boolean
+      role?: KeyRole
       allowedProviders?: string[]
       allowedModels?: string[]
       maxConcurrent?: number | null

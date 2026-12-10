@@ -231,14 +231,14 @@ impl Harness {
             .to_string()
     }
 
-    fn key(&self, key: &str, providers: &[&str], models: &[&str]) {
+    fn key(&self, key: &str, providers: &[&str], models: &[&str], role: &str) {
         let mut keys = config::current()
             .raw()
             .get("apiKeys")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        keys.push(json!({"id":key,"name":key,"key":key,"enabled":true,"allowedProviders":providers,"allowedModels":models}));
+        keys.push(json!({"id":key,"name":key,"key":key,"enabled":true,"role":role,"allowedProviders":providers,"allowedModels":models}));
         config::replace_api_keys(json!(keys));
     }
 
@@ -446,25 +446,26 @@ async fn request_json_headers(
     (status, parsed)
 }
 
-/// A2A-PLATFORM S-32：`/api/profiles*` 读=任意已认证，写=owner/admin。
+/// A2A-PLATFORM S-32 / S-40：`/api/profiles*` 读=任意已认证，写=会话或
+/// `role=admin` 的 Key。
 ///
-/// 普通角色用「有效网关 Key」代表（程序凭证）；owner/admin 用桌面壳签发的
-/// 本机会话代表（`x-panel-token`，与网页管理员的会话走 `session_valid`
-/// 同一判定）。断言直接打在 HTTP 状态码上：读 200、普通角色写 403、
-/// owner 写落到 handler 成功路径。
+/// 普通角色用「有效网关 Key」代表（程序凭证）；admin 用 `role=admin` 的 Key
+/// 与桌面壳签发的本机会话（`x-panel-token`，与网页管理员的会话走
+/// `session_valid` 同一判定）。断言直接打在 HTTP 状态码上：读 200、
+/// `role=user` 写 403、admin 写落到 handler 成功路径。
 #[test]
-fn profiles_write_requires_session_or_unrestricted_key() {
+fn profiles_write_requires_session_or_admin_key() {
     crate::test_support::isolated(
         concat!(
             module_path!(),
-            "::profiles_write_requires_session_or_unrestricted_key"
+            "::profiles_write_requires_session_or_admin_key"
         ),
         || {
             crate::test_support::runtime().block_on(async {
                 let harness = Harness::new();
-                harness.key("sk-profiles-reader", &[], &[]);
-                // 受限 Key 必须在建 router 之前登记：router 持的是当时的 Key 表快照。
-                harness.key("sk-profiles-restricted", &[], &["gpt-4o"]);
+                harness.key("sk-profiles-reader", &[], &[], "admin");
+                // role=user 必须在建 router 之前登记：router 持的是当时的 Key 表快照。
+                harness.key("sk-profiles-restricted", &[], &[], "user");
                 let router = http::router(harness.state.clone());
 
                 // 读：任意已认证（网关 Key）→ 200
@@ -478,8 +479,7 @@ fn profiles_write_requires_session_or_unrestricted_key() {
                 .await;
                 assert_eq!(status, StatusCode::OK, "GET /api/profiles 应 200: {body}");
 
-                // 写：不受限 Key → 放行（S6-07 的新契约：不受限 Key 视作 admin，
-                // 兼容模式与脚本自动化沿用这条通道）
+                // 写：role=admin Key → 放行
                 let (status, body) = request_json(
                     &router,
                     "POST",
@@ -495,10 +495,10 @@ fn profiles_write_requires_session_or_unrestricted_key() {
                 assert_eq!(
                     status,
                     StatusCode::OK,
-                    "POST /api/profiles（不受限 Key）应 200: {body}"
+                    "POST /api/profiles（role=admin Key）应 200: {body}"
                 );
 
-                // 写：受限 Key → 403（这才是 S-32 要挡的那一类）
+                // 写：role=user Key → 403（S-40 要挡的那一类）
                 let (status, body) = request_json(
                     &router,
                     "POST",
@@ -514,7 +514,7 @@ fn profiles_write_requires_session_or_unrestricted_key() {
                 assert_eq!(
                     status,
                     StatusCode::FORBIDDEN,
-                    "POST /api/profiles（受限 Key）应 403: {body}"
+                    "POST /api/profiles（role=user Key）应 403: {body}"
                 );
                 // 403 由中间件直接返回，不是 management 信封，故只断言状态码。
 
@@ -690,6 +690,7 @@ fn full_lifecycle_bootstrap_maintenance_and_panel_smoke() {
                     "name": "SmokeKey",
                     "key": smoke_key,
                     "enabled": true,
+                    "role": "admin",
                     "allowedProviders": [],
                     "allowedModels": []
                 }]));

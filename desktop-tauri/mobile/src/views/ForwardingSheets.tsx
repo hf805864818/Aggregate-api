@@ -9,6 +9,7 @@ import {
   testModelOnline,
   updateKey,
   type GatewayKey,
+  type GatewayKeyRole,
   type ManageMapping,
   type ManageModel,
   type ModelTestResponse,
@@ -16,6 +17,7 @@ import {
 } from '../core/api'
 import { KeyUsageLimitCard, mobileDraftFromLimit, parseMobileUsageDraft } from './KeyUsageLimitCard'
 import { formatDuration, providerDisplayName } from '../core/format'
+import { t } from '../core/i18n'
 import { store } from '../core/store'
 import {
   BottomSheet,
@@ -441,6 +443,9 @@ export function KeyEditorSheet({
   const isEdit = Boolean(item?.id)
   const [currentItem, setCurrentItem] = useState<GatewayKey | undefined>(item)
   const [name, setName] = useState(item?.name || '')
+  const [role, setRole] = useState<GatewayKeyRole>(() =>
+    item ? (item.role === 'user' ? 'user' : 'admin') : 'user',
+  )
   const [customKey, setCustomKey] = useState('')
   const [allowedProviders, setAllowedProviders] = useState<string[]>(
     () => item?.allowedProviders || [],
@@ -507,6 +512,7 @@ export function KeyEditorSheet({
       if (isEdit && item?.id) {
         await updateKey(item.id, {
           name: name.trim(),
+          role,
           allowedProviders,
           maxConcurrent: parsedConcurrent,
           usageLimit: parsedUsage.value,
@@ -516,6 +522,7 @@ export function KeyEditorSheet({
         await createKey({
           name: name.trim(),
           key: customKey.trim() || undefined,
+          role,
           allowedProviders,
           allowedModels: [],
           maxConcurrent: parsedConcurrent,
@@ -567,6 +574,22 @@ export function KeyEditorSheet({
             placeholder='自定义密钥串（留空则自动随机生成）'
           />
         ) : null}
+      </CommonCard>
+
+      <CommonCard>
+        <div style={{ fontSize: 13, fontWeight: 700 }}>{t('权限')}</div>
+        <ConnectedButtonGroup
+          inCard
+          options={[
+            { id: 'user', label: t('仅调用模型') },
+            { id: 'admin', label: t('管理员') },
+          ]}
+          value={role}
+          onChange={setRole}
+        />
+        <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.5 }}>
+          {t('仅调用模型的 Key 只能调用模型接口，不能访问管理面；管理员 Key 可读写全部管理接口。')}
+        </div>
       </CommonCard>
 
       {providers.length > 0 ? (

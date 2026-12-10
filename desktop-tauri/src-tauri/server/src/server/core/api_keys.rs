@@ -1,7 +1,15 @@
 //! 网关 API Key 列表（config.json 的 `apiKeys` 字段）。
 //!
-//! 形状：`apiKeys: [{id, name, key, enabled, createdAt, allowedProviders, allowedModels}]`。
+//! 形状：`apiKeys: [{id, name, key, enabled, createdAt, role, allowedProviders,
+//! allowedModels}]`。
 //! 模型调用必须命中一把启用、可解密且非空的 Key；没有可用 Key 时拒绝调用。
+//!
+//! ── 角色（schema v50）─────────────────────────────────────────
+//! `role` 是显式权限：`user`（默认，最小权限）或 `admin`（管理面全通）。
+//! 新记录由创建接口显式写入；**老记录没有这个键，读侧按 `admin` 解析**，
+//! 保持升级前「没设限制的 Key 能管管理面」的行为 —— 迁移 v50 会把 `admin`
+//! 显式落盘，但读侧兜底仍然保留，因为配置文件形态（无 DB）与旧备份恢复
+//! 都可能没有这一列。权限矩阵与判定点见 `core::key_scope` 模块头。
 //!
 //! ── 与旧字段 `apiKey` 的关系 ────────────────────────────────
 //! 1.x 只有一把 Key（`apiKey` 字符串）。读侧兼容：`apiKeys` 缺失而 `apiKey` 存在时，
@@ -66,6 +74,7 @@ use serde_json::{json, Map, Value};
 
 use crate::server::config;
 use crate::server::core::crypto::{self, SecretScope};
+use crate::server::core::key_scope::KeyRole;
 use crate::server::core::key_usage::KeyUsageLimit;
 use crate::server::logging;
 
@@ -98,6 +107,8 @@ pub struct ApiKeyEntry {
     pub key: String,
     pub enabled: bool,
     pub created_at: i64,
+    /// 显式角色（`user` / `admin`）。老记录缺失时按 `admin` 读（见模块头）。
+    pub role: KeyRole,
     /// 可用提供商白名单（provider id 字符串）；**空 = 不限制**（见模块头）
     pub allowed_providers: Vec<String>,
     /// 可用模型白名单（**对外模型名**，含映射 alias）；**空 = 不限制**
@@ -262,6 +273,9 @@ impl ApiKeyEntry {
             key,
             enabled: !matches!(value.get("enabled"), Some(Value::Bool(false))),
             created_at: value.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
+            // 读侧宽容：缺失 / 未知值都回到 Admin（老 Key 的既有行为）。
+            // 写入侧只产 "user" / "admin"，见 `to_value`。
+            role: KeyRole::from_stored(value.get("role").and_then(Value::as_str)),
             allowed_providers: string_list(value.get("allowedProviders")),
             allowed_models: string_list(value.get("allowedModels")),
             usage_limit: KeyUsageLimit::from_value(value.get("usageLimit")),
@@ -296,6 +310,7 @@ impl ApiKeyEntry {
             "key": key,
             "enabled": self.enabled,
             "createdAt": self.created_at,
+            "role": self.role.as_str(),
             "allowedProviders": list_value(&self.allowed_providers),
             "allowedModels": list_value(&self.allowed_models),
             "usageLimit": self.usage_limit.as_ref().map(KeyUsageLimit::to_value).unwrap_or(Value::Null),
@@ -316,6 +331,7 @@ impl ApiKeyEntry {
             "masked": mask(&self.key),
             "enabled": self.enabled,
             "createdAt": self.created_at,
+            "role": self.role.as_str(),
             "allowedProviders": list_value(&self.allowed_providers),
             "allowedModels": list_value(&self.allowed_models),
             "usageLimit": self.usage_limit.as_ref().map(KeyUsageLimit::to_value).unwrap_or(Value::Null),
@@ -421,6 +437,8 @@ fn legacy_entry_from_str(stored: &str) -> Option<ApiKeyEntry> {
         key,
         enabled: true,
         created_at: 0,
+        // 旧单 Key 形态是 1.x 的唯一管理凭证，升级后保持管理员语义
+        role: KeyRole::Admin,
         // 旧字段形态的 Key 从来没有白名单概念 —— 空 = 不限制，
         // 与它升级前的行为（放行一切）逐字一致
         allowed_providers: Vec::new(),
@@ -663,13 +681,12 @@ pub fn encrypt_legacy_keys() -> usize {
 
 /// 新增：`key` 为空则自动生成。返回新记录；名称重复不限制，key 重复拒绝。
 ///
-/// 两个白名单随记录一起建（空 = 不限制）。**不在这一层校验 provider id**
-/// 是否在注册表里：那是管理 API（写入侧）的职责 —— 本模块是「存取 + 判定」，
-/// 校验集中在入口可以让「哪些值算合法」只有一处定义，而读侧永远宽容
-/// （见模块头那条硬不变量）。
+/// `role` 由管理 API 显式给出（新建缺省 `user`，见 `api::keys_api`）；
+/// core 层不替调用方做默认，避免「某条内部路径忘了传」时静默造出管理员。
 pub fn add(
     name: &str,
     key: Option<&str>,
+    role: KeyRole,
     allowed_providers: Vec<String>,
     allowed_models: Vec<String>,
     usage_limit: Option<KeyUsageLimit>,
@@ -695,6 +712,7 @@ pub fn add(
         key,
         enabled: true,
         created_at,
+        role,
         allowed_providers,
         allowed_models,
         usage_limit: usage_limit.filter(KeyUsageLimit::is_active),
@@ -724,6 +742,7 @@ pub fn update(
     allowed_models: Option<Vec<String>>,
     usage_limit: Option<Option<KeyUsageLimit>>,
     max_concurrent: Option<Option<u32>>,
+    role: Option<KeyRole>,
 ) -> Result<ApiKeyEntry, String> {
     let mut entries = list();
     let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
@@ -731,6 +750,9 @@ pub fn update(
     };
     if let Some(name) = name {
         entry.name = name.trim().to_string();
+    }
+    if let Some(role) = role {
+        entry.role = role;
     }
     if let Some(enabled) = enabled {
         entry.enabled = enabled;

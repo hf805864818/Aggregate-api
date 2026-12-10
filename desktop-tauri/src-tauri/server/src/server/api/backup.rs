@@ -19,18 +19,15 @@
 //! ── 为什么要给导入单独一道 owner/admin 闸门 ───────────────────────
 //! 整库恢复（`backup_api`）挂在 `protected` 上，也就是「管理员会话**或**任一未受限
 //! 网关 Key」都能调。配置导入不一样：它写的是接入方式与设置，是与「你是谁」相关
-//! 的那部分状态，属于 owner/admin 级别的动作。而本仓的凭证模型里只有两种身份 —
-//! **面板管理员会话**（网页登录 / 桌面壳进程内签发）与**网关 API Key**，没有
-//! `role` 表；所以这里的「owner/admin」落到判据上就是
-//! `access::session_valid`（它同时认本机壳会话与网页 access token）。
-//! 只有 Key 的脚本会被 403 挡住 —— 它仍可以走整库恢复那条老通道，能力没有回退。
+//! 的那部分状态，属于 owner/admin 级别的动作。schema v50 起 Key 有显式角色，
+//! 所以这里的「owner/admin」= **面板管理员会话**（网页登录 / 桌面壳进程内签发）
+//! 或 **`role=admin` 的网关 Key**；`role=user` 的 Key 与匿名请求一律 403。
 //!
 //! ── 导出为什么也要求管理员会话（D4）──────────────────────────────
 //! 导出文档里没有密钥，但有**网关地址 + 账号展示名**（`label` 在没名字时会回落到
-//! email）。这仍然是「这台机器怎么接入、上面有谁」的侦察面：只带一个不受限网关
+//! email）。这仍然是「这台机器怎么接入、上面有谁」的侦察面：只带一把只读网关
 //! Key 的脚本不该能一次拿走。于是 export 与 import 用**同一条判据**
-//! （`access::session_valid`），只带 Key 的调用方在这里拿到 403 —— 它仍能走整库
-//! 备份那条老通道，能力没有回退。
+//! （会话或 `role=admin` Key），与 `http::require_api_key` 的管理面角色闸门同一口径。
 //!
 //! ── 导出为什么也设上限、导入为什么要查 body 大小 ──────────────────
 //! 管理面外层请求体上限是 32MB（见 `http::gateway_router`）。配置文档正常只有
@@ -182,19 +179,24 @@ fn apply_setting(key: &str, value: &serde_json::Value) -> Result<(), String> {
     }
 }
 
-/// owner/admin 闸门：必须是管理员会话（网页 access token 或桌面壳进程内会话）。
+/// owner/admin 闸门：管理员会话（网页 access token / 桌面壳进程内会话）
+/// 或 `role=admin` 的网关 Key（含环境变量 Key，见 `key_scope::effective_role`）。
 ///
-/// 导入与导出共用这一条判据，只有文案里的动作不同。只带网关 Key 的调用方在这里
-/// 被挡 —— 理由与整库恢复的区别见模块头。
+/// 导入与导出共用这一条判据，只有文案里的动作不同。`role=user` 的网关 Key
+/// 在这里 403 —— 与 `http::require_api_key` 的管理面角色闸门同一口径。
 fn require_admin(headers: &HeaderMap, action: &str) -> Option<Response> {
     if crate::server::access::session_valid(headers) {
-        None
-    } else {
-        Some(errors::management_error(
-            403,
-            format!("{action}配置备份需要管理员会话：请登录面板后重试"),
-        ))
+        return None;
     }
+    if let Ok(access) = crate::server::api::model_access::authenticate(headers, "") {
+        if crate::server::core::key_scope::effective_role(access.scope.as_ref()).is_admin() {
+            return None;
+        }
+    }
+    Some(errors::management_error(
+        403,
+        format!("{action}配置备份需要管理员会话或 role=admin 的网关 Key：请登录面板或改用管理员 Key 后重试"),
+    ))
 }
 
 #[cfg(test)]

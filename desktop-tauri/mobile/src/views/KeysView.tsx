@@ -175,6 +175,9 @@ export function KeysView() {
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  <TonalChip tone={item.role === 'admin' ? 'primary' : 'neutral'}>
+                    {item.role === 'admin' ? t('管理员') : t('仅调模型')}
+                  </TonalChip>
                   {provList.length > 0 ? (
                     <TonalChip tone='primary'>
                       {provList.slice(0, 2).map(p => providerDisplayName(p)).join('、')}
