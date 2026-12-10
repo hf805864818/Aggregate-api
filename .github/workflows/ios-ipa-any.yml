@@ -46,6 +46,30 @@ jobs:
         working-directory: desktop-tauri/mobile
         run: npx cap sync ios
 
+      - name: 生成占位桩静态库
+        run: |
+          set -eo pipefail
+          DEST="desktop-tauri/mobile/ios/App/Frameworks"
+          mkdir -p "$DEST"
+          WORK=$(mktemp -d)
+          cat > "$WORK/stub.c" <<'STUB'
+          #include <stdint.h>
+          #include <stdbool.h>
+          /* 占位桩：只为让 App 链接得过；真库由 platform/native/ios 产出。 */
+          int32_t agent2api_start(const char *home, const char *ui, uint16_t port) {
+              (void)home; (void)ui; (void)port; return -100;
+          }
+          int32_t agent2api_stop(void) { return 0; }
+          bool agent2api_is_running(void) { return false; }
+          /* Swift 侧探针：这个符号存在 => 是占位桩 => available=false */
+          bool agent2api_is_placeholder_stub(void) { return true; }
+          STUB
+          xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=15.0 -O2 \
+            -c "$WORK/stub.c" -o "$WORK/stub.o"
+          xcrun --sdk iphoneos libtool -static -o "$DEST/libagent2api_server.a" "$WORK/stub.o"
+          ls -l "$DEST/libagent2api_server.a"
+          xcrun --sdk iphoneos nm -gU "$DEST/libagent2api_server.a" | grep -E 'agent2api_(start|stop|is_running|is_placeholder_stub)' || true
+
       - name: xcodebuild（未签名）
         working-directory: desktop-tauri/mobile/ios/App
         run: |
