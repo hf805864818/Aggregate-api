@@ -1,16 +1,20 @@
-import { registerPlugin } from '@capacitor/core'
+import { Capacitor, registerPlugin } from '@capacitor/core'
 import { isPackaged } from './servers'
 
 /**
  * iOS 后台保活（原生插件 `KeepAlive`，类名 `KeepAlivePlugin`）的 JS 侧。
  *
  * ── 契约 ────────────────────────────────────────────────────
+ *   setGateway({ gatewayUrl, installId? })
+ *                      → { gatewayBase, installId }，写 UserDefaults 并起心跳
  *   setMode({ mode })  'off' | 'audio'，返回切换后的状态
- *   getMode()          → { mode }
- *   status()           → { mode, summary, lastError }
+ *   getMode()          → { mode, gatewayBaseConfigured }
+ *   status()           → { mode, playing, gatewayBaseConfigured, summary, lastError }
  *
  * `summary` 是原生侧写给人看的一句话状态（「正在播放静音音频」「已停止」），
  * `lastError` 是最后一次失败的原因；两个都直接上屏，前端不再翻译。
+ * `gatewayBaseConfigured` 是「网关地址落过盘没有」的单一事实位：没配网关时
+ * watchdog 起不来，界面据此提示先去选一台网关。
  *
  * ── 为什么所有调用都兜住异常 ─────────────────────────────────
  * 网页形态和没编进插件的安装包里，Capacitor 会直接抛「not implemented」。
@@ -24,6 +28,8 @@ export type KeepAliveStatus = {
   /** 插件在这个安装包里存不存在（网页形态恒为 false） */
   supported: boolean
   mode: KeepAliveMode
+  /** 原生侧是否已落盘 gatewayBase；false 时 watchdog 不会启动。 */
+  gatewayBaseConfigured: boolean
   summary: string
   lastError: string
 }
@@ -32,9 +38,16 @@ type KeepAlivePayload = {
   mode?: string
   summary?: string
   lastError?: string
+  gatewayBaseConfigured?: boolean
+}
+
+type KeepAliveGatewayResult = {
+  gatewayBase?: string
+  installId?: string
 }
 
 type KeepAlivePlugin = {
+  setGateway(options: { gatewayUrl: string; installId?: string }): Promise<KeepAliveGatewayResult>
   setMode(options: { mode: KeepAliveMode }): Promise<KeepAlivePayload>
   getMode(): Promise<KeepAlivePayload>
   status(): Promise<KeepAlivePayload>
@@ -53,15 +66,34 @@ function toMode(raw: string | undefined): KeepAliveMode {
 }
 
 function unsupported(): KeepAliveStatus {
-  return { supported: false, mode: 'off', summary: '', lastError: '' }
+  return { supported: false, mode: 'off', gatewayBaseConfigured: false, summary: '', lastError: '' }
 }
 
 function normalize(payload: KeepAlivePayload | null | undefined): KeepAliveStatus {
   return {
     supported: true,
     mode: toMode(payload?.mode),
+    gatewayBaseConfigured: payload?.gatewayBaseConfigured === true,
     summary: typeof payload?.summary === 'string' ? payload.summary : '',
     lastError: typeof payload?.lastError === 'string' ? payload.lastError : '',
+  }
+}
+
+/**
+ * 把当前网关地址写进 iOS 的 UserDefaults（原生 `setGateway`）。
+ *
+ * 这是心跳的「接线」而不是主流程：插件不在（网页 / 老安装包）就静默跳过，
+ * 原生拒绝或桥调用失败也只记一条 warning。切换服务器、刷新会话都不能因为
+ * 保活配置失败而中断 —— 那会把一个后台优化变成登录故障。
+ */
+export async function syncGateway(gatewayUrl: string, installId?: string): Promise<void> {
+  const url = gatewayUrl.trim()
+  if (!url) return
+  if (!Capacitor.isPluginAvailable('KeepAlive')) return
+  try {
+    await KeepAlive.setGateway({ gatewayUrl: url, installId })
+  } catch (error) {
+    console.warn('[keepalive] setGateway 失败，保活心跳沿用上一次的网关地址', error)
   }
 }
 

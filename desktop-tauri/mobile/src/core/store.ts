@@ -18,6 +18,7 @@ import {
   type UnitsPreference,
 } from './units'
 import { clearPanelAuth, setAuthLostHandler, storeApiKey } from './client'
+import { syncGateway } from './keepalive'
 import { fetchProfiles, type ProfileEntry } from './profiles'
 import {
   beginInitialConnecting,
@@ -228,6 +229,22 @@ let toastSeq = 1
 let refreshAbort: AbortController | null = null
 
 /**
+ * 上一次写进 iOS UserDefaults 的网关地址。
+ *
+ * `refresh()` 会因为重连、切页、手动刷新反复触发，而 `KeepAlive.setGateway` 每次
+ * 都会重启心跳计时。同一个地址只写一次：地址没变就没有新信息，重复调只会让
+ * 心跳序列多出一堆没有意义的断点。
+ */
+let syncedGatewayBase = ''
+
+function syncKeepAliveGateway(base: string | null | undefined): void {
+  const url = (base || '').trim()
+  if (!url || url === syncedGatewayBase) return
+  syncedGatewayBase = url
+  void syncGateway(url)
+}
+
+/**
  * 档案切片的整体复位。
  *
  * 两条路径都要用它：切服务器（旧服务器的档案不能留在新服务器上）、以及
@@ -338,6 +355,7 @@ export const store = {
       mobileUpdate: null,
     })
     void store.refresh(true)
+    syncKeepAliveGateway(activeServer()?.base)
   },
 
   upsertServer(input: { id?: string; name?: string; base: string }, makeActive = true): ServerEntry {
@@ -356,6 +374,7 @@ export const store = {
     })
     if (makeActive) {
       void store.refresh(true)
+      syncKeepAliveGateway(activeServer()?.base)
     }
     return entry
   },
@@ -482,6 +501,9 @@ export const store = {
       // 放在这里而不是 App 的 effect 里，是因为登录 / 切服务器 / 重连都会走 refresh，
       // 一处挂上就覆盖了全部入口。
       void store.refreshProfiles()
+      // 会话已经打通，把当前网关地址交给 iOS：watchdog 心跳只有在
+      // UserDefaults 里有 gatewayBase 时才起得来。失败只 warning，不影响刷新。
+      syncKeepAliveGateway(srv.base)
       void fetchGatewayConfig(controller.signal)
         .then(cfg => {
           if (serverIdentity() !== identity || controller.signal.aborted) return

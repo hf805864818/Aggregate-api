@@ -10,6 +10,33 @@ import {
 import { store } from '../core/store'
 import { ListGroup, ListItem, SectionHeader, TonalChip } from '../ui/components'
 
+/** 启动请求被接受后按这个间隔读 status()；2.5s 一次，5s 内没起来就如实报超时。 */
+const START_POLL_MS = 2500
+const START_TIMEOUT_MS = 5000
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => {
+    setTimeout(resolve, ms)
+  })
+}
+
+/**
+ * 等前台服务真正进入 running。
+ *
+ * `start()` 只保证「请求被系统接受」：GatewayForegroundService 是异步起的，
+ * 返回瞬间 `running` 通常还是 false。这里按 2.5s 轮询原生 `status()`，
+ * 最多等 5s —— 再久就是起不来了，继续转只会让按钮一直停在「处理中」。
+ */
+async function waitForGatewayRunning(initial: LocalGatewayStatus): Promise<LocalGatewayStatus> {
+  const deadline = Date.now() + START_TIMEOUT_MS
+  let latest = initial
+  while (!latest.running && Date.now() < deadline) {
+    await sleep(START_POLL_MS)
+    latest = await readLocalGatewayStatus(true)
+  }
+  return latest
+}
+
 /**
  * 设置页「本机网关」一节（Android）。
  *
@@ -52,10 +79,18 @@ export function LocalGatewaySection() {
       } else {
         const next = await startLocalGateway()
         setStatus(next)
-        // 插件只保证「请求被接受」，服务是异步起来的：没等到运行态就如实说，
-        // 不假装已经起来。
-        if (next.running) store.toast(t('本机网关已启动'), 'success')
-        else store.toast(next.lastError || t('本机网关已提交启动，但尚未进入运行状态'), 'info')
+        // 插件只保证「请求被接受」，服务是异步起来的：等它进入 running，
+        // 等不到就报超时，不把 accepted 当成已启动。
+        if (next.running) {
+          store.toast(t('本机网关已启动'), 'success')
+        } else if (!next.accepted) {
+          store.toast(next.lastError || t('本机网关已提交启动，但尚未进入运行状态'), 'danger')
+        } else {
+          const settled = await waitForGatewayRunning(next)
+          setStatus(settled)
+          if (settled.running) store.toast(t('本机网关已启动'), 'success')
+          else store.toast(t('已提交启动，但 5 秒内未进入运行状态，请查看日志'), 'danger')
+        }
       }
     } catch (error) {
       store.toast(error instanceof Error ? error.message : String(error), 'danger')
@@ -69,7 +104,7 @@ export function LocalGatewaySection() {
     ? t('正在读取本机网关状态…')
     : status.available
       ? `${LOCAL_GATEWAY_BASE} · ${status.running ? t('运行中') : t('未启动')}`
-      : t('本机网关尚未编入此安装包')
+      : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
 
   return (
     <>

@@ -37,6 +37,11 @@ export type LocalGatewayStatus = {
   lastError: string
 }
 
+export type LocalGatewayStartResult = LocalGatewayStatus & {
+  /** 原生层是否接受了启动请求。true 只代表「已提交」，不代表已经在跑。 */
+  accepted: boolean
+}
+
 type LocalGatewayPayload = {
   accepted?: boolean
   available?: boolean
@@ -61,8 +66,6 @@ const LocalGateway = registerPlugin<LocalGatewayPlugin>('LocalGateway')
  * 不硬编码 Android 的文件系统路径：那属于原生侧，JS 猜不出沙箱布局。
  */
 const START_ARGS = { home: '', ui: '', port: LOCAL_GATEWAY_PORT }
-/** 启动后等前台服务进入运行态的上限（毫秒）。服务异步起，正常 1 秒内就到。 */
-const START_SETTLE_MS = 2500
 /** 连接 local 档案前必须确认在跑，给的时间更宽一点。 */
 const CONNECT_SETTLE_MS = 5000
 const POLL_INTERVAL_MS = 250
@@ -131,9 +134,10 @@ async function waitUntilRunning(timeoutMs: number): Promise<LocalGatewayStatus> 
 
 /**
  * 启动网关。系统拒绝（插件 reject）时抛错，文案已是可展示的中文；
- * 被接受但还没进入运行态时返回当前状态（`running:false`），由调用方决定怎么展示。
+ * 被接受但还没进入运行态时返回 `accepted:true` + 当前状态（`running:false`），
+ * 由调用方按自己的节奏轮询 `status()` —— 设置页等 5 秒，连接档案等 5 秒。
  */
-export async function startLocalGateway(): Promise<LocalGatewayStatus> {
+export async function startLocalGateway(): Promise<LocalGatewayStartResult> {
   if (!isPackaged()) throw new Error(LOCAL_GATEWAY_UNSUPPORTED)
   let payload: LocalGatewayPayload = {}
   try {
@@ -141,9 +145,13 @@ export async function startLocalGateway(): Promise<LocalGatewayStatus> {
   } catch (error) {
     throw new Error(friendly(error))
   }
-  const status = await waitUntilRunning(START_SETTLE_MS)
+  const status = await readLocalGatewayStatus(true)
   const reported = typeof payload.lastError === 'string' ? payload.lastError : ''
-  return reported && reported !== status.lastError ? { ...status, lastError: reported } : status
+  return {
+    ...status,
+    accepted: payload.accepted === true,
+    ...(reported && reported !== status.lastError ? { lastError: reported } : {}),
+  }
 }
 
 /** 停止网关。没在跑时原生侧也当成功，这里同样不报错。 */
@@ -167,7 +175,8 @@ export async function ensureLocalGateway(): Promise<LocalGatewayStatus> {
   if (current.running) return current
   const started = await startLocalGateway()
   if (started.running) return started
-  const status = await waitUntilRunning(CONNECT_SETTLE_MS - START_SETTLE_MS)
+  if (!started.accepted) throw new Error(started.lastError || LOCAL_GATEWAY_UNSUPPORTED)
+  const status = await waitUntilRunning(CONNECT_SETTLE_MS)
   if (status.running) return status
   throw new Error(status.lastError || '本机网关没有启动成功')
 }
