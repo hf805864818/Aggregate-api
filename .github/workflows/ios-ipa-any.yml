@@ -4,17 +4,133 @@ name: ios-ipa-any
 # 与 ios-ipa 同一条构建，但用 matrix 同时排两个 macOS 标签（macos-26 / macos-15；
 # macos-14 实测 1 秒内被取消已去掉）：单标签排队 15 分钟就会被取消（本仓库实测多次），
 # 并行两个能显著提高拿到机器的概率。谁先跑完谁出包；其余 job 可手动取消。
+#
+# 真库接线：
+#   resolve-lib 从「7 天内、main 分支、最近一次 ios-native」的 libagent2api_server.a 里取真库，
+#   用 llvm-nm（rustup llvm-tools）确认不含 agent2api_is_placeholder_stub 才转存；
+#   ipa 侧再验一遍，并做 xcrun clang -Wl,-force_load 的 dry-run 链接 A/B：
+#   链接通过才把真库放进 App/LocalGateway/，否则退回现编占位桩。
+#   任何一步取不到/验不过都只告警，不阻塞出包 —— 阶段目标是「IPA 必须出得来」。
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  # resolve-lib 要列/下载 actions artifact（gh api / gh run download）
+  actions: read
+
+env:
+  # 占位桩专有符号：真库没有它。两处 llvm-nm 判定共用这一个常量。
+  STUB_SYMBOL: agent2api_is_placeholder_stub
 
 jobs:
+  resolve-lib:
+    name: 取真库（拿不到不阻塞）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # 整 job 非阻塞：ipa 用 needs + if: always() 继续跑
+    continue-on-error: true
+    outputs:
+      has_real: ${{ steps.probe.outputs.has_real }}
+      sha256: ${{ steps.probe.outputs.sha256 }}
+    steps:
+      - name: 找 7 天内 main 分支上最近的 libagent2api_server.a（artifact）
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          mkdir -p incoming
+          echo "run_id=" >> "$GITHUB_OUTPUT"
+          if ! gh api "repos/$REPO/actions/artifacts?per_page=100&name=libagent2api_server.a" > artifacts.json 2> artifacts.err; then
+            echo "::warning::列 artifact 失败，直接降级：$(head -c 200 artifacts.err | tr '\n' ' ')"
+            exit 0
+          fi
+          # 只要「未过期 + main 分支 + 7 天内」，按 created_at 取最新的一条
+          read -r RUNID CREATED HEAD_SHA <<<"$(jq -r '
+            [ .artifacts[]
+              | select(.expired == false)
+              | select(.workflow_run.head_branch == "main")
+              | select((.created_at | fromdateiso8601) >= (now - 604800))
+            ]
+            | sort_by(.created_at) | reverse | .[0] // {}
+            | [ (.workflow_run.id // 0 | tostring), (.created_at // "?"), (.workflow_run.head_sha // "-") ]
+            | @tsv' artifacts.json)" || true
+          if [ -z "${RUNID:-}" ] || [ "${RUNID}" = "0" ]; then
+            echo "::warning::7 天内 main 分支上没有 libagent2api_server.a artifact，退回现编占位桩"
+            exit 0
+          fi
+          echo "run_id=$RUNID" >> "$GITHUB_OUTPUT"
+          echo "artifact 来自 ios-native run $RUNID（created ${CREATED:-?}，head ${HEAD_SHA:-?}）"
+          if ! gh run download "$RUNID" -R "$REPO" -n libagent2api_server.a -D incoming; then
+            echo "::warning::下载 artifact 失败，退回现编占位桩"
+            exit 0
+          fi
+          find incoming -maxdepth 2 -type f -print || true
+
+      - name: 判定真库（llvm-nm 查占位桩符号）
+        id: probe
+        run: |
+          set -uo pipefail
+          echo "has_real=false" >> "$GITHUB_OUTPUT"
+          LIB_IN="$(find incoming -maxdepth 2 -type f -name 'libagent2api_server.a' 2>/dev/null | head -n1)" || true
+          if [ -z "${LIB_IN:-}" ]; then
+            echo "::warning::没拿到 libagent2api_server.a，退回现编占位桩"
+            exit 0
+          fi
+          mkdir -p real
+          cp "$LIB_IN" real/libagent2api_server.a
+          echo "候选：$LIB_IN（$(wc -c < real/libagent2api_server.a) bytes）"
+          # rustup 的 llvm-tools：与 ios-native 编库同一套 LLVM，读得懂 Rust 产出的 Mach-O
+          rustup component add llvm-tools-preview >/dev/null 2>&1 || true
+          NM=""
+          if command -v rustc >/dev/null 2>&1; then
+            RS="$(rustc --print sysroot 2>/dev/null || true)"
+            HT="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')" || true
+            if [ -n "${RS:-}" ] && [ -n "${HT:-}" ] && [ -x "$RS/lib/rustlib/$HT/bin/llvm-nm" ]; then
+              NM="$RS/lib/rustlib/$HT/bin/llvm-nm"
+            fi
+          fi
+          [ -n "${NM:-}" ] || NM="$(command -v llvm-nm || true)"
+          if [ -z "${NM:-}" ]; then
+            echo "::warning::找不到 llvm-nm（rustup llvm-tools 未就绪），无法判定，退回占位桩"
+            exit 0
+          fi
+          echo "llvm-nm: $NM"
+          if ! "$NM" real/libagent2api_server.a > nm.txt 2> nm.err; then
+            echo "::warning::llvm-nm 读不动这个 .a，按不可用处理"
+            sed -n '1,20p' nm.err || true
+            exit 0
+          fi
+          if grep -q "$STUB_SYMBOL" nm.txt; then
+            echo "::warning::artifact 含 $STUB_SYMBOL —— 是占位桩，不采用"
+            exit 0
+          fi
+          if ! grep -q '_agent2api_start' nm.txt; then
+            echo "::warning::artifact 里没有 _agent2api_start，不像真库，不采用"
+            exit 0
+          fi
+          echo "sha256=$(sha256sum real/libagent2api_server.a | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "has_real=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::找到真库：无 $STUB_SYMBOL，且有 _agent2api_start"
+
+      - name: 转存真库（供 ipa job 使用）
+        if: steps.probe.outputs.has_real == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-real-lib
+          path: real/libagent2api_server.a
+          retention-days: 1
+          if-no-files-found: error
+
   ipa:
     name: ipa (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    # resolve-lib 失败/取消也要出包：needs + if: always()
+    needs: resolve-lib
+    if: always()
     timeout-minutes: 50
     strategy:
       fail-fast: false
@@ -46,7 +162,92 @@ jobs:
         working-directory: desktop-tauri/mobile
         run: npx cap sync ios
 
-      - name: 生成占位桩静态库
+      - name: 下载真库 artifact（resolve-lib 没产出就跳过）
+        if: needs.resolve-lib.outputs.has_real == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-real-lib
+          path: .ci-lib
+
+      - name: 取真库 → llvm-nm 判定 → dry-run 链接 A/B（任一失败都退回占位桩）
+        id: pick-lib
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          DEST="desktop-tauri/mobile/ios/App/App/LocalGateway"
+          mkdir -p "$DEST"
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+
+          CAND="$(find .ci-lib -type f -name 'libagent2api_server.a' 2>/dev/null | head -n1)" || true
+          if [ -z "${CAND:-}" ]; then
+            echo "::warning::没有可用的真库 artifact（resolve-lib 未产出/已过期），退回现编占位桩"
+            exit 0
+          fi
+          CAND="$(cd "$(dirname "$CAND")" && pwd)/$(basename "$CAND")"
+          echo "候选真库：$CAND（$(wc -c < "$CAND") bytes）"
+
+          # 1) llvm-nm（rustup llvm-tools；缺失时退 Xcode 自带 llvm-nm）确认它不是占位桩
+          NM=""
+          rustup component add llvm-tools-preview >/dev/null 2>&1 || true
+          if command -v rustc >/dev/null 2>&1; then
+            RS="$(rustc --print sysroot 2>/dev/null || true)"
+            HT="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')" || true
+            if [ -n "${RS:-}" ] && [ -n "${HT:-}" ] && [ -x "$RS/lib/rustlib/$HT/bin/llvm-nm" ]; then
+              NM="$RS/lib/rustlib/$HT/bin/llvm-nm"
+            fi
+          fi
+          [ -n "${NM:-}" ] || NM="$(xcrun --find llvm-nm 2>/dev/null || true)"
+          if [ -z "${NM:-}" ]; then
+            echo "::warning::找不到 llvm-nm，无法判定真库，退回现编占位桩"
+            exit 0
+          fi
+          echo "llvm-nm: $NM"
+          if ! "$NM" "$CAND" > nm.txt 2> nm.err; then
+            echo "::warning::llvm-nm 读不动这个 .a，按不可用处理"
+            sed -n '1,20p' nm.err || true
+            exit 0
+          fi
+          if grep -q "$STUB_SYMBOL" nm.txt; then
+            echo "::warning::artifact 含 $STUB_SYMBOL —— 它是占位桩，退回现编"
+            exit 0
+          fi
+          if ! grep -q '_agent2api_start' nm.txt; then
+            echo "::warning::artifact 里没有 _agent2api_start，不像真库，退回现编占位桩"
+            exit 0
+          fi
+
+          # 2) A/B dry-run 链接：只验「ld 读不读得动这个 Rust 归档」，不产出可执行文件
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          LINK_OK=0
+          if xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
+               -Wl,-force_load,"$CAND" -o /dev/null -x c /dev/null > link-dryrun-a.log 2>&1; then
+            LINK_OK=1
+          else
+            # 空 C 源没有 _main，部分 ld 会先因入口点报错；补一个 main + 允许未定义符号，
+            # 只测归档能否被 ld 读入（DWARF 属性 102/105 才是真正的卡点）。
+            printf 'int main(void){return 0;}\n' > dryrun-main.c
+            if xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
+                 -Wl,-force_load,"$CAND" -Wl,-undefined,dynamic_lookup \
+                 -o /dev/null dryrun-main.c > link-dryrun-b.log 2>&1; then
+              LINK_OK=1
+            fi
+          fi
+          if [ "$LINK_OK" -eq 1 ]; then
+            cp "$CAND" "$DEST/libagent2api_server.a"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::真库 dry-run 链接通过，已用真库：$DEST/libagent2api_server.a"
+            ls -lh "$DEST/libagent2api_server.a"
+          else
+            echo "::warning::真库 dry-run 链接失败，退回占位桩（本机网关降级，但 IPA 照出）"
+            echo "--- A：原样命令（空 C 源，无 _main）---"
+            sed -n '1,20p' link-dryrun-a.log 2>/dev/null || true
+            echo "--- B：补 main + dynamic_lookup ---"
+            sed -n '1,40p' link-dryrun-b.log 2>/dev/null || true
+          fi
+
+      - name: 生成占位桩静态库（真库不可用时的兜底）
+        if: steps.pick-lib.outputs.ok != 'true'
         run: |
           set -eo pipefail
           # Run Script 的 PREBUILT 是 $SRCROOT/App/LocalGateway/libagent2api_server.a，
@@ -101,6 +302,35 @@ jobs:
           zip -qry App.ipa Payload
           ls -lh App.ipa
           unzip -l App.ipa | head -n 15
+
+      - name: 断言真库链接状态（只告警，不 fail）
+        run: |
+          set -uo pipefail
+          APP_BIN="Payload/App.app/App"
+          if [ ! -f "$APP_BIN" ]; then
+            echo "::warning::找不到 $APP_BIN，跳过真库断言"
+            exit 0
+          fi
+          NM="$(xcrun --find llvm-nm 2>/dev/null || true)"
+          [ -n "${NM:-}" ] || NM="$(xcrun --find nm 2>/dev/null || true)"
+          if [ -z "${NM:-}" ]; then
+            echo "::warning::没有可用的 llvm-nm/nm，无法判定本 IPA 是否链接真库"
+            exit 0
+          fi
+          echo "nm: $NM"
+          if ! "$NM" "$APP_BIN" > app-symbols.txt 2> app-nm.err; then
+            "$NM" --defined-only "$APP_BIN" > app-symbols.txt 2>> app-nm.err || true
+          fi
+          if [ ! -s app-symbols.txt ]; then
+            echo "::warning::llvm-nm 读不出 $APP_BIN 的符号表，无法判定真库状态"
+            sed -n '1,20p' app-nm.err || true
+            exit 0
+          fi
+          if grep -q "_${STUB_SYMBOL}" app-symbols.txt; then
+            echo "::warning::本 IPA 用的是占位桩（本机网关不可用）"
+          else
+            echo "::notice::已链接真库（未发现 _${STUB_SYMBOL}）"
+          fi
 
       - name: 断言内容
         run: |
