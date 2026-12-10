@@ -16,11 +16,103 @@ use serde_json::Value;
 
 use crate::server::config::UpdateChannels;
 
+/// OEM 构建自己的发布仓库：更新源只认这里（或被环境变量覆写）。
+pub const OEM_REPO: &str = "hf805864818/Aggregate-api";
+
+/// 覆写更新源仓库的环境变量，取值形如 `owner/repo`。
+///
+/// 存在但为空 / 不是合法 slug 时，[`update_repo`] 返回 `None` —— 调用方据此
+/// 走安全失败并显式报错，而不是悄悄回落到官网指定的仓库。
+pub const UPDATE_REPO_ENV: &str = "AGENT2API_UPDATE_REPO";
+
+/// OEM 归属写法之一：tag 前缀（`oem-v3.6.4`、`oem-v3.6.4-oem.2`）。
+pub const OEM_TAG_PREFIX: &str = "oem-v";
+
+/// OEM 归属写法之二：版本串里的构建标记（`3.6.4-oem.1`）。
+pub const OEM_VERSION_MARKER: &str = "-oem.";
+
 /// 官网发布策略尚未取得时使用的产物标识；所有查询仍通过官网。
-pub const DEFAULT_REPO: &str = "Agent2Builder/agent2api-releases";
+///
+/// ── 为什么兜底值必须是 OEM 仓库 ────────────────────────────────
+/// 这个常量同时是 `index::AppIndex::default()`（官网策略缓存读不到时的兜底）
+/// 与桌面壳 `client_update` 的兜底仓库。它过去指向**上游**发布仓库
+/// `Agent2Builder/agent2api-releases`，于是上游一发布 `3.6.4`，
+/// OEM 客户端按 `3.6.4 > 3.6.4-oem.1` 判出「有新版本」，一路被引导
+/// 升级成上游包 —— 装完就丢掉 OEM 定制。兜底值必须落在自己名下；
+/// 上游仓库只能由运维显式配置（[`UPDATE_REPO_ENV`]）才可能被选中。
+pub const DEFAULT_REPO: &str = OEM_REPO;
 
 /// 项目主页与开源链接不属于更新来源。
 pub const SOURCE_REPO: &str = "aimod-cc/Agent2API";
+
+/// 当前生效的 OEM 更新源（`owner/repo`）。
+///
+/// 取值顺序：环境变量 [`UPDATE_REPO_ENV`] → 内置 [`OEM_REPO`]。
+/// 环境变量**存在但不合法**（空白 / 不是 `owner/repo`）时返回 `None`：
+/// 这是「没有可用 OEM 更新源」的信号，调用方据此显式报错并安全失败，
+/// 绝不回落到官网策略里那个可被远端改写的仓库名。
+pub fn update_repo() -> Option<String> {
+    match std::env::var(UPDATE_REPO_ENV) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            is_repo_slug(trimmed).then(|| trimmed.to_string())
+        }
+        Err(_) => Some(OEM_REPO.to_string()),
+    }
+}
+
+/// `owner/repo` 形状校验：两段非空，字符集与 GitHub 仓库名一致。
+///
+/// 与 `index::is_repo_slug` 同一口径（那边校验官网策略里的仓库名）；
+/// 这里独立一份，是因为本模块要能在不依赖 `index` 的前提下单独判定。
+fn is_repo_slug(value: &str) -> bool {
+    let mut parts = value.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    [owner, repo].iter().all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    })
+}
+
+/// 这个 tag / 版本串是不是**我们自己的 OEM 版本**？
+///
+/// 两种认可的写法，任一命中即归属 OEM：
+///   · `oem-v` 前缀 —— `oem-v3.6.4`、`oem-v3.6.4-oem.2`；
+///   · 版本串里带 `-oem.` 构建标记 —— `3.6.4-oem.1`、`v3.6.4-oem.2`。
+///
+/// ── 为什么按发布内容判，不按仓库名判 ──────────────────────────
+/// 仓库名是可被远端改写、也容易配错的配置项；tag 是发布方自己写进 Release
+/// 的内容。把「这一版是不是我们的」钉在 tag 上，配置改错也不会把上游版本
+/// 认成自己的版本。判定是纯函数，单测直接打。
+///
+/// 比对前统一小写，所以 `OEM-V…` / `3.6.4-OEM.1` 同样命中；空串一律不命中 ——
+/// 判不准的候选不当可升级目标，这就是本函数的失效方向。
+pub fn is_oem_version(text: &str) -> bool {
+    let normalized = text.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized.starts_with(OEM_TAG_PREFIX) || normalized.contains(OEM_VERSION_MARKER)
+}
+
+/// Release 对象的 OEM 归属判定（官网归一化形状与 GitHub 原始形状都适用）。
+///
+/// 依次看 `tag_name`（GitHub 原始字段）/ `tag`（[`super::check`] 归一化后的字段）
+/// / `name`（发布标题）：任一字段命中 [`is_oem_version`] 即算 OEM。字段缺失或
+/// 不是字符串按不命中处理。
+///
+/// 判定宽于「只看 tag」是有意的：发布标题里写 `3.6.4-oem.2` 而 tag 写成
+/// `oem-v3.6.4` 属于同类发布，没有理由把它挡在门外。
+pub fn is_oem_release(item: &Value) -> bool {
+    ["tag_name", "tag", "name"]
+        .iter()
+        .filter_map(|key| item.get(*key).and_then(Value::as_str))
+        .any(is_oem_version)
+}
 
 pub fn api_base() -> &'static str {
     super::website::API_BASE
@@ -81,8 +173,26 @@ pub fn parse_version(text: &str) -> Option<[u64; 3]> {
 /// 认不出来的标签一律按正式版处理，与 [`split_version`] 的口径一致。
 pub fn is_prerelease_version(text: &str) -> bool {
     split_version(text)
-        .map(|(_, prerelease)| prerelease.is_some())
+        .map(|(_, prerelease)| prerelease.is_some_and(|pre| !is_oem_build_marker(pre)))
         .unwrap_or(false)
+}
+
+/// 预发布段是不是「OEM 构建标记」（`oem.1` / `oem.12`）？
+///
+/// ── 为什么 `-oem.N` 不算预发布 ──────────────────────────────
+/// `3.6.4-oem.1` 按 semver 语法确实是预发布版（`-` 之后全是预发布段），
+/// 但对本产品它是**正式构建**的版本号：`-oem.N` 标的是 OEM 构建序号，
+/// 不是「beta 通道」。若照 semver 认成预发布，正式通道（默认配置）会把
+/// OEM 的每一个版本都过滤掉 —— 用户永远收不到 OEM 更新。修上游误升级之前，
+/// 正是这条把问题掩盖成了「没有更新」。
+///
+/// 只有**整段**就是 `oem.<纯数字>` 才算构建标记：`3.6.5-oem.1-beta.1` 这种
+/// 带真实预发布段的仍然是预发布（走 beta 通道）。
+fn is_oem_build_marker(prerelease: &str) -> bool {
+    let Some(rest) = prerelease.strip_prefix("oem.") else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// 拆版本号：`(三段数字, 预发布段)`。数字三段与 [`parse_version`] 同一口径
@@ -95,6 +205,10 @@ pub fn is_prerelease_version(text: &str) -> bool {
 /// 构建元数据（`+` 之后）按 semver 不参与优先级，这里直接截掉。
 fn split_version(text: &str) -> Option<([u64; 3], Option<&str>)> {
     let trimmed = text.trim();
+    // `oem-v3.6.4` 这类带归属前缀的写法：`oem-` 是发布方标归属用的外壳，
+    // 不是版本的一部分，先剥掉再解析。不剥的话整串以非数字开头、直接解析
+    // 失败 —— 等于「声明支持 `oem-v` 前缀」却给了一条永远挑不到的候选。
+    let trimmed = strip_oem_prefix(trimmed);
     let body = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
@@ -117,6 +231,19 @@ fn split_version(text: &str) -> Option<([u64; 3], Option<&str>)> {
     let head = rest.split('+').next().unwrap_or(rest);
     let prerelease = head.strip_prefix('-').filter(|tail| !tail.is_empty());
     Some((parts, prerelease))
+}
+
+/// 剥掉可选的 `oem-` 归属前缀（ASCII 大小写不敏感）。
+///
+/// 只认开头四字节，且这四个字节确认是 ASCII 后才切片 —— 保证不会切在
+/// UTF-8 字符边界中间。
+fn strip_oem_prefix(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"oem-") {
+        &text[4..]
+    } else {
+        text
+    }
 }
 
 /// 预发布段的先后（semver 第 11 条）：返回值口径同 [`compare_versions`]。
@@ -183,11 +310,23 @@ pub fn compare_versions(a: &str, b: &str) -> Option<i32> {
 ///
 /// 草稿和非语义化标签不参与；分类同时考虑预发布标记和版本后缀。
 /// 与当前版本的比较由调用方负责，列表发布时间不决定版本先后。
+///
+/// ── 归属闸门 ────────────────────────────────────────────────
+/// 先按 [`is_oem_release`] 过滤归属，再做通道分类与版本比较：不属于 OEM 的
+/// 发布根本进不了候选集。全部候选都不归属 OEM 时返回 `None`（调用方按
+/// 「无更新」处理）—— 这正是「上游有更高版本、但本机不该升级」时该有的答案。
 pub fn pick_listed_release(payload: &Value, channels: UpdateChannels) -> Option<&Value> {
     let list = payload.as_array()?;
     let mut best: Option<&Value> = None;
     for item in list {
         if item.get("draft").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        // OEM 归属先于通道分类与版本比较：非 OEM 候选（典型是上游 `3.6.4`）
+        // 一个都不进比较，也就不会因为「核心版本更高」把 OEM 客户端带走。
+        // 放在这里而不是调用方，是因为所有「从列表里挑一版」的入口都走本函数，
+        // 正式通道与 beta 通道由此自动同一条判据。
+        if !is_oem_release(item) {
             continue;
         }
         let tag = item.get("tag_name").and_then(Value::as_str).unwrap_or("");
@@ -674,5 +813,183 @@ pub fn safe_file_name(name: &str) -> String {
         format!("agent2api-update.{suffix}")
     } else {
         cleaned.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 正式通道（默认配置：只看正式版）
+    fn stable() -> UpdateChannels {
+        UpdateChannels { stable: true, beta: false }
+    }
+
+    /// 正式版 + beta 通道
+    fn stable_and_beta() -> UpdateChannels {
+        UpdateChannels { stable: true, beta: true }
+    }
+
+    // ── 归属判定本身 ───────────────────────────────────────────
+
+    #[test]
+    fn oem_version_matches_prefix_or_build_marker() {
+        for text in [
+            "oem-v3.6.4",
+            "oem-v3.6.4-oem.2",
+            "3.6.4-oem.1",
+            "v3.6.4-oem.2",
+            "OEM-V3.6.4", // 大小写不敏感
+            " 3.6.4-oem.1 ", // 前后空白先 trim
+        ] {
+            assert!(is_oem_version(text), "{text:?} 应判为 OEM 归属");
+        }
+        for text in ["", "   ", "3.6.4", "v3.6.4", "3.6.4-beta.1", "agent2api-3.6.4"] {
+            assert!(!is_oem_version(text), "{text:?} 不应判为 OEM 归属");
+        }
+    }
+
+    #[test]
+    fn oem_release_reads_raw_and_normalized_fields() {
+        // GitHub 原始字段
+        assert!(is_oem_release(&json!({ "tag_name": "v3.6.4-oem.1" })));
+        // 内部归一化字段（release_json 输出）
+        assert!(is_oem_release(&json!({ "tag": "3.6.4-oem.2" })));
+        // tag 干净、标题带标记：仍算 OEM
+        assert!(is_oem_release(&json!({ "tag": "3.6.4", "name": "OEM 3.6.4-oem.2" })));
+        // 上游发布：三个字段都不带标记
+        assert!(!is_oem_release(&json!({
+            "tag_name": "v3.6.4",
+            "tag": "3.6.4",
+            "name": "Agent2API 3.6.4"
+        })));
+        // 字段缺失按不命中处理（失效方向是「不给升级目标」）
+        assert!(!is_oem_release(&json!({})));
+    }
+
+    // ── 单测组 1：上游 3.6.4 vs 本地 3.6.4-oem.1 ────────────────
+
+    #[test]
+    fn upstream_release_is_not_an_upgrade_target_for_oem_client() {
+        // 本机 3.6.4-oem.1。`compare_versions` 只回答「谁大」，它把上游 3.6.4
+        // 判成更高 —— 这条比较本身没错，错的是「谁有资格进比较」。
+        assert_eq!(compare_versions("3.6.4", "3.6.4-oem.1"), Some(1));
+
+        let upstream = json!({ "tag_name": "v3.6.4", "name": "Agent2API 3.6.4" });
+        assert!(!is_oem_release(&upstream));
+
+        // 更新源里只有上游版本 → 没有候选，界面按「无更新」处理
+        let list = json!([upstream]);
+        assert!(
+            pick_listed_release(&list, stable()).is_none(),
+            "只有上游版本时不得给出任何升级目标"
+        );
+    }
+
+    // ── 单测组 2：OEM 3.6.4-oem.2 vs 本地 3.6.4-oem.1 ───────────
+
+    #[test]
+    fn newer_oem_release_is_accepted_over_installed_oem_build() {
+        let local = "3.6.4-oem.1";
+        let released = "3.6.4-oem.2";
+        // 归属合法且版本确实更高 → 唯一该被接受的情形
+        assert_eq!(compare_versions(released, local), Some(1));
+
+        let tag = format!("v{released}");
+        let title = format!("OEM {released}");
+        let list = json!([{ "tag_name": tag, "name": title }]);
+        let picked = pick_listed_release(&list, stable())
+            .expect("OEM 3.6.4-oem.2 应当是合法升级目标");
+        assert_eq!(picked["tag_name"], json!("v3.6.4-oem.2"));
+    }
+
+    #[test]
+    fn upstream_higher_core_version_never_outranks_oem_candidate() {
+        // 上游 3.7.0 的核心号比 OEM 3.6.4-oem.2 高：若归属闸门失效，
+        // 取最大值一定挑到上游那一版。
+        let list = json!([
+            { "tag_name": "v3.7.0", "name": "Agent2API 3.7.0" },
+            { "tag_name": "v3.6.4-oem.2", "name": "OEM 3.6.4-oem.2" },
+        ]);
+        let picked = pick_listed_release(&list, stable())
+            .expect("OEM 候选存在时应挑到它");
+        assert_eq!(
+            picked["tag_name"],
+            json!("v3.6.4-oem.2"),
+            "更高核心号的上游版本不得压过 OEM 候选"
+        );
+    }
+
+    // ── 单测组 3：beta 通道 ────────────────────────────────────
+
+    #[test]
+    fn beta_channel_accepts_only_oem_prerelease() {
+        // 上游 beta 的版本号更高，但归属不对
+        let list = json!([
+            { "tag_name": "v3.8.0-beta.1", "name": "Agent2API 3.8.0-beta.1" },
+            { "tag_name": "v3.6.5-oem.1-beta.1", "name": "OEM 3.6.5-oem.1-beta.1" },
+        ]);
+        let picked = pick_listed_release(&list, stable_and_beta())
+            .expect("OEM beta 应当被 beta 通道接受");
+        assert_eq!(picked["tag_name"], json!("v3.6.5-oem.1-beta.1"));
+
+        // 只有上游 beta 时，beta 通道同样不得给出升级目标
+        let upstream_only = json!([
+            { "tag_name": "v3.8.0-beta.1", "name": "Agent2API 3.8.0-beta.1" },
+        ]);
+        assert!(
+            pick_listed_release(&upstream_only, stable_and_beta()).is_none(),
+            "beta 通道不得把上游预发布版当升级目标"
+        );
+    }
+
+    #[test]
+    fn oem_prerelease_stays_out_of_stable_channel() {
+        // 通道语义不变：beta 关掉时 OEM 预发布版也不参与
+        let list = json!([
+            { "tag_name": "v3.6.5-oem.1-beta.1", "name": "OEM 3.6.5-oem.1-beta.1" },
+        ]);
+        assert!(pick_listed_release(&list, stable()).is_none());
+    }
+
+    // ── `-oem.N` 是构建标记，不是预发布 ────────────────────────
+
+    #[test]
+    fn oem_build_marker_is_not_a_prerelease() {
+        // 回归点：按 semver，`3.6.4-oem.1` 的 `-oem.1` 是预发布段，正式通道
+        // 会把 OEM 的每个版本都过滤掉 —— 用户永远收不到 OEM 更新。
+        assert!(!is_prerelease_version("3.6.4-oem.1"));
+        assert!(!is_prerelease_version("v3.6.4-oem.2"));
+        assert!(!is_prerelease_version("oem-v3.6.4"));
+        // 真实预发布段仍然算预发布（走 beta 通道）
+        assert!(is_prerelease_version("3.6.4-beta.1"));
+        assert!(is_prerelease_version("3.6.5-oem.1-beta.1"));
+        // 正式版口径不变
+        assert!(!is_prerelease_version("3.6.4"));
+    }
+
+    #[test]
+    fn oem_v_prefix_tags_are_parseable() {
+        // 回归点：`oem-v3.6.4` 以非数字开头，不剥前缀就解析失败 ——
+        // 归属声明支持 `oem-v`，候选却永远挑不到。
+        assert_eq!(parse_version("oem-v3.6.4"), Some([3, 6, 4]));
+        assert_eq!(parse_version("oem-v3.6.4-oem.2"), Some([3, 6, 4]));
+        assert_eq!(parse_version("OEM-V3.6.4"), Some([3, 6, 4]));
+        // 非 OEM 标签的解析口径不受影响
+        assert_eq!(parse_version("v3.6.4"), Some([3, 6, 4]));
+        assert_eq!(parse_version("3.6.4-beta.1"), Some([3, 6, 4]));
+        assert_eq!(parse_version("not-a-version"), None);
+    }
+
+    // ── 更新源仓库校验 ─────────────────────────────────────────
+    #[test]
+    fn update_repo_slug_validation_rejects_malformed_values() {
+        assert!(is_repo_slug("hf805864818/Aggregate-api"));
+        assert!(!is_repo_slug(""));
+        assert!(!is_repo_slug("Aggregate-api")); // 少一段
+        assert!(!is_repo_slug("a/b/c")); // 多一段
+        assert!(!is_repo_slug("/Aggregate-api")); // 空 owner
+        assert!(!is_repo_slug("owner/repo name")); // 非法字符
     }
 }
