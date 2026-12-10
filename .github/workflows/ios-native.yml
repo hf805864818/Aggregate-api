@@ -75,13 +75,21 @@ jobs:
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
 
-      - name: # Rust 1.100 自带 LLVM 23，Xcode 16.4/26.6 的 nm 都读不了它生成的 DWARF 属性。
-          # 这里钉到 1.92（LLVM 版本落在 Apple 工具链能读的范围内）。
-          rustup toolchain install 1.92 --profile minimal --target aarch64-apple-ios
-          rustup target add aarch64-apple-ios --toolchain 1.92
+      - name: 安装 Rust 1.92 并加 iOS 目标（钉版本，避开 LLVM 23 的 DWARF 属性）
+        # 修复：原来 `- name:` 后面吞掉了两条 rustup 命令（YAML 把它们折叠进了 step 名），
+        # run 块只跑了默认 stable 的 target add —— 这就是「钉 1.92」从未生效的原因。
+        # Rust 1.100 自带 LLVM 23，产出的 .o 带 DWARF 属性 102/105；Xcode 16.4（LLVM 17）
+        # 与 26.6（LLVM 21）的 nm/ld 都读不了。1.92 的 LLVM 落在 Apple 工具链能读的范围内。
         run: |
-          rustup target add aarch64-apple-ios
-          rustup target list --installed | grep '^aarch64-apple-ios$'
+          set -eo pipefail
+          rustup toolchain install 1.92 --profile minimal
+          rustup target add aarch64-apple-ios --toolchain 1.92
+          echo "--- 1.92 上已装的目标 ---"
+          rustup target list --installed --toolchain 1.92 | grep '^aarch64-apple-ios$'
+          echo "--- 实际工具链版本 ---"
+          rustc +1.92 -vV | tee rustc-1.92-vV.txt
+          grep -q '^release: 1\.92\.' rustc-1.92-vV.txt
+          echo "OK: 1.92 工具链就绪"
 
       - name: bindgen sysroot（crate 用到 bindgen 时需要，与 ios-build.yml 一致）
         run: |
@@ -99,16 +107,29 @@ jobs:
       - name: cargo +1.92 build --release --target aarch64-apple-ios
         run: |
           set -eo pipefail
-          cargo build --release \
+          # 原 run 块只有裸 `cargo build`（+1.92 只写在 step 名里），实际走的是默认 stable。
+          # 这里显式 +1.92，并把实际 release 打进日志后断言，避免再次"名义钉版本、实际没钉"。
+          cargo +1.92 -V | tee cargo-version.txt
+          rustc +1.92 -vV | sed -n 's/^release: /rustc release: /p' | tee -a cargo-version.txt
+          grep -q 'rustc release: 1\.92\.' cargo-version.txt
+          cargo +1.92 build --release \
             --target aarch64-apple-ios \
             --manifest-path "$CRATE_MANIFEST" \
             --target-dir "$TARGET_DIR"
 
       - name: 剥离调试段（同版本 LLVM）
         run: |
-          rustup component add llvm-tools-preview >/dev/null 2>&1 || true
-          RUST_SYSROOT="$(rustc --print sysroot)"
-          HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          # 用与编库同一个工具链（1.92）的 llvm-tools，避免跨 LLVM 版本剥不动
+          rustup toolchain list > rustup-toolchains.txt 2>&1 || true
+          if grep -q '^1\.92' rustup-toolchains.txt; then
+            rustup component add llvm-tools-preview --toolchain 1.92 >/dev/null 2>&1 || true
+            RUST_SYSROOT="$(rustc +1.92 --print sysroot)"
+            HOST_TRIPLE="$(rustc +1.92 -vV | sed -n 's/^host: //p')"
+          else
+            rustup component add llvm-tools-preview >/dev/null 2>&1 || true
+            RUST_SYSROOT="$(rustc --print sysroot)"
+            HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          fi
           TOOLS="$RUST_SYSROOT/lib/rustlib/$HOST_TRIPLE/bin"
           BEFORE=$(stat -f%z "$LIB_PATH" 2>/dev/null || stat -c%s "$LIB_PATH")
           echo "before: $BEFORE bytes"
@@ -126,7 +147,12 @@ jobs:
       - name: 断言产物（lipo / nm / sha256）
         run: |
           set -eo pipefail
-          rustup component add llvm-tools-preview >/dev/null 2>&1 || true
+          rustup toolchain list > rustup-toolchains.txt 2>&1 || true
+          if grep -q '^1\.92' rustup-toolchains.txt; then
+            rustup component add llvm-tools-preview --toolchain 1.92 >/dev/null 2>&1 || true
+          else
+            rustup component add llvm-tools-preview >/dev/null 2>&1 || true
+          fi
           if [ ! -f "$LIB_PATH" ]; then
             echo "::error::没有 $LIB_PATH，实际产物："
             ls -l "$TARGET_DIR"/aarch64-apple-ios/release/*.a 2>/dev/null || echo "(该目录下没有 .a)"
@@ -143,8 +169,13 @@ jobs:
           # 不能用 Apple 的 nm：Xcode 16.4 的 nm（LLVM 17）读不了 Rust 1.100（LLVM 23）
           # 生成的 compiler_builtins 对象，报 "Unknown attribute kind (102)"。
           # 改用 rustup 自带 llvm-tools 里的 llvm-nm；再退回 ar + strings。
-          RUST_SYSROOT="$(rustc --print sysroot)"
-          HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          if grep -q '^1\.92' rustup-toolchains.txt; then
+            RUST_SYSROOT="$(rustc +1.92 --print sysroot)"
+            HOST_TRIPLE="$(rustc +1.92 -vV | sed -n 's/^host: //p')"
+          else
+            RUST_SYSROOT="$(rustc --print sysroot)"
+            HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          fi
           RUST_LLVM_NM="$RUST_SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-nm"
           if [ -x "$RUST_LLVM_NM" ]; then
             echo "using $RUST_LLVM_NM"
@@ -169,6 +200,13 @@ jobs:
             echo "--- 实际导出符号（前 40 行）---"
             head -n 40 nm-exports.txt
             exit 1
+          fi
+
+          # 真库不该带占位桩符号；带上就说明这次编的是桩，下游会拒用。
+          if grep -q 'agent2api_is_placeholder_stub' nm-exports.txt; then
+            echo "::warning::产物里出现 agent2api_is_placeholder_stub —— 这次编出来的是占位桩"
+          else
+            echo "OK   真库形态（无 agent2api_is_placeholder_stub）"
           fi
 
       - name: 写入 job summary
