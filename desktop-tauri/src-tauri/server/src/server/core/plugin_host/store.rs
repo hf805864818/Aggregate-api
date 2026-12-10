@@ -60,6 +60,8 @@ const STORE_DIR_ENV: &str = "AGENT2API_PLUGIN_STORE_DIR";
 /// ── 为什么是一条扁平结构而不是 enum ────────────────────────
 /// 每条错误都同时需要「给界面看的整句」与「该回哪个码」，enum 的每个变体都要
 /// 再带一份同样的 String；扁平结构让 api 层只写一处 `error.status`。
+// Debug 是测试与错误链需要：单测里 `unwrap()` / `assert_eq!` 都要求 Err: Debug。
+#[derive(Debug)]
 pub(crate) struct StoreError {
     pub status: i32,
     pub message: String,
