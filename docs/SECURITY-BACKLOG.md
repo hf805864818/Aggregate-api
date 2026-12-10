@@ -102,7 +102,7 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-40 | **「一把没设任何限制的网关 Key」= 管理员**：`KeyScope::is_restricted()` 只看 provider/model 白名单、用量限额、并发上限；新建 Key 这四项默认全空 → 判为 unrestricted → 能改 profiles，还能进 `/api/keys`、`/api/config`、`/api/accounts`（这三处没有二次闸门）。终端用户手里那种「只用来调模型」的 Key 实际拿到了管理面 | **fixed**：API Key 增加**显式角色**（schema **v50**），管理面准入只认会话或 `role=admin` 的 Key。 |
+| S-40 | **「一把没设任何限制的网关 Key」= 管理员**：`KeyScope::is_restricted()` 只看 provider/model 白名单、用量限额、并发上限；新建 Key 这四项默认全空 → 判为 unrestricted → 能改 profiles，还能进 `/api/keys`、`/api/config`、`/api/accounts`（这三处没有二次闸门）。终端用户手里那种「只用来调模型」的 Key 实际拿到了管理面 | **fixed**：API Key 增加**显式角色**（schema **v50**），管理面准入只认会话或 `role=admin` 的 Key。**升级兼容复核 R1 发现 v50 引入新的提权（受限老 Key 被回填成 `admin`），已由 schema v51 纠正**，见下方「升级兼容复核 R1」。 |
 
 ### 权限矩阵（S-40，与 `core::key_scope` 模块头同步维护）
 
@@ -126,8 +126,40 @@
 - schema **v50**：`kv.apiKeys` 里每条老 Key 补 `"role":"admin"`（**不是** `ALTER TABLE`——
   本仓库的 Key 注册表是 `kv` 里的 JSON 数组，`schema_api_key_usage.sql` 只是按 key id 的
   用量台账）。幂等：已有 `role` 的条目一个字节都不动。
+- schema **v51**（R1 纠正）：`role=admin` 且**实际带模型侧限制**的条目改写 `role=user`；
+  无限制的老 Key 保持 `admin`（详见下一节）。幂等：`role=user` / 缺 `role` 的条目不碰。
 - 读侧兜底：`role` 缺失 / 未知值 → `admin`（配置文件形态、旧备份恢复都可能没有这一列）。
 - 新建缺省 `user`（`api::keys_api::create_key`），UI 上给「权限」选择，默认「仅调用模型」。
+
+### 升级兼容复核 R1（v51 · 受限老 Key 必须降级）
+
+**结论先说**：老 Key 升级后默认 `admin` 是**有意的兼容取舍**（无限制的老 Key 升级前
+本来就能管管理面，静默降权会让终端模型调用 401、脚本 403）；但**受限的老 Key 必须
+降级**——它们升级前访问管理面是 403，`admin` 对它们从来不是「既有行为」，而是 v50
+新造出来的权限。
+
+- **问题（高危）**：v50 的一次性回填把**所有**缺 `role` 的旧 Key 写成 `admin`，
+  但旧 Key 里有大量**受限 Key**（带 `allowedProviders` / `allowedModels` / 用量限额 /
+  并发上限）。这类 Key 在升级前被 `KeyScope::is_restricted()` 挡在管理面之外（403），
+  升级后却变成管理员：可读写 `/api/config`、`/api/keys`、`/api/accounts`、
+  `/api/profiles`。这是**升级引入的权限提升**，不是 S-40 的既有缺陷。
+- **v50 的原始口径（保留原样，不回收）**：缺 `role` 的老 Key 一律补 `admin`，
+  读侧对缺失 `role` 也兜底 `admin`。它对**无限制**的 Key 成立。
+- **v51 的纠正**：对 `kv.apiKeys` 里 `role=admin` 且实际带限制的条目改写 `role=user`。
+  判据与运行时**同源**：`core::api_keys::key_object_is_restricted`
+  （白名单非空 / 用量限额生效（四项上限至少一个正数）/ `maxConcurrent` 为正整数），
+  与 `KeyScope::is_restricted()` 一致；`allowedProviders: []`、`allowedModels: []`、
+  `usageLimit: null`、四项全零、`maxConcurrent: 0` 都算**不限制**，保持 `admin`。
+- **为什么按「admin 且受限」判，而不是按「v50 写过」判**：v50 是纯批量写入，落盘后
+  无法区分它写的 `admin` 与用户在 v50 上手工授的 `admin`，而两者在受限 Key 上恰好是
+  同一种越权形态。代价：**在 v50 上手工给受限 Key 授过 `admin` 的部署会被降权**，
+  升级后由管理员重新授权即可（v51 只跑一次，重新授权不会被改回）。
+- **幂等与容错**：已降权（`user`）或没有 `role` 的条目不碰，重跑不命中、不发 UPDATE、
+  落盘字节不变；`kv` 无 `apiKeys` 键直接返回；JSON 解析失败不阻断启动（与 v50 同口径：
+  读侧本来就会退回空表，下一次保存以合法形态覆盖）。
+- **已知残留（不在本次范围）**：读侧对**缺失** `role` 仍兜底 `admin`（配置文件形态 /
+  旧备份恢复）。v51 只处理库内已写成 `admin` 的条目；升级后又手工还原旧配置、使受限
+  Key 缺 `role` 的场景仍按 `admin` 放行，后续单列。
 
 ### 显式取舍
 
@@ -142,7 +174,18 @@
 
 - `core::key_scope` 判据：`effective_role(None) == Admin`（环境变量 Key）
 - `db::schema_tests::v50_backfills_admin_role_for_existing_keys_without_touching_their_fields`
-  （老 Key → admin、已有 role 不被打回、其余字段不变、重跑幂等）
+  （单跑 v50 步骤：老 Key → admin、已有 role 不被打回、其余字段不变、重跑幂等；
+  版本断言移到 v51 的测试里，因为 v51 会接着把受限条目降回 `user`）
+- `db::schema_tests::v51_demotes_legacy_key_restricted_by_allowed_models`
+  （R1：带 `allowedModels` 的老 Key 升级后是 `user`，其余字段原样保留）
+- `db::schema_tests::v51_keeps_unrestricted_legacy_key_as_admin`
+  （R1：无限制 / 空数组 / `usageLimit: null` / 全零 / `maxConcurrent: 0` 的老 Key 保持 `admin`）
+- `db::schema_tests::v51_does_not_re_promote_key_already_set_to_user`
+  （R1：手工设成 `user` 的条目不被改回，无论是否受限）
+- `db::schema_tests::v51_demotes_legacy_key_restricted_by_any_model_side_dimension`
+  （R1：`allowedProviders` / `usageLimit` / `maxConcurrent` 任一维度都触发降权）
+- `db::schema_tests::v51_demotion_is_idempotent_and_does_not_rewrite_storage`
+  （R1：重跑不命中、`total_changes` 不增、落盘字节不变）
 - `api::profiles::tests::may_proceed_matrix` / `user_key_denial_mentions_the_key_not_the_login`
 - `api::plugin_store::tests::user_key_cannot_write` / `admin_key_is_a_write_credential` /
   `anonymous_write_is_forbidden` / `session_write_is_allowed`

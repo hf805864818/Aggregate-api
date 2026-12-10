@@ -79,10 +79,40 @@ fn migration_failure_does_not_advance_the_version_and_can_be_retried() {
     assert_eq!(version(&conn), SCHEMA_VERSION);
 }
 
+/// 造一个 v49 库，并把一段 `apiKeys` JSON 放进 `kv`（v50 / v51 测试的公共前置）。
+fn v49_db_with_api_keys(api_keys: &str) -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cleaned = 0;
+    for old in 1..=49 {
+        apply_version(&conn, old, &mut cleaned).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 49).unwrap();
+    conn.execute(
+        "INSERT INTO kv(key, value) VALUES ('apiKeys', ?1)",
+        [api_keys],
+    )
+    .unwrap();
+    conn
+}
+
+/// 读回 `kv.apiKeys` 的 JSON。
+fn stored_api_keys(conn: &Connection) -> serde_json::Value {
+    let stored: String = conn
+        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    serde_json::from_str(&stored).unwrap()
+}
+
 /// v50：老 Key 没有 `role` 键，迁移必须把它们显式写成 `admin`，且保留其余字段。
 ///
 /// 仓库里的 Key 注册表是 `kv.apiKeys` 的 JSON（不是 SQL 表），所以这版迁移是
 /// 数据迁移而不是 ALTER TABLE —— 断言直接读回 `kv` 里的 JSON。
+///
+/// 只跑 v50 这一步（`apply_version(50)`）而不是 `migrate()`：v51 会把其中
+/// 「admin 且受限」的条目接着降回 `user`（见下面 `v51_*` 的几条），整链断言
+/// 放在 v51 的测试里。`apply_version` 不推进 `user_version`，所以版本号仍是 49。
 #[test]
 fn v50_backfills_admin_role_for_existing_keys_without_touching_their_fields() {
     let conn = Connection::open_in_memory().unwrap();
@@ -102,14 +132,11 @@ fn v50_backfills_admin_role_for_existing_keys_without_touching_their_fields() {
     )
     .unwrap();
 
-    migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 50);
+    apply_version(&conn, 50, &mut cleaned).unwrap();
+    assert_eq!(version(&conn), 49, "apply_version 不推进 user_version");
 
-    let stored: String = conn
-        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
-        .unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
-    let keys = parsed.as_array().expect("apiKeys 应仍是数组");
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0]["role"], "admin", "老 Key 必须迁移为 admin");
     assert_eq!(keys[0]["name"], "老 Key");
@@ -119,12 +146,159 @@ fn v50_backfills_admin_role_for_existing_keys_without_touching_their_fields() {
     assert_eq!(keys[1]["role"], "user", "已有 role 的条目不被打回 admin");
 
     // 幂等：再跑一次，值一个字节都不变
-    let before = stored.clone();
+    let before = stored.to_string();
+    apply_version(&conn, 50, &mut cleaned).unwrap();
+    assert_eq!(
+        stored_api_keys(&conn).to_string(),
+        before,
+        "v50 重跑应为空操作"
+    );
+}
+
+/// v51（R1）：v50 把**受限**的老 Key 也写成了 `admin`，升级后它就能进管理面
+/// —— 本测试钉住纠正：带 `allowedModels` 的旧 Key 升级后必须是 `user`。
+///
+/// 降权只改 `role` 一个字段，其余字段（id / name / key / enabled / createdAt /
+/// 白名单本身）一个都不能丢。
+#[test]
+fn v51_demotes_legacy_key_restricted_by_allowed_models() {
+    let conn = v49_db_with_api_keys(
+        r#"[{"id":"k-limited","name":"只调模型","key":"enc1:limited","enabled":true,
+             "createdAt":7,"allowedModels":["gpt-4o"]}]"#,
+    );
+
     migrate(&conn).unwrap();
-    let after: String = conn
-        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(before, after, "v50 重跑应为空操作");
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let key = &stored.as_array().expect("apiKeys 应仍是数组")[0];
+    assert_eq!(key["role"], "user", "受限老 Key 升级后不能是管理员");
+    assert_eq!(key["id"], "k-limited");
+    assert_eq!(key["name"], "只调模型");
+    assert_eq!(key["key"], "enc1:limited");
+    assert_eq!(key["enabled"], true);
+    assert_eq!(key["createdAt"], 7);
+    assert_eq!(key["allowedModels"][0], "gpt-4o");
+}
+
+/// v51（R1）：真正无限制的老 Key 保持 `admin` —— 升级前它本来就能管管理面，
+/// 不能借这次纠正把它静默降权。空数组 / `null` / 四项全零 / `0` 都算不限制，
+/// 与读侧「缺失或空 = 不限制」同口径。
+#[test]
+fn v51_keeps_unrestricted_legacy_key_as_admin() {
+    let conn = v49_db_with_api_keys(
+        r#"[
+            {"id":"k-plain","name":"无任何限制字段","key":"enc1:a","enabled":true,"createdAt":1},
+            {"id":"k-empty","name":"空白名单","key":"enc1:b","enabled":true,"createdAt":2,
+             "allowedProviders":[],"allowedModels":[]},
+            {"id":"k-null","name":"null 限额","key":"enc1:c","enabled":true,"createdAt":3,
+             "usageLimit":null,"maxConcurrent":null},
+            {"id":"k-zero","name":"全零","key":"enc1:d","enabled":true,"createdAt":4,
+             "usageLimit":{"metric":"tokens","daily":0,"weekly":0,"monthly":0,"total":0},
+             "maxConcurrent":0}
+        ]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), 4);
+    for key in keys {
+        assert_eq!(key["role"], "admin", "无限制的老 Key 必须保持 admin");
+    }
+}
+
+/// v51（R1）：已经手工设成 `user` 的条目不会被改回 `admin`。迁移只有一个写入
+/// 方向（admin 且受限 → user）：`role=user` 的条目无论受不受限都不碰。
+#[test]
+fn v51_does_not_re_promote_key_already_set_to_user() {
+    let conn = v49_db_with_api_keys(
+        r#"[
+            {"id":"k-user-limited","name":"手工 user 且受限","key":"enc1:e","enabled":true,
+             "createdAt":5,"role":"user","allowedModels":["gpt-4o"]},
+            {"id":"k-user-open","name":"手工 user 无限制","key":"enc1:f","enabled":true,
+             "createdAt":6,"role":"user"}
+        ]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(
+        keys[0]["role"], "user",
+        "手工设成 user 的受限 Key 不能被改回 admin"
+    );
+    assert_eq!(
+        keys[1]["role"], "user",
+        "手工设成 user 的无限制 Key 也不能被改回 admin"
+    );
+}
+
+/// v51（R1）：四个限制维度都要能触发降权（判据与运行时 `is_restricted()` 同源）。
+/// 只测 `allowedModels` 会漏掉三种写法：只要限制来自别处，v50 的 `admin` 同样
+/// 是越权。
+#[test]
+fn v51_demotes_legacy_key_restricted_by_any_model_side_dimension() {
+    let conn = v49_db_with_api_keys(
+        r#"[
+            {"id":"k-providers","key":"enc1:g","enabled":true,"createdAt":8,
+             "allowedProviders":["workbuddy"]},
+            {"id":"k-usage","key":"enc1:h","enabled":true,"createdAt":9,
+             "usageLimit":{"metric":"requests","monthly":100}},
+            {"id":"k-concurrent","key":"enc1:i","enabled":true,"createdAt":10,
+             "maxConcurrent":3}
+        ]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), 3);
+    for key in keys {
+        assert_eq!(key["role"], "user", "任一限制维度都必须触发降权");
+    }
+}
+
+/// v51（R1）：重跑幂等 —— 第二次跑 v51 不命中任何条目、**一条 UPDATE 都不发**
+/// （用 `total_changes` 断言，比只比字符串更能证明没有重写库），再走一次
+/// `migrate()`（版本已是 51）同样不碰 `apiKeys`。
+#[test]
+fn v51_demotion_is_idempotent_and_does_not_rewrite_storage() {
+    let conn = v49_db_with_api_keys(
+        r#"[{"id":"k-limited","key":"enc1:j","enabled":true,"createdAt":11,
+             "allowedModels":["gpt-4o"]}]"#,
+    );
+    migrate(&conn).unwrap();
+    let first = stored_api_keys(&conn);
+    assert_eq!(first[0]["role"], "user");
+    let after_first = first.to_string();
+
+    let mut cleaned = 0;
+    let before_changes = conn.total_changes();
+    apply_version(&conn, 51, &mut cleaned).unwrap();
+    assert_eq!(
+        conn.total_changes(),
+        before_changes,
+        "v51 重跑不应写库（幂等条目不再命中）"
+    );
+    assert_eq!(
+        stored_api_keys(&conn).to_string(),
+        after_first,
+        "v51 重跑应保持落盘字节不变"
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(
+        stored_api_keys(&conn).to_string(),
+        after_first,
+        "版本已是 51 时 migrate 不应改写 apiKeys"
+    );
 }
 
 #[test]

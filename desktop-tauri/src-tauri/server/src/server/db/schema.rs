@@ -434,11 +434,47 @@ pub fn is_reserved(key: &str) -> bool {
 /// 不另建一张与配置重复的 `api_keys` 表 —— 那会引入双写与不一致，而角色必须
 /// 跟 Key 记录一起被备份 / 导出 / 恢复。
 ///
-/// 默认 `admin` 是**兼容性要求**：存量 Key 升级前都能管管理面，迁移不能把它们
-/// 静默降权（终端用户的模型调用会 401、脚本会 403）。新建走显式值，缺省
-/// `user` 在 `api::keys_api` 落地；读侧对缺失 `role` 的条目仍兜底成 `admin`
-/// （配置文件形态 / 旧备份恢复都可能没有这一列）。
-pub const SCHEMA_VERSION: i64 = 50;
+/// 默认 `admin` 是**兼容性取舍**：v50 的判断是「存量 Key 升级前都能管管理面」，
+/// 迁移不能把它们静默降权（终端用户的模型调用会 401、脚本会 403）。这条判断
+/// 对**受限 Key 不成立** —— 它们升级前访问管理面本来就会被判 403，v50 却同样
+/// 写成 `admin`，等于升级即提权；v51 专门纠正这一批（见下一段）。新建走显式
+/// 值，缺省 `user` 在 `api::keys_api` 落地；读侧对缺失 `role` 的条目仍兜底成
+/// `admin`（配置文件形态 / 旧备份恢复都可能没有这一列）。
+///
+/// ── 版本 51：把 v50 误升成 admin 的受限老 Key 降回 user ──────────
+/// 现象（升级兼容复核 R1，高危）：v50 一次性地把**所有**缺 `role` 的老 Key 写成
+/// `admin`，等于把「没设限制 = 管理员」那条旧推导原样搬进了新字段。但旧 Key 里
+/// 有大量**受限 Key**（带 `allowedProviders` / `allowedModels` / 用量限额 /
+/// 并发上限）—— 它们在升级前访问管理面是 403（旧判据 `is_restricted()` 把它们
+/// 挡在门外），升级后却能读写 `/api/config`、`/api/keys`、`/api/accounts`、
+/// `/api/profiles`。这是**升级引入的权限提升**，不是既有缺陷。
+///
+/// 纠正方式：对 `kv.apiKeys` 里 `role=admin` 且**实际带模型侧限制**的条目
+/// 改写 `role=user`；**真正无限制的老 Key 保持 `admin`**。判据与运行时同源：
+/// `core::api_keys::key_object_is_restricted` 复用读侧的容错解析
+/// （`string_list` / `KeyUsageLimit::from_value` / `parse_max_concurrent_tolerant`），
+/// 与 `KeyScope::is_restricted()` 逐条一致 —— 白名单非空、用量限额生效（四项
+/// 上限至少一个正数）、`maxConcurrent` 为正整数。读不出来的字段一律按「不
+/// 限制」，所以 `allowedModels: []`、`usageLimit: null`、四项全空/全零、
+/// `maxConcurrent: 0` 都**不算受限**，条目保持 `admin`（错误降权会伤到本来
+/// 该有管理面的部署）。
+///
+/// 为什么判据是「admin 且受限」而不是「v50 写过」：v50 是纯批量写入，落盘后
+/// 无法区分它写的 `admin` 与用户在 v50 上手工授的 `admin`，而两者在受限 Key
+/// 上恰好是同一种越权形态（受限 Key 本不该有管理面）。代价是：**在 v50 上
+/// 手工给受限 Key 授过 `admin` 的部署会被降权**，升级后由管理员重新授权即可
+/// （v51 只跑一次，重新授权不会被改回去）。这是「老 Key 默认 admin 是有意的
+/// 兼容取舍，但受限 Key 必须降级」这条口径的直接推论，取舍本身写进
+/// `docs/SECURITY-BACKLOG.md` 的 S-40。
+///
+/// 幂等与容错沿用 v50：`role=user` 或没有 `role` 的条目不碰（写出侧只有
+/// `user` 一个方向，手工设成 `user` 的 Key 不会被改回 `admin`）；`kv` 里没有
+/// `apiKeys` 键直接返回；JSON 解析失败**不阻断启动**（读侧本来就会退回空表，
+/// 下一次保存会以合法形态覆盖）。重跑时已降权的条目不再命中，落盘字节不变。
+///
+/// 未覆盖（已知残留，不在本次范围）：读侧对**缺失** `role` 仍兜底 `admin`
+/// （配置文件形态 / 旧备份恢复）；v51 只处理库内已经写成 `admin` 的条目。
+pub const SCHEMA_VERSION: i64 = 51;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1287,6 +1323,9 @@ fn apply_version(
         // v50：网关 Key 补显式角色（对 kv.apiKeys 的 JSON 数据迁移，见
         // SCHEMA_VERSION 的 v50 段；不是 ALTER TABLE）。
         50 => v50_upgrade_api_key_roles(conn),
+        // v51：把 v50 误升成 admin 的受限老 Key 降回 user（对 kv.apiKeys 的
+        // JSON 数据迁移，见 SCHEMA_VERSION 的 v51 段；不是 ALTER TABLE）。
+        51 => v51_demote_restricted_admin_api_keys(conn),
         _ => Ok(()),
     }
 }
@@ -1327,6 +1366,64 @@ fn v50_upgrade_api_key_roles(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// 版本 51：把 v50 一次性写成 `admin` 的**受限**老 Key 降回 `user`。
+///
+/// 判据：`role` 显式为 `admin`（大小写不敏感，与读侧解析同口径）且
+/// `core::api_keys::key_object_is_restricted` 为真。真正无限制的条目保持
+/// `admin`；`role=user` 或没有 `role` 的条目一律不碰 —— 本函数只往 `user`
+/// 一个方向写，手工设成 `user` 的 Key 不会被改回 `admin`。
+///
+/// 幂等：降权后条目变成 `user`，再跑一次不再命中，落盘字节不变；没有
+/// `apiKeys` 键直接返回；JSON 解析失败不阻断启动（与 v50 同一取向，完整
+/// 理由见 [`v50_upgrade_api_key_roles`]）。
+fn v51_demote_restricted_admin_api_keys(conn: &Connection) -> rusqlite::Result<()> {
+    let stored: Option<String> = conn
+        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&stored) else {
+        return Ok(());
+    };
+    let Some(items) = value.as_array_mut() else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for item in items.iter_mut() {
+        // 先做两次不可变判定，再拿可变借用：`key_object_is_restricted` 与
+        // `is_admin_role` 都只看字段，不需要中途改。
+        if !is_admin_role(item) {
+            continue;
+        }
+        if !crate::server::core::api_keys::key_object_is_restricted(item) {
+            continue;
+        }
+        if let Some(object) = item.as_object_mut() {
+            object.insert("role".to_string(), serde_json::json!("user"));
+            changed = true;
+        }
+    }
+    if changed {
+        conn.execute(
+            "UPDATE kv SET value = ?1 WHERE key = 'apiKeys'",
+            [value.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// v51 用：条目是否**显式**写了 `role=admin`（`user` / 缺 `role` / 未知值 → false）。
+///
+/// 不把缺失当 admin：v50 已经把缺 `role` 的老条目补成 `admin`，走到 v51 还缺的
+/// 只可能是脏数据；迁移不替脏数据发明角色（读侧兜底为 `admin` 是另一层兼容，
+/// 见 `core::key_scope::KeyRole::from_stored`）。
+fn is_admin_role(item: &serde_json::Value) -> bool {
+    item.get("role")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|role| role.trim().eq_ignore_ascii_case("admin"))
 }
 
 /// 版本 49：为 `plugin_store_installs` 补 `archive_sha256`（回滚归档摘要）。
