@@ -9,6 +9,7 @@ import {
 } from '../core/auth'
 import { probe, storeApiKey, url } from '../core/client'
 import { apiBase, baseLabel, isPackaged, normalizeBase, openExternalUrl, serverIdentity } from '../core/servers'
+import { t } from '../core/i18n'
 import { store, useStore } from '../core/store'
 import { CommonCard, DashboardCard, ListGroup, ListItem, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
@@ -195,7 +196,15 @@ export function ServerSetupView() {
   )
 }
 
-export function AuthGateView({ mode }: { mode: 'login' | 'key' }) {
+/**
+ * 登录 / 首次建号页。
+ *
+ * 两种进入方式共用这一份 UI：
+ *   · `authLost` 非空 —— 凭证失守后的强制拦截，没有退路；
+ *   · 设置页「登录管理面板」—— 用户主动补登管理员会话，可取消（`onClose`）。
+ * 不要为第二种另写表单：账号 / 密码 / 验证码 / 第三方登录四条链路都在这一个组件里。
+ */
+export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose?: () => void }) {
   const { server, packaged } = useStore()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -297,6 +306,7 @@ export function AuthGateView({ mode }: { mode: 'login' | 'key' }) {
       if (!apiKey.trim()) return
       storeApiKey(apiKey.trim())
       store.setAuthLost(null)
+      store.closeAuth()
       await store.refresh(true)
       return
     }
@@ -319,6 +329,9 @@ export function AuthGateView({ mode }: { mode: 'login' | 'key' }) {
     }
     clearTimeout(expiryRef.current)
     store.setAuthLost(null)
+    // 主动打开的那一路（设置页「登录管理面板」）登完就退回原页面；强制拦截那一路
+    // 本来就没人设 authPrompt，这里是个空操作。
+    store.closeAuth()
     store.toast('登录成功', 'success')
     await store.refresh(true)
   }
@@ -347,6 +360,7 @@ export function AuthGateView({ mode }: { mode: 'login' | 'key' }) {
             return
           }
           store.setAuthLost(null)
+          store.closeAuth()
           store.toast('登录成功', 'success')
           await store.refresh(true)
           return
@@ -370,6 +384,14 @@ export function AuthGateView({ mode }: { mode: 'login' | 'key' }) {
           paddingTop: 'calc(var(--fc-safe-top) + 20px)',
         }}
       >
+        {onClose ? (
+          <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
+            <button type='button' className='fc-btn is-sm is-pill' onClick={onClose}>
+              <GlyphIcon name='arrow-left' size={14} />
+              <span>{t('关闭')}</span>
+            </button>
+          </div>
+        ) : null}
         <ListGroup>
           <ListItem
             icon='server'

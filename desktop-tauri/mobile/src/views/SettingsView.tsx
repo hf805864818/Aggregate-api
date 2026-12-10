@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { compactRequestsDb, fetchStorageInfo, type StorageSummary } from '../core/api'
 import { logout } from '../core/auth'
-import { probe } from '../core/client'
+import { probe, readPanelAuth } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
 import { localeOptions, rawLocale, setLocale, t } from '../core/i18n'
 import { isChineseUnits, type UnitsPreference } from '../core/units'
@@ -67,6 +67,15 @@ export function SettingsView() {
     revision,
   } = useStore()
   const currentLocale = rawLocale()
+  /**
+   * 当前是不是管理员身份。
+   *
+   * 判定只用一件事：本地有没有面板会话令牌（`readPanelAuth().access`）。只用 API Key
+   * 登录的用户没有这份令牌 —— 他们能调模型，但插件安装、接入方式这类写操作在网关侧
+   * 要面板会话，之前设置页没有入口，用户只能卡在 403 上。这里读的是 localStorage，
+   * 登录 / 退出都会走 store 的 refresh / clearCredentials，组件随之重渲染重读。
+   */
+  const adminSession = Boolean(readPanelAuth()?.access)
   const [loginNoAutoOpen, setLoginNoAutoOpen] = useLoginNoAutoOpen()
   const [langPickerOpen, setLangPickerOpen] = useState(false)
   const [storage, setStorage] = useState<StorageSummary | null>(null)
@@ -304,6 +313,39 @@ export function SettingsView() {
           }
           chevron={packaged}
           onClick={() => packaged && store.openSheet({ kind: 'servers' })}
+        />
+      </ListGroup>
+
+      <SectionHeader title={t('管理面板身份')} />
+      <ListGroup>
+        <ListItem
+          icon='shield'
+          title={t('管理面板会话')}
+          subtitle={
+            adminSession
+              ? t('已登录，可安装插件、修改接入方式')
+              : t('只能调用模型；安装插件、改接入方式需要管理员会话')
+          }
+          trailing={
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <TonalChip tone={adminSession ? 'success' : 'neutral'}>
+                {adminSession ? t('管理员') : t('仅 API Key')}
+              </TonalChip>
+              {adminSession ? null : (
+                <button
+                  type='button'
+                  className='fc-btn is-primary is-sm is-pill'
+                  onClick={event => {
+                    event.stopPropagation()
+                    store.openAuth()
+                  }}
+                >
+                  {t('登录管理面板')}
+                </button>
+              )}
+            </div>
+          }
+          onClick={adminSession ? undefined : () => store.openAuth()}
         />
       </ListGroup>
 
