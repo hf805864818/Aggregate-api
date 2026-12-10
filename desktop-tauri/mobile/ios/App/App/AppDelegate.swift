@@ -1,4 +1,5 @@
 import UIKit
+import WebKit
 import Capacitor
 
 // A2A-PLATFORM IOS-WIRE
@@ -150,7 +151,36 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 // 多派生一层（曾经的 `LocalGatewayBridgeViewController`）就等于把注册动作放进
 // 一个永远不会被实例化的类里 —— 插件恒为未注册，与静态库链没链上无关。
 // 所以注册动作全部收在这一处，`LocalGatewayPlugin.swift` 不再另给桥控制器。
-class KeepAliveBridgeViewController: AppBridgeViewController {
+//
+// A2A-PLATFORM IOS-WEBVIEW-RESILIENCE
+// 低内存时 WebContent 进程被杀 → 页面白屏，而 AVAudioSession 还在播、watchdog 心跳照打，
+// 保活链看起来完全正常，用户只能杀进程重开。本类现在补两条系统回调：
+//   · `webViewWebContentProcessDidTerminate(_:)` → 记一次「webcontent 重启」并重载页面；
+//   · `didReceiveMemoryWarning()` → 记一次「内存警告」再交给 super。
+// 两条都写进 `KeepAliveState.summary`（经 `KeepAliveWatchdog`），与用户主动下拉刷新区分开。
+//
+// 协议归属先确认再写，别猜：
+//   `webViewWebContentProcessDidTerminate:` 声明在 **WKNavigationDelegate**
+//   （WebKit `Source/WebKit/UIProcess/API/Cocoa/WKNavigationDelegate.h:167`，iOS 9.0+），
+//   不在 WKUIDelegate（那边只有 alert/confirm/prompt、createWebViewWith、media capture 那族）。
+//   所以它既不是 UIViewController 的生命周期方法，也不是 CAPBridgeViewController 的成员 ——
+//   在这里「override」只能落成「实现 WKNavigationDelegate 的协议方法」。
+//   `didReceiveMemoryWarning()` 才是 UIViewController 的方法，可以正常 override。
+//
+// 为什么必须同时换 navigationDelegate：Capacitor 8.5.3 在
+// `CAPBridgeViewController.prepareWebView`（CAPBridgeViewController.swift:292-323）里把
+// `aWebView.navigationDelegate` 指到它自己 new 出来的 `WebViewDelegationHandler`（:321），
+// 不是桥控制器。只在控制器上实现协议方法、不动这个指针，等于写了一段永不触发的死代码。
+// 也不能整个换掉 Capacitor 的 handler：它同时是 uiDelegate 与 scrollView.delegate，并持有
+// `contentController`（插件表就注入在这里，见 JSExport.swift:108）。
+// 所以：保留 handler 并当作转发目标，只把 navigationDelegate 换成这个控制器，
+// 除「进程终止」外的每个导航回调原样转给 Capacitor —— 行为不变，多出来的只有记账。
+class KeepAliveBridgeViewController: AppBridgeViewController, WKNavigationDelegate {
+
+    /// Capacitor 的导航代理：转发目标。弱引用即可 —— `CapacitorBridge` 强持有它，
+    /// 桥又由本控制器强持有；这里再强一次只是与桥互相拽住。
+    private weak var capacitorNavigationDelegate: WebViewDelegationHandler?
+
     override func capacitorDidLoad() {
         super.capacitorDidLoad()
         bridge?.registerPluginInstance(KeepAlivePlugin())
@@ -158,6 +188,94 @@ class KeepAliveBridgeViewController: AppBridgeViewController {
         // 本机网关插件。不注册的后果不是「功能降级」，而是首屏「用本机网关」
         // 永远不可用：JS 侧 `Capacitor.isPluginAvailable('LocalGateway')` 恒为 false。
         bridge?.registerPluginInstance(LocalGatewayPlugin())
+        installWebViewResilience()
+    }
+
+    /// 把 navigationDelegate 换成自己，并把 Capacitor 的 handler 存成转发目标。
+    ///
+    /// 调用点必须在 `loadWebView()` 之前：`capacitorDidLoad()` 由 `loadView()` 调用
+    /// （CAPBridgeViewController.swift:53），早于 `viewDidLoad` → `loadWebView`（:60-63），
+    /// 因此首屏导航就已经走这条代理，不用等第二次加载才生效。
+    private func installWebViewResilience() {
+        guard let webView = webView else {
+            CAPLog.print("⚡️  webView 未就绪，低内存回调未接线")
+            return
+        }
+        guard let capacitorBridge = bridge as? CapacitorBridge else {
+            CAPLog.print("⚡️  bridge 不是 CapacitorBridge，低内存回调未接线")
+            return
+        }
+        capacitorNavigationDelegate = capacitorBridge.webViewDelegationHandler
+        webView.navigationDelegate = self
+    }
+
+    // MARK: - WKNavigationDelegate
+    // Capacitor 的 handler 实际实现了下面这几条（WebViewDelegationHandler.swift:45-170），
+    // 这里逐条照原签名转发。handler 没实现的协议方法这里也不实现，WebKit 看到的可选方法集合
+    // 与改动前一致。media capture / orientation 那两条属于 WKUIDelegate，仍由 handler 承担
+    // （uiDelegate 没被换），不在这里重复。
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        capacitorNavigationDelegate?.webView(webView, didStartProvisionalNavigation: navigation)
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let handler = capacitorNavigationDelegate else {
+            decisionHandler(.allow)
+            return
+        }
+        handler.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        capacitorNavigationDelegate?.webView(webView, didFinish: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        capacitorNavigationDelegate?.webView(webView, didFail: navigation, withError: error)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        capacitorNavigationDelegate?.webView(webView,
+                                            didFailProvisionalNavigation: navigation,
+                                            withError: error)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didReceive challenge: URLAuthenticationChallenge,
+                 completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard let handler = capacitorNavigationDelegate else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        handler.webView(webView, didReceive: challenge, completionHandler: completionHandler)
+    }
+
+    /// WebContent 进程被系统回收 —— 低内存下最常见的那条路径。
+    ///
+    /// 先记账（`KeepAliveState` 里自增计数，`summary` 立刻可见），再交给 Capacitor 的 handler：
+    /// 它执行 `bridge?.reset()` + `webView.reload()`，与官方语义一致，不另造一套。
+    /// handler 缺失（接线失败）时退化成裸 `reload()`：白屏至少能被一次重载救回来。
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        KeepAliveWatchdog.shared.noteWebContentProcessTerminated()
+        if let handler = capacitorNavigationDelegate {
+            handler.webViewWebContentProcessDidTerminate(webView)
+        } else {
+            webView.reload()
+        }
+    }
+
+    // MARK: - UIViewController
+
+    /// 系统发来的内存警告。只记账，不主动清缓存、不动 WebView：这里没有可靠的释放动作，
+    /// 真正的兜底是上面那条「进程终止后重载」，乱释放只会让页面更早白屏。
+    override func didReceiveMemoryWarning() {
+        KeepAliveWatchdog.shared.noteMemoryWarning()
+        super.didReceiveMemoryWarning()
     }
 }
 
