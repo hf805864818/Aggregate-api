@@ -204,6 +204,7 @@ pub(super) async fn run(h: &Harness) {
         "key-restricted-tests",
         &["custom-native-anthropic"],
         &["different-model"],
+        "admin",
     );
     assert_eq!(
         h.call(
@@ -371,6 +372,7 @@ async fn failover(h: &Harness) {
         "key-failover-tests",
         &["custom-native-fail-first", "custom-native-fail-second"],
         &[],
+        "admin",
     );
     first.push(Reply::failure(
         429,
@@ -497,7 +499,7 @@ pub(super) async fn run_gemini(h: &Harness) {
         json!([]),
     );
     let key = "key-gemini-e2e";
-    h.key(key, &["custom-native-gemini", "custom-chat-bridge"], &[]);
+    h.key(key, &["custom-native-gemini", "custom-chat-bridge"], &[], "admin");
 
     // 1. GET /v1beta/models & GET /v1beta/models/{*spec}（含 models/ 前缀剥离）
     let (status, _, bytes) = h.call_raw("GET", "/v1beta/models", None, &[]).await;
