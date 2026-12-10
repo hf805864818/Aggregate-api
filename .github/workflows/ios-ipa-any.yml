@@ -12,6 +12,11 @@ name: ios-ipa-any
 
 on:
   workflow_dispatch:
+  inputs:
+    embed_gateway:
+      description: '链接 iOS 内嵌网关静态库（需要 Rust 与 Xcode 的 LLVM 版本兼容）'
+      type: boolean
+      default: false
 
 permissions:
   contents: read
@@ -28,6 +33,7 @@ env:
 jobs:
   # 只负责尽量把静态库准备好；失败不阻断 ipa（本 job continue-on-error + ipa 的 if: always()）。
   native:
+    if: ${{ inputs.embed_gateway == true }}
     name: native-lib (aarch64-apple-ios)
     runs-on: macos-15
     # ipa 要等本 job 结束才开跑，上限别开太大；超时也只会让 IPA 降级，不会卡死整条链
@@ -139,6 +145,7 @@ jobs:
         run: npx cap sync ios
 
       - name: 取回静态库（缺失不阻断）
+        if: ${{ inputs.embed_gateway == true }}
         id: fetchlib
         continue-on-error: true
         uses: actions/download-artifact@v4
