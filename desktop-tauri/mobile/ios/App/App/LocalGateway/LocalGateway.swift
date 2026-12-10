@@ -164,12 +164,21 @@ enum LocalGateway {
     /// 而 `start()` 立刻返回 -100 并被插件写进 lastError —— 失败是可见的，
     /// 不是静默的。占位桩的 `agent2api_is_running` 里引用了这个标记，专门防
     /// 被 `-dead_strip` 摘掉（见工程里 Run Script 的内联 C 源码）。
+    /// 主二进制自身的 dlsym 句柄。
+    ///
+    /// `RTLD_DEFAULT` 在 iOS 的 Darwin 模块里不对外暴露（Xcode 16.4 / 26.6 实测
+    /// "cannot find 'RTLD_DEFAULT' in scope"），改用 `dlopen(nil, RTLD_NOW)` 拿
+    /// 全局符号空间；返回 nil 时退回 -2（即 RTLD_DEFAULT 的字面值）。
+    private static let globalSymbols: UnsafeMutableRawPointer? = {
+        dlopen(nil, RTLD_NOW) ?? UnsafeMutableRawPointer(bitPattern: -2)
+    }()
+
     static let available: Bool = {
-        if dlsym(RTLD_DEFAULT, a2aPlaceholderStubSymbol) != nil {
+        if dlsym(globalSymbols, a2aPlaceholderStubSymbol) != nil {
             return false
         }
         // 不走 dlsym 也不影响结论：入口符号在链接期就已确定存在。
-        _ = dlsym(RTLD_DEFAULT, a2aEntrySymbol)
+        _ = dlsym(globalSymbols, a2aEntrySymbol)
         return true
     }()
 
