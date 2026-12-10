@@ -330,9 +330,171 @@ pub fn store_ref() -> Option<&'static LogStore> {
     store()
 }
 
+/// 日志脱敏：保留前 4 与后 4 个**字符**，其余替换为 `*`。
+///
+/// 长度不足 9 个字符时无法既保留两端又不泄露全文，此时整串打码 —— 短密钥
+/// （如 8 位口令）本来就不该在日志里留下任何一位。按字符切分而不是按字节，
+/// 中文或 emoji 密钥因此不会被切在 UTF-8 边界上。
+pub fn redact(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    match chars.len() {
+        0 => String::new(),
+        len if len <= 8 => "*".repeat(len),
+        len => {
+            let head: String = chars[..4].iter().collect();
+            let tail: String = chars[len - 4..].iter().collect();
+            format!("{head}{}{tail}", "*".repeat(len - 8))
+        }
+    }
+}
+
+/// 参数名是否属于「值不能进日志」的一类（大小写不敏感）。
+fn sensitive_param(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    const NEEDLES: [&str; 13] = [
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "cookie",
+        "authorization",
+        "credential",
+        "signature",
+        "sig",
+        "session",
+        // OAuth 授权码与 CSRF state 都是一次性凭据，名字本身不含上面那些词。
+        "state",
+        "code",
+    ];
+    NEEDLES.iter().any(|needle| name.contains(needle))
+}
+
+/// `a=1&token=xyz` → `a=1&token=<脱敏>`；只动敏感参数值，其余原样保留。
+pub fn redact_query(query: &str) -> String {
+    query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value)) if sensitive_param(name) => {
+                format!("{name}={}", redact(value))
+            }
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// URL 脱敏：userinfo 与敏感查询参数各自打码，路径、普通参数、fragment
+/// 结构保持不变。`#access_token=…` 这类隐式流片段也按查询参数处理。
+pub fn redact_url(url: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let (path, query) = match base.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (base, None),
+    };
+    let mut out = redact_userinfo(path);
+    if let Some(query) = query {
+        out.push('?');
+        out.push_str(&redact_query(query));
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(&redact_query(fragment));
+    }
+    out
+}
+
+fn redact_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &url[authority_start..];
+    let authority_end = rest
+        .find(|ch| ch == '/' || ch == '?' || ch == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    format!(
+        "{}://{}@{}{}",
+        &url[..scheme_end],
+        redact(userinfo),
+        host,
+        &rest[authority_end..]
+    )
+}
+
+fn secret_prefix(token: &str) -> bool {
+    const PREFIXES: [&str; 12] = [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+    ];
+    PREFIXES.iter().any(|prefix| token.starts_with(prefix))
+}
+
+fn redact_token(token: &str, after_bearer: bool) -> (String, bool) {
+    if after_bearer {
+        return (redact(token), false);
+    }
+    let lower = token.to_ascii_lowercase();
+    if matches!(lower.as_str(), "bearer" | "bearer:" | "bearer=") {
+        return (token.to_string(), true);
+    }
+    if let Some((name, value)) = token.split_once('=') {
+        if sensitive_param(name) {
+            return (format!("{name}={}", redact(value)), false);
+        }
+    }
+    if secret_prefix(token) {
+        return (redact(token), false);
+    }
+    (token.to_string(), false)
+}
+
+/// 自由文本脱敏：`Bearer <token>`、`key=<value>` 与常见密钥前缀逐 token
+/// 打码，空白与换行原样保留（上游错误体常是多行文本）。
+pub fn redact_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    let mut after_bearer = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !token.is_empty() {
+                let (rendered, next) = redact_token(&token, after_bearer);
+                out.push_str(&rendered);
+                token.clear();
+                after_bearer = next;
+            }
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    if !token.is_empty() {
+        let (rendered, _) = redact_token(&token, after_bearer);
+        out.push_str(&rendered);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::infer_level;
+    use super::{infer_level, redact, redact_text, redact_url};
 
     /// 一条**完全成功**的账号导入汇总（`failed == 0`），取自生产库里的真实文案。
     /// 它照样含「失败」二字 —— 因为「失败 {failed} 条」是无条件拼接的。
@@ -372,6 +534,57 @@ mod tests {
             infer_level("[Checkin]", "定时签到完成: 2/2 个账号成功领取"),
             "info"
         );
+    }
+
+    /// S-33：`redact` 的合同 —— 保留前 4 后 4，其余全 `*`，长度不变。
+    #[test]
+    fn redact_keeps_first_and_last_four() {
+        let masked = redact("sk-live-1234567890abcdef");
+        assert!(masked.starts_with("sk-l"), "前 4 位应保留: {masked}");
+        assert!(masked.ends_with("cdef"), "后 4 位应保留: {masked}");
+        assert_eq!(masked.chars().count(), 24, "脱敏不得改变长度: {masked}");
+        assert_eq!(
+            masked.chars().filter(|ch| *ch == '*').count(),
+            16,
+            "中段应全部为 *: {masked}"
+        );
+    }
+
+    /// 短值无法保留两端又不泄露全文，因此整串打码；临界长度 9 仍按 4/4 切。
+    #[test]
+    fn redact_masks_short_values_entirely() {
+        assert_eq!(redact(""), "");
+        assert_eq!(redact("abc"), "***");
+        assert_eq!(redact("12345678"), "********");
+        assert_eq!(redact("123456789"), "1234*6789");
+        assert_eq!(redact("密钥abcdefgh"), "密钥ab**efgh");
+    }
+
+    /// URL 里的 userinfo 与敏感查询参数必须打码，普通参数保持不变。
+    #[test]
+    fn redact_url_masks_credentials_and_sensitive_query() {
+        let masked = redact_url(
+            "https://user:pass@example.com/v1?key=secret-value&state=oauth-state-123&model=gpt-4o#access_token=abc12345",
+        );
+        assert!(!masked.contains("user:pass"), "userinfo 不得原样出现: {masked}");
+        assert!(!masked.contains("secret-value"), "key 值不得原样出现: {masked}");
+        assert!(!masked.contains("abc12345"), "fragment 令牌不得原样出现: {masked}");
+        assert!(!masked.contains("oauth-state-123"), "OAuth state 不得原样出现: {masked}");
+        assert!(masked.contains("model=gpt-4o"), "非敏感参数应保留: {masked}");
+        assert!(masked.starts_with("https://"), "URL 结构应保留: {masked}");
+    }
+
+    /// `Bearer` / `key=` / 常见密钥前缀在自由文本里同样打码。
+    #[test]
+    fn redact_text_masks_bearer_and_prefixed_keys() {
+        let text = redact_text(
+            "Authorization: Bearer abcdefghijklmnop\nkey=secret-value sk-1234567890abcdefgh",
+        );
+        assert!(!text.contains("abcdefghijklmnop"), "Bearer 令牌泄露: {text}");
+        assert!(text.contains("Authorization: Bearer"), "头部应保留: {text}");
+        assert!(!text.contains("secret-value"), "key 值泄露: {text}");
+        assert!(!text.contains("sk-1234567890abcdefgh"), "sk- 前缀密钥泄露: {text}");
+        assert!(text.contains('\n'), "换行应原样保留: {text}");
     }
 }
 

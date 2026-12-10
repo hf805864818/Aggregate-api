@@ -145,7 +145,10 @@ pub(super) async fn send_with_retry(
                 error_policy::note(telemetry, &decision, Some("重发次数或累计等待已用尽，不缩短上游恢复时间"));
             }
         }
-        logging::console_line("[Upstream]", &format!("上游错误 HTTP {status}: {}", error.message));
+        logging::console_line(
+            "[Upstream]",
+            &format!("上游错误 HTTP {status}: {}", logging::redact_text(&error.message)),
+        );
         return Err(failure(class, error, decision.hard_stop, policy));
     }
 }

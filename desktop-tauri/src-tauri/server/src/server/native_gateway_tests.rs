@@ -407,6 +407,128 @@ async fn request_json(
     (status, parsed)
 }
 
+async fn request_json_headers(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let payload = match body {
+        Some(val) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(val.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        router.clone().oneshot(builder.body(payload).unwrap()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("接口请求超时（疑似死锁或阻塞）: {method} {uri}"))
+    .unwrap();
+    let status = response.status();
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("读取响应体超时: {method} {uri}"))
+    .unwrap();
+    let parsed = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+        json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
+    });
+    (status, parsed)
+}
+
+/// A2A-PLATFORM S-32：`/api/profiles*` 读=任意已认证，写=owner/admin。
+///
+/// 普通角色用「有效网关 Key」代表（程序凭证）；owner/admin 用桌面壳签发的
+/// 本机会话代表（`x-panel-token`，与网页管理员的会话走 `session_valid`
+/// 同一判定）。断言直接打在 HTTP 状态码上：读 200、普通角色写 403、
+/// owner 写落到 handler 成功路径。
+#[test]
+fn profiles_read_is_authenticated_write_requires_owner() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::profiles_read_is_authenticated_write_requires_owner"
+        ),
+        || {
+            crate::test_support::runtime().block_on(async {
+                let harness = Harness::new();
+                harness.key("sk-profiles-reader", &[], &[]);
+                let router = http::router(harness.state.clone());
+
+                // 读：任意已认证（网关 Key）→ 200
+                let (status, body) = request_json(
+                    &router,
+                    "GET",
+                    "/api/profiles",
+                    "sk-profiles-reader",
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "GET /api/profiles 应 200: {body}");
+
+                // 写：普通角色 → 403（在进入 handler 前被 guard 拦下）
+                let (status, body) = request_json(
+                    &router,
+                    "POST",
+                    "/api/profiles",
+                    "sk-profiles-reader",
+                    Some(json!({
+                        "kind": "gateway",
+                        "gatewayUrl": "http://127.0.0.1:1",
+                        "label": "reader"
+                    })),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "POST /api/profiles 应 403: {body}"
+                );
+                assert_eq!(body["success"], json!(false));
+
+                // 写：owner/admin（本机会话）→ 放行并创建成功
+                let session = crate::server::access::local_session::issue()
+                    .expect("本机管理会话应可签发");
+                let (status, body) = request_json_headers(
+                    &router,
+                    "POST",
+                    "/api/profiles",
+                    &[("x-panel-token", session.access_token.as_str())],
+                    Some(json!({
+                        "kind": "gateway",
+                        "gatewayUrl": "http://127.0.0.1:1",
+                        "label": "owner"
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "owner 写应放行: {body}");
+                assert_eq!(body["data"]["profile"]["label"], json!("owner"));
+
+                // 读：owner 同样 200
+                let (status, body) = request_json_headers(
+                    &router,
+                    "GET",
+                    "/api/profiles",
+                    &[("x-panel-token", session.access_token.as_str())],
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "owner GET 应 200: {body}");
+            });
+        },
+    );
+}
+
 /// 全链路真启动 + 存量数据后台回填整理 + 管理面板首屏核心接口 + 对话记账 + 数据库防重入死锁综合冒烟测试。
 #[test]
 fn full_lifecycle_bootstrap_maintenance_and_panel_smoke() {

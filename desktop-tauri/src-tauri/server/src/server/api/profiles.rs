@@ -4,15 +4,20 @@
 //! 列表只回 `hasKey`，不回密钥；密钥只在 `create` / `update` 的入参里出现一次。
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, Method};
+use axum::middleware::Next;
 use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Router;
 use serde_json::{json, Value};
 
+use crate::server::api::model_access;
 use crate::server::core::profiles;
 use crate::server::db::Db;
 use crate::server::errors;
 use crate::server::http::{ok_json, parse_body};
-use crate::server::ServerState;
+use crate::server::{access, ServerState};
 
 fn db_of(state: &ServerState) -> Result<&Db, Response> {
     state
@@ -25,6 +30,64 @@ fn text(payload: &Value, field: &str) -> Option<String> {
         .get(field)
         .and_then(Value::as_str)
         .map(|value| value.trim().to_string())
+}
+
+/// `/api/profiles*` 的路由：读写共用同一套认证，写路径再按角色收紧。
+///
+/// A2A-PLATFORM S-32：列表与详情是「任意已认证即可读」，新增 / 修改 /
+/// 删除 / 激活是「只有 owner/admin 可写」。两条判定都在这一个 guard 里，
+/// 避免各 handler 各写一份后逐渐分叉。
+pub fn router() -> Router<ServerState> {
+    Router::new()
+        .route("/api/profiles", get(list_profiles).post(create_profile))
+        .route(
+            "/api/profiles/{id}",
+            post(update_profile).delete(delete_profile),
+        )
+        .route("/api/profiles/{id}/activate", post(activate_profile))
+        .route_layer(axum::middleware::from_fn(guard))
+}
+
+/// 调用者在 `/api/profiles*` 上的角色。
+///
+/// - [`ProfileActor::OwnerOrAdmin`]：面板管理员会话（网页登录 cookie /
+///   `x-panel-token`）或桌面壳进程内签发的本机会话 —— 与 `api::panel`
+///   依赖的会话判定同源（`access::session_valid`），不另立一套身份。
+/// - [`ProfileActor::Authenticated`]：任意有效网关 Key。Key 是「程序」的
+///   凭证，能读接入方式（列表只回 `hasKey`，不回密钥），但不能改写。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileActor {
+    OwnerOrAdmin,
+    Authenticated,
+}
+
+/// 解析本轮调用者的角色。`None` = 没有可识别的凭证。
+pub(crate) fn resolve_actor(headers: &HeaderMap) -> Option<ProfileActor> {
+    if access::session_valid(headers) || access::local_session_valid(headers) {
+        return Some(ProfileActor::OwnerOrAdmin);
+    }
+    model_access::authenticate(headers, "")
+        .ok()
+        .map(|_| ProfileActor::Authenticated)
+}
+
+/// S-32 的判定本体：读=任意已认证，写=owner/admin。
+///
+/// 按 HTTP 方法分级而不是按路径分级：新增路由时只要挂在 [`router`] 上就
+/// 自动继承同一套规则，不会出现「新加的写接口忘了加校验」。
+pub(crate) async fn guard(request: Request, next: Next) -> Response {
+    let write = !matches!(
+        request.method(),
+        &Method::GET | &Method::HEAD | &Method::OPTIONS
+    );
+    match resolve_actor(request.headers()) {
+        Some(ProfileActor::OwnerOrAdmin) => next.run(request).await,
+        Some(ProfileActor::Authenticated) if !write => next.run(request).await,
+        Some(ProfileActor::Authenticated) => {
+            errors::management_error(403, "仅 owner/admin 可新增、修改、删除或激活接入方式")
+        }
+        None => errors::panel_login_required_response(request.headers()),
+    }
 }
 
 pub async fn list_profiles(State(state): State<ServerState>) -> Response {

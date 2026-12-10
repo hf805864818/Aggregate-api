@@ -335,7 +335,7 @@ pub async fn chat_completions(
             // fallback_error 记进请求日志的「错误」列（含被 Key 白名单拒绝、
             // 模型不可用这类网关自己的判定）—— 运行日志页不再为每一次失败的
             // 请求写一行。
-            logging::console_line("[Model]", &format!("❌ {}", error.message));
+            logging::console_line("[Model]", &format!("❌ {}", logging::redact_text(&error.message)));
             let status = i64::from(error.http_status().as_u16());
             let message = error.message.clone();
             record_entry(
