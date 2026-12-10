@@ -286,10 +286,22 @@ jobs:
 
       - name: strip（去掉调试符号，减小 APK）
         run: |
+          set -u
           SO=$(find . -name libagent2api_server.so -path '*aarch64-linux-android*' | head -n1)
+          [ -n "$SO" ] || { echo "::error::找不到编译出的 .so"; exit 1; }
           echo "before: $(stat -c%s "$SO") bytes"
-          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$SO"
-          echo "after:  $(stat -c%s "$SO") bytes"
+          # llvm-strip 可能不在 PATH，也可能 $NDK 没有被导出（上一版在这里失败过）。
+          # 按几条常见位置找；全都找不到就只告警，不让 upload 失败。
+          STRIP=""
+          for candidate in               "${NDK:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"               "$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -name llvm-strip -path '*/linux-x86_64/bin/*' 2>/dev/null | head -n1)"               "$(command -v llvm-strip || true)"               "$(command -v strip || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then STRIP="$candidate"; break; fi
+          done
+          if [ -n "$STRIP" ]; then
+            "$STRIP" --strip-unneeded "$SO" || echo "::warning::strip 执行失败，保留未 strip 的 .so"
+            echo "after:  $(stat -c%s "$SO") bytes"
+          else
+            echo "::warning::找不到 llvm-strip，跳过 strip（APK 会偏大）"
+          fi
 
       - name: 上传 libagent2api_server.so
         uses: actions/upload-artifact@v4
