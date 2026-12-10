@@ -8,7 +8,9 @@
 //!      归档、期望的 sha256」；
 //!   2. **装前校验**：归档字节的 sha256 必须等于目录登记值，不等就**连解包都
 //!      不做**（`packages::prepare` 根本不会被调用，磁盘上不会出现任何新文件）；
-//!   3. **回滚点**：装完之后记一行 `plugin_store_installs`，回滚时按它把
+//!   3. **权限对账**：`prepare` 之后、落盘之前比一次「目录声明的 `permissions`
+//!      ⊇ 包内 `wasm.json` 的 `requires`」（S3-04）—— 目录可以多报，不能少报；
+//!   4. **回滚点**：装完之后记一行 `plugin_store_installs`，回滚时按它把
 //!      `previous_version` 装回来，并删掉被回滚掉的那个版本目录。
 //!
 //! ── 为什么 sha256 要在 `prepare` 之前自己算 ────────────────
@@ -296,9 +298,55 @@ fn update_available(catalog_version: &str, installed_version: &str) -> bool {
     crate::server::core::update::compare_versions(catalog_version, installed_version) == Some(1)
 }
 
+/// 权限解析结果：`(权限列表, 是否未能核对)`。
+///
+/// 第二个字段对应响应里的 `permissionsUnverified`。`true` 的含义是「包内清单读
+/// 不出来，这个空数组只表示读不到」，不是「这个插件不要权限」—— 两者界面必须
+/// 分得开，否则角标会把「没核对」画成「没权限」，和安全默认值正好相反。
+type ResolvedPermissions = (Vec<String>, bool);
+
+/// 已安装版本目录里的真实能力声明（`plugins/<id>/<version>/wasm.json`）。
+///
+/// ── 为什么不直接用 `PackSummary::wasm_requires` ─────────────
+/// 那个字段在 `wasm.json` 读不出来时退化成空数组，与「包真的没声明能力」同形；
+/// 这里要回答的恰恰是「读不出来」这一态，所以按版本目录现读一次。两个元数据
+/// 文件都很小（`pack.json` ≤64 KiB、`wasm.json` ≤32 KiB），详情页一次、目录页
+/// 每个已装条目一次，不值得为此加一层缓存。
+fn installed_permissions(id: &str, version: &str) -> ResolvedPermissions {
+    if version.trim().is_empty() {
+        return (Vec::new(), true);
+    }
+    let dir = super::install::plugins_dir().join(id).join(version);
+    let parsed = std::fs::read_to_string(dir.join("pack.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<agent2api_provider_protocol::PackManifest>(&text).ok());
+    let Some(manifest) = parsed else {
+        return (Vec::new(), true);
+    };
+    match super::wasm::manifest::read(&dir, &manifest) {
+        // 非 Wasm 包没有 `requires` 这回事：空集合是确定的事实，不是核对失败。
+        Ok(None) => (Vec::new(), false),
+        Ok(Some(options)) => (options.manifest.requires, false),
+        Err(_) => (Vec::new(), true),
+    }
+}
+
+/// 一条目录条目的权限：**已安装就以包内清单为准**，没装才退回目录条目。
+///
+/// 目录条目是声明（本机文件，可被替换），包内 `wasm.json` 才是这台机器上真正
+/// 会拿到的能力。已装却仍按目录显示，等于让角标继续替目录背书（S3-04）。
+fn permissions_for(entry: &CatalogEntry, status: &InstalledStatus) -> ResolvedPermissions {
+    if status.installed {
+        installed_permissions(&entry.id, &status.version)
+    } else {
+        (entry.permissions.clone(), false)
+    }
+}
+
 fn item_json(entry: &CatalogEntry, packs: &[PackSummary]) -> Value {
     let status = status_of(packs, &entry.id);
     let has_update = status.installed && update_available(&entry.version, &status.version);
+    let (permissions, unverified) = permissions_for(entry, &status);
     json!({
         "id": entry.id,
         "name": entry.name,
@@ -312,6 +360,10 @@ fn item_json(entry: &CatalogEntry, packs: &[PackSummary]) -> Value {
         "verified": status.verified,
         // 本切片只有 local 目录来源；将来加远端源时这里会出现其它取值。
         "source": "local",
+        // 已安装时来自包内清单，未安装时退目录条目；`permissionsUnverified` 见
+        // [`installed_permissions`] 的说明。
+        "permissions": permissions,
+        "permissionsUnverified": unverified,
     })
 }
 
@@ -330,6 +382,7 @@ pub(crate) fn detail_json(id: &str) -> Result<Value, StoreError> {
     let packs = super::list_packs();
     let status = status_of(&packs, &entry.id);
     let has_update = status.installed && update_available(&entry.version, &status.version);
+    let (permissions, unverified) = permissions_for(&entry, &status);
     Ok(json!({
         "id": entry.id,
         "name": entry.name,
@@ -340,7 +393,9 @@ pub(crate) fn detail_json(id: &str) -> Result<Value, StoreError> {
         "installedVersion": status.version,
         "updateAvailable": has_update,
         "verified": status.verified,
-        "permissions": entry.permissions,
+        // 权限以包内清单为准（S3-04）：目录条目可以低报，界面角标不能跟着低报。
+        "permissions": permissions,
+        "permissionsUnverified": unverified,
     }))
 }
 
@@ -569,6 +624,61 @@ fn prepare_bytes(
     })
 }
 
+/// 目录条目声明的权限是否覆盖包内实际能力（S3-04）。
+///
+/// ── 方向：目录 ⊇ 包内，只允许目录多报 ────────────────────────
+/// 目录条目是**声明**（本机的 `index.json`，同步盘 / 共享目录里都可能被换掉），
+/// `wasm.json` 才是包真正会拿到的能力。少报会让界面角标跟着低报 ——「这插件只
+/// 联网」而它其实能读账号、改设置；多报只是显示得更谨慎，不拦。
+///
+/// ── 比哪一份清单 ────────────────────────────────────────────
+/// 比 `wasm.json` 的 `requires`（能力名，与目录 `permissions` 同一套取值）。
+/// `origins` 不参与：目录 `permissions` 历来是能力名清单，联网域名另有
+/// `wasmOrigins` 字段单独展示，要目录逐条列出 URL 等于改目录格式。
+///
+/// ── 为什么放在这一层 ────────────────────────────────────────
+/// `packages` 只认 ZIP 字节，不认识目录条目；只有商店同时握着「声明」与「现实」
+/// 两边。调用点固定在 `prepare_bytes` 之后、任何落盘动作之前：拒绝时 `plugins/`
+/// 与 `archives/` 均无写入，暂存目录由 `PreparedPack::drop` 清掉。
+///
+/// `prepare_bytes` 已经用同一个解析器验过 `wasm.json`（`Extracted::validate` →
+/// `manifest::read_bytes`），所以 `wasm_permissions()` 这里读不到只可能是两次
+/// 调用之间磁盘被换过，那种情况由落盘前的 `artifact.recheck` 兜住。
+fn ensure_catalog_covers_pack(
+    entry: &CatalogEntry,
+    prepared: &super::packages::PreparedPack,
+) -> Result<(), StoreError> {
+    let (_, requires, _) = prepared.wasm_permissions();
+    let declared: BTreeSet<&str> = entry
+        .permissions
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let actual: BTreeSet<&str> = requires
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let missing: Vec<&str> = actual
+        .iter()
+        .copied()
+        .filter(|item| !declared.contains(*item))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(StoreError::invalid(format!(
+        "目录里的权限声明少于包内实际能力（{} {}）：目录声明 {} 项，包内实际 {} 项，缺少：{}。\
+         已拒绝安装，磁盘上没有写入任何文件。",
+        entry.id,
+        entry.version,
+        declared.len(),
+        actual.len(),
+        missing.join("、")
+    )))
+}
+
 async fn apply_pack(
     prepared: super::packages::PreparedPack,
     mode: ApplyMode,
@@ -603,6 +713,9 @@ async fn install_entry(
     };
     let require_signed = entry.signature.is_some();
     let prepared = prepare_bytes(&entry.id, &entry.version, &bytes, require_signed)?;
+    // 目录低报能力：在缓存与落盘之前拒（S3-04）。这里失败时 `plugins/` 与
+    // `archives/` 都没有写入 —— 不给被拒的包留下回滚点。
+    ensure_catalog_covers_pack(entry, &prepared)?;
     let signed = prepared.signed();
     // 先缓存再落盘：落盘成功之后这份归档就是回滚的唯一来源。
     cache_archive(&entry.id, &entry.version, &bytes);
@@ -748,6 +861,12 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
         }
     })?;
     let signed = prepared.signed();
+    // 回滚同样要过对账（S3-04）：只有目录正好登记着**回滚目标版本**时才有可比
+    // 的声明（`target_entry`）；目录已经越过这一版、或者整个下架时没有声明可比，
+    // 这一跳的真实性由上面的摘要基准 / 验签决定。
+    if let Some(entry) = target_entry {
+        ensure_catalog_covers_pack(entry, &prepared)?;
+    }
     apply_pack(prepared, mode).await?;
     // ── 清理新版本 ───────────────────────────────────────────
     // 这一步必须在登记指向 target **之后**做：先删后装的话，装失败就只剩一个
@@ -851,6 +970,12 @@ mod tests {
     /// 必须是 Wasm：`validate_manifest` 只放行 `wasm32-unknown-unknown` 入口
     /// （旧式本地原生包一律 `LEGACY_REASON` 拒绝）。
     fn pack_zip(id: &str, version: &str) -> Vec<u8> {
+        pack_zip_requires(id, version, &[])
+    }
+
+    /// 同上，但 `wasm.json` 声明 `requires`：用来构造「包内实际能力」与目录
+    /// `permissions` 不一致的对账用例。
+    fn pack_zip_requires(id: &str, version: &str, requires: &[&str]) -> Vec<u8> {
         let manifest = proto::PackManifest {
             id: id.to_string(),
             name: format!("商店测试包 {id}"),
@@ -872,7 +997,7 @@ mod tests {
             signature: None,
         };
         let pack_json = serde_json::to_string(&manifest).expect("清单应可序列化");
-        let wasm_json = "{\"abi\":1,\"requires\":[],\"origins\":[]}";
+        let wasm_json = json!({ "abi": 1, "requires": requires, "origins": [] }).to_string();
 
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (name, body) in [
@@ -927,6 +1052,29 @@ mod tests {
 
     fn plugin_dir(id: &str) -> PathBuf {
         super::super::install::plugins_dir().join(id)
+    }
+
+    /// 种一个包：包内 `wasm.json` 声明 `requires`，目录条目声明 `permissions`。
+    ///
+    /// 两者分开传才能构造「目录少报 / 多报」两种对账用例（`seed_store` 两者固定，
+    /// 只用于与权限无关的既有用例）。
+    fn seed_permissions_store(id: &str, version: &str, requires: &[&str], permissions: &[&str]) {
+        let root = store_dir();
+        std::fs::create_dir_all(root.join(ARCHIVES_DIR)).expect("建商店目录");
+        let bytes = pack_zip_requires(id, version, requires);
+        let relative = format!("{ARCHIVES_DIR}/{id}-{version}.zip");
+        std::fs::write(root.join(&relative), &bytes).expect("写归档");
+        let index = json!({ "plugins": [{
+            "id": id,
+            "name": format!("{id} 包"),
+            "version": version,
+            "summary": "权限对账用例",
+            "readme": "# 测试",
+            "archive": relative,
+            "sha256": sha256(&bytes),
+            "permissions": permissions,
+        }] });
+        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
     }
 
     // ── ② sha256 不匹配 ────────────────────────────────────────
@@ -1370,5 +1518,120 @@ mod tests {
         let error = read_archive(&entry).expect_err("越界归档必须被拒");
         assert_eq!(error.status, 400);
         assert!(error.message.contains(".."), "错误要指出越界: {}", error.message);
+    }
+
+    // ── ⑧ 目录权限必须覆盖包内能力（S3-04）──────────────────────
+
+    #[test]
+    fn catalog_under_reporting_permissions_is_rejected_without_writing() {
+        let id = "store-perm-under";
+        seed_permissions_store(id, "1.0.0", &["http.v1", "settings.v1"], &["http.v1"]);
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-perm-under");
+
+        let outcome = crate::test_support::runtime().block_on(async {
+            install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await
+        });
+
+        let error = outcome.expect_err("目录少报权限必须拒绝安装");
+        assert_eq!(error.status, 400, "少报属于校验失败: {}", error.message);
+        assert!(
+            error.message.contains("目录声明 1 项") && error.message.contains("包内实际 2 项"),
+            "文案要写清目录声明几项、包内实际几项: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("settings.v1"),
+            "缺少的能力要逐条列出来: {}",
+            error.message
+        );
+        // 不落盘：`plugins/` 下没有包目录、没有暂存包目录、没有归档缓存、没有登记
+        assert!(!plugin_dir(id).exists(), "被拒的安装不能在 plugins/ 下留任何文件");
+        let staging = super::super::install::plugins_dir().join(".staging");
+        let leftovers = std::fs::read_dir(&staging).map(|entries| entries.count()).unwrap_or(0);
+        assert_eq!(leftovers, 0, "被拒的安装不能留下暂存包目录");
+        assert!(!archives_dir(id).exists(), "被拒的安装不能留下归档缓存");
+        assert!(
+            super::super::list_packs().iter().all(|pack| pack.id != id),
+            "被拒的安装不能进注册表"
+        );
+        assert!(record(Some(&db), id).is_none(), "被拒的安装不能写安装记录");
+    }
+
+    #[test]
+    fn catalog_over_reporting_permissions_still_installs() {
+        let id = "store-perm-over";
+        seed_permissions_store(id, "1.0.0", &["http.v1"], &["http.v1", "settings.v1"]);
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-perm-over");
+
+        let installed = crate::test_support::runtime().block_on(async {
+            install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await
+        });
+
+        assert_eq!(installed.expect("目录多报只是显示得更谨慎，不能拦安装"), "1.0.0");
+        assert!(installed_status(id).installed, "多报的包应真的装上");
+        assert!(
+            plugin_dir(id).join("1.0.0").join("plugin.wasm").exists(),
+            "多报的包要真的落盘"
+        );
+    }
+
+    #[test]
+    fn detail_permissions_come_from_catalog_before_install() {
+        let id = "store-perm-detail-catalog";
+        seed_permissions_store(id, "1.0.0", &["http.v1"], &["http.v1", "settings.v1"]);
+
+        let detail = detail_json(id).expect("目录里有条目，详情应可读");
+
+        assert_eq!(detail["installed"], json!(false));
+        assert_eq!(
+            detail["permissions"],
+            json!(["http.v1", "settings.v1"]),
+            "没装时包内清单还不存在，只能转述目录条目"
+        );
+        assert_eq!(detail["permissionsUnverified"], json!(false), "没装不算核对失败");
+    }
+
+    #[test]
+    fn detail_permissions_come_from_package_after_install() {
+        let id = "store-perm-detail-pack";
+        // 目录多报：装得进去；装完之后详情必须以包内清单为准，而不是目录那份。
+        seed_permissions_store(id, "1.0.0", &["http.v1"], &["http.v1", "settings.v1"]);
+        let (db, _guard) =
+            crate::server::db::test_temp::TempDb::open("plugin-store-perm-detail-pack");
+        crate::test_support::runtime()
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("多报应允许安装");
+
+        let detail = detail_json(id).expect("装完之后详情应可读");
+
+        assert_eq!(detail["installed"], json!(true));
+        assert_eq!(
+            detail["permissions"],
+            json!(["http.v1"]),
+            "已安装时权限必须来自包内 wasm.json，而不是目录那份多报的"
+        );
+        assert_eq!(detail["permissionsUnverified"], json!(false), "包内清单可解析，不该标未核对");
+    }
+
+    #[test]
+    fn detail_marks_permissions_unverified_when_package_manifest_is_broken() {
+        let id = "store-perm-broken";
+        seed_permissions_store(id, "1.0.0", &["http.v1"], &["http.v1"]);
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-perm-broken");
+        crate::test_support::runtime()
+            .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("首装应成功");
+        // 装完之后把包内清单改成非法 JSON：模拟「装了但读不出来」。
+        std::fs::write(plugin_dir(id).join("1.0.0").join("wasm.json"), "{ not json")
+            .expect("破坏包内清单");
+
+        let detail = detail_json(id).expect("详情本身仍应可读");
+
+        assert_eq!(detail["permissions"], json!([]), "读不到时给空数组");
+        assert_eq!(
+            detail["permissionsUnverified"],
+            json!(true),
+            "必须显式标出未核对 —— 静默当「无权限」正好是这次要修的毛病"
+        );
     }
 }
