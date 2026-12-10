@@ -336,6 +336,96 @@ git push origin HEAD
 同 `versionCode` 也不再出现。iOS 侧 `CFBundleVersion` 同样必须递增。所以正确做法是**发 `oem.N+1`**，
 在 Release 正文里写明修了什么、让用户覆盖安装。
 
+### 6.4 回滚到上游版本（退回没有统一库的旧二进制）
+
+**这一节只适用于「本仓构建 → 上游原版」的跨代回滚**，不是 §6.1–6.3 那种同代撤包。
+两者的关键差别：上游版本**没有 SQLite 统一库**（`{config_dir}/agent2api.db`），
+它只读 `{config_dir}` 里的旧文件，其中配置文件只有 `config.json` 这一个名字。
+
+#### 为什么必须手工还原 `config.json`
+
+配置迁入统一库时，本仓会为每个旧文件留一份快照。对 `config.json` 而言：
+
+- **本修复之后**：迁移写的是**快照复制**，`config.json` 原文件**留在原处**，
+  直接回滚即可，什么都不用做（见下面「推荐步骤」第 1 条的自检）；
+- **本修复之前装过的版本**：迁移走的是 `fs::rename`，`config.json` 已经被改名成
+  `config.json.migrated`，原路径上是空的。
+
+上游二进制只认 `config.json`。**原路径上没有这个文件时，它不会报错**——它按
+「全新安装」启动，用空配置跑起来，界面一切正常，但账号 / 提供商 / 模型路由 /
+白名单 / API Key 全部为空。用户看到的是「升级了一下，配置全没了」，而且没有任何
+错误日志可查。所以在任何一次跨代回滚之前，必须确认 `config.json` 在原位：
+
+```bash
+CONFIG_DIR="${AGENT2API_PROXY_HOME:-$HOME/.agent2api}"   # 默认目录，Docker 常见为 /data
+
+# 原文件在不在？（有输出 = 在，可以直接回滚）
+ls -l "$CONFIG_DIR/config.json"
+
+# 不在 = 从快照还原（先留一手：拷贝而不是移动，快照本身不要弄丢）
+test -f "$CONFIG_DIR/config.json.migrated" \
+  && cp -p "$CONFIG_DIR/config.json.migrated" "$CONFIG_DIR/config.json"
+```
+
+Windows（PowerShell）：
+
+```powershell
+$cfg = if ($env:AGENT2API_PROXY_HOME) { $env:AGENT2API_PROXY_HOME } else { "$env:USERPROFILE\.agent2api" }
+if (-not (Test-Path "$cfg\config.json") -and (Test-Path "$cfg\config.json.migrated")) {
+    Copy-Item "$cfg\config.json.migrated" "$cfg\config.json"
+}
+Test-Path "$cfg\config.json"      # 必须是 True 才能回滚
+```
+
+注意两点：
+
+1. **`config.json.migrated` 还原后不要删**。它是迁移那一刻的留存凭证；删掉之后
+   再遇到同类问题就没有第二份可比对了。
+2. **还原出来的内容可能落后于库里的最新配置**。快照是「迁移发生的那一刻」的
+   副本，此后在界面上做的修改只进了统一库。所以跨代回滚 = **退回迁移时的配置**，
+   迁移之后改过的东西要重新填。这正是必须提前告知用户的原因（见下面第 3 条）。
+
+#### 推荐步骤
+
+1. **先装回本仓版本自检**（或直接看配置目录）：确认 `config.json` 在原位。
+   本修复之后的版本可以跳过这步的还原动作 —— 它本来就不动原文件。可以按
+   §6.1 把包退回 draft，但**不要**急着把二进制换回上游。
+2. **备份整个配置目录**（含 `agent2api.db` 与全部 `.migrated` 快照）：
+
+   ```bash
+   tar -czf "agent2api-config-$(date +%Y%m%d-%H%M%S).tar.gz" -C "$(dirname "$CONFIG_DIR")" "$(basename "$CONFIG_DIR")"
+   ```
+
+3. **告知用户会回到迁移时的配置**：跨代回滚不保留迁移之后在界面上改的内容
+   （那些只存在于统一库）。这不是本仓的取舍，是「旧版不认识 SQLite」的必然结果。
+4. 装回上游二进制，启动后确认：`config.json` 里的 `apiKey` / `apiKeys` 生效、
+   账号与提供商列表非空。**如果界面是空的**，立刻停服并回看第 1 条：
+   十有八九是 `config.json` 没回到原位（不是丢了，是在 `.migrated` 里）。
+5. **统一库不要删**。`agent2api.db` 上游不读，但也别删：再次升级回本仓时
+   它就是完整的配置与历史数据来源，删了等于把迁移后的那一段改动一起丢掉。
+
+> 其余旧文件（`accounts.json` / `logs.jsonl` / `requests.jsonl` /
+> `request-daily.jsonl` / `debug-traffic.jsonl` / `desktop-settings.json`）同样
+> 被改名成 `.migrated`，上游读不到它们，所以**账号与历史也会回到迁移前的状态**。
+> 只有 `config.json` 在本修复之后是「复制而非改名」；其余六项的备份语义没变
+> （改名仍是它们的正确做法：上游不依赖这些文件启动，而改名能保证不被二次导入）。
+> 需要连它们一起回退时，按同样的办法逐个 `cp -p` 回原名即可 —— 但请务必先做完
+> 上面第 2 步的整目录备份。
+
+#### 回滚期间改过配置，再升回本仓怎么办
+
+上游版本改的是 `config.json`，而库里 `kv.configMigrated` 标记**还在** ——
+新版本看到标记就直接跳过导入。所以**回滚期间在上游里改的配置不会自动带回**。
+要把它带回来，在升级前删掉那一行标记，下次启动就会重新导入（导入是逐键 UPSERT，
+不会删掉库里已有的键）：
+
+```bash
+sqlite3 "$CONFIG_DIR/agent2api.db" "DELETE FROM kv WHERE key = 'configMigrated';"
+```
+
+反过来，如果**库文件丢了**（删了 `agent2api.db`）而 `config.json` 还在，
+导入会自动重跑，不需要这个手工步骤。
+
 ---
 
 ## 7 排错表

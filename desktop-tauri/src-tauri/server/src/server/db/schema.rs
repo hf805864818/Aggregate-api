@@ -1221,10 +1221,26 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 /// 没有数据要上报，若改成 `Result<usize>` 则每个分支都得包一层 `Ok(0)`
 /// （形式噪音），出参让「只有关心它的那一版」写它。
 ///
-/// `_` 分支返回 Ok 而不是 unreachable!：版本号是外部输入（库文件可能来自
-/// 更新的二进制，被旧版读到），越过 [`SCHEMA_VERSION`] 的版本不该 panic。
-/// `migrate` 的主循环也不可能走到这里（循环上界就是 SCHEMA_VERSION），
-/// 所以这个分支实际是「调用方传了越界的 version」的防御。
+/// `_` 分支**报错**，不再静默通过（2026-12 收紧，P2）。
+///
+/// 旧写法是 `_ => Ok(())`，理由是「版本号是外部输入，越过 [`SCHEMA_VERSION`]
+/// 的版本不该 panic」。那个理由只对了一半：**不该 panic** 是对的，但**悄悄
+/// 成功**是错的。`migrate` 的主循环上界是 `SCHEMA_VERSION`，所以走到 `_` 的
+/// 只有一种真实情形 —— **有人把 `SCHEMA_VERSION` 抬高、却漏写这一版的迁移
+/// 臂**。旧写法下那一步照样 `Ok`，`user_version` 被推到新版本号、DDL 一条
+/// 没跑，库从此「版本号新、表结构旧」；而 `migrate` 开头的
+/// `current == SCHEMA_VERSION` 早退会让它此后每次启动都空操作 —— 错位的库
+/// 再也修不回来，且**不会有任何测试变红**（这正是本次要修的那个静默漏臂）。
+///
+/// 现在改成 `Err`：漏写迁移臂 ⇒ 该版本的事务回滚、`user_version` **不推进**、
+/// 启动日志里出现一句人读得懂的错（`Db::open` 的
+/// `format!("建表/升级 schema 失败: {error}")` 会把这段原话带出来），下次
+/// 启动干净重试。仍然不 panic —— release 是 `panic = abort`，一次越界索引
+/// 就会带走整个应用，而这里要的只是「失败得响亮且可重试」。
+///
+/// ⚠️ 新增版本时**必须**在这里加一个分支（哪怕是 v14 那种「有据的空操作」也
+/// 要显式写出来，见那个分支的注释）。`db/schema_tests.rs` 的
+/// `every_schema_version_up_to_schema_version_has_its_own_arm` 会盯着这件事。
 fn apply_version(
     conn: &Connection,
     version: i64,
@@ -1326,7 +1342,22 @@ fn apply_version(
         // v51：把 v50 误升成 admin 的受限老 Key 降回 user（对 kv.apiKeys 的
         // JSON 数据迁移，见 SCHEMA_VERSION 的 v51 段；不是 ALTER TABLE）。
         51 => v51_demote_restricted_admin_api_keys(conn),
-        _ => Ok(()),
+        // 未知版本：**报错**（理由见上面的函数注释）。正常路径走不到这里 ——
+        // `migrate` 的循环上界就是 SCHEMA_VERSION；能走到说明「SCHEMA_VERSION
+        // 抬了、这一版的迁移臂没写」。那时必须让整个版本事务回滚、`user_version`
+        // 不推进，否则库会停在「版本号新、表结构旧」的错位状态，且没有任何
+        // 测试会变红。
+        //
+        // 错误用 `ToSqlConversionFailure` 承载而不是自造类型：与上面「库比程序新」
+        // 那处同一手法 —— 它的 `Display` 就是这句话的原文，`Db::open` 的
+        // `format!("建表/升级 schema 失败: {error}")` 会把原话带到启动日志里。
+        _ => Err(rusqlite::Error::ToSqlConversionFailure(
+            format!(
+                "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。\
+                 新增版本时必须在 apply_version 里补一个分支——哪怕是空操作也要显式写出来。"
+            )
+            .into(),
+        )),
     }
 }
 
