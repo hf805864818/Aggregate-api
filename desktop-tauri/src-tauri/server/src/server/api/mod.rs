@@ -222,6 +222,10 @@ pub mod stream_keepalive;
 pub mod timeouts_api;
 pub mod update;
 pub mod upgrade_api;
+// 用量统计（GET /api/usage/summary、GET /api/usage/timeseries）：只读聚合，
+// 数据来自 request_daily / requests / 余额快照。两条都挂在 protected 下
+// （与 /api/usage 同级），见该文件模块头
+pub mod usage_stats;
 // 余额自动查询全局调度策略（GET/PUT /api/usage-schedule）
 pub mod usage_schedule;
 // 活动套餐通道的人机验证令牌池（界面铸造 → 网关消费），见该文件模块头

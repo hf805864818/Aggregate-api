@@ -582,6 +582,19 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 六条都挂在 protected（Node 版每条都调了 checkApiKey），
         // 失败时的 body 是 OpenAI 风格（那几条在 server.mjs 的大 try 里）
         .route("/api/usage", get(api::billing::get_usage))
+        // 用量统计（S4）：两条只读聚合，挂 protected —— 读的是全量请求口径，
+        // 与 /api/usage、/api/stats/* 同级。空库给 200 + 空数组（见 api::usage_stats）。
+        // 必须排在 `/api/usage/{*rest}` 通配之前：通配兜底是 404，顺序反了这两条
+        // 端点会永远拿到 404（形状还是管理信封，看起来就像路径拼错了）
+        .route("/api/usage/summary", get(api::usage_stats::usage_summary))
+        .route(
+            "/api/usage/timeseries",
+            get(api::usage_stats::usage_timeseries),
+        )
+        // 同一前缀下的未知子路径给管理信封 404（与 /api/stats 同一形状：
+        // 不该退成全局兜底的 OpenAI 形状，那会让人误以为是转发链路的问题）
+        .route("/api/usage/", any(api::stats_api::not_found))
+        .route("/api/usage/{*rest}", any(api::stats_api::not_found))
         .route("/api/checkin/status", get(api::billing::checkin_status))
         .route("/api/checkin", post(api::billing::claim_checkin))
         .route(

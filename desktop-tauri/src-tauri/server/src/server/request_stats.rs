@@ -70,6 +70,9 @@ pub(crate) mod legacy;
 // 数据库压缩）：各自的拆分理由见两个子模块的模块头。
 mod aggregate;
 mod daily;
+// 「用量统计」两个端点（GET /api/usage/summary、/api/usage/timeseries）的取数与
+// 响应装配：与 `report.rs` 的分界是「取数 SQL 只在存储层」，见该文件模块头
+mod usage_report;
 mod maintenance;
 mod record;
 // 报表计算层（纯函数）与「模型请求日志」的查询实现。
@@ -105,6 +108,9 @@ pub use local_direct::{
 mod tests;
 
 pub use source::{ApiKeyIdentity, RequestSource};
+// `days` 的上限由数据层定义、路由层引用同一份常量（越界给 400）
+pub(crate) use usage_report::MAX_USAGE_DAYS;
+
 pub fn request_date_bounds(start: NaiveDate, end: NaiveDate) -> Option<(i64, i64)> {
     let next = end.succ_opt()?;
     Some((clock::local_midnight_ms(start), clock::local_midnight_ms(next)))
@@ -764,6 +770,61 @@ impl RequestStats {
         };
         let (names, start, end) = bounds.flatten()?;
         crate::server::core::credit_snapshots::load_report(&names, range, start, end)
+    }
+
+    /// `GET /api/usage/summary` 的数据源：最近 `days` 天（含今天）的用量聚合。
+    ///
+    /// 与 [`Self::usage_summary`] 的区别：那条按 `range` 档位（今天 / 7 / 30 /
+    /// 自定义）出报表；这条按固定的 `days` 窗口出稳定契约（路由层校验在
+    /// 1..=90）。字段口径与取数方式见 `usage_report` 模块头。
+    ///
+    /// 返回 `None` 只在统计库不可用时（路由层给 500）；库里没有数据是正常结果
+    /// （各数组为空），不是错误 —— 与 `usage_summary` 的降级取向一致。
+    ///
+    /// 积分那一侧的读法与 `/api/stats/credits` 完全相同（`credit_snapshots::load_report`，
+    /// 读之前会先补齐「过完的日子」的按天滚动汇总，幂等）；请求侧的取数全部是 SELECT。
+    pub fn usage_report(&self, days: u32) -> Option<Value> {
+        let (from, to) = usage_report::window(days)?;
+        // 第一步：在统计库连接内把请求侧读数取完，**退出闭包**再读积分。
+        // `credit_snapshots` 用它自己的连接句柄，持着统计锁再进去属于同线程
+        // 重入（`Db::with` 会直接返回 `None`，报表永远是 500）—— 与
+        // [`Self::credit_report`] 的两步走同一理由。
+        let (mut loaded, names) = {
+            let guard = self.guard();
+            self.with_conn(&guard, |conn| {
+                let loaded = usage_report::load(conn, from, to)?;
+                let names = account_names(conn, &date_key(from), &date_key(to))?;
+                Ok((loaded, names))
+            })?
+        };
+        match crate::server::core::credit_snapshots::load_report(&names, "custom", from, to) {
+            Some(report) => usage_report::merge_credits(&mut loaded, &report),
+            // 快照库读不到：credits 记 0 并告警，其余维度照常返回 ——「没有积分数据」
+            // 与「读不到快照」在响应里都是 0，区别写在 warnings 里
+            None => loaded.warnings.push(usage_report::CREDIT_UNAVAILABLE.to_string()),
+        }
+        Some(usage_report::summary_json(from, to, &loaded))
+    }
+
+    /// `GET /api/usage/timeseries` 的数据源：单指标按天序列。
+    ///
+    /// `metric` 已由路由层白名单校验（`requests` / `tokens` / `credits`），未知值
+    /// 在这里按 `requests` 兜底。只有积分曲线需要余额快照；读不到时 `credits`
+    /// 记 0 并告警，不给 500（另外两条曲线不依赖它）。
+    pub fn usage_timeseries(&self, days: u32, metric: &str) -> Option<Value> {
+        let (from, to) = usage_report::window(days)?;
+        let mut loaded = {
+            let guard = self.guard();
+            self.with_conn(&guard, |conn| usage_report::load(conn, from, to))?
+        };
+        if metric == "credits" {
+            let names = std::collections::BTreeMap::new();
+            match crate::server::core::credit_snapshots::load_report(&names, "custom", from, to) {
+                Some(report) => usage_report::merge_credits(&mut loaded, &report),
+                None => loaded.warnings.push(usage_report::CREDIT_UNAVAILABLE.to_string()),
+            }
+        }
+        Some(usage_report::timeseries_json(metric, from, to, &loaded))
     }
 
     pub fn today_request_count(&self) -> Value {
