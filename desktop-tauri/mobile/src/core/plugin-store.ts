@@ -1,5 +1,6 @@
 import { ApiError, apiCall, readPanelAuth } from './client'
 import { t } from './i18n'
+import { serverIdentity } from './servers'
 
 /**
  * S3 插件商店 —— 手机端数据层。
@@ -87,15 +88,99 @@ export type PluginStoreFailure = {
   needsLogin: boolean
 }
 
-/* ─── 会话可用性 ───────────────────────────────────────── */
+/* ─── 写权限：面板会话 or role=admin 的 Key ─────────────── */
 
 /**
- * 插件商店的写操作（安装 / 更新 / 回滚 / 卸载）只认**面板会话**：
- * 网关侧写入口有自己的角色校验，只用 API Key 的手机端会被 403 挡下。
- * 所以界面在进入时读一次「有没有会话」，没有就把写按钮置灰并引导去登录。
+ * 网关的插件写入口认两种凭据（S-40 之后的口径，见
+ * `server/api/plugin_store.rs::may_write`）：
+ *   · 面板管理员会话；
+ *   · 显式 `role=admin` 的网关 Key（含环境变量 Key）。
+ * `role=user` 的 Key 只读 —— 它本来就是「只用来调模型」的凭证。
+ *
+ * 手机端本地存的是裸 `webKey`，不是带 `role` 的 Key 对象，读不到角色，
+ * 所以「这把 Key 是不是 admin」只能问服务端。问法选最省的一发：
+ *     GET /api/keys      admin Key → 200；user Key → 403
+ * （`key_scope.rs` 里 user 角色对 `/api/keys` 一律 403，这条差异是稳定的。）
+ *
+ * 结果只放内存，**不落盘**：它是一份会过期的判断，写进 localStorage 等于把
+ * 「这曾是管理员」永久钉在设备上 —— 换了一把 user Key 之后最容易骗到一次放行。
+ */
+export type PluginWriteRole = 'admin' | 'user'
+
+/** 探测结果保鲜期。60 秒够挡住「反复进出商店」的重复请求，也短到换 Key 后很快自愈。 */
+const KEY_ROLE_TTL_MS = 60_000
+/** 探测超时。只为给按钮定态，拖久了不如按保守值（user）先把界面放出去。 */
+const KEY_ROLE_PROBE_TIMEOUT_MS = 4_000
+/** 探测路径：管理面接口，admin 200 / user 403。 */
+const KEY_ROLE_PROBE_PATH = '/api/keys'
+
+type CachedKeyRole = { role: PluginWriteRole; at: number; identity: string }
+
+let cachedKeyRole: CachedKeyRole | null = null
+
+/** 清掉缓存（换 Key / 登出 / 换服务器后想立刻重判时用；也供测试）。 */
+export function resetKeyRoleCache(): void {
+  cachedKeyRole = null
+}
+
+/**
+ * 面板会话是否存在 —— 写权限的第一条路。
+ * 有会话就不必探测：会话本身就是管理员身份，网关的 `access::session_valid` 已判过。
  */
 export function hasPanelSession(): boolean {
   return Boolean(readPanelAuth()?.access)
+}
+
+/**
+ * 发一发 `GET /api/keys`，问「当前 Key 是不是 admin」。
+ *
+ * 失败一律按 `user`：403 是**预期答案**（user Key 就该被挡住），401 与网络失败是
+ * 「问不出来」——两种都不该把写权限放出去。`quiet` 关掉 401 的全局登录拦截：
+ * 探测只是给按钮定态，不该把用户弹到登录页，也不该弹 toast。
+ */
+async function probeKeyRole(): Promise<PluginWriteRole> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), KEY_ROLE_PROBE_TIMEOUT_MS)
+  try {
+    await apiCall<unknown>(KEY_ROLE_PROBE_PATH, { signal: controller.signal, quiet: true })
+    return 'admin'
+  } catch {
+    // 403（user Key）/ 401（会话与 Key 都不认）/ 网络失败 / 超时 → 保守当 user。
+    return 'user'
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * 当前 Key 的角色（60 秒内存缓存）。
+ *
+ * 缓存带上 `serverIdentity()`：换服务器立刻作废，免得把 A 网关的判断带到 B 上。
+ * 换 Key 但地址不变时缓存会活到 TTL 结束 —— 这是有意的取舍，60 秒后会重探。
+ */
+export async function currentKeyRole(force = false): Promise<PluginWriteRole> {
+  const identity = serverIdentity()
+  const now = Date.now()
+  if (
+    !force &&
+    cachedKeyRole &&
+    cachedKeyRole.identity === identity &&
+    now - cachedKeyRole.at < KEY_ROLE_TTL_MS
+  ) {
+    return cachedKeyRole.role
+  }
+  const role = await probeKeyRole()
+  cachedKeyRole = { role, at: Date.now(), identity }
+  return role
+}
+
+/**
+ * 写权限总判定：`canWrite = hasPanelSession() || currentKeyRole === 'admin'`。
+ * 界面只认这一个入口，别再各自拼条件 —— 口径要和网关一致。
+ */
+export async function resolveCanWrite(): Promise<boolean> {
+  if (hasPanelSession()) return true
+  return (await currentKeyRole()) === 'admin'
 }
 
 /* ─── 错误文案键 ───────────────────────────────────────── */
@@ -106,14 +191,26 @@ export function hasPanelSession(): boolean {
  */
 export const PLUGIN_STORE_ERROR_KEYS: Record<PluginStoreErrorKind, string> = {
   'bad-request': '插件商店无法接受这次请求，请刷新后重试',
-  // 403 不再说「没有管理权限」：只用 Key 的手机端被挡下来时，那句话既不对
-  // （Key 本身是有效的）也没给出路（要的是面板会话）。见 pluginStoreErrorText。
-  forbidden: '需要管理员会话才能执行插件安装或更新，请用管理员账号登录',
+  // 403 不再说「没有管理权限」：被挡下来的要么是 user Key、要么根本没有可写凭据，
+  // 两种出路不同（换 Key / 去登录），所以正文按服务端原文再分一次（见 pluginStoreErrorText）。
+  forbidden: '需要管理员会话或管理员 Key 才能安装或更新插件，请用管理员账号登录',
   'not-found': '插件不存在或已下架，请刷新列表',
   conflict: '插件状态已变化，请刷新后重试',
   auth: '网关登录状态已失效，请重新登录',
   network: '无法连接网关，请检查服务器地址',
   unknown: '插件操作失败，请稍后重试',
+}
+
+/**
+ * 403 的原文是不是「Key 是 user 角色」那一种。
+ *
+ * 网关两种 403 的措辞（`plugin_store.rs::denied_message`）：
+ *   · user 角色 ——「只读 API Key（role=user）不能写入插件商店…」
+ *   · 没有可写凭据 ——「插件商店的写入需要面板管理员会话或本机壳会话…」
+ * 旧版服务端把受限 Key 写成「受限 API Key」，一并认下来，免得对着旧网关掉到错的文案分支。
+ */
+function isUserKeyDenial(detail: string): boolean {
+  return detail.includes('role=user') || detail.includes('只读') || detail.includes('受限')
 }
 
 /**
@@ -123,18 +220,21 @@ export const PLUGIN_STORE_ERROR_KEYS: Record<PluginStoreErrorKind, string> = {
  * （`desktop-tauri/i18n/scan.mjs`）只认字面量首参，写成查表会让这几个键扫不到，
  * 在词典体检里变成孤儿键。表格里 forbidden 那一行与这里的默认分支必须同值。
  *
- * `detail` 只用来区分「受限 Key」和「会话缺失」：网关对受限 Key 的 403 原文是
- * 「受限 API Key 不能访问管理接口，请使用管理员会话登录」，两条路给用户的动作不同
- * （换一把 Key / 去登录），所以不能合并成一句「没有权限」。
+ * `detail` 只用来区分 403 的两种来源（Key 角色是 user / 根本没有可写凭据）：
+ * 两条路给用户的动作不同（换一把 Key / 去登录），所以不能合并成一句「没有权限」。
  */
 export function pluginStoreErrorText(kind: PluginStoreErrorKind, detail = ''): string {
   switch (kind) {
     case 'bad-request':
       return t('插件商店无法接受这次请求，请刷新后重试')
     case 'forbidden':
-      return detail.includes('受限')
-        ? t('这把 Key 是受限 Key，不能管理插件，请用管理员账号登录')
-        : t('需要管理员会话才能执行插件安装或更新，请用管理员账号登录')
+      // 服务端两种 403 的措辞见 `plugin_store.rs::denied_message`：
+      //   · user 角色 ——「只读 API Key（role=user）不能写入插件商店…」
+      //   · 没有可写凭据 ——「插件商店的写入需要面板管理员会话或本机壳会话…」
+      // 前者换一把 admin Key 就能解决，后者只能去登录；合成一句用户没法动手。
+      return isUserKeyDenial(detail)
+        ? t('这把 Key 是只读角色（role=user），不能管理插件；请换一把管理员 Key，或用管理员账号登录')
+        : t('需要管理员会话或管理员 Key 才能安装或更新插件，请用管理员账号登录')
     case 'not-found':
       return t('插件不存在或已下架，请刷新列表')
     case 'conflict':

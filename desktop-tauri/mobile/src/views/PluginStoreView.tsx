@@ -8,6 +8,7 @@ import {
   hasPanelSession,
   installPlugin,
   isRetriableFailure,
+  resolveCanWrite,
   rollbackPlugin,
   uninstallPlugin,
   updatePlugin,
@@ -15,7 +16,7 @@ import {
   type PluginStoreFailure,
   type PluginStoreItem,
 } from '../core/plugin-store'
-import { store } from '../core/store'
+import { store, useStore } from '../core/store'
 import {
   CommonScaffold,
   EmptyBlock,
@@ -47,12 +48,15 @@ import { GlyphIcon } from '../ui/icons'
  * 动作成功后重拉目录与详情：`installedVersion` 只有服务端知道，本地改状态
  * 迟早和服务端对不上。
  *
- * ── 为什么写操作要先问「有没有会话」──────────────────────────────
- * 网关的插件写入口只认面板会话（及其角色）。只用一把 API Key 进来看商店的手机端
- * 能读目录、能读详情，但一点「安装」就是 403 —— 之前那句「当前账号没有插件商店的
- * 管理权限」把这件事说成了权限不足，用户既不知道该换什么、也不知道下一步去哪。
- * 所以进入时读一次当前有没有会话：没有就把四个写按钮置灰，副标题说明要管理员账号，
- * 点任何一个都把人送到登录页（`AuthGateView`，`store.setAuthLost('login')`）。
+ * ── 为什么写操作要先问「能不能写」────────────────────────────────
+ * 网关的插件写入口认两种凭据：面板会话，或 `role=admin` 的网关 Key（S-40 之后）。
+ * 手机端存的是裸 Key，读不到 role，所以「能不能写」要在进店时实测一次
+ * （`GET /api/keys`：admin 200 / user 403，见 `core/plugin-store.ts`）。
+ * 判定结果是 `canWrite = hasPanelSession() || role === 'admin'`：
+ *   · `canWrite=false` —— 四个写按钮置灰，说明条写「需要管理员会话或管理员 Key」，
+ *     点任何一个都把人送到登录页（`AuthGateView`，`store.setAuthLost('login')`）；
+ *   · `canWrite=true` —— 按钮可用，admin Key 用户不必再登一次面板。
+ * 旧版只看「有没有会话」，把 `role=admin` 的 Key 用户也一起挡在门外，和服务端口径对不上。
  */
 
 /** 补读权限的上限：一屏列表最多这么多条，超出的等用户点进详情再看。 */
@@ -107,9 +111,45 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   const [actionError, setActionError] = useState<PluginStoreFailure | null>(null)
   const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
   const [readmeOpen, setReadmeOpen] = useState(false)
-  /** 进店时读一次：没有面板会话时四个写按钮置灰，点击一律引导去登录。 */
-  const [sessionReady] = useState(() => hasPanelSession())
-  const locked = !sessionReady
+  /**
+   * 写权限 = 面板会话 || `role=admin` 的网关 Key —— 与网关 `may_write` 同一口径。
+   * 判定本身（`GET /api/keys` 探测 + 60 秒内存缓存）在 `core/plugin-store.ts::resolveCanWrite`，
+   * 这里只负责进店时触发一次；探测没回来时按钮先按不可写画，多灰几秒好过让 user Key 点出 403。
+   *
+   * `useStore()` 这行是为了「登录后自己亮回来」：登录成功会触发 `store.refresh`，
+   * 面板会话随之出现，置灰的按钮要跟着解锁，不能等用户退出商店再重进。
+   */
+  const { server } = useStore()
+  const sessionReady = hasPanelSession()
+  /** null = 还没判完；false 才是「判过了，不能写」。 */
+  const [writable, setWritable] = useState<boolean | null>(null)
+
+  useEffect(() => {
+    if (sessionReady) {
+      setWritable(true)
+      return
+    }
+    let cancelled = false
+    void resolveCanWrite()
+      .then(next => {
+        if (!cancelled) setWritable(next)
+      })
+      .catch(() => {
+        // 数据层已把失败收口成「不可写」；这里再兜一次，免得探测函数自己坏掉时按钮永远灰着。
+        if (!cancelled) setWritable(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [sessionReady, server?.id])
+
+  const canWrite = sessionReady || writable === true
+  const locked = !canWrite
+  /**
+   * 判定还没回来。这时按钮已经是灰的，但不能点着去登录 —— 对方可能是 `role=admin`
+   * 的 Key 用户，判定一回来按钮就亮，点一下等于白跳一次登录页。
+   */
+  const probing = !sessionReady && writable === null
 
   /** id → 权限清单。目录带来的直接用，没带的靠补读填。 */
   const [permissionsById, setPermissionsById] = useState<Record<string, PluginStoreItem['permissions']>>({})
@@ -274,15 +314,19 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   }
 
   /**
-   * 写操作按钮的公共属性：锁定（没有会话）时保持禁用观感、但仍可点击 ——
-   * 点击不是执行动作，而是把人送到登录页。
+   * 写操作按钮的公共属性：锁定（判定为不可写）时保持禁用观感、但仍可点击 ——
+   * 点击不是执行动作，而是把人送到登录页；探测未返回时点击无动作（见 `probing`）。
    */
-  const writeProps = (action: () => void) =>
-    locked
-      ? { onClick: goLogin, 'aria-disabled': true as const, style: LOCKED_BUTTON_STYLE }
-      : { onClick: action }
+  const writeProps = (action: () => void) => {
+    if (!locked) return { onClick: action }
+    return {
+      onClick: probing ? () => {} : goLogin,
+      'aria-disabled': true as const,
+      style: LOCKED_BUTTON_STYLE,
+    }
+  }
 
-  /** 没有会话时的说明条：写操作要管理员账号，不是「权限不足」。 */
+  /** 不可写时的说明条：写操作要管理员会话或管理员 Key，不是「权限不足」。 */
   const renderSessionNotice = () =>
     locked ? (
       <div
@@ -291,7 +335,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       >
         <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <GlyphIcon name='shield' size={14} />
-          {t('用管理员账号登录后可安装/更新')}
+          {t('需要管理员会话或管理员 Key')}
         </span>
         <button type='button' className='fc-btn is-tonal is-sm is-pill' onClick={goLogin}>
           {t('去登录')}
