@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 
+import { hasPanelSession } from '../core/client'
 import { t } from '../core/i18n'
 import {
   LOCAL_GATEWAY_BASE,
@@ -139,7 +140,9 @@ export function ProfileSettingsSection() {
         gatewayUrl: local ? LOCAL_GATEWAY_BASE : profile.gatewayUrl,
       })
       // 本机网关首次使用还没有管理员账号：把登录页推上来，别让人对着 401 猜。
-      if (local && !store.getState().session) {
+      // 判据取**目标服务器**的 `hasPanelSession()`，不是 store 里的 `session`：
+      // `upsertServer` 以前不清旧网关的 session，切到本机后这个判断会拿到上一台的结果。
+      if (local && !hasPanelSession()) {
         store.openAuth()
         store.toast(t('本机网关首次使用需要创建管理员账号'), 'info')
         return
@@ -356,7 +359,8 @@ function ProfileEditorSheet({
           if (made?.profile?.id) {
             await activateProfile(made.profile.id)
             // ③ 本机网关首次使用还没有管理员账号：切过去之后没有会话就推登录页。
-            if (!store.getState().session) {
+            // 判据同样取目标服务器的 `hasPanelSession()`（见 handleConnect 的说明）。
+            if (!hasPanelSession()) {
               store.openAuth()
               store.toast(t('本机网关首次使用需要创建管理员账号'), 'info')
             }

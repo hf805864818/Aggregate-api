@@ -41,6 +41,13 @@ export type ProfilesPayload = {
  * 这条请求挂在会话刷新之后、界面门禁之前 —— 它不返回，`profilesStatus` 就永远
  * 停在 `loading`，设置页的「接入方式」一节也会一直是骨架。所以必须自带超时，
  * 而不是等浏览器的默认网络超时（那里可能是 30s+）。
+ *
+ * ── 为什么是 `quiet: true` ────────────────────────────────────
+ * 这条是**只读列表**，它的 401 只说明「当前还没有管理面板会话」，不代表凭据失守。
+ * 走默认路径会触发 `onAuthLost` → App 先把整页换成 `authLost` 拦截，压掉首装向导里
+ * 刚打开的可取消登录（`openAuth()`）：用户被换到登录页，而缓存在 store 里的
+ * `pendingLocalProfile` 还没写，登录完也不会续跑。
+ * 读失败落 `profilesStatus = 'error'` 就够了 —— 界面照常可用，设置页给「重试」。
  */
 const PROFILES_TIMEOUT_MS = 8000
 
@@ -55,7 +62,10 @@ export async function fetchProfiles(signal?: AbortSignal): Promise<ProfilesPaylo
     controller.abort()
   }, PROFILES_TIMEOUT_MS)
   try {
-    return await apiCall<ProfilesPayload>('/api/profiles', { signal: controller.signal })
+    return await apiCall<ProfilesPayload>('/api/profiles', {
+      signal: controller.signal,
+      quiet: true,
+    })
   } catch (error) {
     if (timedOut) throw new Error('读取接入方式超时')
     throw error

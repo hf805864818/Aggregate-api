@@ -223,13 +223,23 @@ export function ServerSetupView() {
  * 登录 / 首次建号页。
  *
  * 两种进入方式共用这一份 UI：
- *   · `authLost` 非空 —— 凭证失守后的强制拦截，没有退路；
+ *   · `authLost` 非空 —— 凭证失守后的拦截，仍给一条「返回」：iOS 没有系统返回键，
+ *     不给退路就只剩「登录或杀进程」；
  *   · 设置页「登录管理面板」—— 用户主动补登管理员会话，可取消（`onClose`）。
  * 不要为第二种另写表单：账号 / 密码 / 验证码 / 第三方登录四条链路都在这一个组件里。
  */
-export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose?: () => void }) {
+export function AuthGateView({
+  mode,
+  onClose,
+  closeLabel,
+}: {
+  mode: 'login' | 'key'
+  onClose?: () => void
+  /** 左上角那枚按钮的文案：主动补登用「关闭」，401 拦截用「返回」。 */
+  closeLabel?: string
+}) {
   const { server, packaged } = useStore()
-  const { reload } = useReloadSoon()
+  const { reloadStuck, reload } = useReloadSoon()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [apiKey, setApiKey] = useState('')
@@ -351,6 +361,9 @@ export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose
     try {
       const outcome = await resumePendingLocalProfile()
       store.setAuthLost(null)
+      // 续跑成功后关掉登录覆盖层：这一步以前漏了，`authPrompt` 会一直盖在
+      // 向导 / 主界面上，用户停在登录页以为没生效（重载被 WebView 吞掉时尤其明显）。
+      store.closeAuth()
       store.toast(t('已连接到该网关，正在重新加载'), 'success')
       if (outcome?.kind === 'switched') reload()
     } catch (err) {
@@ -450,7 +463,7 @@ export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose
           <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
             <button type='button' className='fc-btn is-sm is-pill' onClick={onClose}>
               <GlyphIcon name='arrow-left' size={14} />
-              <span>{t('关闭')}</span>
+              <span>{closeLabel || t('关闭')}</span>
             </button>
           </div>
         ) : null}
@@ -558,6 +571,12 @@ export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose
                 {error}
               </div>
             </CommonCard>
+          ) : null}
+
+          {reloadStuck ? (
+            <div style={{ fontSize: 12.5, color: 'var(--fc-warning)' }}>
+              {t('页面没能自动重新加载，请手动刷新。')}
+            </div>
           ) : null}
 
           <button
