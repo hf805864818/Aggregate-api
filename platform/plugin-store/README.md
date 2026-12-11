@@ -268,3 +268,101 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 | 报「目录里的权限声明少于包内实际能力」 | `wasm.json` 的 `requires` 有某项没写进目录 `permissions` |
 | 报「插件包要求协议版本 N，而当前网关是 M」 | `pack.json.protocol` 与网关版本不匹配 |
 | 安装到一半失败并回滚 | 激活阶段（启动宿主 / 实例化 wasm）失败；示例包的空模块必然命中，见 §7 |
+
+---
+
+## 10 手机端 / 内嵌网关怎么用
+
+手机端的「插件商店」读的是**本机网关**里的同一份 `{config_dir}/plugin-store/index.json`，
+但手机上没有「终端里跑 `install-example.sh`」这条路：`{config_dir}` 落在 App 沙箱里，
+要先知道它在哪里，再把文件放进去。
+
+### 10.1 没放索引时看到的是什么：内置目录
+
+为了让手机第一次打开商店不是空白/报错，网关内置了一份目录
+（`desktop-tauri/src-tauri/server/assets/plugin-store/index.json`）：
+
+- `{store_dir}/index.json` **不存在** → 返回内置目录，列表里能看到 `example-hello` /
+  `example-echo` 两条**示例条目**，`readme` 里写着「把包放到 `packs/` 才能装」；
+- 内置条目的 `archive` 指向 `{store_dir}/packs/…zip`，**仓库不附带这两个 zip 到这个目录**。
+  所以点「安装」会明确失败 —— 这是有意的：内置目录只负责「讲清怎么装」，不伪造可安装的包；
+- `index.json` **存在但 `plugins: []`** → 如实返回空列表，**不会**被内置目录替换
+  （那是用户明确写了「没有插件」）；
+- 想真的装示例：把 `platform/plugin-store/example/packs/*.zip` 放进
+  `{store_dir}/packs/`，刷新商店，`sha256` 与内置条目一致，点「安装」就能走完校验链路
+  （示例包是空模块，激活阶段仍会失败，见 §7）。
+
+内置条目在界面上与真实条目同形（`source: local`），区别只在 `readme` 与「归档不存在」。
+
+### 10.2 商店目录在哪（App 沙箱内）
+
+本机网关的 `home` 由 App 壳传给 native 的 `agent2api_start(home, …)`，
+`paths::config_dir()` 读 `AGENT2API_PROXY_HOME`，于是：
+
+| 平台 | 网关 home（`AGENT2API_PROXY_HOME`） | 商店目录 |
+| --- | --- | --- |
+| iOS | `<App 数据容器>/Library/Application Support/agent2api_gateway` | `<…>/agent2api_gateway/plugin-store` |
+| Android | `/data/data/com.agent2api.mobile/files` | `/data/data/com.agent2api.mobile/files/plugin-store` |
+
+依据：`mobile/ios/App/App/LocalGateway/LocalGatewayPlugin.swift::resolveHome`（Application Support
++ `agent2api_gateway`）与 `mobile/android/.../LocalGatewayPlugin.kt`（缺省 `context.filesDir`）。
+用 `devAppIdSuffix` 打过调试包时，Android 的包名会多一个后缀，路径里的 `com.agent2api.mobile`
+要换成实际 `applicationId`。
+
+> iOS 的 `Application Support` **不在**「文件」App 的可见范围（`UIFileSharingEnabled` 只开放
+> `Documents`），所以不能在手机上直接往这里拖文件；用下面两条真机 / 模拟器路径。
+
+### 10.3 iOS：改容器再放回去
+
+**模拟器**（最省事）：
+
+```bash
+# 容器根目录（data 容器，不是 .app 包）
+xcrun simctl get_app_container booted com.agent2api.mobile data
+# 商店目录 = <上面输出>/Library/Application Support/agent2api_gateway/plugin-store
+mkdir -p "$(xcrun simctl get_app_container booted com.agent2api.mobile data)/Library/Application Support/agent2api_gateway/plugin-store/packs"
+cp platform/plugin-store/example/index.json "<容器>/Library/Application Support/agent2api_gateway/plugin-store/index.json"
+cp platform/plugin-store/example/packs/*.zip "<容器>/Library/Application Support/agent2api_gateway/plugin-store/packs/"
+```
+
+**真机**：
+
+1. Xcode → Window → Devices and Simulators → 选设备 → 选 Agent2API →
+   「Download Container…」导出 `.xcappdata`；
+2. 在导出目录里进 `AppData/Library/Application Support/agent2api_gateway/`，
+   新建 `plugin-store/packs/`，把 `index.json` 与 zip 放进去；
+3. 同一面板「Replace Container…」把改好的容器换回去；
+4. 重开 App（或停/启本机网关），进「设置 → 插件商店 → 刷新」。
+
+### 10.4 Android：adb + run-as（debug 包可直接用）
+
+`/data/data/<包名>/files` 是应用私有目录，普通 `adb push` 进不去；用 `run-as`
+以应用身份写。下面用管道避免中转文件权限问题：
+
+```bash
+PKG=com.agent2api.mobile
+
+# 1) 建目录
+adb shell run-as $PKG mkdir -p files/plugin-store/packs
+
+# 2) 写索引（stdin 直通，文件属主就是应用自己）
+adb shell "run-as $PKG sh -c 'cat > files/plugin-store/index.json'" < platform/plugin-store/example/index.json
+
+# 3) 放包（每个 zip 一次）
+for z in platform/plugin-store/example/packs/*.zip; do
+  adb shell "run-as $PKG sh -c 'cat > files/plugin-store/packs/$(basename "$z")'" < "$z"
+done
+
+# 4) 让网关重读：重启 App，或在「本机网关」面板停一次再启
+adb shell am force-stop $PKG
+```
+
+release 包不允许 `run-as`。要么用 `adb backup`/厂商文件管理器拿到应用数据（多数 ROM 不允许），
+要么装 debug 包做这一次投放；生产分发应走官方签名包 + 网关自带的下载链路，而不是手工拷文件。
+
+### 10.5 放完之后
+
+- 商店页刷新即可（`catalog` / `detail` 每次请求都重读 `index.json`）；
+- 列表里出现自己的条目 → 点进详情确认 `permissions` 与 `sha256` 对得上 → 安装；
+- 装不上时先看服务端日志（tag `PluginStore`）：路径解析、`sha256`、权限对账各自有独立报错；
+- 手机端目录与桌面端是**两份独立文件**，改完桌面端不会同步到手机，反之亦然。

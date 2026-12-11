@@ -26,6 +26,12 @@ import { serverIdentity } from './servers'
  *   409 状态已变化       —— 别人（或另一个端）先动了，刷新再操作
  * 统一成「插件操作失败」会把上面四种差别吃掉。文案键集中在 PLUGIN_STORE_ERROR_KEYS，
  * 渲染侧只需要 `describePluginStoreError(e).message`。
+ *
+ * ── 目录接口的 404 是第五种 ────────────────────────────────────
+ * `GET /api/plugin-store/catalog` 自己 404 表示**网关没有这个接口**（版本旧），
+ * 不是「某个插件不存在」。这一类用 `catalog-missing` 单列（`fetchPluginCatalog`
+ * 打 `type` 标记），否则商店页会把版本问题显示成「插件不存在或已下架」。
+ * 空目录则是 200 + `items: []`，是合法结果，界面显示「商店目录还是空的」。
  */
 
 /* ─── 类型 ─────────────────────────────────────────────── */
@@ -66,6 +72,7 @@ export type PluginStoreErrorKind =
   | 'bad-request'
   | 'forbidden'
   | 'not-found'
+  | 'catalog-missing'
   | 'conflict'
   | 'auth'
   | 'network'
@@ -195,6 +202,9 @@ export const PLUGIN_STORE_ERROR_KEYS: Record<PluginStoreErrorKind, string> = {
   // 两种出路不同（换 Key / 去登录），所以正文按服务端原文再分一次（见 pluginStoreErrorText）。
   forbidden: '需要管理员会话或管理员 Key 才能安装或更新插件，请用管理员账号登录',
   'not-found': '插件不存在或已下架，请刷新列表',
+  // 目录接口 404 与「某个插件 404」是两件事：前者是网关版本没有商店接口，
+  // 把它说成「插件不存在或已下架」会让人去刷新列表，而刷新永远好不了。
+  'catalog-missing': '当前网关版本还没有插件商店接口',
   conflict: '插件状态已变化，请刷新后重试',
   auth: '网关登录状态已失效，请重新登录',
   network: '无法连接网关，请检查服务器地址',
@@ -237,6 +247,10 @@ export function pluginStoreErrorText(kind: PluginStoreErrorKind, detail = ''): s
         : t('需要管理员会话或管理员 Key 才能安装或更新插件，请用管理员账号登录')
     case 'not-found':
       return t('插件不存在或已下架，请刷新列表')
+    case 'catalog-missing':
+      // 只出现在目录接口本身 404 时（网关没有 `GET /api/plugin-store/catalog`）。
+      // 详情接口的 404 仍走上面那条 not-found。
+      return t('当前网关版本还没有插件商店接口')
     case 'conflict':
       return t('插件状态已变化，请刷新后重试')
     case 'auth':
@@ -268,6 +282,21 @@ function kindOfStatus(status: number): PluginStoreErrorKind {
 }
 
 /**
+ * 目录接口 404 的标记：`ApiError.type`。
+ *
+ * 为什么不用一个新的错误类：`plugin-store.ts` 的错误都靠 `instanceof ApiError`
+ * 判状态码，多一个类只会让「哪些失败按状态码归族」多一处分支。`type` 字段本来
+ * 就留给这种细分用途，`describePluginStoreError` 读它一次就够。
+ */
+const CATALOG_MISSING_TYPE = 'catalog-missing'
+
+/** 异常 → 失败族：目录接口的 404 先按标记判，其余仍按状态码。 */
+function kindOfError(error: unknown): PluginStoreErrorKind {
+  if (error instanceof ApiError && error.type === CATALOG_MISSING_TYPE) return 'catalog-missing'
+  return kindOfStatus(error instanceof ApiError ? error.status : 0)
+}
+
+/**
  * 把任意异常收成一条可展示的失败。
  *
  * `AbortError` 不在这里翻译成「失败」——调用方要靠它的类型判断是主动取消，
@@ -276,7 +305,7 @@ function kindOfStatus(status: number): PluginStoreErrorKind {
 export function describePluginStoreError(error: unknown): PluginStoreFailure {
   if (error instanceof DOMException && error.name === 'AbortError') throw error
   const status = error instanceof ApiError ? error.status : 0
-  const kind = kindOfStatus(status)
+  const kind = kindOfError(error)
   const detail = error instanceof Error ? error.message.trim() : String(error || '').trim()
   return {
     kind,
@@ -292,7 +321,13 @@ export function describePluginStoreError(error: unknown): PluginStoreFailure {
 /** 失败是否值得「重试」按钮：权限与登录问题重试没意义。 */
 export function isRetriableFailure(failure: PluginStoreFailure | null): boolean {
   if (!failure) return false
-  return failure.kind === 'network' || failure.kind === 'unknown' || failure.kind === 'not-found'
+  return (
+    failure.kind === 'network' ||
+    failure.kind === 'unknown' ||
+    failure.kind === 'not-found' ||
+    // 目录接口 404 多半是网关旧版本；重启/升级网关后重试有意义。
+    failure.kind === 'catalog-missing'
+  )
 }
 
 /* ─── 归一化 ───────────────────────────────────────────── */
@@ -429,8 +464,19 @@ function itemPath(id: string, suffix = ''): string {
 
 /** 读目录。空数组是合法结果（没有任何可用插件），不是错误。 */
 export async function fetchPluginCatalog(signal?: AbortSignal): Promise<PluginStoreItem[]> {
-  const payload = await apiCall<unknown>(CATALOG_PATH, { signal })
-  return normalizeCatalog(payload)
+  try {
+    const payload = await apiCall<unknown>(CATALOG_PATH, { signal })
+    return normalizeCatalog(payload)
+  } catch (error) {
+    // 目录接口自己的 404 = 网关没有这个接口（旧版本），**不是**「某个插件下架」。
+    // 打上 type 标记让它归到 catalog-missing，否则界面会显示「插件不存在或已下架，
+    // 请刷新列表」—— 而刷新永远好不了，用户会一直刷。
+    // 详情接口的 404 不走这里，仍是 not-found。
+    if (error instanceof ApiError && error.status === 404) {
+      throw new ApiError(error.message, 404, CATALOG_MISSING_TYPE)
+    }
+    throw error
+  }
 }
 
 /** 读详情。README 与权限只在这里有。 */
