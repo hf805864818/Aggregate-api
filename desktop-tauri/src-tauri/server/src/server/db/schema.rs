@@ -500,8 +500,9 @@ pub fn is_reserved(key: &str) -> bool {
 ///   · `"role": null` —— 键在，v50 不命中，一条都不补；
 ///   · `"role": ""` / 非字符串 —— 既不是 `admin` 也不像 `user`，两版都不碰；
 ///   · 手工改坏 / 老备份恢复带回来的任意值（`"banana"`）。
-/// 它们运行时都经 `KeyRole::from_stored` 变成 `Admin`，拿到 `/api/keys`、
-/// `/api/config`、`/api/accounts`、`/api/profiles` 的读写权限。
+/// 它们运行时都经 `KeyRole::from_stored` **fail-closed 判成 `User`**（管理面 403）
+/// —— 这不是放宽而是收紧，但反过来把「没设限制的老 Key」也一起锁死了，所以必须
+/// 由迁移按实际限制补显式值，而不是让读侧一直兜底。
 ///
 /// 纠正方式：对 `kv.apiKeys` 里 **`role` 不是合法值**（`"user"` / `"admin"`，
 /// 大小写不敏感、两端空白不计，与 `KeyRole::parse` 同口径）的条目做一次归一化 ——
@@ -523,6 +524,21 @@ pub fn is_reserved(key: &str) -> bool {
 /// 迁移负责把库内归一化，读侧负责「万一还有脏值，别给管理面」。只改读侧会让所有
 /// 缺 `role` 的老 Key 掉成 `user`（管理面锁死）；只改迁移会让配置文件形态与旧备份
 /// 恢复绕开它。所以两处必须一起改。
+///
+/// ── 迁移之外的三条来源（同一份规则，收口点补做）──────────────
+/// 本版只看 `kv.apiKeys`，而 `role` 缺失的条目还能从三条路进库/进内存：
+///   1. `config.json` 形态：配置在**迁移之后**才导入 `kv`
+///      （`POST /api/upgrade/run` → `db::migrate::config`），导入的条目永远轮不到
+///      本版；
+///   2. 云同步快照恢复：`core::cloud_sync::snapshot::apply_conn` 直接
+///      `INSERT INTO kv`，不经过迁移；
+///   3. 手改库 / 旧备份恢复成 `config.json` 形态。
+/// 三条路各自在读入后调用 `core::api_keys::normalize_missing_roles`（规则与本版
+/// **同一个实现**，见 `v52_normalize_api_key_roles` 的说明）：配置发布点
+/// （`config::normalize_api_key_roles`，`config::init` 调用）、升级导入成功后
+/// （`api::upgrade_api::run_upgrade`）、云同步提交前。少了这一层，缺 `role` 的
+/// 受限 Key 读侧是 `User` → 管理面 403，而一旦被任何写路径回写
+/// （`ApiKeyEntry::to_value` 会写 `"role":"user"`）就**固化**了。
 pub const SCHEMA_VERSION: i64 = 52;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
@@ -1521,6 +1537,13 @@ fn is_admin_role(item: &serde_json::Value) -> bool {
 /// 授回的 `admin` 都在这一侧）。归一化方向看**实际限制**：
 /// `core::api_keys::key_object_is_restricted` 为真 → `"user"`，否则 → `"admin"`。
 ///
+/// ── 实现只有一份 ────────────────────────────────────────────
+/// 本函数只做「读库 → 交给 `core::api_keys::normalize_api_keys_value` → 有改动才发
+/// 一次 UPDATE」；判据与方向住在 `normalize_missing_roles`（见
+/// [`crate::server::core::api_keys::normalize_missing_roles`]）。同一份规则还要服务
+/// `config.json` 导入、云同步快照恢复与旧备份这三条绕开迁移的来源，**抄两份必然
+/// 漂移**（S-41 就是判据漂移的实例）。`is_readable_role` 因此不再需要，已随之删除。
+///
 /// 幂等：写完就是两个合法值之一，再跑不再命中；没有 `apiKeys` 键直接返回；JSON
 /// 解析失败不阻断启动（与 `v50_upgrade_api_key_roles` 同取向）。
 fn v52_normalize_api_key_roles(conn: &Connection) -> rusqlite::Result<()> {
@@ -1533,44 +1556,16 @@ fn v52_normalize_api_key_roles(conn: &Connection) -> rusqlite::Result<()> {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&stored) else {
         return Ok(());
     };
-    let Some(items) = value.as_array_mut() else {
+    // 非数组在这里返回 false（读侧本来就把非数组当成「没有 Key」），
+    // 于是「有没有改动」与「要不要发 UPDATE」是同一个判断。
+    if !crate::server::core::api_keys::normalize_api_keys_value(&mut value) {
         return Ok(());
-    };
-    let mut changed = false;
-    for item in items.iter_mut() {
-        if is_readable_role(&*item) {
-            continue;
-        }
-        // 先做不可变判定，再拿可变借用（与 v51 同一写法）：两个判据都只看字段。
-        let restricted = crate::server::core::api_keys::key_object_is_restricted(&*item);
-        let Some(object) = item.as_object_mut() else {
-            continue;
-        };
-        let normalized = if restricted { "user" } else { "admin" };
-        object.insert(
-            "role".to_string(),
-            serde_json::Value::String(normalized.to_string()),
-        );
-        changed = true;
     }
-    if changed {
-        conn.execute(
-            "UPDATE kv SET value = ?1 WHERE key = 'apiKeys'",
-            [value.to_string()],
-        )?;
-    }
+    conn.execute(
+        "UPDATE kv SET value = ?1 WHERE key = 'apiKeys'",
+        [value.to_string()],
+    )?;
     Ok(())
-}
-
-/// v52 用：条目的 `role` 是否是**读得出来的合法值**（`"user"` / `"admin"`）。
-///
-/// 与读侧 `KeyRole::parse` 同口径（大小写不敏感、两端空白不计）：读侧认的值，
-/// 迁移就不再碰 —— 归一化只发生在「运行时读不准」的那批条目上，两边不会各写一半。
-fn is_readable_role(item: &serde_json::Value) -> bool {
-    item.get("role")
-        .and_then(serde_json::Value::as_str)
-        .and_then(crate::server::core::key_scope::KeyRole::parse)
-        .is_some()
 }
 
 /// 版本 49：为 `plugin_store_installs` 补 `archive_sha256`（回滚归档摘要）。

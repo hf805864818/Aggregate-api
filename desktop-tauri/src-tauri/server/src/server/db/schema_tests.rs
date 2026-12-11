@@ -1194,3 +1194,222 @@ fn v52_upgrades_a_database_that_stopped_at_v51() {
     assert_eq!(keys[2]["role"], "user", "null + 提供商白名单 → user");
     assert_eq!(keys[3]["role"], "admin", "未知值 + 无限制 → admin");
 }
+
+// ─── 配置 / 云同步来源的归一化（v52 的同一份规则，三个收口点）───────
+
+/// `core::api_keys::normalize_missing_roles` 的六维矩阵。
+///
+/// 规则与 schema v52 逐字一致（v52 现在直接调它，见 `v52_normalize_api_key_roles`）：
+/// 六维（提供商 / 指定账号 / 路由组 / 模型、用量限额、并发上限）**任一**命中 →
+/// `"user"`；六维全空 / 空数组 / `null` / 全零 → `"admin"`；显式合法值
+/// （大小写、两端空白不计）一个字节都不改；重复调用幂等。
+#[test]
+fn normalize_missing_roles_follows_the_six_dimension_matrix() {
+    use crate::server::core::api_keys::{key_object_is_restricted, normalize_missing_roles};
+
+    // 每一维单独命中：缺 role → user，且与「受限」判据同源（判据漂移即红）
+    let restricted_cases: [(&str, serde_json::Value); 6] = [
+        ("allowedProviders", serde_json::json!(["workbuddy"])),
+        ("allowedAccounts", serde_json::json!(["acct-1"])),
+        ("allowedRoutingGroups", serde_json::json!(["group-1"])),
+        ("allowedModels", serde_json::json!(["gpt-4o"])),
+        ("usageLimit", serde_json::json!({ "metric": "requests", "daily": 10 })),
+        ("maxConcurrent", serde_json::json!(2)),
+    ];
+    for (dimension, field_value) in restricted_cases {
+        let mut entry = serde_json::Map::new();
+        entry.insert("id".to_string(), serde_json::json!("k-restricted"));
+        entry.insert(dimension.to_string(), field_value);
+        assert!(
+            key_object_is_restricted(&serde_json::Value::Object(entry.clone())),
+            "{dimension} 必须算受限（与 KeyScope::is_restricted 同源）"
+        );
+        assert!(
+            normalize_missing_roles(&mut entry),
+            "{dimension}：缺 role 的条目必须被归一化"
+        );
+        assert_eq!(entry["role"], "user", "{dimension} 命中 → user");
+
+        // 幂等：再调一次不再命中，条目字节不变
+        let after_first = serde_json::Value::Object(entry.clone()).to_string();
+        assert!(
+            !normalize_missing_roles(&mut entry),
+            "{dimension}：已是合法值，第二次调用不应命中"
+        );
+        assert_eq!(
+            serde_json::Value::Object(entry.clone()).to_string(),
+            after_first,
+            "{dimension}：第二次调用不应改写条目"
+        );
+    }
+
+    // 六维全空（空数组 / null / 0）：不限制 → admin
+    let open = serde_json::json!({
+        "id": "k-open",
+        "allowedProviders": [],
+        "allowedAccounts": [],
+        "allowedRoutingGroups": [],
+        "allowedModels": [],
+        "usageLimit": null,
+        "maxConcurrent": 0
+    });
+    let mut open_entry = open.as_object().expect("对象").clone();
+    assert!(!key_object_is_restricted(&open));
+    assert!(normalize_missing_roles(&mut open_entry));
+    assert_eq!(
+        open_entry["role"], "admin",
+        "无限制 → admin（保住「没设限制的 Key 能管管理面」的既有行为）"
+    );
+
+    // 读不出来的值都归一：null / 空串 / 未知字符串 / 非字符串
+    for raw_role in [
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("banana"),
+        serde_json::json!(1),
+    ] {
+        let mut entry = serde_json::Map::new();
+        entry.insert("role".to_string(), raw_role.clone());
+        assert!(
+            normalize_missing_roles(&mut entry),
+            "role = {raw_role} 读不出来，必须归一化"
+        );
+        assert_eq!(entry["role"], "admin", "无限制 + 读不出来 → admin");
+    }
+
+    // 显式合法值不碰（尤其「admin 且受限」= 管理员事后授权，不能降权）
+    for legal in ["user", "admin", " Admin ", "USER"] {
+        let mut entry = serde_json::Map::new();
+        entry.insert("role".to_string(), serde_json::json!(legal));
+        entry.insert("allowedModels".to_string(), serde_json::json!(["gpt-4o"]));
+        assert!(
+            !normalize_missing_roles(&mut entry),
+            "{legal} 是合法值，不应被改动"
+        );
+        assert_eq!(entry["role"], legal, "显式值原样保留");
+    }
+}
+
+/// 「导入 config 之后再读」的回归（v52 管不到的那一段）。
+///
+/// `config.json` 是**迁移之后**才导入 `kv` 的（`db::migrate::config`），所以 schema
+/// v50–v52 永远看不到这一批条目。走真实升级链断言收口点：
+/// `Db::open` → `config::init`（回落读文件）→ `run_legacy_migrations`（导入覆盖）
+/// → `config::reload` → `config::normalize_api_key_roles`（`api::upgrade_api` 调用的
+/// 同一个函数）→ `api_keys::list()`。
+///
+/// 两条关键断言：缺 `role` 的**受限** Key 读出来是 `user`（与它升级前能做的事一致），
+/// **无限制** Key 是 `admin`（否则管理面 403，正是本次要修的现象）。幂等：第二次
+/// 调用不命中、落盘字节不变。
+///
+/// 必须跑在 `test_support::isolated` 的独立进程里：配置快照与 `Db` 句柄都是进程级
+/// 状态（`OnceLock`），同进程内装不了第二份。
+#[test]
+fn imported_config_keys_get_their_roles_normalized_before_reading() {
+    use crate::server::core::key_scope::KeyRole;
+    use crate::server::db::Db;
+
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::imported_config_keys_get_their_roles_normalized_before_reading"
+        ),
+        || {
+            // 配置目录必须是**进程级路径来源**（`config::config_dir`）而不是自造的
+            // 临时目录：`config::read_raw` 的回落读走 `config::config_file()`，
+            // 两者不同的话 `init` 根本读不到这份 config.json。
+            let config_dir = crate::server::config::config_dir();
+            let config_json = r#"{
+                "apiKeys": [
+                    {"id":"k-restricted","name":"受限老 Key","key":"sk-a2a-restricted-0001",
+                     "enabled":true,"createdAt":1,"allowedModels":["gpt-4o"]},
+                    {"id":"k-open","name":"无限制老 Key","key":"sk-a2a-open-0000000001",
+                     "enabled":true,"createdAt":2},
+                    {"id":"k-explicit","name":"显式 user","key":"sk-a2a-explicit-0001",
+                     "enabled":true,"createdAt":3,"role":"user"}
+                ]
+            }"#;
+            std::fs::write(config_dir.join("config.json"), config_json)
+                .expect("写入 config.json");
+
+            let db = Db::open(&config_dir.join("agent2api.db")).expect("打开临时库");
+            // 启动路径：`config::init` 早于迁移，从 config.json 回落读并发布快照
+            crate::server::config::init(Some(db.clone()));
+            // 升级路径：迁移把 config.json 导进 kv —— 这一步**覆盖**启动期写入的值
+            let outcomes = crate::server::db::migrate::run_legacy_migrations(&db, &config_dir)
+                .expect("库可用时迁移入口应有结果");
+            assert!(
+                outcomes.iter().any(|item| item.imported > 0),
+                "config.json 在，网关配置必须被导入"
+            );
+            crate::server::config::reload();
+
+            // 导入之后、收口之前：缺 role 的条目读侧是 fail-closed 的 user（管理面 403）
+            let before = crate::server::core::api_keys::list();
+            assert_eq!(before.len(), 3, "三条 Key 都应读出来");
+            assert_eq!(
+                role_of(&before, "k-open"),
+                KeyRole::User,
+                "前置：缺 role 的 Key 在归一化前是 user（这正是本次要修的现象）"
+            );
+
+            // 收口点 2：`api::upgrade_api::run_upgrade` 调用的同一个函数
+            assert!(
+                crate::server::config::normalize_api_key_roles(),
+                "导入的缺 role 条目必须被归一化"
+            );
+            let after = crate::server::core::api_keys::list();
+            assert_eq!(
+                role_of(&after, "k-restricted"),
+                KeyRole::User,
+                "受限 Key → user（与升级前权限一致，不降也不升）"
+            );
+            assert_eq!(
+                role_of(&after, "k-open"),
+                KeyRole::Admin,
+                "无限制 Key → admin（否则管理面 403）"
+            );
+            assert_eq!(
+                role_of(&after, "k-explicit"),
+                KeyRole::User,
+                "显式 user 不动"
+            );
+
+            // 幂等：第二次调用不命中，落盘字节一个都不变（不产生额外 UPDATE）
+            let stored_after_first = stored_api_keys_column(&db);
+            assert!(
+                !crate::server::config::normalize_api_key_roles(),
+                "第二次调用不应再命中"
+            );
+            assert_eq!(
+                stored_api_keys_column(&db),
+                stored_after_first,
+                "幂等：不应改写已合法的条目"
+            );
+        },
+    );
+}
+
+/// `api_keys::list()` 里按 id 取角色（测试断言用）。
+fn role_of(
+    entries: &[crate::server::core::api_keys::ApiKeyEntry],
+    id: &str,
+) -> crate::server::core::key_scope::KeyRole {
+    entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .unwrap_or_else(|| panic!("找不到 Key {id}"))
+        .role
+}
+
+/// 读库里 `kv.apiKeys` 的原始文本（幂等断言用：字节不变 = 没重写）。
+fn stored_api_keys_column(db: &crate::server::db::Db) -> String {
+    db.with(|conn| {
+        conn.query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
+    })
+    .flatten()
+    .expect("apiKeys 应已落库")
+}

@@ -149,8 +149,34 @@
   用量台账）。幂等：已有 `role` 的条目一个字节都不动。
 - schema **v51**（R1 纠正）：`role=admin` 且**实际带模型侧限制**的条目改写 `role=user`；
   无限制的老 Key 保持 `admin`（详见下一节）。幂等：`role=user` / 缺 `role` 的条目不碰。
-- 读侧兜底：`role` 缺失 / 未知值 → `admin`（配置文件形态、旧备份恢复都可能没有这一列）。
+- 读侧 **fail-closed**：`role` 缺失 / `null` / 空串 / 未知值一律按 `user` 读
+  （`KeyRole::from_stored`，管理面 403）；schema **v52** 按实际限制补显式值
+  （受限 → `user`，否则 → `admin`）。`kv.apiKeys` 之外的三条来源见下面
+  「配置 / 云同步来源的归一化」。
 - 新建缺省 `user`（`api::keys_api::create_key`），UI 上给「权限」选择，默认「仅调用模型」。
+
+### 配置 / 云同步来源的归一化（v52 的补收口，S-40 / S-41 共用）
+
+v50–v52 只看得见 `kv.apiKeys`。`role` 缺失的条目还有三条路**绕开迁移**，读侧 fail-closed
+判 `user` → **管理面 403、模型测试 403**；更糟的是任何写路径回写
+（`ApiKeyEntry::to_value` 写的是显式 `"role":"user"`）会把错误角色**固化**下来
+（启动期的 `account_bootstrap` 就会命中 `encrypt_legacy_keys` 那条）：
+
+| # | 来源 | 为什么绕开迁移 | 收口点 |
+|---|---|---|---|
+| 1 | `config.json` 形态 | 配置在迁移**之后**才由 `POST /api/upgrade/run` 导入 `kv`（`db/migrate/config.rs`），导入的条目永远不会被 v50–v52 看到 | `config::normalize_api_key_roles()`：`config::init` 发布快照后调一次；`run_upgrade` 在 `run_legacy_migrations` 成功、`config::reload()` 之后、`account_bootstrap::run` **之前**调同一个函数（顺序不能反：后者会把读侧结果回写固化） |
+| 2 | 云同步快照恢复 | `core/cloud_sync/snapshot.rs` 的 `apply_conn` 直接 `INSERT INTO kv … ON CONFLICT DO UPDATE`，不经过迁移 | `apply_conn` 写库前对 `apiKeys` 调同一份规则（`normalized_api_keys_value`） |
+| 3 | 手改库 / 旧备份落成 `config.json` 形态 | 同 (1)：文件形态的配置进来时迁移已经跑完 | 同 (1)（下次启动 `config::init` 即收口） |
+
+规则只有一份：`core::api_keys::normalize_missing_roles`（`normalize_api_keys_value` /
+`normalize_missing_roles_in_raw` 是「数组」「整份 raw」两种形状的薄包装）。schema v52
+现在**直接调它**，`db/schema.rs` 里那份重复实现（`is_readable_role`）已删除 —— 判据与
+方向只有一处定义，改维度只改这里。具体规则：`role` 是合法值（`user` / `admin`，大小写
+与两端空白不计）**一个字节都不改**；读不出来的值按 `key_object_is_restricted` 的六维
+判据补 —— 受限 → `user`，否则 → `admin`。
+
+**幂等是硬要求**：没有需要归一化的条目时**一个字节都不写**（不发 UPDATE、不重新发布、
+不给云同步发信号）；同一份数据重复调用不改写已合法条目、落盘字节不变。
 
 ### 升级兼容复核 R1（v51 · 受限老 Key 必须降级）
 
@@ -182,9 +208,11 @@
 - **幂等与容错**：已降权（`user`）或没有 `role` 的条目不碰，重跑不命中、不发 UPDATE、
   落盘字节不变；`kv` 无 `apiKeys` 键直接返回；JSON 解析失败不阻断启动（与 v50 同口径：
   读侧本来就会退回空表，下一次保存以合法形态覆盖）。
-- **已知残留（不在本次范围）**：读侧对**缺失** `role` 仍兜底 `admin`（配置文件形态 /
-  旧备份恢复）。v51 只处理库内已写成 `admin` 的条目；升级后又手工还原旧配置、使受限
-  Key 缺 `role` 的场景仍按 `admin` 放行，后续单列。
+- **已知残留（已由 v52 + 三个收口点关闭）**：读侧对**缺失** `role` 已改为 fail-closed 的
+  `user`（`KeyRole::from_stored`），v52 按实际限制补显式值（受限 → `user`，否则 → `admin`）；
+  `config.json` 导入 / 云同步快照 / 旧备份这三条绕开迁移的来源由
+  `core::api_keys::normalize_missing_roles` 在各自收口点补做，见上面
+  「配置 / 云同步来源的归一化」。
 
 ### 显式取舍
 
@@ -229,6 +257,15 @@
 - `api::keys_api::tests::key_roles_gate_management_surface`（新建默认 user、user 对
   profiles 读 200 / 写 403、keys·config·accounts 全 403、plugin-store 只读、admin 全通）
 - `api::keys_api::tests::env_key_is_admin_for_management_surface`
+- `db::schema_tests::normalize_missing_roles_follows_the_six_dimension_matrix`
+  （六维矩阵：任一维命中 → `user`、六维全空 → `admin`、显式合法值不动、重复调用幂等；
+  每格同时断言 `key_object_is_restricted` 为真，判据漂移即红）
+- `db::schema_tests::imported_config_keys_get_their_roles_normalized_before_reading`
+  （真实升级链 `config.json → kv → reload → config::normalize_api_key_roles`：受限
+  老 Key 读成 `user`、无限制老 Key 读成 `admin`，第二次调用不命中、落盘字节不变）
+- `core::cloud_sync::snapshot::tests::apply_normalizes_missing_key_roles_before_commit`
+  （云同步恢复：缺 `role` 的受限 Key → `user`、无限制 → `admin`、显式 `admin` 不降权；
+  同一份快照重复应用，落库字节逐字相同）
 
 ## 新增（S-41 · v51 受限判据补齐账号 / 路由组两维）
 
@@ -252,6 +289,16 @@
 - 唯一的非逐字对应：`restricts_accounts()` 还含**请求级** `account_id`（图片请求被
   `restrict_image_target` 钉在单账号上）。落盘记录没有这个字段，迁移侧只判
   `allowedAccounts`；差别在「记录能表达什么」，不在判据。
+
+### 同一份判据也用在这三处（S-41 的补收口）
+
+`key_object_is_restricted` 的六维判据现在不只是 v51 在用：schema v52 与
+`core::api_keys::normalize_missing_roles` 都调它，而后者由三个收口点调用
+（`config.json` 导入后的配置发布、云同步快照恢复、`config::init` 的配置发布）——
+「受限 → `user`、否则 → `admin`」这条规则在**所有**来源上一致。好处是判据再漂移
+（像 S-41 那样漏一维）不会只错在迁移里：迁移、配置、云同步会同时错，测试矩阵也会
+同时红；坏处是这三处都依赖同一个判据，所以**新增限制维度时必须回来改这一处**。
+来源与收口点的完整对照见 S-40 的「配置 / 云同步来源的归一化」。
 
 ### 单测（本次新增 5 条，全部在 `db/schema_tests.rs`）
 
@@ -288,5 +335,8 @@
 
   命中项在管理页把角色改回「仅调用模型」（`user`）即可。这是**粗筛**：它按「字段非空」
   判，不排除只含空白项的数组（迁移侧会把这类读成不限制）。
-- 读侧对**缺失** `role` 仍兜底 `admin`（配置文件形态 / 旧备份恢复），v51 只处理库内
-  已经写成 `admin` 的条目 —— 与 R1 的既有残留同一条，本次不变。
+- 读侧对**缺失** `role` 已改为 fail-closed 的 `user`，v52 与三个收口点
+  （`config::normalize_api_key_roles` / 云同步 `apply_conn`）按实际限制补显式值 ——
+  与 R1 的既有残留同一条，**已关闭**，详见 S-40 的「配置 / 云同步来源的归一化」。
+  仍**不**补跑 v51 的降权：已停在 51 的库不会重跑，管理员事后授回的 `admin` 不会被
+  改回去（这是 v52 只归一化「读不出来的值」的前提）。

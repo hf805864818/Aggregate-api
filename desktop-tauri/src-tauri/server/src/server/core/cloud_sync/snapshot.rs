@@ -36,6 +36,13 @@
 //! 与整库恢复同一取向：云同步服务的是「把这台机器变成另一台机器的状态」。
 //! 合并语义（账号导入那套）解决的是另一个问题（保留本机顺序、只补凭证），
 //! 两者混用会让「我明明点了下载，为什么本机多出来的账号还在」无从解释。
+//!
+//! ── `apiKeys` 的 `role` 为什么在**入库前**归一化 ─────────────
+//! 快照里的 kv 是远端 JSON 原样搬运，不经过 `db::schema` 的 v50–v52（迁移只在
+//! 启动时对自己库里的行跑）。缺 `role` 的条目读侧 fail-closed 判 `user`，
+//! 管理面 403；被后续写回（`ApiKeyEntry::to_value`）还会把 `"role":"user"`
+//! **固化**。所以 `apply_conn` 写入前对 `apiKeys` 调一次
+//! [`crate::server::core::api_keys::normalize_missing_roles`] —— 与 v52 同一份实现。
 
 use std::collections::BTreeMap;
 
@@ -329,6 +336,33 @@ pub(crate) fn apply(
     }
 }
 
+/// 云同步快照里的 `apiKeys`：入库前归一化 `role`；返回 `None` = 不需要改写。
+///
+/// ── 为什么在这里做 ──────────────────────────────────────────
+/// 同步是**替换**语义：这一段 JSON 直接 `INSERT INTO kv`，不经过 `db::schema` 的
+/// v50–v52（迁移只在启动时跑，而且只看本机已有的行）。远端快照可能来自更旧的
+/// 版本 / 手改的备份，条目里没有 `role` —— 缺 `role` 读侧是 `user`（fail-closed，
+/// 见 `KeyRole::from_stored`），管理面直接 403；而一旦被任何写路径回写
+/// （`ApiKeyEntry::to_value` 出显式值）就**固化**了。规则只有一份：
+/// [`crate::server::core::api_keys::normalize_missing_roles`]。
+///
+/// ── 幂等 ────────────────────────────────────────────────────
+/// 归一化后的快照再应用一次仍返回 `None`，落库字节与第一次逐字相同 ——
+/// 已合法的条目不会被重写，也不产生额外 UPDATE。
+///
+/// 解析失败时原样写回：读侧本来就把坏 JSON 当成「没有 Key」，替它重写一个合法
+/// 数组不是同步该做的事（那会把用户手里的数据悄悄改掉）。
+fn normalized_api_keys_value(key: &str, raw: &str) -> Option<String> {
+    if key != crate::server::core::api_keys::KEY_API_KEYS {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(raw).ok()?;
+    if !crate::server::core::api_keys::normalize_api_keys_value(&mut value) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
 fn apply_conn(
     conn: &mut Connection,
     snapshot: &Snapshot,
@@ -384,10 +418,15 @@ fn apply_conn(
         if !is_synced_kv_key(key) {
             continue;
         }
+        // 收口点 3：`apiKeys` 在**入库前**归一化 `role`（见
+        // `normalized_api_keys_value`）。这一条不同于本机迁移：快照是远端
+        // 直接搬过来的一整段 JSON，不经过 `db::schema` 的 v50–v52。
+        let normalized = normalized_api_keys_value(key, value);
+        let stored_value = normalized.as_deref().unwrap_or(value.as_str());
         tx.execute(
             "INSERT INTO kv (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![key, value],
+            rusqlite::params![key, stored_value],
         )
         .map_err(|error| format!("写入配置项 {key} 失败: {error}"))?;
     }
@@ -567,5 +606,67 @@ mod tests {
         let (db, _guard) = crate::server::db::test_temp::TempDb::open("cloud-sync-newer-schema");
         assert!(apply(&db, &snapshot, None).is_err());
         drop(db);
+    }
+
+    /// 云同步恢复：远端快照里的 `apiKeys` 缺 `role` 时，**入库前**必须按实际限制
+    /// 归一化（受限 → `user`，无限制 → `admin`；显式合法值不动）。
+    ///
+    /// 这条路径不经过 `db::schema` 的 v50–v52（那些只对启动时本机已有的行跑），
+    /// 所以 `apply_conn` 在写库前自己归一化。顺带钉住幂等：同一份快照应用两次，
+    /// 落库字节逐字相同（不产生额外改写）。
+    #[test]
+    fn apply_normalizes_missing_key_roles_before_commit() {
+        let api_keys = serde_json::json!([
+            {"id": "k-restricted", "name": "受限", "key": "enc1:r", "enabled": true,
+             "createdAt": 1, "allowedModels": ["gpt-4o"]},
+            {"id": "k-open", "name": "无限制", "key": "enc1:o", "enabled": true,
+             "createdAt": 2},
+            {"id": "k-admin", "name": "管理员事后授权", "key": "enc1:a", "enabled": true,
+             "createdAt": 3, "role": "admin", "allowedProviders": ["workbuddy"]}
+        ]);
+        let mut kv = BTreeMap::new();
+        kv.insert("apiKeys".to_string(), api_keys.to_string());
+        let snapshot = Snapshot {
+            format: SNAPSHOT_FORMAT.to_string(),
+            version: SNAPSHOT_VERSION,
+            schema_version: SCHEMA_VERSION,
+            exported_at: 0,
+            tables: BTreeMap::new(),
+            kv,
+        };
+
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("cloud-sync-role-norm");
+        db.with_mut(|conn| apply_conn(conn, &snapshot, None))
+            .expect("临时库的连接应可用")
+            .expect("应用同步快照应成功");
+
+        let stored = stored_api_keys(&db);
+        let keys = serde_json::from_str::<Value>(&stored)
+            .expect("落库的 apiKeys 应是合法 JSON");
+        let keys = keys.as_array().expect("apiKeys 应仍是数组");
+        assert_eq!(keys[0]["role"], "user", "缺 role + 受限 → user");
+        assert_eq!(keys[1]["role"], "admin", "缺 role + 无限制 → admin");
+        assert_eq!(
+            keys[2]["role"], "admin",
+            "显式 admin 不能被归一化降权（那是重新授权）"
+        );
+
+        // 幂等：同一份（未归一化的）快照再应用一次，落库字节逐字相同
+        db.with_mut(|conn| apply_conn(conn, &snapshot, None))
+            .expect("临时库的连接应可用")
+            .expect("重复应用应成功");
+        assert_eq!(
+            stored_api_keys(&db),
+            stored,
+            "重复应用不应改写已归一化的条目"
+        );
+        drop(db);
+    }
+
+    /// 读库里 `kv.apiKeys` 的原始文本（断言落库形态用）。
+    fn stored_api_keys(db: &Db) -> String {
+        db.with(|conn| kv_value(conn, crate::server::core::api_keys::KEY_API_KEYS))
+            .flatten()
+            .expect("apiKeys 应已写入")
     }
 }
