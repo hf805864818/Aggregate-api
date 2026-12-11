@@ -201,6 +201,13 @@ fn select_target_account_sync(
             .with_code("account_cooling_down"));
     }
     if pinned.is_some_and(|id| !accounts.iter().any(|account| routing::account_id(account) == Some(id))) {
+        // 账号被 Key 的 allowedAccounts 过滤掉时，说清是权限边界而不是「账号不存在」；
+        // 这不改变「不顺延」的语义，只是把原因报准。
+        if request_routing.restricts_accounts() {
+            return Err(GatewayError::with_status(403,
+                "指定账号不在这把网关 Key 的可用账号范围内；未回退其他账号或默认登录态")
+                .with_code("account_scope_mismatch"));
+        }
         return Err(GatewayError::with_status(401,
             "指定账号不存在或不属于当前提供商；未回退到队首或默认登录态")
             .with_code("account_scope_mismatch"));
@@ -743,6 +750,20 @@ pub(super) fn accounts_in_providers(
         .map(|account| account.as_ref().clone()).collect()
 }
 
+/// pinned 账号是否可以跳过 `RequestRouting::accounts` 的账号过滤。
+///
+/// 只有「钉了账号 + 非 strict_vision + Key 没有账号白名单」三个条件同时成立才跳过：
+/// pinned 的语义是「只测这一个账号」，不是「绕过 Key 的账号范围」。只要 Key 配了
+/// `allowedAccounts`（或指定了 account_id），pinned 也必须过同一道过滤，否则模型测试
+/// 能拿任意账号绕过白名单（见 `api::model_test` 的准入闸）。
+fn pinned_may_skip_account_filter(
+    pinned: Option<&str>,
+    restricts_accounts: bool,
+    strict_vision: bool,
+) -> bool {
+    pinned.is_some() && !strict_vision && !restricts_accounts
+}
+
 pub(super) fn scoped_accounts(
     service: &UpstreamService,
     providers: &[&str],
@@ -751,7 +772,13 @@ pub(super) fn scoped_accounts(
     request_routing: Option<&super::route_context::RequestRouting>,
 ) -> Vec<Value> {
     let accounts = accounts_in_providers(service, providers, pinned);
-    let accounts = if pinned.is_some() && !request_routing.is_some_and(|routing| routing.strict_vision) { accounts } else if let Some(request_routing) = request_routing {
+    let accounts = if pinned_may_skip_account_filter(
+        pinned,
+        request_routing.is_some_and(|routing| routing.restricts_accounts()),
+        request_routing.is_some_and(|routing| routing.strict_vision),
+    ) {
+        accounts
+    } else if let Some(request_routing) = request_routing {
         request_routing.accounts(accounts)
     } else {
         crate::server::core::routing_scope::apply_accounts(&accounts, model)
@@ -1160,7 +1187,7 @@ pub(super) fn report_limit_event(
 
 #[cfg(test)]
 mod tests {
-    use super::earliest_limit_reset_at_in;
+    use super::{earliest_limit_reset_at_in, pinned_may_skip_account_filter};
     use crate::server::core::routing::CooldownKeys;
     use serde_json::json;
 
@@ -1237,5 +1264,27 @@ mod tests {
             limited("d", "modelscope-intl", "m", now + 500_000),
         ];
         assert_eq!(earliest_limit_reset_at_in(&accounts, &keys, now), now + 120_000);
+    }
+
+    /// pinned（模型测试）只在 Key 没有账号白名单时才允许跳过账号过滤；
+    /// 一旦配了 allowedAccounts，pinned 也必须过 `RequestRouting::accounts`。
+    #[test]
+    fn pinned_account_obeys_key_account_scope() {
+        assert!(
+            !pinned_may_skip_account_filter(Some("B"), true, false),
+            "Key 配了账号白名单时，pinned 不得跳过过滤"
+        );
+        assert!(
+            !pinned_may_skip_account_filter(Some("B"), false, true),
+            "strict_vision 路径必须保留账号过滤"
+        );
+        assert!(
+            pinned_may_skip_account_filter(Some("B"), false, false),
+            "无账号白名单时维持旧的 pinned 直达语义"
+        );
+        assert!(
+            !pinned_may_skip_account_filter(None, false, false),
+            "没有 pinned 的普通请求永远要走账号过滤"
+        );
     }
 }
