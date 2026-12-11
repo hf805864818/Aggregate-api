@@ -87,7 +87,7 @@ git push origin HEAD && git push origin oem-v3.6.4-oem.2
 | workflow | 干什么 | 阻塞发布吗 |
 |---|---|---|
 | `release.yml` | 校验 → 等产物 → sha256 → 建 Release | 本体 |
-| `ios-ipa.yml` | 未签名 IPA（`push.tags: oem-v*` 自带触发） | 不阻塞：缺 IPA 也照发 |
+| `ios-ipa.yml` | 未签名 IPA，产物名 **`App-ipa-stub`**（`push.tags: oem-v*` 自带触发）。**不保证**链接真库：它直接 `xcodebuild`，取不到真库就回退占位桩 | 不阻塞：缺 IPA 也照发 |
 | `ios-build.yml` | iOS `cargo check` | 不阻塞 |
 | `ios-native.yml` | iOS 静态库 `libagent2api_server.a`（`push.tags: oem-v*` 同样命中） | 不阻塞 |
 
@@ -96,7 +96,21 @@ git push origin HEAD && git push origin oem-v3.6.4-oem.2
 - `android-build.yml` —— 出 `app-debug-apk`（必需；`assemble` 依赖 `native-lib` 的 `.so`，两个 job 要一起绿）
 - `ios-ipa-any.yml` —— 只在「这个提交上没有可复用的 iOS 运行」时才派发（matrix 并行 `macos-26`/`macos-15`/`macos-latest`，见 §5.3）
 
-**iOS 队列能复用就复用**：tag 一推 `ios-ipa.yml` 已经在排队，`release.yml` 会先找这个提交上已有的运行直接用，不重复占 macOS 名额。
+**iOS 队列能复用就复用**（REL-02）：tag 一推 `ios-ipa.yml` 已经在排队，`release.yml` 会先找这个提交上已有的运行，分两轮：
+
+1. 先找 `completed && success` 的 —— 直接取件；
+2. 找不到再看同 `head_sha` 上 `queued` / `in_progress` 的 —— **`gh run watch` 等它跑完**，不重复派发；
+3. 等到超时（`WAIT_TIMEOUT_MIN`，默认 40 分钟）或该运行结论非成功，才派发 `ios-ipa-any.yml`。
+
+> 为什么必须这样：只吃 `completed` 会漏掉「tag 刚推、iOS 还在排队」这个**正常**时序 ——
+> 那一刻必然没有 completed 的运行，于是每次发布都会多派发一条 `ios-ipa-any`，
+> 与 tag 自带的 3 条 macOS workflow 抢同一个池子，本来就排不上的队列更排不上。
+
+**IPA 取件顺序固定**（REL-01 / REL-03）：`App-ipa` → `App-ipa-macos-15` → `App-ipa-macos-26` → `App-ipa-stub`。
+前三个是 `ios-ipa-any.yml` 的腿（真库），**`App-ipa-stub` 只作最后兜底**。
+`ios-ipa.yml` 曾经和 `ios-ipa-any` 的 `macos-latest` 腿同名 `App-ipa`，而 `release.yml` 又优先复用
+`ios-ipa.yml` 的运行 —— 重投时会把 36MB 真库包静默换成 4MB 桩包。改名后这条通路没了，
+且 `publish` 会解包断言、命中就告警（见 §4）。
 
 看进度：
 
@@ -134,16 +148,39 @@ sha256sum -c --ignore-missing SHA256SUMS
 - [ ] APK 能装：`adb install -r Agent2API-<版本>.apk`，装完在「关于」里看到的版本号与 tag 一致
 - [ ] 若发了 IPA：它是**未签名**的，需自签（Sideloadly / AltStore / TrollStore）才能装；解包后的 `Info.plist`
       `CFBundleShortVersionString` 应为 `3.6.4-oem.N`、`CFBundleVersion` 为 `N`
+- [ ] Release 正文的「IPA 腿」一节写明**本次用的是哪条腿**（`App-ipa` / `App-ipa-macos-15` /
+      `App-ipa-macos-26` / `App-ipa-stub`）与 **IPA 的 sha256**（REL-03）
+- [ ] 若用的是 `App-ipa-stub`：正文里有「⚠️ 本次发布用的是占位桩包」的引用块，且 `publish` 日志里有
+      `::warning::本次发布用的是占位桩包`（REL-01；**不 fail，但必须可见**）
 - [ ] Release 正文的变更摘要是本区间的内容（不是上次的），`feat/fix/docs/ci/build/refactor/perf/test` 分组正确，`merge(sN):` 条目在「里程碑」组
+
+**真库 / 占位桩自检**（不看日志，直接验包，REL-01）：
+
+```bash
+TAG=oem-v3.6.4-oem.2
+gh release download "$TAG" -p '*.ipa' -D ipa-check
+IPA="$(find ipa-check -name '*.ipa' -print -quit)"
+unzip -p "$IPA" 'Payload/App.app/App' > /tmp/ipa-app 2>/dev/null || true
+if [ -s /tmp/ipa-app ] && grep -qa agent2api_is_placeholder_stub /tmp/ipa-app; then
+  echo "⚠️ 这份 IPA 链接的是占位桩：能装，但 iOS 本机网关不可用"
+else
+  echo "✓ 这份 IPA 链接的是真库（未发现 agent2api_is_placeholder_stub）"
+fi
+```
+
+> **注意**：`ios-ipa.yml`（artifact `App-ipa-stub`）产出的 IPA **不保证**链接真库 ——
+> 它直接 `xcodebuild`，取不到真库就回退现编占位桩（`libagent2api_server.a` 里只有
+> `agent2api_is_placeholder_stub` 一套符号）。**装得上 ≠ iOS 本机网关可用**。
+> 真库包来自 `ios-ipa-any.yml` 的三条腿（先取 7 天内 `ios-native` 的真库再 `force_load`）。
+> `release.yml` 在 publish 前会解包断言选中的 IPA：命中桩符号就打
+> `::warning::本次发布用的是占位桩包`，并在正文「IPA 腿」一节注明 —— 只告警不 fail，
+> 这样桩包不会像以前那样**静默**替换掉真库包。
 
 全部通过后发布：
 
 ```bash
 gh release edit "$TAG" --draft=false
 ```
-
-> **注意**：`ios-ipa` 产出的 IPA 是未签名占位桩链接的包（`libagent2api_server.a` 为 stub），
-> 装得上 ≠ iOS 本机网关可用。这一点是仓库既有状态，不是本次发布引入的。
 
 ---
 
@@ -156,9 +193,12 @@ gh release edit "$TAG" --draft=false
 | iOS job 在 15 分钟内被取消 | 本仓库实测 macOS 标签分配率低（`ios-build.yml` 注释记录 12.5%），`macos-14` 甚至 1 秒内被取消 | IPA 缺失 |
 | `ios-ipa-any` 整体结论 `failure`，但其实已出包 | matrix 三条腿只要有一条失败/被取消，整体就算失败 | 别只看结论，要看有没有 artifact |
 | `release.mjs` 里 iOS 步骤 `::warning::` | 就是上面的情况 | Release 照常发布，仅缺 IPA |
+| Release 里是 4MB 的桩包，不是 36MB 的真库包 | 取件兜底到了 `App-ipa-stub`（`ios-ipa.yml` 的占位桩包） | 能装，但 iOS 本机网关不可用；日志里有 `::warning::本次发布用的是占位桩包` |
 
-`release.yml` 对 iOS 的处理是**尽力而为**：先复用已有运行，再派发 `ios-ipa-any.yml`（并行三条标签提高命中率），
-取件时逐个尝试 `App-ipa` / `App-ipa-macos-15` / `App-ipa-macos-26`，**matrix 单腿成功也能取到包**。
+`release.yml` 对 iOS 的处理是**尽力而为**：先复用已有运行（含**等**同 head 上排队/执行中的运行，REL-02），
+再派发 `ios-ipa-any.yml`（并行三条标签提高命中率）。取件顺序固定为
+`App-ipa` → `App-ipa-macos-15` → `App-ipa-macos-26` → `App-ipa-stub`，**matrix 单腿成功也能取到包**；
+`App-ipa-stub` 只作最后兜底，选中的腿名与 sha256 会写进 Release 正文（REL-01 / REL-03）。
 取不到就带警告继续，Release 正文里写明缺 IPA —— 不会因为 macOS 排队问题堵死整个发布。
 
 ### 5.2 重投方法
@@ -178,8 +218,26 @@ gh workflow run release.yml --ref "$TAG" \
   -f version=3.6.4-oem.2 -f draft=true
 ```
 
-重投时 `release.yml` 会**复用**已成功完成的那次 iOS 运行（同提交 + `conclusion == success`），
-不会重复排队；仍在跑或失败的运行不会被复用。
+重投时 `release.yml` 会**复用**已有的 iOS 运行：先找 `conclusion == success` 的（直接取件），
+找不到再**等**同提交上 `queued` / `in_progress` 的那次（`WAIT_TIMEOUT_MIN`，默认 40 分钟），
+等不到才派发新运行 —— 重投不会再白占一次 macOS 队列（REL-02）。
+
+> **⚠️ 已经发布的 Release 会被降回 draft**（REL-07）：重投默认 `publish=false`，
+> 只要 `gh release view "$TAG"` 能查到，`release.yml` 就会先执行
+> `gh release edit "$TAG" --draft=true` 把它撤回草稿 —— **线上用户立刻看不到这个 Release**。
+> 这是「一次重投不要直接替换线上资产」的默认行为，但很容易踩到：
+>
+> - **只是补 IPA / 修资产**：保持默认（不带 `publish`），验收完再 `gh release edit "$TAG" --draft=false`；
+> - **要直接更新已发布版**（不再走 draft）：**必须显式加 `-f publish=true`**，
+>   否则你会在发布后几分钟内发现 Release 变回了 draft：
+>
+> ```bash
+> gh workflow run release.yml --ref "$TAG" \
+>   -f version=3.6.4-oem.2 -f draft=false -f publish=true
+> ```
+>
+> `publish` 是 `boolean` 输入，只接受 `true` / `false`（`preflight` 会校验，其它值直接 fail），
+> 且必须与 `--ref <tag>` 一起用（见下面「重投的三条纪律」第 2 条）。
 
 **只重发 Release（构建都在、只是 Release 建歪了）**：
 
@@ -241,25 +299,66 @@ gh workflow run release.yml --ref "$TAG" \
 
 #### 5.3.2 自动重投：`retry-ipa.yml`
 
-`retry-ipa.yml` 每 6 小时（`0 */6 * * *`，UTC）自动判定一次，**不需要人盯**：
+`retry-ipa.yml` 每 6 小时（`0 */6 * * *`，UTC）自动判定一次，**不需要人盯**。
+判定按下面的**顺序**走（顺序本身就是修过的：见本节末尾「为什么 head 检查必须在结论分流之前」）：
 
 ```
-最近一次 ios-ipa-any 运行
-  ├─ 还在排队/执行（status != completed） → 什么都不做（避免叠第二份）
-  ├─ 结论是 success                      → 什么都不做
-  └─ 结论是 failure / cancelled / timed_out
-        └─ 7 天内有没有可用的 App-ipa* artifact？
-              ├─ 有（默认要求来自当前 main head） → 什么都不做，包已经有了
-              └─ 没有                            → 重新派发 ios-ipa-any（--ref main）
+main 上还没有 ios-ipa-any 的运行记录        → 不派发（交给人工首跑）
+最近一次还在排队/执行（status != completed） → 什么都不做（避免叠第二份）
+7 天内已有可用的 App-ipa* artifact？          → 有 → 什么都不做，包已经有了
+（App-ipa-stub 不算可用 —— 那是占位桩包）
+以上都不满足 → 派发 ios-ipa-any（--ref main）
+    ├─ 结论 success 但没有同 head 的可用包 → 派发（包过期 / 被清理 / 只有旧 head 的包）
+    └─ 结论 failure / cancelled / timed_out → 派发（本来就没出包）
 ```
 
 设计要点：
 
 - **只补缺，不覆盖**：只要 7 天内已经有可用的 `App-ipa*`，就不再占 macOS 队列。
-- **不叠罗汉**：上一次重投还在排队时，判定直接跳过（第 1 条就不满足）。
+- **桩包不算包**：`App-ipa-stub`（`ios-ipa.yml` 的占位桩）被显式排除。否则只要桩包没过期，
+  真库包就永远不会被补，`release.yml` 的取件顺序会一路兜底到桩（REL-01）。
+- **不叠罗汉**：上一次重投还在排队时，判定直接跳过。
 - **默认按 head 严格匹配**：`MATCH_HEAD: 'true'` 要求 artifact 来自**当前 main head** 的运行。这样 main 一推进就会补包；如果你要的是「7 天内有过包就不再管」，把 `retry-ipa.yml` 的 `MATCH_HEAD` 改成 `'false'`。
-- **不触发其它 CI**：`ios-ipa-any.yml` 仍然**只有** `workflow_dispatch`（没有 `push`）。每次合并都排一次 macOS 队只会把队列占满，所以重投职责单独放在 `retry-ipa.yml` 的定时任务里。
-- `schedule` 只在**默认分支（main）**上生效；分支上的 `retry-ipa.yml` 不会自己跑。
+- **不触发其它 CI**：`ios-ipa-any.yml` 仍然**只有** `workflow_dispatch`（没有 `push`）。每次合并都排一次 macOS 队只会把队列占满，所以重投职责单独放在 `retry-ipa.yml` 里。
+
+**三种触发方式**（REL-04）：
+
+| 触发 | 用在哪 | 怎么用 |
+|---|---|---|
+| `schedule` | 默认分支（main）上的常态定时 | 每 6 小时一次；**只在默认分支上生效** |
+| `workflow_dispatch` | 手动 | `gh workflow run retry-ipa.yml --ref main [-f dry_run=true] [-f force=true]` |
+| `repository_dispatch`（type `retry-ipa`） | **fork**、外部 cron、其它仓库、CI 系统 | `gh api -X POST repos/{owner}/{repo}/dispatches -f event_type=retry-ipa`，可带 `-F 'client_payload[force]=true'` |
+
+> **fork 上 `schedule` 不生效**（REL-04，实测跨两个 cron 槽 0 次运行）：GitHub 对 fork 的
+> scheduled workflow **默认一律禁用**，不论 workflow 文件怎么写都不会跑。确认方法：
+>
+> ```bash
+> gh run list --workflow=retry-ipa.yml --event=schedule --limit 5   # 0 条 = schedule 没生效
+> gh workflow view retry-ipa.yml --json state                        # 期望 "active"
+> ```
+>
+> 两条修法，任选一条：
+>
+> 1. **把 schedule 打开**（需要有仓库写权限）：
+>
+>    ```bash
+>    gh workflow enable retry-ipa.yml          # 打开（disable 是关）
+>    ```
+>
+>    注意：**fork 里改了 workflow 文件不会自动重新启用 schedule**，启用是仓库级状态；
+>    上游推新版本后如果发现又不跑了，再执行一次。
+> 2. **不依赖 schedule**，用外部 cron 打 `repository_dispatch`（上面表格第三行）：
+>
+>    ```bash
+>    # 例：crontab -e 里每 6 小时一次
+>    0 */6 * * * curl -sS -X POST \
+>      -H "Authorization: Bearer $GH_TOKEN" \
+>      -H "Accept: application/vnd.github+json" \
+>      https://api.github.com/repos/OWNER/Aggregate-api/dispatches \
+>      -d '{"event_type":"retry-ipa"}'
+>    ```
+>
+>    这条通路不依赖仓库的 schedule 开关，fork / 镜像 / 自建 runner 环境都能用。
 
 手动跑一次（建议先 `dry_run` 看判定）：
 
@@ -274,6 +373,12 @@ gh run list --workflow=retry-ipa.yml --limit 3             # 看结果
 ```bash
 gh workflow run retry-ipa.yml --ref main -f force=true
 ```
+
+> **为什么 head 检查必须在结论分流之前**（REL-06）：原实现先判结论，`success` 直接
+> `emit false "无需重投"` 就 return 了 —— 下面那段「7 天内同 head 的 `App-ipa*` 是否存在」
+> 在 success 时**完全不可达**。于是 artifact 过期、被 `retention-days` 清掉、或只有旧 head
+> 的包时，`retry-ipa` 每次都说「无需重投」，跨两个 cron 槽都不会补。现在 artifact 检查
+> 提到结论分流之前，`success` 也会走到「没有可用包 → 补包」。
 
 #### 5.3.3 手动重投
 
@@ -440,8 +545,10 @@ sqlite3 "$CONFIG_DIR/agent2api.db" "DELETE FROM kv WHERE key = 'configMigrated';
 | 取件报 artifact 不存在 | 构建运行成功但产物已过 7 天保留期 | 重投 `release.yml`，它会重新派发 |
 | `publish` 报「没取到 APK」 | `release-apk` 转存失败 | 看 `build-android` 的「转存给 publish」步骤 |
 | Release 里 IPA 缺失 | macOS runner 没排上 | §5.3 重投（先看 steps 数分排队/真失败），不影响其它资产 |
-| 重投后 Release 变回 draft | 未显式传 `publish=true`，这是防止误替换线上资产的默认行为 | 验收后 `gh release edit "$TAG" --draft=false`，或重投时加 `-f publish=true` |
+| Release 里的 IPA 是 4MB 的桩包，不是 36MB 真库包 | 取件兜底到了 `App-ipa-stub`（`ios-ipa.yml`） | 看 `publish` 日志的 `::warning::本次发布用的是占位桩包`；补真库包见 §5.2（先跑 `ios-ipa-any.yml`，再重投 `release.yml`） |
+| 重投后 Release 变回 draft | 未显式传 `publish=true`，这是防止误替换线上资产的默认行为（REL-07） | 验收后 `gh release edit "$TAG" --draft=false`，或重投时加 `-f publish=true` |
 | 重投后旧 IPA 不见了 | 本轮没有产出 IPA，`release.yml` 按 `out/*` 清理了多余资产 | 先补跑 `ios-ipa-any.yml`，再重投 release |
+| `retry-ipa` 的 `schedule` 在 fork 上从来没跑过 | fork 的 scheduled workflow 默认禁用（REL-04） | `gh workflow enable retry-ipa.yml`，或改用 `repository_dispatch`（event_type=`retry-ipa`），见 §5.3.2 |
 
 ---
 
@@ -452,8 +559,61 @@ sqlite3 "$CONFIG_DIR/agent2api.db" "DELETE FROM kv WHERE key = 'configMigrated';
 | `scripts/release.mjs` | 发版一条龙：校验 → bump → 重建前端产物 → 提交 → tag（`--check` 只校验） |
 | `scripts/lib/release-utils.mjs` | `release.mjs` 的公共工具（semver、tag 查重、git 调用） |
 | `scripts/bump-version.mjs` | 9 个文件 / 12 处版本落点（**本轮新增**，本文不改它） |
-| `.github/workflows/release.yml` | tag 校验 → 等 APK/IPA → sha256 → 建 Release（**非 required check**） |
+| `.github/workflows/release.yml` | tag 校验 → 等 APK/IPA → sha256 → 建 Release（**非 required check**）；取件顺序 `App-ipa` → `App-ipa-macos-15` → `App-ipa-macos-26` → `App-ipa-stub` |
 | `.github/workflows/ios-native.yml` | iOS 静态库 `.a`（`oem-v*` tag / `platform/native/ios/**` 变更时跑，非阻塞） |
-| `.github/workflows/ios-ipa-any.yml` | 未签名 IPA，三标签矩阵（`macos-26`/`macos-15`/`macos-latest`）；只有 `workflow_dispatch`（§5.3） |
-| `.github/workflows/retry-ipa.yml` | 每 6 小时判定一次，缺包时自动重投 `ios-ipa-any`（§5.3.2） |
+| `.github/workflows/ios-ipa.yml` | 直接 `xcodebuild` 的未签名 IPA，artifact 名 **`App-ipa-stub`**（不保证真库，只作兜底） |
+| `.github/workflows/ios-ipa-any.yml` | 未签名 IPA（先取真库再 `force_load`），三标签矩阵（`macos-26`/`macos-15`/`macos-latest`）；只有 `workflow_dispatch`（§5.3） |
+| `.github/workflows/retry-ipa.yml` | 每 6 小时判定一次，缺包时自动重投 `ios-ipa-any`；`schedule` + `workflow_dispatch` + `repository_dispatch`（§5.3.2） |
+| `.github/workflows/frontend-artifacts.yml` | 校验入库前端产物与源码同源；**建议加进 required checks**（§9） |
 | `docs/VERSIONING-NOTES.md` | 版本号规则、tag 命名、iOS/Android 字段差异（既有文档） |
+
+---
+
+## 9 建议：把 `frontend-artifacts` 加进 required checks（REL-08）
+
+> **这一节只给建议，不动分支保护。** 分支保护是仓库管理员权限，任何 workflow 文件都改不了它；
+> 需要管理员在 GitHub 界面上操作。当前状态：`frontend-artifacts` 会跑，但**不是**必需的
+> —— 它红了也照样能合进 `main` / `beta`。
+
+**为什么值得加**：本仓库把构建产物**入库**（`ui/islands/ui.js`、`ui/islands/ui.css`、
+`ui/islands/login.js`、`ui/i18n/**`、`ui/m/**`），而 Tauri 打包的正是 `ui/` 这个静态目录。
+产物不同源时，常规 review 看不出 1.1 MB 压缩文件里少了什么 —— 2026-10 合并 #228 / #235
+时就是这个面：两个 PR 各自重建过产物，`ui.js` 必然撞车，取任何一边都会静默回退另一边的
+UI 改动。`frontend-artifacts.yml` 的判据是「重建后逐字节相同」，交给机器判，比人眼可靠。
+
+**需要的配置**（管理员在仓库 Settings → Branches → 分支保护规则里改）：
+
+| 项 | 值 |
+|---|---|
+| 分支 | `main`（`beta` 建议同样加） |
+| 要勾选的 check | **`artifacts`** ← 这是 `frontend-artifacts.yml` 里 job 的**名字**，也就是 check run 的 context |
+| 建议同时勾选 | `Require branches to be up to date before merging`（产物冲突最容易在「分支落后」时发生） |
+
+> context 名取的是 **job 名**（`frontend-artifacts.yml` 的 `jobs.artifacts.name` 未覆盖时就用
+> job id `artifacts`），不是 workflow 名 `frontend-artifacts`。填错名字的后果是这条 check
+> 永远「Expected — Waiting for status to be reported」，PR 会一直卡住。
+
+**命令行配置**（需要有 `admin` 权限；`gh` 的 `--required-status-checks` 在部分版本上不可用，
+读-改-写更稳）：
+
+```bash
+# 1. 先看现在的 required checks 是什么，别覆盖掉
+gh api repos/:owner/:repo/branches/main/protection \
+  --jq '.required_status_checks.contexts'
+
+# 2. 加进去（保留原有 context，示例里假设原来有 build / test）
+gh api -X PATCH repos/:owner/:repo/branches/main/protection/required_status_checks \
+  -H 'Accept: application/vnd.github+json' \
+  -f strict=true \
+  -f 'contexts[]=build' -f 'contexts[]=test' -f 'contexts[]=artifacts'
+
+# 3. 确认
+gh api repos/:owner/:repo/branches/main/protection \
+  --jq '.required_status_checks.contexts'
+```
+
+> 若 `frontend-artifacts.yml` 的 job 名以后改了（比如加了 matrix 变成 `artifacts (ubuntu-latest)`），
+> **required check 的 context 也要跟着改**，否则 PR 会永久 pending。改 job 名时记得同步这一节。
+
+**验证生效**：随便开一个只改 `ui/islands/ui.js`（不重建）的 PR，`artifacts` 应该变红并且
+`Merge` 按钮被禁用；把产物重建后再推一版，它应该变绿。

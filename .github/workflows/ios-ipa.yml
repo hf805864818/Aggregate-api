@@ -7,8 +7,20 @@ name: ios-ipa
 # 而我们要的产物正是"给用户自己签名安装"的那一份 —— 未签名 IPA 解包后
 # 由 Sideloadly / AltStore / TrollStore / 自签工具重签即可。
 #
-# 产物：App-ipa artifact，内含 App.ipa（Payload/App.app）。
+# 产物：**App-ipa-stub** artifact，内含 App.ipa（Payload/App.app）。
 # 注意：未签名 IPA **不能**直接装进设备，也不代表 iOS 保活/本机网关已验证。
+#
+# ── 为什么叫 App-ipa-stub（REL-01）─────────────────────────────
+# 本 workflow 直接 xcodebuild 仓库里的 App.xcodeproj，**不预先取真库**：工程里
+# Run Script 的 PREBUILT 找不到真库时会回退到现编占位桩（libagent2api_server.a
+# 里只有 agent2api_is_placeholder_stub 那套符号）。也就是说这里出的包**不保证**
+# 链接的是真库，历史产物一直是 4MB 级的桩包。
+#   · 真库包由 ios-ipa-any.yml 产出（先取 7 天内 ios-native 的真库再 force_load，
+#     取不到才退回占位桩），产物名 App-ipa / App-ipa-macos-15 / App-ipa-macos-26。
+#   · 本 workflow 曾与 ios-ipa-any 的 macos-latest 腿**同名** App-ipa，而 release.yml
+#     又优先复用本 workflow 的运行 —— 重投时会把 36MB 真库包静默换成 4MB 桩包。
+#   · 改名后 release.yml 的取件顺序是 App-ipa → App-ipa-macos-15 → App-ipa-macos-26
+#     → App-ipa-stub：桩包只作最后兜底，且发布前会解包断言，命中就在 Release 正文里注明。
 #
 # 触发：手动 + oem-v* tag。macOS runner 分配不稳（历史上多次 15 分钟被取消），
 # 所以它是独立 workflow，不在任何 required checks 里。
@@ -116,7 +128,9 @@ jobs:
       - name: 上传 IPA
         uses: actions/upload-artifact@v4
         with:
-          name: App-ipa
+          # 不要改回 App-ipa：那个名字属于 ios-ipa-any.yml 的 macos-latest 腿（真库），
+          # 同名会让 release.yml 的取件顺序失效（REL-01）。本包只作最后兜底。
+          name: App-ipa-stub
           path: App.ipa
           if-no-files-found: error
           overwrite: true

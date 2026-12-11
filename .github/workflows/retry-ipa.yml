@@ -4,17 +4,31 @@ name: retry-ipa
 # 目的：macOS runner 长期拿不到机器（排队约 15 分钟被 cancelled、steps=0），不用人盯，
 # 自动重投 ios-ipa-any。手动也能用：gh workflow run retry-ipa.yml --ref main
 #
-# 派发条件（全部满足才派发）：
-#   1. ios-ipa-any 在 main 上最近一次运行 status == completed（还在排队/执行中就等它）；
-#   2. 该次结论是 failure / cancelled / timed_out —— 即「没出包」或「根本没跑起来」；
-#   3. 7 天内没有「可用」的 App-ipa* artifact：
+# ── 触发（REL-04：不要只靠 schedule）─────────────────────────────
+#   1. schedule             每 6 小时一次（4 次/天）。**只在默认分支（main）上生效**。
+#   2. workflow_dispatch    gh workflow run retry-ipa.yml --ref main [-f dry_run=true] [-f force=true]
+#   3. repository_dispatch  type = retry-ipa。给「仓库外的 cron / 其它仓库 / 手动 curl」用。
+#      schedule 在 fork 上默认被禁用（GitHub 对 fork 的 scheduled workflow 一律关掉，
+#      仓库里的 `gh run list --workflow=retry-ipa.yml --event=schedule` 会是 0 条）。
+#      所以这第三条不是冗余：fork 里想定时补包时，用外部 cron 打
+#        POST /repos/{owner}/{repo}/dispatches  {"event_type":"retry-ipa"}
+#      或在仓库里跑一次 `gh workflow enable retry-ipa.yml` 把 schedule 打开。
+#      详见 docs/release/RELEASE.md §5.3.2。
+#
+# 派发条件（按此顺序判定，命中即出结论）：
+#   0. main 上还没有 ios-ipa-any 的运行记录 → 不派发（交给人工首跑）；
+#   1. 最近一次运行 status != completed（还在排队/执行）→ 不派发（不叠罗汉，等它）；
+#   2. 7 天内已有「可用」的 App-ipa* artifact → 不派发（包已经有了）；
 #        默认 MATCH_HEAD=true 时要求 artifact 来自当前 main head 的运行（旧 head 打的包
 #        不算当前主线的交付物，否则主线推进后就再也不会补包）；
 #        改成 'false' 则退回字面规则「7 天内有未过期的 App-ipa* 即可」。
+#        App-ipa-stub（ios-ipa.yml 的桩包）**不算可用** —— 它链接的是占位桩。
+#   3. 否则派发 —— 包括「结论是 success 但 7 天内没有同 head 的可用包」这种情形
+#      （REL-06：artifact 过期 / 被清掉 / 只有旧 head 的包时，success 也必须补包；
+#       所以 head 检查必须在结论分流**之前**做，否则 success 直接 return 就永远走不到它）。
 # 任一条不满足 → 打印原因并 exit 0，不重投、不占 macOS 队列。
 #
 # 为什么不会无限叠加：派发出去的运行只要还在排队/执行，第 1 条就不满足，下次调度自动跳过。
-# 频率：schedule 每 6 小时一次（4 次/天）；schedule 只在默认分支（main）上生效。
 #
 # 派发方式与 release.yml 一致：gh workflow run + 内置 GITHUB_TOKEN（用 GITHUB_TOKEN 派发
 # workflow_dispatch 是允许的；被禁的是用 GITHUB_TOKEN 触发的 push/pull_request 事件）。
@@ -32,6 +46,14 @@ on:
         required: false
         default: false
         type: boolean
+  # REL-04：fork 的 scheduled workflow 默认禁用（GitHub 对 fork 一律关掉 schedule），
+  # 跨两个 cron 槽都是 0 次运行。这条触发让「外部 cron / 其它仓库 / 手动 curl」也能补包，
+  # 不依赖 schedule：
+  #   gh api -X POST repos/{owner}/{repo}/dispatches -f event_type=retry-ipa
+  # 也可以直接 gh workflow enable retry-ipa.yml 把 schedule 打开（见 docs/release/RELEASE.md §5.3.2）。
+  # client_payload 可带 {"force": true} / {"dry_run": true}，与 workflow_dispatch 的输入等价。
+  repository_dispatch:
+    types: [retry-ipa]
   schedule:
     # UTC。每 6 小时一次：00:00 / 06:00 / 12:00 / 18:00
     - cron: '0 */6 * * *'
@@ -63,18 +85,28 @@ jobs:
     outputs:
       should_dispatch: ${{ steps.decide.outputs.should_dispatch }}
       reason: ${{ steps.decide.outputs.reason }}
+      # 统一在 bash 里归一化（workflow_dispatch 的布尔输入 / repository_dispatch 的
+      # client_payload 字符串都走这里），下一跳只认这个输出。
+      dry_run: ${{ steps.decide.outputs.dry_run }}
     steps:
       - name: 记录触发方式
+        env:
+          # 全部经 env 传进来，不要拼进脚本：client_payload 是外部内容，
+          # 直接 ${{ }} 插值进 run: 等于把它的内容当 shell 代码执行（表达式注入）。
+          DRY_RUN_RAW: ${{ inputs.dry_run }}
+          FORCE_RAW: ${{ inputs.force }}
+          CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
         run: |
           echo "trigger=$GITHUB_EVENT_NAME actor=$GITHUB_ACTOR repo=$GITHUB_REPOSITORY"
-          echo "dry_run=${{ inputs.dry_run }} force=${{ inputs.force }}"
+          echo "dry_run=${DRY_RUN_RAW:-} force=${FORCE_RAW:-}"
+          echo "client_payload=${CLIENT_PAYLOAD:-null}"
 
       - name: 判定
         id: decide
         env:
           GH_TOKEN: ${{ github.token }}
-          DRY_RUN: ${{ inputs.dry_run }}
-          FORCE: ${{ inputs.force }}
+          DRY_RUN: ${{ inputs.dry_run || github.event.client_payload.dry_run || '' }}
+          FORCE: ${{ inputs.force || github.event.client_payload.force || '' }}
         run: |
           set -euo pipefail
 
@@ -86,6 +118,7 @@ jobs:
             {
               echo "should_dispatch=${dispatch}"
               echo "reason=${reason}"
+              echo "dry_run=${DRY_RUN}"
             } >> "${GITHUB_OUTPUT:-/dev/null}"
             say "▸ 判定：should_dispatch=${dispatch} reason=${reason}"
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -99,10 +132,17 @@ jobs:
             exit 0
           }
 
-          # schedule 触发时 inputs 为空，FORCE/DRY_RUN 会是空串，统一按 false 处理（配合 set -u）。
+          # schedule / repository_dispatch 触发时 inputs 为空，FORCE/DRY_RUN 会是空串，
+          # 统一按 false 处理（配合 set -u）；client_payload 里的同名字段也走这里归一。
           FORCE="${FORCE:-false}"
+          DRY_RUN="${DRY_RUN:-false}"
+          case "${FORCE}" in true|True|TRUE) FORCE=true ;; *) FORCE=false ;; esac
+          case "${DRY_RUN}" in true|True|TRUE) DRY_RUN=true ;; *) DRY_RUN=false ;; esac
           if [ "${FORCE}" = "true" ]; then
             say "▸ force=true：跳过结论与 artifact 检查，仍要求当前没有在跑的运行"
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            say "▸ dry_run=true：只判定，不派发"
           fi
 
           # ── 1. main 上最近一次 ios-ipa-any 运行 ────────────────────────────
@@ -125,15 +165,10 @@ jobs:
             emit false "最近一次运行仍在 ${RUN_STATUS}（排队或执行中），不叠加派发"
           fi
 
-          case "${RUN_CONCL}" in
-            failure|cancelled|timed_out)
-              say "▸ 结论 ${RUN_CONCL}：视作「没出包」，继续查 artifact" ;;
-            *)
-              if [ "${FORCE}" != "true" ]; then
-                emit false "最近一次结论是 ${RUN_CONCL}（不是 failure/cancelled/timed_out），无需重投"
-              fi
-              say "▸ force=true：忽略结论 ${RUN_CONCL}" ;;
-          esac
+          # REL-06：结论分流挪到 artifact 检查之后（见本步骤末尾）。
+          # 原来在这里就先判「success → 无需重投」，于是下面那段「7 天内同 head 的
+          # App-ipa* 是否存在」在 success 时完全不可达 —— 包过期 / 被清理 / 只有
+          # 旧 head 的包时也不会补，跨两个 cron 槽都没人发现。
 
           # ── 2. 当前 main head ────────────────────────────────────────────
           MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BASE_REF}" --jq '.object.sha')"
@@ -144,10 +179,13 @@ jobs:
           say "▸ artifact 窗口：>= ${CUTOFF}（${LOOKBACK_DAYS} 天）"
 
           # 名称前缀 App-ipa 覆盖 App-ipa / App-ipa-macos-15 / App-ipa-macos-26 / App-ipa-macos-latest。
+          # 但 App-ipa-stub 是 ios-ipa.yml 的占位桩包（REL-01），**不算可用**：把它算进来的话，
+          # 只要桩包还在有效期内就再也不会补真库包，release.yml 的取件顺序会一路兜底到桩。
           # artifacts 接口不支持前缀过滤，取最近几页本地筛。
           ARTS="$(
             gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
               --jq '.artifacts[] | select(.name | startswith("App-ipa")) | select(.expired == false)
+                    | select(.name != "App-ipa-stub")
                     | [ .name, .created_at, ((.workflow_run.head_sha) // "") ] | @tsv' || true
           )"
 
@@ -183,13 +221,26 @@ jobs:
             emit false "${LOOKBACK_DAYS} 天内已有可用的 App-ipa* artifact（${USABLE} 个），不重投"
           fi
 
-          emit true "最近一次 ${WORKFLOW} 结论 ${RUN_CONCL}，且 ${LOOKBACK_DAYS} 天内没有可用的 App-ipa* artifact（match_head=${MATCH_HEAD}）"
+          # ── 4. 结论分流（REL-06：必须在 artifact 检查之后）───────────────
+          # 走到这里 = 最近一次已 completed，且 7 天内没有可用的同 head 包。
+          # 这时无论结论是什么都要补包：**success 但没有包**本身就是「包没了」，
+          # 恰恰是最需要重投的一类（artifact 过期 / 被清理 / 只有旧 head 的包）。
+          case "${RUN_CONCL}" in
+            success)
+              emit true "最近一次 ${WORKFLOW} 结论 success，但 ${LOOKBACK_DAYS} 天内没有可用的 App-ipa* artifact（match_head=${MATCH_HEAD}），需要补包" ;;
+            failure|cancelled|timed_out)
+              emit true "最近一次 ${WORKFLOW} 结论 ${RUN_CONCL}（没出包），且 ${LOOKBACK_DAYS} 天内没有可用的 App-ipa* artifact（match_head=${MATCH_HEAD}）" ;;
+            *)
+              emit true "最近一次 ${WORKFLOW} 结论 ${RUN_CONCL}（非成功），且 ${LOOKBACK_DAYS} 天内没有可用的 App-ipa* artifact（match_head=${MATCH_HEAD}）" ;;
+          esac
 
   dispatch:
     name: 重投 ios-ipa-any
     needs: decide
-    # schedule 触发时 inputs 上下文为空，这里只认 workflow_dispatch 下的 dry_run。
-    if: needs.decide.outputs.should_dispatch == 'true' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+    # dry_run 由 decide 步骤在 bash 里归一化后经 outputs 传出来：
+    # workflow_dispatch 的 -f dry_run=true 与 repository_dispatch 的
+    # client_payload.dry_run=true 都走同一条路径，不再各自判断事件名。
+    if: needs.decide.outputs.should_dispatch == 'true' && needs.decide.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
