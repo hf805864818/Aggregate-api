@@ -135,5 +135,15 @@
   "仅调用模型": "Somente chamadas de modelo",
   "管理员": "Administrador",
   "仅调模型": "Somente modelo",
-  "仅调用模型的 Key 只能调用模型接口，不能访问管理面；管理员 Key 可读写全部管理接口。": "Chaves somente de modelo podem chamar apenas os endpoints de modelo e não acessam a API de gerenciamento; chaves de administrador têm acesso total de leitura e gravação à API de gerenciamento."
+  "仅调用模型的 Key 只能调用模型接口，不能访问管理面；管理员 Key 可读写全部管理接口。": "Chaves somente de modelo podem chamar apenas os endpoints de modelo e não acessam a API de gerenciamento; chaves de administrador têm acesso total de leitura e gravação à API de gerenciamento.",
+  "限 {n} 路由组": "Grupos de roteamento: {n}",
+  "限 {n} 账号": "Contas permitidas: {n}",
+  "并发 {cur}/{max}": "Concorrência {cur}/{max}",
+  "绑定路由组": "Grupos de roteamento vinculados",
+  "指定账号": "Contas especificadas",
+  "全部账号（不限）": "Todas as contas (sem restrição)",
+  "全部路由组（不限）": "Todos os grupos de roteamento (sem restrição)",
+  "{n} 个路由组": "{n} grupos de roteamento",
+  "路由组：{name}": "Grupo de roteamento: {name}",
+  "指定账号：{names}": "Contas especificadas: {names}"
 }
