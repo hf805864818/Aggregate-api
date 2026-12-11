@@ -32,6 +32,7 @@ import { PluginStoreView } from './views/PluginStoreView'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
+import { MobileClaimVerificationNotice } from './views/MobileClaimVerificationNotice'
 
 function ActiveSheetHost() {
   const { sheet } = useStore()
@@ -205,6 +206,7 @@ export function App() {
       {tab === 'settings' ? <SettingsView /> : null}
       <ProfileHintBanner />
       <ConnectionBanner />
+      <MobileClaimVerificationNotice />
       <NavigationDock />
       <ActiveSheetHost />
       <ToastHost />
