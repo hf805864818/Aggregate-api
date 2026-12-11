@@ -108,6 +108,16 @@ export function markSetupPending(on = true): void {
   refresh()
 }
 
+/**
+ * 当前是不是停在「选了用网关服务器、但地址表单还没交出结果」的中间态。
+ *
+ * 给 App 的 Android 返回键用：返回键的处理函数只在挂载时创建一次，读不到
+ * `useOnboarding()` 的实时快照，所以这里给一个同步取值入口。
+ */
+export function isSetupPending(): boolean {
+  return snapshot.setupPending
+}
+
 export function openModePicker(): void {
   if (pickerOpen) return
   pickerOpen = true

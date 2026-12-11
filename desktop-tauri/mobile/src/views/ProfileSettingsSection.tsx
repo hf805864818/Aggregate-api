@@ -9,7 +9,7 @@ import {
   readLocalGatewayStatus,
   type LocalGatewayStatus,
 } from '../core/local-gateway'
-import { connectToGateway, resolveGatewayBase, type ConnectOutcome } from '../core/profile-connect'
+import { connectToGateway, resolveGatewayBase } from '../core/profile-connect'
 import {
   activateProfile,
   createProfile,
@@ -117,45 +117,29 @@ export function ProfileSettingsSection() {
     setEditorOpen(true)
   }
 
-  const handleConnect = (profile: ProfileEntry) => {
-    setActionError('')
-    setConnecting(profile.id)
-    let outcome: ConnectOutcome
-    try {
-      outcome = connectToGateway({
-        label: profile.label || profile.gatewayUrl,
-        gatewayUrl: profile.gatewayUrl,
-      })
-      store.toast(t('已连接到该网关，正在重新加载'), 'success')
-    } catch (error) {
-      setActionError(errorText(error))
-      setConnecting('')
-      return
-    }
-    setConnecting('')
-    // 网页形态已经在 connectToGateway 里发起跨 origin 跳转，这里不能再 reload
-    // （会把跳转打回去）。
-    if (outcome.kind === 'switched') reload()
-  }
-
   /**
-   * local 档案的连接：先起本机网关、再设为当前档案，最后才切客户端连接。
-   * 顺序不能反 —— 先切过去再启动，中间那一瞬客户端连的是一台没在监听的端口；
-   * 「设为当前」放在连接之前，是为了让新连上的那台网关自己也知道用哪份档案。
+   * 「连接到这个网关」：先把它设为当前档案，再切客户端连接。
+   *
+   * 两种形态共用同一个顺序 —— 以前 gateway 只 `connectToGateway`、local 才先
+   * `activateProfile`，结果网关档案「客户端连过去了，服务端当前档案却没变」，
+   * generation 不推进，按代缓存的模型目录 / 会话仍是旧的。local 多一步「先确认网关在跑」。
    */
-  const handleConnectLocal = async (profile: ProfileEntry) => {
+  const handleConnect = async (profile: ProfileEntry) => {
     setActionError('')
     setConnecting(profile.id)
+    const local = profile.kind === 'local'
     try {
-      // 10 秒：档案这一步没有别的退路，早判失败只会把人推回去填服务器地址。
-      await ensureLocalGateway(PROFILE_BOOT_TIMEOUT_MS)
+      if (local) {
+        // 10 秒：档案这一步没有别的退路，早判失败只会把人推回去填服务器地址。
+        await ensureLocalGateway(PROFILE_BOOT_TIMEOUT_MS)
+      }
       await activateProfile(profile.id)
       const outcome = connectToGateway({
-        label: profile.label || t('本机'),
-        gatewayUrl: LOCAL_GATEWAY_BASE,
+        label: profile.label || (local ? t('本机') : profile.gatewayUrl),
+        gatewayUrl: local ? LOCAL_GATEWAY_BASE : profile.gatewayUrl,
       })
       // 本机网关首次使用还没有管理员账号：把登录页推上来，别让人对着 401 猜。
-      if (!store.getState().session) {
+      if (local && !store.getState().session) {
         store.openAuth()
         store.toast(t('本机网关首次使用需要创建管理员账号'), 'info')
         return
@@ -267,8 +251,7 @@ export function ProfileSettingsSection() {
                           disabled={connecting === item.id}
                           onClick={event => {
                             event.stopPropagation()
-                            if (local) void handleConnectLocal(item)
-                            else handleConnect(item)
+                            void handleConnect(item)
                           }}
                         >
                           {connecting === item.id ? t('正在连接…') : t('连接到这个网关')}
@@ -365,7 +348,8 @@ function ProfileEditorSheet({
             kind,
             label: label.trim(),
             // local 不需要 Key：本机网关的凭据是它自己的管理员账号，不是网关 Key。
-            gatewayUrl: '',
+            // 地址写常量而不是空串：档案里存的就是真正连的那台（127.0.0.1:3065）。
+            gatewayUrl: LOCAL_GATEWAY_BASE,
             gatewayKey: '',
           })
           // ② 建完直接设为当前：用户在这一步的意图就是「用它」。

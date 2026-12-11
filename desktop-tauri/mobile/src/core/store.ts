@@ -27,6 +27,7 @@ import {
   syncNetworkTarget,
 } from './network'
 import { getCachedMobileUpdate, type MobileUpdateInfo } from './updater'
+import { markSetupPending, openModePicker } from './onboarding'
 import {
   activeServer,
   isPackaged,
@@ -92,6 +93,13 @@ export type ToastItem = {
  */
 export type ProfilesStatus = 'idle' | 'loading' | 'ready' | 'error'
 
+/** 本机接入的「待续跑」状态：向导里选了本机、但还没有管理面板会话时暂存。 */
+export type PendingLocalProfile = {
+  label: string
+  /** 向导为登录临时写入的服务器 id；取消时按它回滚，不误删用户原有的地址。 */
+  serverId: string
+}
+
 export type AppState = {
   tab: TabId
   prevTab: TabId
@@ -124,6 +132,10 @@ export type AppState = {
   /** 这批档案属于哪一台服务器（serverIdentity）。服务器变了就要整体丢弃。 */
   profilesIdentity: string
   profileWizardOpen: boolean
+  /** 首装向导的预置形态：首装页选「用本机网关」进来时是 local，其余为 null。 */
+  profileWizardPreset: 'local' | 'gateway' | null
+  /** 登录后续跑的本机接入；非空时 AuthGateView 登录成功会自动把建档跑完。 */
+  pendingLocalProfile: PendingLocalProfile | null
   toasts: ToastItem[]
   revision: number
 }
@@ -222,6 +234,8 @@ let state: AppState = {
   profilesError: '',
   profilesIdentity: '',
   profileWizardOpen: false,
+  profileWizardPreset: null,
+  pendingLocalProfile: null,
   toasts: [],
   revision: 0,
 }
@@ -387,7 +401,18 @@ export const store = {
     syncKeepAliveGateway(activeServer()?.base)
   },
 
-  upsertServer(input: { id?: string; name?: string; base: string }, makeActive = true): ServerEntry {
+  /**
+   * 写入（或更新）一台服务器并可选地设为当前。
+   *
+   * `deferRefresh` 给首装「本机接入」用：那一阶段还没有管理面板会话，立刻刷新会
+   * 先撞 401 被强制弹去登录页，把「可取消的登录」变成「没有退路的拦截」。此时只
+   * 落地址、不发起会话请求，等登录成功后再统一刷新。
+   */
+  upsertServer(
+    input: { id?: string; name?: string; base: string },
+    makeActive = true,
+    options: { deferRefresh?: boolean } = {},
+  ): ServerEntry {
     const entry = saveServer(input)
     if (makeActive) {
       setActiveServer(entry.id)
@@ -401,7 +426,7 @@ export const store = {
       authLost: null,
       ...(makeActive ? { mobileUpdate: null } : {}),
     })
-    if (makeActive) {
+    if (makeActive && !options.deferRefresh) {
       void store.refresh(true)
       syncKeepAliveGateway(activeServer()?.base)
     }
@@ -422,7 +447,12 @@ export const store = {
     })
     if (activeServer()) {
       void store.refresh(true)
+      return
     }
+    // 服务器删光后没有任何可用的接入点：清掉「等地址」的中间态，回二选一。
+    // 否则 `packaged && setupPending` 会把人留在地址表单里（M-01 的死角）。
+    markSetupPending(false)
+    openModePicker()
   },
 
   clearCredentials(): void {
@@ -434,13 +464,82 @@ export const store = {
     })
   },
 
-  openProfileWizard(): void {
-    patchState({ profileWizardOpen: true })
+  /**
+   * 打开首装向导。`preset` 只指定起始形态（首装页「用本机网关」→ local），
+   * 不改变向导本身的三个选项 —— 用户仍可在里面改。
+   */
+  openProfileWizard(preset?: 'local' | 'gateway'): void {
+    patchState({
+      profileWizardOpen: true,
+      ...(preset ? { profileWizardPreset: preset } : {}),
+    })
   },
 
   closeProfileWizard(): void {
-    if (!state.profileWizardOpen) return
-    patchState({ profileWizardOpen: false })
+    if (!state.profileWizardOpen && !state.profileWizardPreset) return
+    patchState({ profileWizardOpen: false, profileWizardPreset: null })
+  },
+
+  /** 用户手动换过形态：清掉预置，免得登录回来重挂向导时又被掰回 local。 */
+  clearProfileWizardPreset(): void {
+    if (!state.profileWizardPreset) return
+    patchState({ profileWizardPreset: null })
+  },
+
+  /**
+   * 记下「本机接入还差一次登录」。
+   *
+   * 建档（`POST /api/profiles`）要管理面板会话，无凭据时必 401；把人先送去登录，
+   * 回来再续跑，比先 401 再重来一遍少一道「向导重挂、形态重置、档案仍为空」的循环。
+   */
+  queuePendingLocalProfile(pending: PendingLocalProfile): void {
+    patchState({ pendingLocalProfile: pending })
+  },
+
+  clearPendingLocalProfile(): void {
+    if (!state.pendingLocalProfile) return
+    patchState({ pendingLocalProfile: null })
+  },
+
+  /**
+   * 取消登录 = 放弃这次本机接入：回滚向导临时写入的地址，回到二选一。
+   * 用户原有的服务器（不是这台临时地址）保持不动。
+   */
+  cancelPendingLocalProfile(): void {
+    const pending = state.pendingLocalProfile
+    if (!pending) {
+      store.closeAuth()
+      return
+    }
+    patchState({ pendingLocalProfile: null, authPrompt: false, sheet: null })
+    if (activeServer()?.id === pending.serverId) {
+      removeServer(pending.serverId)
+      syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
+      patchState({
+        ...profilesResetPatch(),
+        server: activeServer(),
+        servers: listServers(),
+        session: null,
+        sessionError: '',
+        authLost: null,
+        mobileUpdate: null,
+      })
+      if (activeServer()) void store.refresh(true)
+    }
+    markSetupPending(false)
+    openModePicker()
+  },
+
+  /**
+   * 登录页的「关闭 / 返回」：有待续跑的本机接入就整段取消（否则留着状态，
+   * 下次登录会被意外续上），没有就只是关掉这层覆盖。
+   */
+  dismissAuth(): void {
+    if (state.pendingLocalProfile) {
+      store.cancelPendingLocalProfile()
+      return
+    }
+    store.closeAuth()
   },
 
   /**

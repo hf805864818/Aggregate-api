@@ -85,6 +85,18 @@ export function hasStoredCredential(): boolean {
   return Boolean(readApiKey() || auth?.access)
 }
 
+/**
+ * 本机有没有**管理面板会话**（登录 / 注册返回的 access token）。
+ *
+ * 与 `hasStoredCredential()` 的区别：网关 Key 只能证明「能调模型」，管理接口
+ * （`/api/profiles` 的写路径）要的是会话或 `role=admin` 的 Key。首装向导要判的
+ * 正是「现在能不能直接建档」，而不是「有没有任何凭据」—— 拿 user Key 时前者为
+ * 假，后者为真，混用会得到一次 403。
+ */
+export function hasPanelSession(): boolean {
+  return Boolean(readPanelAuth()?.access)
+}
+
 let onAuthLost: ((mode: 'login' | 'key') => void) | null = null
 export function setAuthLostHandler(handler: ((mode: 'login' | 'key') => void) | null): void {
   onAuthLost = handler
