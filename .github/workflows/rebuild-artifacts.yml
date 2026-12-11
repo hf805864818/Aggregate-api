@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: rebuild-artifacts
+
+# 用途：`frontend-artifacts` 门禁要求「在 Linux 上重建后逐字节一致」。本机/Windows 上
+# 重建出来的产物与 Linux 有差异（Lightning CSS / esbuild 的平台二进制），所以提供一个
+# 在 runner 上重建并按 artifact 上传的入口：把产物下载回来提交，门禁即可通过。
+#
+# 只做构建 + 上传，不提交、不推送、不改仓库。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild:
+    name: rebuild ui artifacts (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: 安装依赖
+        run: |
+          npm --prefix desktop-tauri/ui-islands ci --replace-registry-host=always
+          npm --prefix desktop-tauri/mobile ci --replace-registry-host=always
+          npm --prefix desktop-tauri/i18n ci --replace-registry-host=always || true
+
+      - name: 重建产物
+        run: |
+          npm --prefix desktop-tauri/ui-islands run build
+          npm --prefix desktop-tauri/mobile run build
+          node desktop-tauri/i18n/build.mjs
+
+      - name: 列出与 HEAD 的差异
+        run: git status --porcelain -- desktop-tauri/ui | tee ui-diff.txt; wc -l ui-diff.txt
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-tauri-ui
+          path: desktop-tauri/ui
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: 上传差异清单
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-diff
+          path: ui-diff.txt
+          retention-days: 7
