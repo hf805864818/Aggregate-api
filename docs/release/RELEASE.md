@@ -177,7 +177,7 @@ fi
 > | `ios-ipa-any.yml` 的三条腿（`App-ipa` / `App-ipa-macos-15` / `App-ipa-macos-26`） | `resolve-lib` 取到的真库 `libagent2api_server.a`（57.8 MB） | ≈ **36.3 MB** |
 >
 > `ios-ipa.yml` 直接 `xcodebuild`，**取不到真库就回退占位桩**，所以它不等于「真库包」；
-> 真库包来自 `ios-ipa-any.yml` 的三条腿（先取 7 天内 `ios-native` 的真库再 `force_load`）。
+> 真库包来自 `ios-ipa-any.yml` 的三条腿（只取**同提交**的 `ios-native` 真库再 `force_load`；跨提交默认失败，见 §5.4）。
 > **装得上 ≠ iOS 本机网关可用**。
 >
 > 历史上 `release.yml` **优先复用 `ios-ipa.yml`** 的运行，所以**默认发布路径拿到的就是桩包**；
@@ -329,7 +329,9 @@ main 上还没有 ios-ipa-any 的运行记录        → 不派发（交给人�
 - **桩包不算包**：`App-ipa-stub`（`ios-ipa.yml` 的占位桩）被显式排除。否则只要桩包没过期，
   真库包就永远不会被补，`release.yml` 的取件顺序会一路兜底到桩（REL-01）。
 - **不叠罗汉**：上一次重投还在排队时，判定直接跳过。
-- **默认按 head 严格匹配**：`MATCH_HEAD: 'true'` 要求 artifact 来自**当前 main head** 的运行。这样 main 一推进就会补包；如果你要的是「7 天内有过包就不再管」，把 `retry-ipa.yml` 的 `MATCH_HEAD` 改成 `'false'`。
+- **按 head 严格匹配（硬约束）**：`MATCH_HEAD: 'true'` 要求 artifact 来自**当前 main head** 的运行。
+  这样 main 一推进就会补包；写成 `'false'` 会被 `decide` 步骤直接 `::error` 拒绝 ——
+  旧 head 的包会让 ipa 跨提交复用静态库（§5.4）。派发时固定 `-f allow_stale_lib=false`。
 - **不触发其它 CI**：`ios-ipa-any.yml` 仍然**只有** `workflow_dispatch`（没有 `push`）。每次合并都排一次 macOS 队只会把队列占满，所以重投职责单独放在 `retry-ipa.yml` 里。
 
 **三种触发方式**（REL-04）：
@@ -416,6 +418,62 @@ gh run list --workflow=ios-ipa-any.yml --limit 3
    要新代码就发 `oem.N+1`，要重投就 `gh workflow run`（本节的命令）。
 2. **不要给 `ios-ipa-any.yml` 加 `push: branches: [main]`**。每次合并都会变成一次排队，队列本来就拿不到机器，只会让真正需要的那次排得更后面。
 3. **不要靠「再推一次代码」来重投**。重投是派发 workflow，不是造一个空提交。
+
+### 5.4 禁止跨 head 复用静态库（同提交断言）
+
+**现象**：iPhone 上插件商店报 `Not found: GET /api/plugin-store/catalog`，但包里前端是新的。
+拆包对比：`Payload/App.app/public/` 是本次提交构建的，内嵌的 `libagent2api_server.a` 却是旧的
+—— 新前端调的新接口，旧 Rust 库里根本没有。
+
+**根因**：`ios-ipa-any.yml` 的 `resolve-lib` 在找不到**同提交**的库时，会回退到
+「7 天内、main 分支、最近一次 `ios-native`」的 artifact。于是「新前端 + 12-08 编的旧库」
+能静默出包，功能缺口直到上机才暴露。
+
+**现在的规则（三处一起生效）**：
+
+1. **`resolve-lib` 只认 `head_sha == $GITHUB_SHA`**。找不到同提交库时直接 `::error` + `exit 1`；
+   确需旧库必须显式传 `allow_stale_lib=true`（`workflow_dispatch` 输入，或工作流环境变量
+   `ALLOW_STALE_LIB=1`）。放行只影响取库，不影响下面的断言。
+2. **`ipa` job 出包后断言同版本**（硬失败，不是 warning）：
+   - 从 `Payload/App.app/App` 里 `strings` 出标记列表 `MARKERS`（当前为
+     `api/plugin-store/catalog` 与 `/health`），缺一个即失败；以后扩展接口就往这个列表加；
+   - `/health` 的版本字符串（Rust 侧 `CARGO_PKG_VERSION`）必须与
+     `desktop-tauri/mobile/package.json` 的 `version` 完全一致；
+   - `Info.plist` 的 `CFBundleShortVersionString` 必须与同一个 `package.json` 一致。
+3. **`retry-ipa.yml` 同步收紧**：`MATCH_HEAD` 硬性要求 `true`（写成别的值直接 `::error` 退出）；
+   派发时固定 `-f allow_stale_lib=false`；并校验新运行的 `head_sha` 等于 main head。
+   跨 head 复用 lib 在重投路径上也没有入口。
+
+**为什么不能「先出包再说」**：前端与 Rust 是同一份契约的两端。跨提交组合的失败模式通常不是崩溃，
+而是**功能静默缺失**（路由 404、字段缺失、DB schema 不匹配），要到真机交互才暴露；
+回滚与重新发版的成本远高于一次红构建。
+
+**红了怎么修**（在同一个 head 上把库编出来，再重投）：
+
+```bash
+# 1. 同一个 head 编静态库（ios-native 只在 oem-v* tag / platform/native/ios/** 变更时自动跑，
+#    普通 main head 上通常没有同提交库，需要手动补）
+gh workflow run ios-native.yml --ref main
+gh run list --workflow=ios-native.yml --limit 3     # 等它绿
+
+# 2. 再重投 IPA —— 此时 resolve-lib 能找到 head_sha == 当前 main 的 .a
+gh workflow run ios-ipa-any.yml --ref main
+gh run list --workflow=ios-ipa-any.yml --limit 3
+```
+
+> macOS 队列拿不到机器时，`ios-native` 本身也可能排不上。此时 `ios-ipa-any` 会红在
+> `resolve-lib` 或「同版本断言」—— 这是**预期行为**：宁可不发，也不发一个功能残缺的包。
+> 仅供临时验证时才用 `-f allow_stale_lib=true`；它仍过不了同版本断言（除非旧库恰好同版本且带新标记）。
+
+**手动核验**（不看日志，直接验包）：
+
+```bash
+unzip -p App.ipa Payload/App.app/App > /tmp/App.bin
+strings -a /tmp/App.bin | grep -F 'api/plugin-store/catalog'
+strings -a /tmp/App.bin | grep -F '<VERSION>'      # 换成当前 package.json 的 version
+unzip -p App.ipa Payload/App.app/Info.plist > /tmp/Info.plist
+plutil -extract CFBundleShortVersionString raw -o - /tmp/Info.plist
+```
 
 ---
 
@@ -558,6 +616,8 @@ sqlite3 "$CONFIG_DIR/agent2api.db" "DELETE FROM kv WHERE key = 'configMigrated';
 | `publish` 报「没取到 APK」 | `release-apk` 转存失败 | 看 `build-android` 的「转存给 publish」步骤 |
 | Release 里 IPA 缺失 | macOS runner 没排上 | §5.3 重投（先看 steps 数分排队/真失败），不影响其它资产 |
 | Release 里的 IPA 是 4MB 的桩包，不是 36MB 真库包 | 取件兜底到了 `App-ipa-stub`（`ios-ipa.yml`） | 看 `publish` 日志的 `::warning::本次发布用的是占位桩包`；补真库包见 §5.2（先跑 `ios-ipa-any.yml`，再重投 `release.yml`） |
+| `resolve-lib` 报「只找到跨提交的库」 | 同提交没有 `libagent2api_server.a`，旧实现会静默回退 | §5.4：先 `gh workflow run ios-native.yml --ref main`，再重投 `ios-ipa-any.yml`；不要改成 `allow_stale_lib=true` 混过去 |
+| `ipa` 报缺 `api/plugin-store/catalog` / 版本字符串不一致 | 链进去的 `.a` 是旧提交编的（或占位桩） | 同 §5.4：补齐同提交库后重投；这份 IPA 不能交付 |
 | 重投后 Release 变回 draft | 未显式传 `publish=true`，这是防止误替换线上资产的默认行为（REL-07） | 验收后 `gh release edit "$TAG" --draft=false`，或重投时加 `-f publish=true` |
 | 重投后旧 IPA 不见了 | 本轮没有产出 IPA，`release.yml` 按 `out/*` 清理了多余资产 | 先补跑 `ios-ipa-any.yml`，再重投 release |
 | `retry-ipa` 的 `schedule` 在 fork 上从来没跑过 | fork 的 scheduled workflow 默认禁用（REL-04） | `gh workflow enable retry-ipa.yml`，或改用 `repository_dispatch`（event_type=`retry-ipa`），见 §5.3.2 |
@@ -574,19 +634,21 @@ sqlite3 "$CONFIG_DIR/agent2api.db" "DELETE FROM kv WHERE key = 'configMigrated';
 | `.github/workflows/release.yml` | tag 校验 → 等 APK/IPA → sha256 → 建 Release（**非 required check**）；取件顺序 `App-ipa` → `App-ipa-macos-15` → `App-ipa-macos-26` → `App-ipa-stub` |
 | `.github/workflows/ios-native.yml` | iOS 静态库 `.a`（`oem-v*` tag / `platform/native/ios/**` 变更时跑，非阻塞） |
 | `.github/workflows/ios-ipa.yml` | 直接 `xcodebuild` 的未签名 IPA，artifact 名 **`App-ipa-stub`**（不保证真库，只作兜底） |
-| `.github/workflows/ios-ipa-any.yml` | 未签名 IPA（先取真库再 `force_load`），三标签矩阵（`macos-26`/`macos-15`/`macos-latest`）；只有 `workflow_dispatch`（§5.3） |
-| `.github/workflows/retry-ipa.yml` | 每 6 小时判定一次，缺包时自动重投 `ios-ipa-any`；`schedule` + `workflow_dispatch` + `repository_dispatch`（§5.3.2） |
+| `.github/workflows/ios-ipa-any.yml` | 未签名 IPA（只取**同提交**真库再 `force_load`；跨提交默认失败，需 `allow_stale_lib=true`），三标签矩阵（`macos-26`/`macos-15`/`macos-latest`）；出包后断言新功能标记与版本一致（§5.4）；只有 `workflow_dispatch`（§5.3） |
+| `.github/workflows/retry-ipa.yml` | 每 6 小时判定一次，缺包时自动重投 `ios-ipa-any`；只认当前 main head 的包，派发固定 `allow_stale_lib=false` 并校验新运行 head_sha（§5.3.2 / §5.4） |
 | `.github/workflows/rebuild-artifacts.yml` | 在 Linux runner（ubuntu）上重建入库的前端 / i18n 产物并上传 artifact；**只构建不提交、不推送**。用途：`frontend-artifacts` 门禁要求「与 Linux 重建结果逐字节一致」，而 Windows 本机构建产物与其有差异（Lightning CSS / esbuild 平台二进制），所以用这个入口把 Linux 产物下载回来再提交 |
 | `.github/workflows/frontend-artifacts.yml` | 校验入库前端产物与源码同源；**建议加进 required checks**（§9） |
 | `docs/VERSIONING-NOTES.md` | 版本号规则、tag 命名、iOS/Android 字段差异（既有文档） |
 
 > **真库可能是旧的**（2026-12-11 实测）：`ios-native` 最近 **3 次全失败**
 > （#6 `88f29a35` / #7 `ddf7c7e9` / #8 `f1e1831a`，2026-12-10 15:03 / 18:28 / 23:52 UTC），
-> 最后一次成功是 #5（2026-12-10 03:01 UTC）。`ios-ipa-any.yml` 的 `resolve-lib` 只取
-> 「7 天内、main 分支、最近一次 ios-native」的 `libagent2api_server.a` artifact，
-> 所以现在打出的 36MB「真库包」，链的可能是 **2026-12-10 05:15 UTC** 那次的旧产物 ——
-> 能跑通本机网关，但**不包含那之后 `server/**` 的修改**。要发新代码就先手动重跑
-> `gh workflow run ios-native.yml --ref main`，确认产物是新的再发版。
+> 最后一次成功是 #5（2026-12-10 03:01 UTC）。旧实现下 `ios-ipa-any.yml` 的 `resolve-lib`
+> 会回退「7 天内、main 分支、最近一次 ios-native」，所以 36MB「真库包」链的可能是
+> **2026-12-10 05:15 UTC** 的旧产物 —— 能跑通本机网关，但不含那之后 `server/**` 的修改。
+>
+> **2026-12-12 起不再回退**（§5.4）：找不到同提交库时 `resolve-lib` 直接失败，
+> ipa 的「同版本断言」也会拦住缺 `api/plugin-store/catalog` 的旧库。要发新代码，
+> 先 `gh workflow run ios-native.yml --ref main`，确认同 head 的库编出来再发版。
 
 ---
 

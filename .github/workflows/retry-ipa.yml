@@ -32,6 +32,12 @@ name: retry-ipa
 #
 # 派发方式与 release.yml 一致：gh workflow run + 内置 GITHUB_TOKEN（用 GITHUB_TOKEN 派发
 # workflow_dispatch 是允许的；被禁的是用 GITHUB_TOKEN 触发的 push/pull_request 事件）。
+#
+# 同 head 纪律（docs/release/RELEASE.md §5.4）：重投只认**当前 main head** 的 App-ipa*，
+# MATCH_HEAD 被硬性要求为 'true'（写成别的值直接 ::error 退出）；派发时固定
+# -f allow_stale_lib=false，并校验新运行的 head_sha == main head。跨 head 复用静态库
+# 会让「新前端 + 旧 Rust 库」静默出包（真机症状：Not found: GET /api/plugin-store/catalog），
+# 这条重投路径上不留入口。
 
 on:
   workflow_dispatch:
@@ -72,8 +78,11 @@ concurrency:
 env:
   WORKFLOW: ios-ipa-any.yml
   BASE_REF: main
-  # 'true' = artifact 必须来自当前 main head 的运行；'false' = 只要 7 天内有过 App-ipa* 就算数。
+  # 必须保持 'true'：artifact 必须来自当前 main head 的运行。
+  # 改成 'false' 会让跨 head 的旧包被当成可用包，decide 步骤会直接 ::error 退出。
   MATCH_HEAD: 'true'
+  # 派发给 ios-ipa-any 的跨提交库开关：重投路径固定关闭，不允许复用旧 .a。
+  ALLOW_STALE_LIB: 'false'
   # artifact 的有效期窗口（天），和 ios-ipa-any.yml 的 retention-days 对齐。
   LOOKBACK_DAYS: '7'
 
@@ -111,8 +120,9 @@ jobs:
           set -euo pipefail
 
           say() { printf '%s\n' "$*"; }
-          # 判定结果一律以 outputs 交给下一个 step，本 step 自身永远成功（exit 0），
-          # 这样「不该重投」不会把 workflow 画成红。
+          # 判定结果一律以 outputs 交给下一个 step，「不该重投」一律 exit 0，
+          # 不把 workflow 画成红。唯一例外：MATCH_HEAD 被改成非 true（配置错误），
+          # 直接 ::error 退出，避免跨 head 复用静态库。
           emit() {
             local dispatch="$1" reason="$2"
             {
@@ -138,6 +148,11 @@ jobs:
           DRY_RUN="${DRY_RUN:-false}"
           case "${FORCE}" in true|True|TRUE) FORCE=true ;; *) FORCE=false ;; esac
           case "${DRY_RUN}" in true|True|TRUE) DRY_RUN=true ;; *) DRY_RUN=false ;; esac
+          # 同 head 是硬约束，不是可选项：跨 head 的旧包会让 ipa 跨提交复用静态库（§5.4）。
+          if [ "${MATCH_HEAD}" != "true" ]; then
+            echo "::error::MATCH_HEAD=${MATCH_HEAD} 不被允许：重投必须按当前 ${BASE_REF} head 匹配 App-ipa* artifact，否则会跨 head 复用静态库"
+            exit 1
+          fi
           if [ "${FORCE}" = "true" ]; then
             say "▸ force=true：跳过结论与 artifact 检查，仍要求当前没有在跑的运行"
           fi
@@ -251,11 +266,16 @@ jobs:
           set -euo pipefail
           echo "▸ 判定原因：${{ needs.decide.outputs.reason }}"
 
+          # 派发目标就是「此刻的 main head」；下面用它校验新运行的 head_sha。
+          MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BASE_REF}" --jq '.object.sha')"
+          echo "▸ ${BASE_REF} head=${MAIN_SHA}"
+
           BEFORE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW}/runs?per_page=30" \
             --jq '[.workflow_runs[].id] | join(" ")' || true)"
 
-          gh workflow run "${WORKFLOW}" --ref "${BASE_REF}"
-          echo "▸ 已派发 ${WORKFLOW} --ref ${BASE_REF}，等待新运行出现"
+          # 固定关闭跨提交库：重投不允许复用旧 head 的 .a（§5.4）。
+          gh workflow run "${WORKFLOW}" --ref "${BASE_REF}" -f "allow_stale_lib=${ALLOW_STALE_LIB}"
+          echo "▸ 已派发 ${WORKFLOW} --ref ${BASE_REF}（allow_stale_lib=${ALLOW_STALE_LIB}），等待新运行出现"
 
           NEW_ID=""
           for _ in $(seq 1 30); do
@@ -276,12 +296,21 @@ jobs:
             exit 0
           fi
 
-          echo "▸ 新运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${NEW_ID}"
+          # 只把「同 head」的新运行当成这次重投的产物：跨 head 复用 lib 被禁止，
+          # main 在派发期间推进也不接受（宁可报错，不静默换成旧提交的库）。
+          NEW_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NEW_ID}" --jq '.head_sha' 2>/dev/null || true)"
+          if [ "${NEW_SHA}" != "${MAIN_SHA}" ]; then
+            echo "::error::新运行 ${NEW_ID} 的 head_sha=${NEW_SHA:-?} 与 ${BASE_REF} head=${MAIN_SHA} 不一致：拒绝把跨 head 运行当作本次交付"
+            exit 1
+          fi
+          echo "▸ 新运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${NEW_ID}（head_sha=${NEW_SHA}）"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
               echo "### 已重投 ios-ipa-any"
               echo ''
               echo "- 新运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${NEW_ID}"
+              echo "- head_sha：\`${NEW_SHA}\`（与 ${BASE_REF} head 一致）"
+              echo "- allow_stale_lib：\`${ALLOW_STALE_LIB}\`"
               echo "- 原因：${{ needs.decide.outputs.reason }}"
             } >> "$GITHUB_STEP_SUMMARY"
           fi

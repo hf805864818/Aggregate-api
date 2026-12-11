@@ -18,17 +18,31 @@ name: ios-ipa-any
 #     与上面三个是不同镜像）。本次未纳入，留作后续选项。
 #
 # 真库接线（与上面的多标签排布互不影响）：
-#   resolve-lib 优先取 head_sha == 本次 $GITHUB_SHA 的 libagent2api_server.a* artifact
-#   （同提交编出来的库最可信）；找不到才回退到「7 天内、main 分支、最近一次 ios-native」。
+#   resolve-lib **只认 head_sha == 本次 $GITHUB_SHA 的 libagent2api_server.a* artifact**
+#   （同提交编出来的库才可信）。找不到同提交库时默认直接 ::error + exit 1，
+#   不再回退「7 天内、main 分支、最近一次 ios-native」—— 前端与 Rust 必须同版本，
+#   否则等于发一个功能残缺的包（真机症状：Not found: GET /api/plugin-store/catalog）。
+#   确需旧库时必须显式传 allow_stale_lib=true（workflow_dispatch 输入 / ALLOW_STALE_LIB=1），
+#   而且放行只影响取库，出包后的「同版本断言」仍会检查新功能标记与版本字符串。
 #   拿到后用 llvm-nm（rustup llvm-tools）确认不含 agent2api_is_placeholder_stub 才转存；
 #   ipa 侧再验一遍，并做 xcrun clang -Wl,-force_load 的 dry-run 链接 A/B：
 #   链接通过才把真库放进 App/LocalGateway/，否则退回现编占位桩。
-#   任何一步取不到/验不过都只告警，不阻塞出包 —— 阶段目标是「IPA 必须出得来」。
+#   出包后追加硬断言：App 二进制里必须有 api/plugin-store/catalog 等标记、
+#   /health 的版本字符串必须等于 package.json、Info.plist 版本必须等于同一个 package.json。
+#   取不到库/验不过时不再靠「只告警」混过去 —— 断言会把残包判红，宁可不出包。
 
 # 不要加 push / pull_request 触发：每次合并都会变成一次 macOS 排队，而这里的队列本来就拿不到机器。
 # 需要补跑时用 retry-ipa.yml（每 6 小时按需派发）或手动 gh workflow run。
 on:
   workflow_dispatch:
+    inputs:
+      # 逃生门：允许用「7 天内 main 最新」的跨提交库。默认 false —— 找不到同提交库就失败。
+      # 即使传 true，出包后的同版本断言仍会拦缺标记/版本不一致的旧库。
+      allow_stale_lib:
+        description: '允许跨提交复用旧 libagent2api_server.a（默认 false；仅临时验证用）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -38,19 +52,22 @@ permissions:
 env:
   # 占位桩专有符号：真库没有它。两处 llvm-nm 判定共用这一个常量。
   STUB_SYMBOL: agent2api_is_placeholder_stub
+  # 归一化在 resolve-lib 的 bash 里做（布尔输入 / 字符串环境变量都走同一条路）。
+  ALLOW_STALE_LIB: "${{ inputs.allow_stale_lib || 'false' }}"
 
 jobs:
   resolve-lib:
-    name: 取真库（拿不到不阻塞）
+    name: 取真库（只认同提交；拿不到即失败）
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # 整 job 非阻塞：ipa 用 needs + if: always() 继续跑
+    # 结构上不阻塞 ipa（needs + if: always()），但这里一旦失败，ipa 只能链占位桩，
+    # 出包后的「同版本断言」必然判红 —— 所以整体效果是：跨提交的库不会被静默用掉。
     continue-on-error: true
     outputs:
       has_real: ${{ steps.probe.outputs.has_real }}
       sha256: ${{ steps.probe.outputs.sha256 }}
     steps:
-      - name: 找 7 天内 main 分支上最近的 libagent2api_server.a（artifact）
+      - name: 找同提交的 libagent2api_server.a（跨提交需 ALLOW_STALE_LIB=1）
         id: find
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -59,16 +76,27 @@ jobs:
           set -uo pipefail
           mkdir -p incoming
           echo "run_id=" >> "$GITHUB_OUTPUT"
+
+          # 同提交优先；跨提交回退默认**硬失败**。
+          # 前端与 Rust 必须同版本：新前端 + 旧 .a 会静默出功能残缺包
+          # （真机症状：Not found: GET /api/plugin-store/catalog）。
+          ALLOW_STALE="${ALLOW_STALE_LIB:-false}"
+          case "$ALLOW_STALE" in
+            1|true|TRUE|True|yes|YES) ALLOW_STALE=1 ;;
+            *) ALLOW_STALE=0 ;;
+          esac
+          echo "allow_stale_lib=${ALLOW_STALE}"
+
           # 两个 artifact 名都要收：ios-native 的权威腿 macos-26 传
           # `libagent2api_server.a-macos-26`，experimental 腿 macos-15 传 canonical 名
           # `libagent2api_server.a`。只查 canonical 名会一直拿到旧 stable 工具链
           # 编出来的库（macos-15 腿长期被取消，canonical 名就停在旧产物上）。
           if ! gh api "repos/$REPO/actions/artifacts?per_page=100" > artifacts.json 2> artifacts.err; then
-            echo "::warning::列 artifact 失败，直接降级：$(head -c 200 artifacts.err | tr '\n' ' ')"
-            exit 0
+            echo "::error::列 artifact 失败，无法确认同提交库：$(head -c 200 artifacts.err | tr '\n' ' ')"
+            exit 1
           fi
-          # 取件优先级：① head_sha == 本次 $GITHUB_SHA 的 artifact（同提交编出来的库最可信）
-          #              ② 找不到才回退「未过期 + main 分支 + 7 天内 + 两个名字之一」，按 created_at 取最新
+          # 取件优先级：① head_sha == 本次 $GITHUB_SHA 的 artifact（同提交编出来的库才可用）
+          #              ② 只有显式 ALLOW_STALE_LIB=1 才接受「未过期 + main 分支 + 7 天内」的最新一个
           read -r RUNID CREATED ART_HEAD ART_NAME PICKED_BY <<<"$(jq -r --arg sha "$GITHUB_SHA" '
             def usable: select(.expired == false)
               | select(.name == "libagent2api_server.a" or .name == "libagent2api_server.a-macos-26")
@@ -84,8 +112,15 @@ jobs:
                 .how ]
             | @tsv' artifacts.json)" || true
           if [ -z "${RUNID:-}" ] || [ "${RUNID}" = "0" ]; then
-            echo "::warning::没有可用的 libagent2api_server.a artifact（同提交没有、7 天内 main 也没有），退回现编占位桩"
-            exit 0
+            echo "::error::同提交 ${GITHUB_SHA} 没有可用的 libagent2api_server.a，7 天内 main 上也没有可回退产物。前端与 Rust 必须同版本：先在同一个提交上跑 ios-native.yml，再重投本 workflow（见 docs/release/RELEASE.md §5.4）"
+            exit 1
+          fi
+          if [ "${PICKED_BY:-none}" != "head_sha" ]; then
+            if [ "$ALLOW_STALE" -ne 1 ]; then
+              echo "::error::只找到跨提交的库：run ${RUNID}（${ART_NAME}，head_sha=${ART_HEAD:-?}，created ${CREATED:-?}），不是本次提交 ${GITHUB_SHA}。默认拒绝使用 —— 新前端 + 旧 Rust 库会静默出功能残缺包。确需旧库请显式传 allow_stale_lib=true（打包后仍会跑同版本断言）"
+              exit 1
+            fi
+            echo "::warning::ALLOW_STALE_LIB=1：显式放行跨提交库 run ${RUNID}（head_sha=${ART_HEAD:-?}）；同版本断言仍会检查新功能标记与版本字符串"
           fi
           echo "run_id=$RUNID" >> "$GITHUB_OUTPUT"
           echo "artifact=$ART_NAME" >> "$GITHUB_OUTPUT"
@@ -95,11 +130,11 @@ jobs:
           if [ "${PICKED_BY:-none}" = "head_sha" ]; then
             echo "::notice::artifact 来自 ios-native run ${RUNID}（${ART_NAME}）：head_sha=${ART_HEAD} 与本次提交 $GITHUB_SHA 一致（created ${CREATED:-?}）"
           else
-            echo "::notice::没有 head_sha=$GITHUB_SHA 的 artifact，回退到 7 天内 main 最新：run ${RUNID}（${ART_NAME}，head_sha=${ART_HEAD:-?}，created ${CREATED:-?}）"
+            echo "::warning::使用跨提交库（ALLOW_STALE_LIB=1 显式放行）：run ${RUNID}（${ART_NAME}，head_sha=${ART_HEAD:-?}，created ${CREATED:-?}）"
           fi
           if ! gh run download "$RUNID" -R "$REPO" -n "$ART_NAME" -D incoming; then
-            echo "::warning::下载 artifact 失败，退回现编占位桩"
-            exit 0
+            echo "::error::下载同提交 artifact 失败（run ${RUNID}）：无法取到 libagent2api_server.a"
+            exit 1
           fi
           find incoming -maxdepth 2 -type f -print || true
 
@@ -392,6 +427,80 @@ jobs:
           else
             echo "::notice::已链接真库（未发现 _${STUB_SYMBOL}）"
           fi
+
+      - name: 断言同版本（新功能标记 + /health 版本 + Info.plist）
+        run: |
+          set -uo pipefail
+          # 为什么硬失败而不是 warning：
+          #   resolve-lib 只允许同提交的 .a（跨提交要 ALLOW_STALE_LIB=1 显式放行），
+          #   但「拿到库」不等于「库里有新前端的接口」。历史上出过
+          #   「新前端 + 12-08 编的旧 Rust 库」静默出包、上机才报
+          #   Not found: GET /api/plugin-store/catalog 的事故。
+          #   这里直接从成品 App 二进制验标记与版本：缺一个就 fail，残包不再流出去。
+          APP_BIN="Payload/App.app/App"
+          if [ ! -f "$APP_BIN" ]; then
+            echo "::error::找不到 $APP_BIN，无法断言同版本"
+            exit 1
+          fi
+
+          # 标记列表：前端与 Rust 之间的契约字符串。以后有新接口就加一行。
+          MARKERS=(
+            "api/plugin-store/catalog"   # 插件商店目录（手机端首页依赖）
+            "/health"                    # 网关探活路由（真库必有）
+          )
+
+          # 1) 期望版本：前端 package.json（Capacitor 打包时写进 Info.plist）
+          PKG_VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('desktop-tauri/mobile/package.json','utf8')).version)" 2>/dev/null || true)"
+          if [ -z "${PKG_VERSION:-}" ]; then
+            echo "::error::读不到 desktop-tauri/mobile/package.json 的 version"
+            exit 1
+          fi
+          echo "package.json version=${PKG_VERSION}"
+
+          # 2) 从 App 二进制里抽可打印字符串
+          if ! strings -a "$APP_BIN" > app-strings.txt 2>/dev/null; then
+            strings "$APP_BIN" > app-strings.txt 2> app-strings.err || true
+          fi
+          if [ ! -s app-strings.txt ]; then
+            echo "::error::strings 读不出 $APP_BIN 的可打印字符串"
+            sed -n '1,20p' app-strings.err 2>/dev/null || true
+            exit 1
+          fi
+
+          FAIL=0
+          for marker in "${MARKERS[@]}"; do
+            if grep -Fq "$marker" app-strings.txt; then
+              echo "✓ 标记存在：$marker"
+            else
+              echo "::error::App 二进制里缺标记「$marker」—— 前端是新的，内嵌 .a 是旧的（或占位桩）"
+              FAIL=1
+            fi
+          done
+
+          # 3) /health 的 version 来自 server crate 的 CARGO_PKG_VERSION：
+          #    链进去的 Rust 库必须是本提交编的，二进制里才会出现这个版本字符串。
+          if grep -Fq "$PKG_VERSION" app-strings.txt; then
+            echo "✓ 二进制版本字符串与 package.json 一致：$PKG_VERSION"
+          else
+            echo "::error::App 二进制里找不到版本字符串 $PKG_VERSION（/health 的 version 来自 CARGO_PKG_VERSION）—— 链进去的 Rust 库不是本提交编的"
+            FAIL=1
+          fi
+
+          # 4) Info.plist 的 CFBundleShortVersionString 必须与同一个 package.json 一致
+          unzip -p App.ipa "Payload/App.app/Info.plist" > /tmp/Info.plist
+          PLIST_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - /tmp/Info.plist 2>/dev/null || true)"
+          if [ "${PLIST_VERSION:-}" = "$PKG_VERSION" ]; then
+            echo "✓ Info.plist CFBundleShortVersionString=${PLIST_VERSION} 与 package.json 一致"
+          else
+            echo "::error::Info.plist CFBundleShortVersionString='${PLIST_VERSION:-<空>}' 与 package.json '${PKG_VERSION}' 不一致"
+            FAIL=1
+          fi
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::同版本断言失败：这份 IPA 不能作为交付物"
+            exit 1
+          fi
+          echo "::notice::同版本断言通过：标记齐全，版本 ${PKG_VERSION}（二进制 + Info.plist + package.json）"
 
       - name: 断言内容
         run: |
