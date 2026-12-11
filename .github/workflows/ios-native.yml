@@ -10,7 +10,8 @@ name: ios-native
 #
 # 触发：手动 / oem-v* tag / main 上 platform/native/ios/** 变更（crate 一落地就自测）。
 # 非阻塞：macOS runner 在本仓库分配率很低（排队 15 分钟被取消是常态），
-# 本 workflow 不进任何 required checks。macos-26 只是补位，它红/被取消不影响 macos-15 的产物。
+# 本 workflow 不进任何 required checks。权威腿是 macos-26：它绿这条 run 就绿；
+# macos-15 是 experimental 腿，它红/被取消不影响 macos-26 的产物，也不把整条 run 判红。
 #
 # 注意：crate 未落地时本 workflow **显式失败**（::error:: + exit 1），不静默跳过 ——
 # 静默跳过会让人误以为"静态库已经编过了"。
@@ -45,19 +46,22 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # 依赖链里有整个网关（rquickjs + tokio + hyper），冷编译比 check 重得多，给足时间
     timeout-minutes: 45
-    # macos-26 是补位标签：它失败/被取消只当参考信号，不判红整条流水线。
+    # 只有权威腿（macos-26）绿才算整条 run 绿。experimental 腿（macos-15）失败/被取消
+    # 只当参考信号：macOS runner 排队被取消是常态，不该因此把整条 run 判红。
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # macos-15 是权威产物，artifact 名就是契约里的 libagent2api_server.a
-          - runner: macos-15
-            artifact: libagent2api_server.a
-            experimental: false
-          # macos-26 同名会撞 artifact，加后缀；多一份产物不亏
+          # macos-26 是权威腿：它绿 = 整条 run 绿。同名会撞 artifact，加后缀。
           - runner: macos-26
             artifact: libagent2api_server.a-macos-26
+            experimental: false
+          # macos-15 降为 experimental：失败/被取消不再判红整条 run。
+          # artifact 名保持 canonical（契约里的 libagent2api_server.a），
+          # ios-ipa-any 的 resolve-lib 取件名不变。
+          - runner: macos-15
+            artifact: libagent2api_server.a
             experimental: true
     steps:
       - uses: actions/checkout@v4
