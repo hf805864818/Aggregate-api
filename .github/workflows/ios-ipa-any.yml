@@ -58,27 +58,34 @@ jobs:
           set -uo pipefail
           mkdir -p incoming
           echo "run_id=" >> "$GITHUB_OUTPUT"
-          if ! gh api "repos/$REPO/actions/artifacts?per_page=100&name=libagent2api_server.a" > artifacts.json 2> artifacts.err; then
+          # 两个 artifact 名都要收：ios-native 的 macos-15 腿（权威）传
+          # `libagent2api_server.a`，macos-26 腿（experimental）传
+          # `libagent2api_server.a-macos-26`。只查 canonical 名会一直拿到旧 stable 工具链
+          # 编出来的库（macos-15 腿长期被取消，canonical 名就停在旧产物上）。
+          if ! gh api "repos/$REPO/actions/artifacts?per_page=100" > artifacts.json 2> artifacts.err; then
             echo "::warning::列 artifact 失败，直接降级：$(head -c 200 artifacts.err | tr '\n' ' ')"
             exit 0
           fi
-          # 只要「未过期 + main 分支 + 7 天内」，按 created_at 取最新的一条
-          read -r RUNID CREATED HEAD_SHA <<<"$(jq -r '
+          # 只要「未过期 + main 分支 + 7 天内 + 两个名字之一」，按 created_at 取最新的一条
+          read -r RUNID CREATED HEAD_SHA ART_NAME <<<"$(jq -r '
             [ .artifacts[]
               | select(.expired == false)
+              | select(.name == "libagent2api_server.a" or .name == "libagent2api_server.a-macos-26")
               | select(.workflow_run.head_branch == "main")
               | select((.created_at | fromdateiso8601) >= (now - 604800))
             ]
             | sort_by(.created_at) | reverse | .[0] // {}
-            | [ (.workflow_run.id // 0 | tostring), (.created_at // "?"), (.workflow_run.head_sha // "-") ]
+            | [ (.workflow_run.id // 0 | tostring), (.created_at // "?"),
+                (.workflow_run.head_sha // "-"), (.name // "libagent2api_server.a") ]
             | @tsv' artifacts.json)" || true
           if [ -z "${RUNID:-}" ] || [ "${RUNID}" = "0" ]; then
             echo "::warning::7 天内 main 分支上没有 libagent2api_server.a artifact，退回现编占位桩"
             exit 0
           fi
           echo "run_id=$RUNID" >> "$GITHUB_OUTPUT"
-          echo "artifact 来自 ios-native run $RUNID（created ${CREATED:-?}，head ${HEAD_SHA:-?}）"
-          if ! gh run download "$RUNID" -R "$REPO" -n libagent2api_server.a -D incoming; then
+          echo "artifact=$ART_NAME" >> "$GITHUB_OUTPUT"
+          echo "artifact 来自 ios-native run ${RUNID}（${ART_NAME}，created ${CREATED:-?}，head ${HEAD_SHA:-?}）"
+          if ! gh run download "$RUNID" -R "$REPO" -n "$ART_NAME" -D incoming; then
             echo "::warning::下载 artifact 失败，退回现编占位桩"
             exit 0
           fi
@@ -96,7 +103,7 @@ jobs:
           fi
           mkdir -p real
           cp "$LIB_IN" real/libagent2api_server.a
-          echo "候选：$LIB_IN（$(wc -c < real/libagent2api_server.a) bytes）"
+          echo "候选：${LIB_IN}（$(wc -c < real/libagent2api_server.a) bytes）"
           # rustup 的 llvm-tools：与 ios-native 编库同一套 LLVM，读得懂 Rust 产出的 Mach-O
           rustup component add llvm-tools-preview >/dev/null 2>&1 || true
           NM=""
@@ -218,7 +225,7 @@ jobs:
             exit 0
           fi
           CAND="$(cd "$(dirname "$CAND")" && pwd)/$(basename "$CAND")"
-          echo "候选真库：$CAND（$(wc -c < "$CAND") bytes）"
+          echo "候选真库：${CAND}（$(wc -c < "$CAND") bytes）"
 
           # 1) llvm-nm（rustup llvm-tools；缺失时退 Xcode 自带 llvm-nm）确认它不是占位桩
           NM=""
@@ -341,7 +348,7 @@ jobs:
           set -uo pipefail
           APP_BIN="Payload/App.app/App"
           if [ ! -f "$APP_BIN" ]; then
-            echo "::warning::找不到 $APP_BIN，跳过真库断言"
+            echo "::warning::找不到 ${APP_BIN}，跳过真库断言"
             exit 0
           fi
           NM="$(xcrun --find llvm-nm 2>/dev/null || true)"
