@@ -11,17 +11,23 @@ type Props = {
   disabled?: boolean
   rememberSelection?: boolean
   id?: string
+  /**
+   * 列表为空时的提示。可由调用方覆盖：模型测试只列管理员 Key，
+   * 「没有可用的 API Key，请先创建」会把「Key 都有、只是角色不对」
+   * 说成「一个 Key 都没有」，用户照着那句话找不到问题。
+   */
+  emptyHint?: string
   t: (text: string) => string
   onChange: (id: string) => void
   onRefresh: () => void
 }
 
-export function ModelApiKeyField({ keys, value, ready, loading, error, disabled, rememberSelection, id = 'model-api-key', t, onChange, onRefresh }: Props) {
+export function ModelApiKeyField({ keys, value, ready, loading, error, disabled, rememberSelection, id = 'model-api-key', emptyHint, t, onChange, onRefresh }: Props) {
   const selected = keys.find(key => key.id === value)
   const label = selected ? modelApiKeyLabel(selected)
     : value ? t('所选 API Key 已不可用') : t('选择 API Key…')
   const warning = error || (!ready ? t('正在读取 API Key…')
-    : !keys.length ? t('没有可用的 API Key，请先在「网关 Key」页创建并启用')
+    : !keys.length ? (emptyHint || t('没有可用的 API Key，请先在「网关 Key」页创建并启用'))
     : value && !selected ? t('所选 API Key 已不可用，请重新选择') : '')
   return (
     <div className='flex flex-col gap-1.5'>

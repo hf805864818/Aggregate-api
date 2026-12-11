@@ -851,5 +851,6 @@
   "（{n} 个基准模型{date}）": " ({n} modelos de referência{date})",
   "改图": "Editar imagem",
   "嵌入": "Embedding",
-  "重排": "Rerank"
+  "重排": "Rerank",
+  "模型测试需要管理员 Key：请到「网关 Key」页新建一把并把角色选为「管理员」（当前只有「仅调用模型」的 Key）": "O teste de modelo exige uma chave de administrador: crie uma na página Gateway Key e defina a função como Administrador (no momento só existem chaves com a função de apenas chamar modelos)."
 }

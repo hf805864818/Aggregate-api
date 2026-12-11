@@ -72,6 +72,28 @@ const DECISION_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string
 
 /* ─── 1. 在线模型测试抽屉 ────────────────────────────────── */
 
+/**
+ * 这次失败是不是「Key 角色不够」（`/api/models/test` 是 admin-only）。
+ *
+ * ── 为什么两个判据都要看 ──────────────────────────────────────
+ * 服务端 `GatewayError::with_code("model_test_admin_required")` 把标识放在
+ * 响应体的 `error.code` 上，而 `error.type` 恒为 `invalid_request_error`
+ * （见 `errors.rs` 的 `error_type()`）；手机端的 `ApiError` 只透传了
+ * `error.type`，所以单看 `type` 永远匹配不到。
+ * 因此：先按 `type` / `code` 认（将来 `ApiError` 透传 code 后自动生效），
+ * 再兜底按「403 + 那句 403 文案里的 `role=admin`」认 —— 两者都由
+ * `ensure_model_test_admin` 同一处产出，文案改了这里也会跟着失效得显眼。
+ */
+function isModelTestAdminRequired(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const shaped = err as { type?: unknown; code?: unknown; status?: unknown; message?: unknown }
+  const marker = (value: unknown) => typeof value === 'string' && value === 'model_test_admin_required'
+  if (marker(shaped.type) || marker(shaped.code)) return true
+  return shaped.status === 403
+    && typeof shaped.message === 'string'
+    && shaped.message.includes('role=admin')
+}
+
 export function ModelTestSheet({
   model,
   onClose,
@@ -114,6 +136,8 @@ export function ModelTestSheet({
   const [refImages, setRefImages] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<ModelTestResponse | null>(null)
+  /** 这次失败是「Key 角色不够」：结果区给一条能直接去改 Key 的出口。 */
+  const [adminRequired, setAdminRequired] = useState(false)
   const isImageEdit = isImage && protocol === 'images_edits'
 
   useEffect(() => {
@@ -122,6 +146,7 @@ export function ModelTestSheet({
     setImageSize('')
     setRefImages([])
     setResult(null)
+    setAdminRequired(false)
   }, [modelId, provider, initialProtocol])
 
   const handleProtocolChange = (next: ProtocolType) => {
@@ -140,6 +165,7 @@ export function ModelTestSheet({
     }
     setBusy(true)
     setResult(null)
+    setAdminRequired(false)
     try {
       const effectiveProtocol: ProtocolType = isImage
         ? (protocol === 'images_edits' && supportsImageEdit ? 'images_edits' : (supportsImageGen ? 'images_generations' : 'images_edits'))
@@ -160,6 +186,7 @@ export function ModelTestSheet({
       })
       setResult(res)
     } catch (err) {
+      setAdminRequired(isModelTestAdminRequired(err))
       setResult({
         ok: false,
         error: err instanceof Error ? err.message : '请求失败',
@@ -279,6 +306,26 @@ export function ModelTestSheet({
               style={{ color: 'var(--fc-danger)', fontSize: 13, wordBreak: 'break-word' }}
             >
               {result.error}
+            </div>
+          ) : null}
+
+          {adminRequired ? (
+            <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <span style={{ fontSize: 13, fontWeight: 700 }}>{t('模型测试需要管理员 Key')}</span>
+              <span style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                {t('到「网关 Key」页新建一把 Key 并把角色选为「管理员」，或把现有 Key 的角色改成「管理员」后再测。')}
+              </span>
+              <button
+                type='button'
+                className='fc-btn is-primary'
+                onClick={() => {
+                  onClose()
+                  store.setTab('keys')
+                }}
+              >
+                <GlyphIcon name='key' size={16} />
+                <span>{t('去换 Key')}</span>
+              </button>
             </div>
           ) : null}
 
