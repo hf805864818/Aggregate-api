@@ -14,11 +14,23 @@ name: release
 # ── 与既有 workflow 的关系（别改错）─────────────────────────────
 #   · ios-ipa.yml、ios-build.yml 自带 push.tags: ['oem-v*'] —— tag 一推，iOS 已经在排队。
 #     本 workflow **不重复占用 macOS 队列**：先找这个提交上已有的 ios-ipa / ios-ipa-any 运行，
-#     找到就复用，找不到才派发 ios-ipa-any.yml（matrix 同时排两条 macOS 标签，命中率高于单条）。
+#     找到就复用，找不到才派发 ios-ipa-any.yml（matrix 同时排三条 macOS 标签，命中率高于单条）。
+#   · 复用判据（REL-02）分两轮：先找 completed && success 的（直接取件）；找不到再看
+#     同 head_sha 上 queued / in_progress 的 —— **等它跑完**，而不是再派发一份。
+#     tag 刚推时 ios-ipa 必然还在排队，只吃 completed 等于「必然多派发一次」，
+#     与 tag 自带的 3 条 macOS workflow（ios-ipa / ios-build / ios-native）抢同一个池子。
+#     等超时（默认 40 分钟）才派发。
 #   · android-build.yml 没有 tag 触发，只能由本 workflow 派发（它的 assemble 依赖 native-lib
 #     产出的 libagent2api_server.so，两条 job 必须一起跑）。
-#   · 产物名以那两个 workflow 为准：App-ipa / App-ipa-macos-<标签> / app-debug-apk。
+#   · 产物名以那两个 workflow 为准（REL-01 / REL-03），取件顺序固定为：
+#       App-ipa            ios-ipa-any.yml 的 macos-latest 腿（真库）
+#       App-ipa-macos-15   ios-ipa-any.yml 的 macos-15 腿（真库）
+#       App-ipa-macos-26   ios-ipa-any.yml 的 macos-26 腿（真库）
+#       App-ipa-stub       ios-ipa.yml（直接 xcodebuild，**不保证**真库，只作最后兜底）
+#       app-debug-apk      android-build.yml
 #     那边的 upload-artifact 名字一改，这里就要跟着改（build-ios / build-android 的取件循环）。
+#   · 桩包不再静默：publish 会解包断言选中的 IPA 的 Payload/App.app/App 是否含
+#     agent2api_is_placeholder_stub，命中就打 ::warning:: 并写进 Release 正文（不 fail）。
 #
 # ── 产物与校验 ──────────────────────────────────────────────────
 #   out/Agent2API-<version>.apk    必需（debug 签名）
@@ -261,6 +273,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.preflight.outputs.tag }}
+      # 等「同 head 上已在排队/执行的 iOS 运行」的上限（REL-02）。超时才派发新运行。
+      # 实测 queued 的运行约 15 分钟就会被 GitHub 取消，40 分钟足够覆盖「拿到机器」的窄窗口；
+      # 与 job 的 100 分钟超时配合：40 分钟等待 + 派发后最多 55 分钟取件。
+      WAIT_TIMEOUT_MIN: '40'
     steps:
       - uses: actions/checkout@v4
 
@@ -271,25 +287,75 @@ jobs:
           set -euo pipefail
           SHA="$(git rev-parse HEAD)"
 
-          # 只复用已成功完成的运行；仍在跑或失败的一律不跟，避免拿空产物或旧结论。
-          pick() {
+          # ── 复用判据（REL-02）──────────────────────────────────────────
+          # pick_done   ：completed && success —— 有包可直接取。
+          # pick_active ：queued / in_progress / waiting / pending / requested ——
+          #               同 head_sha 上已有运行在排队或执行，**等它**，不再派发第二份。
+          # 只吃 completed 会漏掉「tag 刚推、ios-ipa 还在排队」这个正常时序：
+          # 那一刻一定没有 completed 的运行，于是必然多派发一条 ios-ipa-any，
+          # 与 tag 自带的 ios-ipa / ios-build / ios-native 抢同一批 macOS 池子。
+          pick_done() {
             gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/$1/runs?head_sha=${SHA}&per_page=30" \
               --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")]
                     | sort_by(.created_at) | reverse | .[0].id // empty' 2>/dev/null || true
           }
+          pick_active() {
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/$1/runs?head_sha=${SHA}&per_page=30" \
+              --jq '[.workflow_runs[]
+                       | select(.status == "queued" or .status == "in_progress"
+                             or .status == "waiting" or .status == "pending"
+                             or .status == "requested")]
+                    | sort_by(.created_at) | reverse | .[0].id // empty' 2>/dev/null || true
+          }
 
-          RUN_ID="$(pick ios-ipa.yml)"
-          if [ -n "${RUN_ID}" ]; then
-            echo "▸ 复用 ios-ipa.yml 的运行 ${RUN_ID}（tag 推送已自动触发，不再多占 macOS 队列）"
-          else
-            RUN_ID="$(pick ios-ipa-any.yml)"
-            if [ -n "${RUN_ID}" ]; then
-              echo "▸ 复用 ios-ipa-any.yml 的运行 ${RUN_ID}"
+          RUN_ID=""
+          LEG=""
+          # 注意（REL-01 的残留取舍）：这里**保持**原来的 workflow 优先级
+          # （ios-ipa → ios-ipa-any），目的是「少占 macOS 队列」。
+          # 代价：ios-ipa.yml 成功时这次运行里只有 App-ipa-stub（占位桩），即使同提交上
+          # ios-ipa-any 也出过真库包。本版用「取件顺序 + 解包断言 + 正文注明」把桩包
+          # 从**静默**变成**可见**；要彻底改成「真库优先」，把下面两行的顺序调换成
+          # ios-ipa-any 优先即可（不做是刻意的：那会让老 tag 重投多等一轮队列）。
+          for wf in ios-ipa.yml ios-ipa-any.yml; do
+            id="$(pick_done "$wf")"
+            if [ -n "$id" ]; then
+              RUN_ID="$id"
+              LEG="$wf"
+              echo "▸ 复用 ${wf} 已成功的运行 ${RUN_ID}（tag 推送已自动触发，不再多占 macOS 队列）"
+              break
+            fi
+          done
+
+          # ── 第一轮没找到：同提交上是否已有排队/执行的运行？等它，别叠加 ──
+          if [ -z "$RUN_ID" ]; then
+            WAIT_ID=""
+            WAIT_WF=""
+            for wf in ios-ipa.yml ios-ipa-any.yml; do
+              id="$(pick_active "$wf")"
+              if [ -n "$id" ]; then
+                WAIT_ID="$id"
+                WAIT_WF="$wf"
+                break
+              fi
+            done
+            if [ -n "$WAIT_ID" ]; then
+              echo "▸ ${WAIT_WF} 在本提交上还有排队/执行中的运行 ${WAIT_ID}，先等它（最多 ${WAIT_TIMEOUT_MIN} 分钟），不重复派发"
+              rc=0
+              timeout "${WAIT_TIMEOUT_MIN}m" gh run watch "$WAIT_ID" --exit-status --interval 30 || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                RUN_ID="$WAIT_ID"
+                LEG="$WAIT_WF"
+                echo "▸ 等到 ${WAIT_WF} 运行 ${RUN_ID} 成功，直接取件"
+              elif [ "$rc" -eq 124 ]; then
+                echo "::warning::等 ${WAIT_WF} 运行 ${WAIT_ID} 超过 ${WAIT_TIMEOUT_MIN} 分钟仍未结束（runner 大概率排不上），改为派发 ios-ipa-any.yml"
+              else
+                echo "::warning::${WAIT_WF} 运行 ${WAIT_ID} 结论非成功（rc=${rc}），改为派发 ios-ipa-any.yml"
+              fi
             fi
           fi
 
-          if [ -z "${RUN_ID}" ]; then
-            echo "▸ 没有可复用的运行，派发 ios-ipa-any.yml（matrix 并行 macos-26 / macos-15）"
+          if [ -z "$RUN_ID" ]; then
+            echo "▸ 没有可复用的运行，派发 ios-ipa-any.yml（matrix 并行 macos-26 / macos-15 / macos-latest）"
             BEFORE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ios-ipa-any.yml/runs?head_sha=${SHA}&per_page=30" \
               --jq '[.workflow_runs[].id] | join(" ")' || true)"
             gh workflow run ios-ipa-any.yml --ref "$TAG"
@@ -305,6 +371,7 @@ jobs:
               done
               if [ -n "${RUN_ID}" ]; then break; fi
             done
+            LEG="ios-ipa-any.yml"
           fi
 
           if [ -z "${RUN_ID}" ]; then
@@ -312,25 +379,46 @@ jobs:
             exit 0
           fi
 
-          echo "▸ 跟踪运行 ${RUN_ID}"
+          echo "▸ 跟踪运行 ${RUN_ID}（${LEG}）"
           # matrix 里只要有一条腿成功就有 IPA；整体结论为 failure 时不要立刻放弃取件。
           if ! gh run watch "$RUN_ID" --exit-status --interval 30; then
             echo "::warning::iOS 构建未全绿（可能是 matrix 单腿失败或 runner 未分配），继续尝试取件"
           fi
 
+          # ── 取件（REL-01 / REL-03）：真库三腿优先，App-ipa-stub 只作最后兜底 ──
+          # 四个名字里前三个是 ios-ipa-any.yml 的腿（真库），最后一个是 ios-ipa.yml
+          # 的桩包。下载顺序 = 优先级；选中哪条腿会写进 dist/ios/selected/leg.txt，
+          # publish 再把它和 sha256 一起写进 Release 正文。
           mkdir -p dist/ios
-          for name in App-ipa App-ipa-macos-15 App-ipa-macos-26; do
+          for name in App-ipa App-ipa-macos-15 App-ipa-macos-26 App-ipa-stub; do
             if gh run download "$RUN_ID" -n "$name" -D "dist/ios/${name}" 2>/dev/null; then
               echo "✓ 取到 artifact：${name}"
             fi
           done
 
-          IPA="$(find dist/ios -name '*.ipa' -print -quit || true)"
-          if [ -z "${IPA}" ]; then
+          IPA=""
+          IPA_NAME=""
+          for name in App-ipa App-ipa-macos-15 App-ipa-macos-26 App-ipa-stub; do
+            f="$(find "dist/ios/${name}" -name '*.ipa' -print -quit 2>/dev/null || true)"
+            if [ -n "$f" ]; then
+              IPA_NAME="$name"
+              IPA="$f"
+              break
+            fi
+          done
+
+          if [ -z "$IPA_NAME" ]; then
             echo "::warning::没取到 IPA（macOS runner 未分配或构建失败）。重投：gh workflow run ios-ipa-any.yml --ref ${TAG}"
             exit 0
           fi
           echo "IPA: ${IPA}（$(stat -c%s "$IPA") bytes）"
+          echo "▸ 选中的 IPA 腿：${IPA_NAME}（优先级 App-ipa > App-ipa-macos-15 > App-ipa-macos-26 > App-ipa-stub）"
+
+          # 单独落一份「选中结果」，publish 只认这里 —— 免得 find 在多个腿目录之间挑到别的包。
+          mkdir -p dist/ios/selected
+          cp "$IPA" dist/ios/selected/App.ipa
+          printf '%s\n' "$IPA_NAME" > dist/ios/selected/leg.txt
+          ( cd dist/ios/selected && sha256sum App.ipa > App.ipa.sha256 && cat App.ipa.sha256 )
 
       - name: 转存给 publish
         if: always()
@@ -386,13 +474,38 @@ jobs:
           cp "$APK" "out/Agent2API-${VERSION}.apk"
           echo "APK → out/Agent2API-${VERSION}.apk（$(stat -c%s "$APK") bytes）"
 
+          # ── 选中的 IPA 腿（REL-03）：build-ios 已把最终选择写在 selected/ 下 ──
           IPA=""
-          if [ -d dist/ios ]; then
+          IPA_LEG=""
+          if [ -f dist/ios/selected/App.ipa ]; then
+            IPA="dist/ios/selected/App.ipa"
+            IPA_LEG="$(cat dist/ios/selected/leg.txt 2>/dev/null || echo '?')"
+          elif [ -d dist/ios ]; then
+            # 兼容旧产物：上一轮 build-ios 还没有 selected/ 目录
             IPA="$(find dist/ios -name '*.ipa' -print -quit || true)"
+            IPA_LEG="未记录"
           fi
+
+          IPA_SHA=""
+          IPA_STUB="false"
           if [ -n "$IPA" ]; then
             cp "$IPA" "out/Agent2API-${VERSION}.ipa"
-            echo "IPA → out/Agent2API-${VERSION}.ipa（$(stat -c%s "$IPA") bytes）"
+            IPA_SHA="$(sha256sum "out/Agent2API-${VERSION}.ipa" | cut -d' ' -f1)"
+            echo "IPA → out/Agent2API-${VERSION}.ipa（$(stat -c%s "$IPA") bytes，腿=${IPA_LEG}，sha256=${IPA_SHA}）"
+
+            # ── REL-01：解包断言这份 IPA 链接的是真库还是占位桩 ──────────────
+            # 只告警、不 fail（IPA 是可选产物），但必须可见（写进 Release 正文）。
+            # 先落盘再 grep：管道里 grep -q 命中后提前退出会让 unzip 吃 SIGPIPE，
+            # 在 pipefail 下把「命中」误判成「未命中」—— 那样桩包就静默了。
+            unzip -p "$IPA" "Payload/App.app/App" > /tmp/ipa-app-bin 2>/dev/null || true
+            if [ ! -s /tmp/ipa-app-bin ]; then
+              echo "::warning::解包 ${IPA} 的 Payload/App.app/App 失败，无法判定真库/占位桩"
+            elif grep -q -a "agent2api_is_placeholder_stub" /tmp/ipa-app-bin; then
+              IPA_STUB="true"
+              echo "::warning::本次发布用的是占位桩包（腿=${IPA_LEG}）：Payload/App.app/App 含 agent2api_is_placeholder_stub，iOS 本机网关不可用"
+            else
+              echo "✓ 选中的 IPA（腿=${IPA_LEG}）不含占位桩符号，链接的是真库"
+            fi
           else
             echo "::warning::本次没有 IPA；Release 只含 APK。重投见 docs/release/RELEASE.md §5"
           fi
@@ -468,6 +581,10 @@ jobs:
             echo "| 提交 | \`$(git rev-parse HEAD)\` |"
             echo "| 触发 | ${GITHUB_EVENT_NAME} |"
             echo "| 构建 | $(date -u '+%Y-%m-%d %H:%M UTC') |"
+            if [ -n "$IPA" ]; then
+              echo "| IPA 腿 | \`${IPA_LEG}\` |"
+              echo "| IPA sha256 | \`${IPA_SHA}\` |"
+            fi
             echo ""
             cat changelog.md
             echo ""
@@ -488,6 +605,30 @@ jobs:
               echo "- **IPA**：未签名，需自行重签后安装（Sideloadly / AltStore / TrollStore）"
             else
               echo "- **IPA**：本次缺失（macOS runner 未分配或构建失败），重投见 \`docs/release/RELEASE.md\` §5"
+            fi
+            echo ""
+            echo "### IPA 腿（三选一 + 桩包兜底）"
+            echo ""
+            echo "iOS 包可能来自四个 artifact 名，发布脚本按下面的顺序取**第一个真正存在的**："
+            echo ""
+            echo "| 优先级 | artifact | 来源 | 是否链接真库 |"
+            echo "|---:|---|---|---|"
+            echo "| 1 | \`App-ipa\` | \`ios-ipa-any.yml\` 的 \`macos-latest\` 腿 | 是（取不到真库才退桩） |"
+            echo "| 2 | \`App-ipa-macos-15\` | \`ios-ipa-any.yml\` 的 \`macos-15\` 腿 | 是（同上） |"
+            echo "| 3 | \`App-ipa-macos-26\` | \`ios-ipa-any.yml\` 的 \`macos-26\` 腿 | 是（同上） |"
+            echo "| 4 | \`App-ipa-stub\` | \`ios-ipa.yml\`（直接 xcodebuild） | **否**，只作最后兜底 |"
+            echo ""
+            if [ -n "$IPA" ]; then
+              echo "本次用的是 **\`${IPA_LEG}\`**，sha256 \`${IPA_SHA}\`。"
+            else
+              echo "本次没有 IPA。"
+            fi
+            if [ "$IPA_STUB" = "true" ]; then
+              echo ""
+              echo "> ⚠️ **本次发布用的是占位桩包**（腿 \`${IPA_LEG}\`）：\`Payload/App.app/App\` 含符号"
+              echo "> \`agent2api_is_placeholder_stub\`，应用能装（需自签），但 **iOS 本机网关不可用**"
+              echo "> （\`agent2api_is_running\` 恒为 false）。补真库包：先重投 \`ios-ipa-any.yml\`，"
+              echo "> 再重投本 workflow，见 \`docs/release/RELEASE.md\` §5.2。"
             fi
           } > body.md
 
