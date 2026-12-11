@@ -1,4 +1,5 @@
 import { registerPlugin } from '@capacitor/core'
+import { t } from './i18n'
 import { isPackaged, nativePlatform } from './servers'
 
 /**
@@ -40,6 +41,14 @@ import { isPackaged, nativePlatform } from './servers'
 
 export const LOCAL_GATEWAY_PORT = 3065
 export const LOCAL_GATEWAY_BASE = `http://127.0.0.1:${LOCAL_GATEWAY_PORT}`
+/**
+ * 建 / 切 local 档案时等网关进入 running 的上限。
+ *
+ * 比设置页的 5 秒宽：档案那一步要连着「起网关 → 建档 → 激活 → 切连接」，
+ * 网关还没起来就往下走会得到一个指向未监听端口的当前档案。给到 10 秒，
+ * 起不来就整段失败并说清原因，不硬往下推。
+ */
+export const PROFILE_BOOT_TIMEOUT_MS = 10000
 /** available=false 时给用户看的那句话；也是提前失败的错误文案。 */
 export const LOCAL_GATEWAY_UNSUPPORTED = '本机网关尚未编入此安装包'
 
@@ -80,6 +89,26 @@ export function localGatewayUnavailableText(reason: LocalGatewayUnavailableReaso
     return nativePlatform() === 'ios' ? LOCAL_GATEWAY_LIBRARY_MISSING_IOS : LOCAL_GATEWAY_LIBRARY_MISSING_ANDROID
   }
   return LOCAL_GATEWAY_UNSUPPORTED
+}
+
+/**
+ * 同一个 `reason`，走 `t()` 的版本 —— 界面上一律用这条。
+ *
+ * `localGatewayUnavailableText` 回的是中文字面量，进不了词典（`t()` 只扫字面量
+ * 实参），所以它只适合错误消息；凡是要显示在页面上的地方都必须走这里，
+ * 否则四语里那一行会永远是中文：「本机不可用」这种事至少要说清楚缺的是哪一份库。
+ *
+ * 词条必须写成**字面量**（不能拼字符串），`i18n/scan.mjs` 才扫得到键。
+ */
+export function localGatewayReasonText(reason: LocalGatewayUnavailableReason): string {
+  if (reason === 'plugin') return t('此安装包未内置本机网关插件')
+  if (reason === 'library') {
+    return nativePlatform() === 'ios'
+      ? t('本机网关库未链接（libagent2api_server.a）')
+      : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
+  }
+  if (reason === 'web') return t('网页版没有本机网关，请用网关服务器')
+  return t('本机网关尚未编入此安装包')
 }
 
 export type LocalGatewayStartResult = LocalGatewayStatus & {
@@ -214,13 +243,15 @@ async function waitUntilRunning(timeoutMs: number): Promise<LocalGatewayStatus> 
 /**
  * 启动网关。系统拒绝（插件 reject）时抛错，文案已是可展示的中文；
  * 被接受但还没进入运行态时返回 `accepted:true` + 当前状态（`running:false`），
- * 由调用方按自己的节奏轮询 `status()` —— 设置页等 5 秒，连接档案等 5 秒。
+ * 由调用方按自己的节奏轮询 `status()` —— 设置页等 5 秒，建 / 切档案等 10 秒
+ * （`PROFILE_BOOT_TIMEOUT_MS`）。
  */
 export async function startLocalGateway(): Promise<LocalGatewayStartResult> {
   const current = await readLocalGatewayStatus(true)
   // 插件不在 / 库没链上：start 必失败，且失败文案要分清是哪一种，不要一律
   // 甩一句「未编入此安装包」——iOS 上那两件事的补救完全不同。
-  if (current.reason) throw new Error(localGatewayUnavailableText(current.reason))
+  // 走 `localGatewayReasonText`：这条消息会直接进 toast / 表单错误行，要能被翻译。
+  if (current.reason) throw new Error(localGatewayReasonText(current.reason))
   let payload: LocalGatewayPayload = {}
   try {
     payload = (await LocalGateway.start(START_ARGS)) || {}
@@ -277,7 +308,7 @@ export async function bootLocalGatewayForOnboarding(): Promise<LocalGatewayBoot>
   // 首装页对着 10 秒的转圈等一句本来立刻就知道的结论。
   const current = await readLocalGatewayStatus(true)
   if (current.reason) {
-    return { ok: false, status: current, error: localGatewayUnavailableText(current.reason) }
+    return { ok: false, status: current, error: localGatewayReasonText(current.reason) }
   }
   let started: LocalGatewayStartResult
   try {
@@ -290,7 +321,7 @@ export async function bootLocalGatewayForOnboarding(): Promise<LocalGatewayBoot>
     return {
       ok: false,
       status: started,
-      error: started.lastError || localGatewayUnavailableText('library'),
+      error: started.lastError || localGatewayReasonText('library'),
     }
   }
   if (started.running) return { ok: true, status: started, error: '' }
@@ -308,15 +339,18 @@ export async function bootLocalGatewayForOnboarding(): Promise<LocalGatewayBoot>
  * 「先确保本机网关在跑」——S2 的 local 档案连接走这里。
  * 不可用（插件没注册 / 库没加载上）或等不到运行态时抛错，调用方把消息上屏即可；
  * `reason` 决定抛的是「未内置插件」还是「库没链上」。
+ *
+ * `timeoutMs` 由调用方给：建 / 切 local 档案走 `PROFILE_BOOT_TIMEOUT_MS`（10 秒），
+ * 比设置页的 5 秒宽 —— 档案那一步没有别的退路，早判失败只会把人推回去填服务器地址。
  */
-export async function ensureLocalGateway(): Promise<LocalGatewayStatus> {
+export async function ensureLocalGateway(timeoutMs = CONNECT_SETTLE_MS): Promise<LocalGatewayStatus> {
   const current = await readLocalGatewayStatus(true)
-  if (current.reason) throw new Error(localGatewayUnavailableText(current.reason))
+  if (current.reason) throw new Error(localGatewayReasonText(current.reason))
   if (current.running) return current
   const started = await startLocalGateway()
   if (started.running) return started
-  if (!started.accepted) throw new Error(started.lastError || localGatewayUnavailableText('library'))
-  const status = await waitUntilRunning(CONNECT_SETTLE_MS)
+  if (!started.accepted) throw new Error(started.lastError || localGatewayReasonText('library'))
+  const status = await waitUntilRunning(timeoutMs)
   if (status.running) return status
   throw new Error(status.lastError || '本机网关没有启动成功')
 }
