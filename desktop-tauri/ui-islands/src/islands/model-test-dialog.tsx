@@ -41,7 +41,7 @@ import {
 } from './models-panel-state'
 import { t } from '../i18n'
 import { ModelApiKeyField } from '../../../ui-shared/model-api-key-field'
-import { modelApiKeyAllows } from '../../../ui-shared/model-api-key'
+import { modelApiKeyAllows, modelApiKeyCanTest } from '../../../ui-shared/model-api-key'
 import { useModelApiKeys } from '../../../ui-shared/use-model-api-keys'
 import { useRememberedModelApiKey } from '../../../ui-shared/model-api-key-memory'
 import { gatewayBase } from './assistant-state'
@@ -331,7 +331,16 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     return load()
   })
   const { value: apiKeyId, ready: keySelectionReady, select: setApiKeyId } = useRememberedModelApiKey('model-test', gatewayBase)
-  const selectedKey = keyState.keys.find(key => key.id === apiKeyId)
+  // 只列**能发起模型测试**的 Key（`/api/models/test` 是 admin-only 管理面操作）。
+  // 不过滤的话默认挑中的往往是新建的 `role=user` Key，点「测试」直接 403，
+  // 而界面上看不出这把 Key 为什么不行。注意这里**只影响本弹窗**：
+  // `/api/model-access/keys`（`key_choices()`）被 AI 助手页共用，不能改。
+  const testableKeys = React.useMemo(
+    () => keyState.keys.filter(modelApiKeyCanTest),
+    [keyState.keys],
+  )
+  const keyFieldState = { ...keyState, keys: testableKeys }
+  const selectedKey = testableKeys.find(key => key.id === apiKeyId)
   const keyAllowed = Boolean(selectedKey && modelApiKeyAllows(selectedKey, target.id, provider))
   const selectedKeyRef = React.useRef(selectedKey)
   selectedKeyRef.current = selectedKey
@@ -762,7 +771,17 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
 
   /** 发起一轮（根据当前模式分派连通性或指纹检测） */
   function run(): void {
-    if (!keySelectionReady || !keyState.ready || !selectedKey) {
+    if (!keySelectionReady || !keyState.ready) {
+      toast(t('正在读取 API Key…'), 'err')
+      return
+    }
+    // 一把能测的都没有 = 全是 role=user：说的是「角色不对」而不是「还没选」，
+    // 否则用户看着下拉框里的 Key 会觉得「明明有 Key 啊」。
+    if (!testableKeys.length) {
+      toast(t('模型测试需要管理员 Key：请到「网关 Key」页新建一把并把角色选为「管理员」（当前只有「仅调用模型」的 Key）'), 'err')
+      return
+    }
+    if (!selectedKey) {
       toast(t('请先选择一把 API Key'), 'err')
       return
     }
@@ -1092,8 +1111,9 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             </Tooltip>
           </div>
 
-          <ModelApiKeyField {...keyState} value={apiKeyId} onChange={setApiKeyId} id='model-test-api-key'
+          <ModelApiKeyField {...keyFieldState} value={apiKeyId} onChange={setApiKeyId} id='model-test-api-key'
             disabled={!keySelectionReady} rememberSelection
+            emptyHint={t('模型测试需要管理员 Key：请到「网关 Key」页新建一把并把角色选为「管理员」（当前只有「仅调用模型」的 Key）')}
             onRefresh={() => { void keyState.refresh().catch(() => {}) }} t={t} />
           {selectedKey && !keyAllowed ? <p role='status' className='text-xs text-destructive'>{t('所选 API Key 无权调用此模型或提供商')}</p> : null}
 

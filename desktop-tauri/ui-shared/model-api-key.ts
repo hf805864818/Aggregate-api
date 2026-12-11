@@ -6,6 +6,16 @@ export type ModelApiKey = {
   key: string
   masked: string
   source: 'key' | 'env'
+  /**
+   * 网关 Key 的显式角色（`role=user` 只能调模型，`role=admin` 管理面全通）。
+   *
+   * 后端 `public_json` 一直带着这个字段，前端此前没读 —— 于是「哪些 Key 能
+   * 发起模型测试」在界面上完全看不出来，默认挑中的又往往是新建的
+   * `role=user` Key，撞上 `/api/models/test` 的 admin-only 闸门直接 403。
+   * 缺失时保持 `undefined`：环境变量 Key 没有 role 字段（`scope=None`，
+   * `effective_role` 判成 admin），按「能测」处理由调用方决定，不在这里猜。
+   */
+  role?: 'user' | 'admin'
   allowedProviders: string[]
   allowedModels: string[]
 }
@@ -20,16 +30,32 @@ export function parseModelApiKeys(raw: unknown): ModelApiKey[] {
       || typeof entry.key !== 'string' || !entry.key) return []
     const strings = (items: unknown) => Array.isArray(items)
       ? items.filter((item): item is string => typeof item === 'string') : []
+    // 只认两个合法值（与后端 `KeyRole::as_str` 同一口径）；其它形态不猜，
+    // 留空让调用方按「读不出角色」处理。
+    const role = entry.role === 'admin' ? 'admin' as const
+      : entry.role === 'user' ? 'user' as const : undefined
     return [{
       id: entry.id,
       name: typeof entry.name === 'string' ? entry.name : '',
       key: entry.key,
       masked: typeof entry.masked === 'string' ? entry.masked : '',
       source: entry.source === 'env' ? 'env' as const : 'key' as const,
+      role,
       allowedProviders: strings(entry.allowedProviders),
       allowedModels: strings(entry.allowedModels),
     }]
   })
+}
+
+/**
+ * 这把 Key 能不能发起模型测试（`/api/models/test` 是 admin-only 管理面操作）。
+ *
+ * 环境变量 Key 一定可以：它走 `scope = None` 分支，`effective_role` 判成
+ * admin。其余 Key 只看 `role === 'admin'` —— 读不出角色（`undefined`）的
+ * 一律按不能测处理，与后端 `KeyRole::from_stored` 的 fail-closed 同向。
+ */
+export function modelApiKeyCanTest(key: ModelApiKey): boolean {
+  return key.source === 'env' || key.role === 'admin'
 }
 
 export function modelApiKeyLabel(key: ModelApiKey): string {

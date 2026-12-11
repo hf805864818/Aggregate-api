@@ -851,5 +851,6 @@
   "（{n} 个基准模型{date}）": " ({n} reference models{date})",
   "改图": "Edit image",
   "嵌入": "Embedding",
-  "重排": "Rerank"
+  "重排": "Rerank",
+  "模型测试需要管理员 Key：请到「网关 Key」页新建一把并把角色选为「管理员」（当前只有「仅调用模型」的 Key）": "Model testing requires an admin key: create one on the Gateway Key page and set its role to Admin (right now there are only keys with the call-models-only role)."
 }
