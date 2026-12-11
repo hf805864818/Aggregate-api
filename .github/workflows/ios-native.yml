@@ -49,6 +49,8 @@ jobs:
     # 只有权威腿（macos-26）绿才算整条 run 绿。experimental 腿（macos-15）失败/被取消
     # 只当参考信号：macOS runner 排队被取消是常态，不该因此把整条 run 判红。
     continue-on-error: ${{ matrix.experimental }}
+    # 手动重投只跑权威腿：macOS 池紧张时几条腿会一起排队 15 分钟后被取消（steps=0），只要一条跑成即可。tag/push 仍跑全矩阵，保留多 LLVM 交叉验证。
+    if: ${{ !matrix.experimental || github.event_name != 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
