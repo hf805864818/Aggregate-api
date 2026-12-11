@@ -6,10 +6,15 @@
 //!
 //! ── 角色（schema v50）─────────────────────────────────────────
 //! `role` 是显式权限：`user`（默认，最小权限）或 `admin`（管理面全通）。
-//! 新记录由创建接口显式写入；**老记录没有这个键，读侧按 `admin` 解析**，
-//! 保持升级前「没设限制的 Key 能管管理面」的行为 —— 迁移 v50 会把 `admin`
-//! 显式落盘，但读侧兜底仍然保留，因为配置文件形态（无 DB）与旧备份恢复
-//! 都可能没有这一列。权限矩阵与判定点见 `core::key_scope` 模块头。
+//! 新记录由创建接口显式写入；**读侧对读不出来的值 fail-closed 判 `user`**
+//! （`KeyRole::from_stored`：缺失 / `null` / 空串 / 未知值都算读不出来，
+//! 管理面 403）—— 兜底成 `admin` 是升级即提权，所以不这么做。
+//! 缺 `role` 的存量条目由迁移补显式值：v50 一律写 `admin`，v51 把其中**受限**
+//! 的降回 `user`，v52 把 `null` / 空串 / 未知值按实际限制归一化（受限 → `user`，
+//! 否则 → `admin`）。`kv.apiKeys` 之外还有三条绕开迁移的来源（`config.json`
+//! 导入、云同步快照恢复、手改库 / 旧备份），它们由 [`normalize_missing_roles`]
+//! 在各自收口点做同一件事 —— 规则只有这一份。
+//! 权限矩阵与判定点见 `core::key_scope` 模块头。
 //!
 //! ── 与旧字段 `apiKey` 的关系 ────────────────────────────────
 //! 1.x 只有一把 Key（`apiKey` 字符串）。读侧兼容：`apiKeys` 缺失而 `apiKey` 存在时，
@@ -107,7 +112,8 @@ pub struct ApiKeyEntry {
     pub key: String,
     pub enabled: bool,
     pub created_at: i64,
-    /// 显式角色（`user` / `admin`）。老记录缺失时按 `admin` 读（见模块头）。
+    /// 显式角色（`user` / `admin`）。读不出来的值由 `KeyRole::from_stored`
+    /// fail-closed 判 `user`（见模块头），迁移 / 收口点会把它补成显式值。
     pub role: KeyRole,
     /// 可用提供商白名单（provider id 字符串）；**空 = 不限制**（见模块头）
     pub allowed_providers: Vec<String>,
@@ -229,15 +235,28 @@ fn parse_max_concurrent_tolerant(value: Option<&Value>) -> Option<u32> {
 /// 因此 `allowedAccounts: []`、`allowedRoutingGroups: null`、非数组的脏值
 /// 都不算受限。
 ///
-/// 唯一的消费者是 schema v51 迁移（`db::schema::v51_demote_restricted_admin_api_keys`）：
-/// v50 把缺 `role` 的老 Key 一律补成 `admin`，受限的那批因此在升级后拿到了
-/// 管理面权限；v51 用它把「admin 且受限」的条目降回 `user`。放在本模块而不是
-/// 抄进迁移里，是为了让「什么算受限」只有这一处定义 —— 迁移与运行时判定
-/// 分叉会让白名单 / 限额的语义在两处漂移（S-41 正是那次漂移的实例）。
+/// 消费者有三处，都只取「受限与否」这一个事实：
+///   - schema v51 迁移（`db::schema::v51_demote_restricted_admin_api_keys`）：
+///     v50 把缺 `role` 的老 Key 一律补成 `admin`，受限的那批因此在升级后拿到了
+///     管理面权限；v51 用它把「admin 且受限」的条目降回 `user`；
+///   - schema v52 迁移与 [`normalize_missing_roles`]：`role` 读不出来时按它决定
+///     补 `user` 还是 `admin`；
+///   - 三个收口点（配置发布 / 升级导入 / 云同步恢复）走的都是 `normalize_missing_roles`。
+/// 放在本模块而不是抄进迁移里，是为了让「什么算受限」只有这一处定义 —— 迁移与
+/// 运行时判定分叉会让白名单 / 限额的语义在两处漂移（S-41 正是那次漂移的实例）。
 pub fn key_object_is_restricted(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
+    key_fields_are_restricted(object)
+}
+
+/// `key_object_is_restricted` 的**对象**形态：同一个六维判据，不要求先包成 `Value`。
+///
+/// 单独抽出来的唯一理由是 `normalize_missing_roles`：它手里是
+/// `&mut Map`（一条记录的可变借用），为了跑判据再去克隆一份 `Value` 是白付一次
+/// 分配。判据本身仍然只有这一份实现 —— 两个入口都调它，不要另写第二份。
+fn key_fields_are_restricted(object: &Map<String, Value>) -> bool {
     // 顺序跟着 `KeyScope::is_restricted()` 走，便于逐行对读。
     !string_list(object.get("allowedProviders")).is_empty()
         || !exact_string_list(object.get("allowedAccounts")).is_empty()
@@ -245,6 +264,82 @@ pub fn key_object_is_restricted(value: &Value) -> bool {
         || !string_list(object.get("allowedModels")).is_empty()
         || KeyUsageLimit::from_value(object.get("usageLimit")).is_some()
         || parse_max_concurrent_tolerant(object.get("maxConcurrent")).is_some()
+}
+
+/// 把**一条** `kv.apiKeys` 记录的 `role` 归一化；返回是否改动了它。
+///
+/// ── 规则（与 schema v52 逐字一致）───────────────────────────
+/// `role` 是**读得出来的合法值**（`"user"` / `"admin"`，大小写不敏感、两端空白
+/// 不计，与 `KeyRole::parse` 同口径）时**一个字节都不改** —— 尤其是
+/// 「`role=admin` 但带限制」的条目：那是管理员事后授回的权限，归一化不能把它
+/// 降下去。其余情形（缺失 / `null` / 空串 / 未知字符串 / 非字符串）才补一个
+/// 显式值，方向看**实际限制**：`key_object_is_restricted` 为真 → `"user"`，
+/// 否则 → `"admin"`。
+///
+/// ── 为什么方向是「受限 → user」而不是「缺失 → admin」────────────────
+/// 读侧 `KeyRole::from_stored` 对读不出来的值 fail-closed 判 `User`：缺 `role`
+/// 的条目在管理面直接 403。把受限条目归一成 `user` 与读侧结论一致（它升级前也
+/// 本来就进不去管理面）；把**无限制**的条目归一成 `admin` 才保住「没设限制的
+/// Key 能管管理面」这条既有行为 —— 两侧都要，缺一侧就会让要么管理面 403、要么
+/// 升级即提权。同一条论证见 `db::schema` 的 v51 / v52 段。
+///
+/// ── 幂等（硬要求）───────────────────────────────────────────
+/// 写完就是两个合法值之一，再调用返回 `false`、条目字节不变；调用方据此**跳过
+/// 落盘**（不产生额外的 kv UPDATE）。见 `normalize_api_keys_value` 与三个收口点
+/// （`config::normalize_api_key_roles`、`api::upgrade_api::run_upgrade`、
+/// `core::cloud_sync::snapshot::apply_conn`）。
+///
+/// ── 为什么公共实现在这里 ────────────────────────────────────
+/// v50–v52 只看得见 `kv.apiKeys`；`config.json` 形态（迁移之后才导入 kv）、云同步
+/// 快照恢复（直接 `INSERT INTO kv`）、手改库 / 旧备份恢复这三条路都绕开迁移。
+/// 规则写在迁移里就只有迁移能修，写在读侧就只能每次读都改 —— 所以规则住在这里，
+/// 迁移与三个收口点都调它：**规则只有一份**，改维度（S-41 那种漂移）只改这里。
+pub fn normalize_missing_roles(entries: &mut serde_json::Map<String, Value>) -> bool {
+    let readable = entries
+        .get("role")
+        .and_then(Value::as_str)
+        .and_then(KeyRole::parse)
+        .is_some();
+    if readable {
+        return false;
+    }
+    let normalized = if key_fields_are_restricted(entries) {
+        "user"
+    } else {
+        "admin"
+    };
+    entries.insert("role".to_string(), Value::String(normalized.to_string()));
+    true
+}
+
+/// 对一段 `apiKeys` **值**（数组）就地归一化；返回是否有改动。
+///
+/// 非数组（`null` / 字符串 / 手改坏掉的形态）一律原样返回 `false`：读侧本来就会
+/// 把非数组当成「没有 Key」，替脏数据发明一个数组不是归一化的职责。
+pub fn normalize_api_keys_value(value: &mut Value) -> bool {
+    let Some(items) = value.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for item in items.iter_mut() {
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        changed |= normalize_missing_roles(object);
+    }
+    changed
+}
+
+/// 对一份配置底稿（`kv` 的整份 raw）里的 `apiKeys` 就地归一化；返回是否有改动。
+///
+/// 与 `normalize_api_keys_value` 同一份规则，只是多一层「按 `KEY_API_KEYS` 取键」：
+/// 配置层的调用点手里是整份 raw（`Map`），不该各自再写一遍取键与判空。
+/// 没有 `apiKeys` 键（全新安装 / 从没配过 Key）返回 `false`，**不做任何插入**。
+pub fn normalize_missing_roles_in_raw(raw: &mut Map<String, Value>) -> bool {
+    match raw.get_mut(KEY_API_KEYS) {
+        Some(value) => normalize_api_keys_value(value),
+        None => false,
+    }
 }
 
 /// 「有一把网关 Key 解不开」的**进程级一次性**告警。
@@ -346,8 +441,15 @@ impl ApiKeyEntry {
             key,
             enabled: !matches!(value.get("enabled"), Some(Value::Bool(false))),
             created_at: value.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
-            // 读侧宽容：缺失 / 未知值都回到 Admin（老 Key 的既有行为）。
-            // 写入侧只产 "user" / "admin"，见 `to_value`。
+            // 读侧 **fail-closed**：`role` 缺失 / `null` / 空串 / 未知值一律判
+            // `User`（`KeyRole::from_stored`，管理面 403）—— 读不出来不等于「没设
+            // 限制就该是管理员」，兜底成 `Admin` 是升级即提权。合法的 `user` /
+            // `admin` 原样解析（忽略大小写与两端空白）。
+            //
+            // 这类条目由 schema **v52** 按实际限制归一化（受限 → `user`，
+            // 否则 → `admin`）；`kv.apiKeys` 之外的三条来源（`config.json` 导入、
+            // 云同步快照、旧备份）由 `normalize_missing_roles` 在各自收口点补做
+            // 同一件事。写入侧只产 "user" / "admin"，见 `to_value`。
             role: KeyRole::from_stored(value.get("role").and_then(Value::as_str)),
             allowed_providers: string_list(value.get("allowedProviders")),
             allowed_accounts: exact_string_list(value.get("allowedAccounts")),

@@ -994,19 +994,36 @@ static CONFIG: RwLock<Option<RuntimeConfig>> = RwLock::new(None);
 /// 装入时只读一次并构造快照；**迁移跑完不必重新装入**：迁移是「把旧文件里的
 /// 东西搬进库」，而快照已经从旧文件读到了同样的值（`merge_legacy`），
 /// 重装只是白读一遍库。
+///
+/// ── 装入之后补一次 `apiKeys` 角色归一化 ─────────────────────
+/// 见 [`normalize_api_key_roles`]：配置的三条形态（`config.json` 回落读 / 手改库 /
+/// 旧备份）不经过 schema v50–v52，缺 `role` 的条目读侧是 `user`，管理面会 403。
+/// 它只在这一步**真有需要补的条目**时才写库与重新发布（幂等），所以正常启动
+/// 的代价是一次 `apiKeys` 数组的只读扫描。
 pub fn init(db: Option<Db>) -> RuntimeConfig {
-    let _update = plugin_task_grants::update_lock();
-    if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
-    // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
-    model_key_source::before_reload();
-    plugin_task_grants::before_reload();
-    let db = db.filter(|db| {
-        // 打不开的库句柄不该装进来（`Db` 只在打开成功时才有值，这里是防御）
-        let _ = db;
-        true
-    });
-    let _ = DB.set(db);
-    let (snapshot, _) = publish_reload_locked(read_raw(), true);
+    let snapshot = {
+        let _update = plugin_task_grants::update_lock();
+        if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
+        // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
+        model_key_source::before_reload();
+        plugin_task_grants::before_reload();
+        let db = db.filter(|db| {
+            // 打不开的库句柄不该装进来（`Db` 只在打开成功时才有值，这里是防御）
+            let _ = db;
+            true
+        });
+        let _ = DB.set(db);
+        publish_reload_locked(read_raw(), true).0
+    };
+    // 收口点 1（另两处见 `api::upgrade_api::run_upgrade` 与
+    // `core::cloud_sync::snapshot::apply_conn`）：配置在 `kv` 之外的三条形态
+    // （`config.json` 回落读 / 手改库 / 旧备份）不会经过 schema v50–v52，
+    // 缺 `role` 的条目读侧是 `user`（管理面 403）。`update_lock` 是 `std::sync::Mutex`
+    // 且**不可重入**，所以必须放在上面那段释放之后 —— 函数自己会取同一把锁并
+    // 重新发布快照；没有要补的条目时它一个字节都不写（幂等）。
+    if normalize_api_key_roles() {
+        return current();
+    }
     snapshot
 }
 
@@ -1077,6 +1094,58 @@ pub(super) fn write_snapshot_or_recover() -> Option<RuntimeConfig> {
         model_key_source::fail_closed();
     }
     snapshot
+}
+
+/// 把 `apiKeys` 里**读不出 `role`** 的条目归一化，并落盘一次（幂等）。
+///
+/// ── 它补的是 v50–v52 管不到的那段（本模块是其中一个收口点）────────
+/// `db::schema` 的 v50–v52 只看得见 `kv.apiKeys`，而配置有三种形态绕开迁移：
+///   1. **`config.json` 形态**：配置在迁移**之后**才由 `POST /api/upgrade/run`
+///      导入 `kv`（`db::migrate::config`），导入的条目永远轮不到 v50–v52 ——
+///      `config::init` 与升级导入成功后各调用本函数一次；
+///   2. **手改库 / 旧备份恢复**成 `config.json` 形态：同一条路，被 (1) 覆盖；
+///   3. **云同步快照恢复**：那条不走配置层，在
+///      `core::cloud_sync::snapshot::apply_conn` 提交前自己归一化。
+///
+/// 缺 `role` 的条目读侧是 `User`（fail-closed，见 `KeyRole::from_stored`），
+/// 于是管理面 403；更糟的是任何一次写路径回写都会把 `"role":"user"` **固化**
+/// 下来（`ApiKeyEntry::to_value` 写出的是显式值，启动期的 `account_bootstrap`
+/// 就会命中 `encrypt_legacy_keys` 那条）。所以必须在读进来之后、任何写之前补上。
+///
+/// ── 为什么调用点都在锁外 ────────────────────────────────────
+/// 本函数自己取 `CONFIG_UPDATE_LOCK`，而 `config::init` 的主体会一直持有它，
+/// 所以 `init` 里必须在释放之后调（`std::sync::Mutex` 不可重入）。
+///
+/// ── 幂等（硬要求）───────────────────────────────────────────
+/// 没有需要归一化的条目时**一个字节都不写**：不调 `save_raw`、不重新发布，
+/// 因此不产生额外的 kv UPDATE，也不会给云同步发信号。写完就是两个合法值之一，
+/// 再调用同样早退。规则本身只有一份，见
+/// [`crate::server::core::api_keys::normalize_missing_roles`]。
+///
+/// 返回是否有改动（`false` = 无需归一化，什么都没做）。
+pub(crate) fn normalize_api_key_roles() -> bool {
+    let _update = plugin_task_grants::update_lock();
+    // 只克隆 raw（`current()` 会把整份快照连同 raw 深拷两次）；配置还没装进来时
+    // 没有 `apiKeys` 可归一化，直接早退。
+    let Some(mut raw) = with_raw(|raw| raw.clone()) else {
+        return false;
+    };
+    if !crate::server::core::api_keys::normalize_missing_roles_in_raw(&mut raw) {
+        return false;
+    }
+    // 先落盘再发布：写失败不影响本次运行（下面照样发布归一化后的内存值，
+    // 读侧立刻按正确角色判定），下次启动重试；写成功则库与内存逐字一致。
+    // 库不可用时连 `save_raw` 都不调（它会报一条「保存失败」，而这里根本不是
+    // 一次用户发起的保存 —— 那种噪音会把启动日志里的真错误盖住）。
+    let persisted = db().is_some() && save_raw(&raw);
+    let _ = publish_reload_locked(raw, true);
+    if !persisted {
+        crate::server::logging::log(
+            "[Keys]",
+            "⚠️  网关 Key 角色归一化仅本次运行生效（未能写库，下次启动会重试）",
+        );
+    }
+    true
 }
 
 /// 进程级库句柄（与 `logging` / `core::debug_traffic` 同一模式）。
