@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { t } from './core/i18n'
 import { isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
 import { store, useStore } from './core/store'
 import { ConnectionBanner } from './ui/ConnectionBanner'
@@ -91,9 +92,11 @@ export function App() {
   const { modePicked, setupPending, pickerOpen } = useOnboarding()
 
   useEffect(() => {
-    if (server?.base) {
-      void store.refresh(true)
-    }
+    // 只补冷启动那一刀：切服务器 / 写服务器 / 删服务器都自己刷新过（defer 写入
+    // 也会把地址记成已处理），这里再打一条同地址的 `/api/session` 只会和首装
+    // 向导里的登录抢跑（见 store 的 `refreshServerIfNeeded`）。真补这一刀时，
+    // 没有本机凭据的会话请求是 quiet 的，不会升级成 authLost 硬门禁。
+    store.refreshServerIfNeeded()
   }, [server?.base])
 
   useEffect(() => {
@@ -114,7 +117,11 @@ export function App() {
 
     const sub = cap?.Plugins?.App?.addListener?.('backButton', () => {
       const current = store.getState()
-      if (current.authPrompt) {
+      if (current.authLost) {
+        // 401 拦截也要能退：authLost 由凭证失守触发，但 iOS 没有系统返回键，
+        // 不给退路就只剩「登录或杀进程」。关掉后回到主界面 / 向导，用户可再登录。
+        store.setAuthLost(null)
+      } else if (current.authPrompt) {
         // 主动补登的那一页要能被返回键关掉：否则进了「登录管理面板」只能靠按钮出来。
         // 有待续跑的本机接入时，这一步等于取消整段接入（见 store.dismissAuth）。
         store.dismissAuth()
@@ -171,7 +178,11 @@ export function App() {
   if (authLost) {
     return (
       <>
-        <AuthGateView mode={authLost} />
+        <AuthGateView
+          mode={authLost}
+          onClose={() => store.setAuthLost(null)}
+          closeLabel={t('返回')}
+        />
         <ConnectionBanner />
         <ActiveSheetHost />
         <ToastHost />
@@ -179,9 +190,11 @@ export function App() {
     )
   }
 
-  // 用户主动打开的「登录管理面板」。和上面 authLost 的区别只有一条：这里可以关。
-  // 只用 Key 登录的用户本来拿不到面板会话（插件商店写操作 403），设置页给个入口后
-  // 必须留退路 —— 没有管理员账号的网关，点进去也不该出不来。
+  // 用户主动打开的「登录管理面板」。和上面 authLost 的区别在来源与语义：authLost
+  // 是凭证失守的整页拦截，这层是用户主动打开、随时可退的覆盖层（两者现在都能关，
+  // 但取消这层只关覆盖，不会动凭证状态）。只用 Key 登录的用户本来拿不到面板会话
+  // （插件商店写操作 403），设置页给个入口后必须留退路 —— 没有管理员账号的网关，
+  // 点进去也不该出不来。
   if (authPrompt) {
     return (
       <>

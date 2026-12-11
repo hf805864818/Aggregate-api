@@ -183,8 +183,11 @@ export function ProfileOnboardingView() {
   }
 
   const goLogin = () => {
-    // 整页切到 AuthGateView(mode='login')：这是项目里唯一现成的登录入口。
-    store.setAuthLost('login')
+    // 走可取消的登录覆盖层（AuthGateView + onClose → dismissAuth）：向导里的
+    // 「去登录」是用户可放弃的一步，不是凭证失守后的强制拦截。用 authLost 会把
+    // 向导整页换掉（组件卸载、失败提示与进行中的状态全丢），登录回来还得从头再点。
+    // authLost 只留给 client.ts 的 401 处理器（真实凭证失守）。
+    store.openAuth()
   }
 
   /** 左上角返回：关向导；本来就没有可回的档案时，退回二选一。 */

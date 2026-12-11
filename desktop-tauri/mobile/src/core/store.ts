@@ -2,7 +2,6 @@ import { useSyncExternalStore } from 'react'
 import {
   fetchCustomProviders,
   fetchGatewayConfig,
-  fetchSession,
   type Account,
   type GatewayKey,
   type ManageModel,
@@ -17,7 +16,13 @@ import {
   UNITS_EVENT,
   type UnitsPreference,
 } from './units'
-import { clearPanelAuth, setAuthLostHandler, storeApiKey } from './client'
+import {
+  apiCall,
+  clearPanelAuth,
+  hasStoredCredential,
+  setAuthLostHandler,
+  storeApiKey,
+} from './client'
 import { syncGateway } from './keepalive'
 import { fetchProfiles, type ProfileEntry } from './profiles'
 import {
@@ -119,9 +124,10 @@ export type AppState = {
   /**
    * 用户主动点开的「登录管理面板」页。
    *
-   * 与 `authLost` 分开：`authLost` 是凭证失守后的强制拦截（不可取消、盖住主界面），
-   * 这个是一次性覆盖层 —— 只用 Key 登录的用户也能从设置页主动去登管理员，
-   * 点「关闭」就退回原来的页面。合进 `authLost` 会让「取消登录」变成「退出应用」。
+   * 与 `authLost` 分开：`authLost` 是凭证失守触发的整页拦截（盖住主界面，但左上角
+   * 仍留「返回」），这个是一次性覆盖层 —— 只用 Key 登录的用户也能从设置页主动去登
+   * 管理员，点「关闭」就退回原来的页面。合进 `authLost` 会把「用户主动去登录」和
+   * 「凭证被服务端否掉」混成同一种状态，取消入口也就跟着变成整页门禁。
    */
   authPrompt: boolean
   mobileUpdate: MobileUpdateInfo | null
@@ -253,6 +259,16 @@ function patchState(partial: Partial<AppState>): void {
 
 let toastSeq = 1
 let refreshAbort: AbortController | null = null
+
+/**
+ * 最近一次由 store 主动发起（或已有请求在途）的会话刷新对应哪个地址。
+ *
+ * `selectServer` / `upsertServer` / `deleteServer` 都会自己刷新一次，App 的
+ * `[server.base]` effect 只负责冷启动那一刀。没有这笔账，同一次地址变更会打
+ * 两条 `/api/session`；其中一条抢在凭据写入之前，只会拿回 401，把首装向导里
+ * 可取消的登录顶成整页 `authLost` 拦截。
+ */
+let refreshedBase = ''
 
 /**
  * 上一次写进 iOS UserDefaults 的网关地址。
@@ -405,23 +421,31 @@ export const store = {
    * 写入（或更新）一台服务器并可选地设为当前。
    *
    * `deferRefresh` 给首装「本机接入」用：那一阶段还没有管理面板会话，立刻刷新会
-   * 先撞 401 被强制弹去登录页，把「可取消的登录」变成「没有退路的拦截」。此时只
-   * 落地址、不发起会话请求，等登录成功后再统一刷新。
+   * 先撞 401 被弹去整页登录拦截，把向导里可取消的登录压掉。此时只落地址、不发起
+   * 会话请求（App 的 `[server.base]` effect 也跳过），等登录成功后再统一刷新。
    */
   upsertServer(
     input: { id?: string; name?: string; base: string },
     makeActive = true,
     options: { deferRefresh?: boolean } = {},
   ): ServerEntry {
+    // 切服务器的判据是 identity（id + base），不是「有没有传 makeActive」：
+    // 同一个 id 改了地址，也是换了一台网关，旧的会话不能留着。
+    const previousIdentity = serverIdentity()
     const entry = saveServer(input)
     if (makeActive) {
       setActiveServer(entry.id)
       syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     }
+    const identityChanged = makeActive && serverIdentity() !== previousIdentity
     patchState({
       ...profilesResetPatch(),
       server: activeServer(),
       servers: listServers(),
+      // 旧网关的会话属于旧网关：切到新地址后不能继续拿它去判「有没有管理员会话」。
+      // `selectServer` 一直清这两个字段，`upsertServer` 漏了，于是切到本机后
+      // `ProfileSettingsSection` 的 `!session` 判断仍按旧网关的结果走。
+      ...(identityChanged ? { session: null } : {}),
       sessionError: '',
       authLost: null,
       ...(makeActive ? { mobileUpdate: null } : {}),
@@ -429,6 +453,12 @@ export const store = {
     if (makeActive && !options.deferRefresh) {
       void store.refresh(true)
       syncKeepAliveGateway(activeServer()?.base)
+    } else if (makeActive) {
+      // `deferRefresh` 是调用方明确要求「先只落地址、不发会话请求」：把这台地址
+      // 记成已处理，App 的 `[server.base]` effect 就不会再补一条（以前 defer 只管
+      // 得住 store 自己，管不住 effect，等于没 defer）。登录成功后由 AuthGateView
+      // 显式 `store.refresh(true)` 统一补上。
+      refreshedBase = entry.base.trim()
     }
     return entry
   },
@@ -543,6 +573,20 @@ export const store = {
   },
 
   /**
+   * App 的 `[server.base]` effect 专用：同一个地址只补一次刷新。
+   *
+   * 地址变更的正常路径（切服务器 / 写入服务器 / 删除服务器）都自己刷新；`deferRefresh`
+   * 写入还会把地址记成已处理（见 `upsertServer`），所以 effect 实际只剩冷启动与
+   * 「地址被别处改掉」。真补这一刀时，没有本机凭据的会话请求是 quiet 的（见
+   * `refresh`），不会把可取消的登录顶成硬门禁。
+   */
+  refreshServerIfNeeded(): void {
+    const base = (state.server?.base || '').trim()
+    if (!base || base === refreshedBase) return
+    void store.refresh(true)
+  },
+
+  /**
    * 读一次接入档案。空列表是合法状态（首装），由 App 据此进向导；
    * 失败不抛给调用方 —— 这条接口读不到时界面照常可用，只是没有向导与切换入口。
    *
@@ -586,6 +630,7 @@ export const store = {
   async refresh(force = false): Promise<void> {
     const srv = activeServer()
     if (!srv || !srv.base) {
+      refreshedBase = ''
       syncNetworkTarget('', false)
       patchState({
         ...profilesResetPatch(),
@@ -603,6 +648,8 @@ export const store = {
     }
     const controller = new AbortController()
     refreshAbort = controller
+    // 记账放在发起处：同一地址后续再被 App 的 effect 问一次时，这里已经有主了。
+    refreshedBase = srv.base.trim()
     const identity = serverIdentity()
     syncNetworkTarget(identity, true)
     if (!isNetworkEverConnected()) {
@@ -615,7 +662,13 @@ export const store = {
     })
 
     try {
-      const payload = await fetchSession(controller.signal)
+      // 没有任何本机凭据时，401 只说明「还没登录」，不是凭证失守：quiet 让这条
+      // 读只落 sessionError，不触发 authLost 硬门禁。同一请求在同源浏览器里
+      // 仍会带上 cookie 会话，冷启动该读到的内容一样能读到。
+      const payload = await apiCall<SessionPayload>('/api/session', {
+        signal: controller.signal,
+        quiet: !hasStoredCredential(),
+      })
       if (serverIdentity() !== identity) return
       syncProviderLabels(payload.accounts?.providers)
       patchState({
@@ -628,7 +681,9 @@ export const store = {
       // 会话就绪即读接入档案：首装（空列表）要进向导，已配置的要在设置里列出来。
       // 放在这里而不是 App 的 effect 里，是因为登录 / 切服务器 / 重连都会走 refresh，
       // 一处挂上就覆盖了全部入口。
-      void store.refreshProfiles()
+      // 只有真凭据才读：首装向导里刚把地址落库、还没登录也没填 Key 时，这条
+      // 请求必然 401；即便 `fetchProfiles` 已经 quiet，也没必要白打一条。
+      if (hasStoredCredential()) void store.refreshProfiles()
       // 会话已经打通，把当前网关地址交给 iOS：watchdog 心跳只有在
       // UserDefaults 里有 gatewayBase 时才起得来。失败只 warning，不影响刷新。
       syncKeepAliveGateway(srv.base)
