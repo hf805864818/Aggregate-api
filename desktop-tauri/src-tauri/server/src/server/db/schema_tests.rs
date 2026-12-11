@@ -289,9 +289,12 @@ fn v51_does_not_re_promote_key_already_set_to_user() {
     );
 }
 
-/// v51（R1）：四个限制维度都要能触发降权（判据与运行时 `is_restricted()` 同源）。
-/// 只测 `allowedModels` 会漏掉三种写法：只要限制来自别处，v50 的 `admin` 同样
-/// 是越权。
+/// v51（R1）：除 `allowedModels` 以外，提供商白名单、用量限额、并发上限也都要能
+/// 触发降权（判据与运行时 `is_restricted()` 同源）。只测 `allowedModels` 会漏掉
+/// 这几种写法：只要限制来自别处，v50 的 `admin` 同样是越权。
+///
+/// 账号 / 路由组两维不在这条里：它们是 S-41 补的，另有独立用例与矩阵
+/// （见下面四条）。
 #[test]
 fn v51_demotes_legacy_key_restricted_by_any_model_side_dimension() {
     let conn = v49_db_with_api_keys(
@@ -313,6 +316,248 @@ fn v51_demotes_legacy_key_restricted_by_any_model_side_dimension() {
     assert_eq!(keys.len(), 3);
     for key in keys {
         assert_eq!(key["role"], "user", "任一限制维度都必须触发降权");
+    }
+}
+
+/// v51（S-41）：**只**被 `allowedAccounts` 限制的老 Key 必须降为 `user`。
+///
+/// 上游 v3.6.6 起 `KeyScope::is_restricted()` 把「指定账号」算进受限，但 v51 的
+/// 判据 `key_object_is_restricted` 起初只查 provider / model / 用量 / 并发四维 ——
+/// 只被账号白名单收窄的旧 Key 会被判成「不受限」，保住 v50 回填的 `admin`，
+/// 升级后即可读写 `/api/keys`、`/api/config`、`/api/accounts`（升级即提权）。
+#[test]
+fn v51_demotes_legacy_key_restricted_by_allowed_accounts() {
+    let conn = v49_db_with_api_keys(
+        r#"[{"id":"k-accounts","name":"只绑账号","key":"enc1:acc","enabled":true,
+             "createdAt":12,"allowedAccounts":["acc-1","acc-2"]}]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let key = &stored.as_array().expect("apiKeys 应仍是数组")[0];
+    assert_eq!(
+        key["role"], "user",
+        "只被 allowedAccounts 限制的老 Key 不能是管理员"
+    );
+    // 降权只改 role：id / name / key / enabled / createdAt / 白名单本身都不能被动
+    assert_eq!(key["id"], "k-accounts");
+    assert_eq!(key["name"], "只绑账号");
+    assert_eq!(key["key"], "enc1:acc");
+    assert_eq!(key["enabled"], true);
+    assert_eq!(key["createdAt"], 12);
+    assert_eq!(key["allowedAccounts"][0], "acc-1");
+    assert_eq!(key["allowedAccounts"][1], "acc-2");
+}
+
+/// v51（S-41）：**只**被 `allowedRoutingGroups` 限制的老 Key 同样必须降为 `user`。
+///
+/// 与上一条同源：路由组白名单也是 `KeyScope::is_restricted()` 的一维，而
+/// 「只绑路由组」正是上游 3.6.6 之后最常见的受限 Key 形态之一（普通模型白名单
+/// 留空、入口全交给路由组）。
+#[test]
+fn v51_demotes_legacy_key_restricted_by_allowed_routing_groups() {
+    let conn = v49_db_with_api_keys(
+        r#"[{"id":"k-groups","name":"只绑路由组","key":"enc1:grp","enabled":true,
+             "createdAt":13,"allowedRoutingGroups":["rg-chat"]}]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let key = &stored.as_array().expect("apiKeys 应仍是数组")[0];
+    assert_eq!(
+        key["role"], "user",
+        "只被 allowedRoutingGroups 限制的老 Key 不能是管理员"
+    );
+    assert_eq!(key["id"], "k-groups");
+    assert_eq!(key["key"], "enc1:grp");
+    assert_eq!(key["createdAt"], 13);
+    assert_eq!(key["allowedRoutingGroups"][0], "rg-chat");
+}
+
+/// v51（S-41）：账号 / 路由组两维**都为空**时不算受限 —— 条目保持 `admin`。
+///
+/// 空形态按读侧口径算全了：字段缺失、`[]`、`null`、只有空白项、元素不是字符串、
+/// 值根本不是数组（脏数据 / 旧版本写坏）。这些一律读成「不限制」（见
+/// `exact_string_list` 与 `string_list` 的容错形状），所以保持 `admin` ——
+/// 错误降权会把本来该有管理面的部署挡成 403。
+#[test]
+fn v51_keeps_legacy_key_as_admin_when_account_and_group_dimensions_are_empty() {
+    let conn = v49_db_with_api_keys(
+        r#"[
+            {"id":"k-missing","key":"enc1:k1","enabled":true,"createdAt":1},
+            {"id":"k-empty-arrays","key":"enc1:k2","enabled":true,"createdAt":2,
+             "allowedAccounts":[],"allowedRoutingGroups":[]},
+            {"id":"k-null","key":"enc1:k3","enabled":true,"createdAt":3,
+             "allowedAccounts":null,"allowedRoutingGroups":null},
+            {"id":"k-blank","key":"enc1:k4","enabled":true,"createdAt":4,
+             "allowedAccounts":["","   "],"allowedRoutingGroups":[""]},
+            {"id":"k-wrong-type","key":"enc1:k5","enabled":true,"createdAt":5,
+             "allowedAccounts":"acc-1","allowedRoutingGroups":7},
+            {"id":"k-non-string","key":"enc1:k6","enabled":true,"createdAt":6,
+             "allowedAccounts":[null,3,false],"allowedRoutingGroups":[{}]}
+        ]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), 6);
+    for key in keys {
+        assert_eq!(
+            key["role"], "admin",
+            "账号 / 路由组两维为空（或读不出来）时不算受限：{}",
+            key["id"]
+        );
+    }
+}
+
+/// v51（S-41）：四个**白名单**维度的「单维 × 两两组合」全矩阵都要降权，并且每一条
+/// 与运行时判据**同源**。
+///
+/// 后半句才是这条用例的重点：它对每一行同时断言
+/// `key_object_is_restricted(json)` == `KeyScope::from_allowlists_full(..).is_restricted()`。
+/// 将来任一侧加了维度而另一侧没加，这里立刻红 —— S-41 就是「只改了一侧」造成的，
+/// 光靠逐个举例子挡不住下一次。
+///
+/// 用量 / 并发两维不在这张矩阵里：`from_allowlists_full` 不带这两个参数，它们由
+/// `v51_demotes_legacy_key_restricted_by_any_model_side_dimension` 覆盖。
+#[test]
+fn v51_four_whitelist_dimension_matrix_matches_runtime_is_restricted() {
+    use crate::server::core::api_keys::key_object_is_restricted;
+    use crate::server::core::key_scope::KeyScope;
+
+    let none: Vec<&str> = Vec::new();
+    // (id, providers, accounts, groups, models)
+    let cases: Vec<(&str, Vec<&str>, Vec<&str>, Vec<&str>, Vec<&str>)> = vec![
+        // ── 单维 ──────────────────────────────────────────────
+        ("m-p", vec!["workbuddy"], none.clone(), none.clone(), none.clone()),
+        ("m-a", none.clone(), vec!["acc-1"], none.clone(), none.clone()),
+        ("m-g", none.clone(), none.clone(), vec!["rg-1"], none.clone()),
+        ("m-m", none.clone(), none.clone(), none.clone(), vec!["gpt-4o"]),
+        // ── 两两组合（C(4,2) = 6）──────────────────────────────
+        ("m-pa", vec!["workbuddy"], vec!["acc-1"], none.clone(), none.clone()),
+        ("m-pg", vec!["workbuddy"], none.clone(), vec!["rg-1"], none.clone()),
+        ("m-pm", vec!["workbuddy"], none.clone(), none.clone(), vec!["gpt-4o"]),
+        ("m-ag", none.clone(), vec!["acc-1"], vec!["rg-1"], none.clone()),
+        ("m-am", none.clone(), vec!["acc-1"], none.clone(), vec!["gpt-4o"]),
+        ("m-gm", none.clone(), none.clone(), vec!["rg-1"], vec!["gpt-4o"]),
+        // ── 四维全开 ──────────────────────────────────────────
+        (
+            "m-all",
+            vec!["workbuddy"],
+            vec!["acc-1"],
+            vec!["rg-1"],
+            vec!["gpt-4o"],
+        ),
+    ];
+
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let owned = |list: &[&str]| -> Vec<String> {
+        list.iter().map(|item| (*item).to_string()).collect()
+    };
+    for (id, providers, accounts, groups, models) in &cases {
+        let mut object = serde_json::Map::new();
+        object.insert("id".to_string(), serde_json::json!(id));
+        object.insert("key".to_string(), serde_json::json!(format!("enc1:{id}")));
+        object.insert("enabled".to_string(), serde_json::json!(true));
+        if !providers.is_empty() {
+            object.insert("allowedProviders".to_string(), serde_json::json!(providers));
+        }
+        if !accounts.is_empty() {
+            object.insert("allowedAccounts".to_string(), serde_json::json!(accounts));
+        }
+        if !groups.is_empty() {
+            object.insert(
+                "allowedRoutingGroups".to_string(),
+                serde_json::json!(groups),
+            );
+        }
+        if !models.is_empty() {
+            object.insert("allowedModels".to_string(), serde_json::json!(models));
+        }
+        let value = serde_json::Value::Object(object);
+        assert!(
+            key_object_is_restricted(&value),
+            "任一白名单维度非空就必须判成受限：{id}"
+        );
+        let scope = KeyScope::from_allowlists_full(
+            &owned(providers),
+            &owned(accounts),
+            &owned(groups),
+            &owned(models),
+        );
+        assert_eq!(
+            key_object_is_restricted(&value),
+            scope.is_restricted(),
+            "迁移判据与 KeyScope::is_restricted() 必须逐维一致：{id}"
+        );
+        items.push(value);
+    }
+
+    let conn = v49_db_with_api_keys(&serde_json::Value::Array(items).to_string());
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), cases.len(), "矩阵每一行都要落盘");
+    for key in keys {
+        assert_eq!(
+            key["role"], "user",
+            "白名单矩阵的每一格都必须降权：{}",
+            key["id"]
+        );
+    }
+}
+
+/// v51（S-41）：新补的两维（账号 / 路由组）与其余维度**任意组合**都要降权。
+///
+/// 补的是四件事：两维各自单独生效（已由上两条覆盖，这里作为矩阵基线）、
+/// 两维**同时**生效、两维与用量 / 并发 / 提供商叠在一起、六维全开。
+/// 每条都走真实的 v49 → v51 升级链（不是直接调判据）。
+#[test]
+fn v51_account_and_group_matrix_demotes_every_combination() {
+    let conn = v49_db_with_api_keys(
+        r#"[
+            {"id":"n-a","key":"enc1:a","enabled":true,"createdAt":1,
+             "allowedAccounts":["acc-1"]},
+            {"id":"n-g","key":"enc1:g","enabled":true,"createdAt":2,
+             "allowedRoutingGroups":["rg-1"]},
+            {"id":"n-ag","key":"enc1:ag","enabled":true,"createdAt":3,
+             "allowedAccounts":["acc-1"],"allowedRoutingGroups":["rg-1"]},
+            {"id":"n-a-usage","key":"enc1:au","enabled":true,"createdAt":4,
+             "allowedAccounts":["acc-1"],
+             "usageLimit":{"metric":"requests","daily":10}},
+            {"id":"n-g-concurrent","key":"enc1:gc","enabled":true,"createdAt":5,
+             "allowedRoutingGroups":["rg-1"],"maxConcurrent":2},
+            {"id":"n-ag-provider","key":"enc1:agp","enabled":true,"createdAt":6,
+             "allowedProviders":["workbuddy"],"allowedAccounts":["acc-1"],
+             "allowedRoutingGroups":["rg-1"]},
+            {"id":"n-all-six","key":"enc1:six","enabled":true,"createdAt":7,
+             "allowedProviders":["workbuddy"],"allowedAccounts":["acc-1"],
+             "allowedRoutingGroups":["rg-1"],"allowedModels":["gpt-4o"],
+             "usageLimit":{"metric":"tokens","monthly":1000},"maxConcurrent":4}
+        ]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), 51);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), 7);
+    for key in keys {
+        assert_eq!(
+            key["role"], "user",
+            "账号 / 路由组与其余维度的任意组合都必须降权：{}",
+            key["id"]
+        );
     }
 }
 

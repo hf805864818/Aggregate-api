@@ -444,20 +444,34 @@ pub fn is_reserved(key: &str) -> bool {
 /// ── 版本 51：把 v50 误升成 admin 的受限老 Key 降回 user ──────────
 /// 现象（升级兼容复核 R1，高危）：v50 一次性地把**所有**缺 `role` 的老 Key 写成
 /// `admin`，等于把「没设限制 = 管理员」那条旧推导原样搬进了新字段。但旧 Key 里
-/// 有大量**受限 Key**（带 `allowedProviders` / `allowedModels` / 用量限额 /
-/// 并发上限）—— 它们在升级前访问管理面是 403（旧判据 `is_restricted()` 把它们
+/// 有大量**受限 Key**（带 `allowedProviders` / `allowedAccounts` /
+/// `allowedRoutingGroups` / `allowedModels` / 用量限额 / 并发上限）—— 它们在升级前
+/// 访问管理面是 403（旧判据 `is_restricted()` 把它们
 /// 挡在门外），升级后却能读写 `/api/config`、`/api/keys`、`/api/accounts`、
 /// `/api/profiles`。这是**升级引入的权限提升**，不是既有缺陷。
 ///
 /// 纠正方式：对 `kv.apiKeys` 里 `role=admin` 且**实际带模型侧限制**的条目
-/// 改写 `role=user`；**真正无限制的老 Key 保持 `admin`**。判据与运行时同源：
-/// `core::api_keys::key_object_is_restricted` 复用读侧的容错解析
-/// （`string_list` / `KeyUsageLimit::from_value` / `parse_max_concurrent_tolerant`），
-/// 与 `KeyScope::is_restricted()` 逐条一致 —— 白名单非空、用量限额生效（四项
-/// 上限至少一个正数）、`maxConcurrent` 为正整数。读不出来的字段一律按「不
-/// 限制」，所以 `allowedModels: []`、`usageLimit: null`、四项全空/全零、
-/// `maxConcurrent: 0` 都**不算受限**，条目保持 `admin`（错误降权会伤到本来
-/// 该有管理面的部署）。
+/// 改写 `role=user`；**真正无限制的老 Key 保持 `admin`**。判据与运行时逐维同源：
+/// `core::api_keys::key_object_is_restricted` 与 `KeyScope::is_restricted()`
+/// **逐维一致**，两边都认六维 —— 提供商 / 指定账号 / 路由组 / 模型四个白名单任一
+/// 非空、用量限额生效（四项上限至少一个正数）、`maxConcurrent` 为正整数。解析复用
+/// 读侧容错（`string_list` / `exact_string_list` / `KeyUsageLimit::from_value` /
+/// `parse_max_concurrent_tolerant`）：读不出来的字段一律按「不限制」，所以
+/// `allowedProviders: []`、`allowedAccounts: []`、`allowedRoutingGroups: []`、
+/// `allowedModels: []`、`usageLimit: null`、四项全空/全零、`maxConcurrent: 0`
+/// 都**不算受限**，条目保持 `admin`（错误降权会伤到本来该有管理面的部署）。
+///
+/// ── S-41（v51 判据漏了账号 / 路由组两维）──────────────────────
+/// 上游 v3.6.6 把 `allowedAccounts` / `allowedRoutingGroups` 纳入了
+/// `KeyScope::is_restricted()`，本判据起初没跟上（只查另外四维）。后果：**只**
+/// 被这两维限制的老 Key 在 v51 里判定为「不受限」，保持 `admin` —— 升级即提权
+/// （可读写 `/api/keys`、`/api/config`、`/api/accounts`）。已在同一版 v51 内修正，
+/// **不新增 v52**：仓库没有任何 release / tag 载过 v51（`v3.6.4` 是最高 tag，v51
+/// 只存在于未发布的主线），所以「库已经停在 51」的部署只可能是跑了未发布构建的
+/// 开发机；而 v51 的口径是**只跑一次**（见下段「重授权不会被改回去」），再加一版
+/// 重跑会把管理员事后重新授成 `admin` 的受限 Key 又降回去，代价大于收益。
+/// 已经停在 51 的库若怀疑命中了这条，按 `docs/SECURITY-BACKLOG.md` S-41 的
+/// 只读检测 SQL 自查，再在管理页把该 Key 的角色改回 `user`。
 ///
 /// 为什么判据是「admin 且受限」而不是「v50 写过」：v50 是纯批量写入，落盘后
 /// 无法区分它写的 `admin` 与用户在 v50 上手工授的 `admin`，而两者在受限 Key
@@ -472,8 +486,12 @@ pub fn is_reserved(key: &str) -> bool {
 /// `apiKeys` 键直接返回；JSON 解析失败**不阻断启动**（读侧本来就会退回空表，
 /// 下一次保存会以合法形态覆盖）。重跑时已降权的条目不再命中，落盘字节不变。
 ///
-/// 未覆盖（已知残留，不在本次范围）：读侧对**缺失** `role` 仍兜底 `admin`
-/// （配置文件形态 / 旧备份恢复）；v51 只处理库内已经写成 `admin` 的条目。
+/// 未覆盖（已知残留，不在本次范围）：
+///   - 读侧对**缺失** `role` 仍兜底 `admin`（配置文件形态 / 旧备份恢复）；
+///     v51 只处理库内已经写成 `admin` 的条目；
+///   - 已经被**修正前**的 v51 跑过一遍（`user_version` 已到 51）的库不会重跑 ——
+///     见上段 S-41 的「不新增 v52」论证；这类库按 `docs/SECURITY-BACKLOG.md`
+///     S-41 的只读检测 SQL 自查后在管理页改角色。
 pub const SCHEMA_VERSION: i64 = 51;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
@@ -1405,6 +1423,11 @@ fn v50_upgrade_api_key_roles(conn: &Connection) -> rusqlite::Result<()> {
 /// `core::api_keys::key_object_is_restricted` 为真。真正无限制的条目保持
 /// `admin`；`role=user` 或没有 `role` 的条目一律不碰 —— 本函数只往 `user`
 /// 一个方向写，手工设成 `user` 的 Key 不会被改回 `admin`。
+///
+/// 判据的**六维**（提供商 / 指定账号 / 路由组 / 模型白名单、用量限额、并发上限）
+/// 与 `KeyScope::is_restricted()` 逐维一致，其中账号 / 路由组两维是 S-41 补上的
+/// —— 改动任一侧的维度集合都必须同时改另一侧（`key_object_is_restricted` 的
+/// 文档里有对照表）。
 ///
 /// 幂等：降权后条目变成 `user`，再跑一次不再命中，落盘字节不变；没有
 /// `apiKeys` 键直接返回；JSON 解析失败不阻断启动（与 v50 同一取向，完整
