@@ -15,7 +15,12 @@ pub const ASSISTANT_TITLE: &str = "assistant_title";
 pub const ENV_KEY_ID: &str = "env";
 
 pub fn is_model_endpoint(path: &str) -> bool {
-    matches!(path, "/api/models/test" | "/api/model-access/models" | "/api/assistant/chat" | "/api/assistant/images/generations" | "/api/assistant/images/edits")
+    // `/api/models/test` **不在这里**：它会真打上游、消耗额度，还会清目标账号的
+    // 运行期熔断，属于管理面操作。把它留给 role=user 的 Key，等于让低权 Key
+    // 用任意账号跑真实测试（历史漏洞：可借 `account_id` 绕过 allowedAccounts）。
+    // 该端点由 `api::model_test::run_model_test` 自己要求 admin 身份，
+    // 并在转发前校验 `account_id` 落在 Key 的账号白名单内。
+    matches!(path, "/api/model-access/models" | "/api/assistant/chat" | "/api/assistant/images/generations" | "/api/assistant/images/edits")
         || path.strip_prefix("/api/assistant/sessions/").is_some_and(|tail| tail.ends_with("/title"))
         // 工具端点自行校验网关 Key；账号型搜索在运行时校验提供商权限，
         // 独立搜索 API 和网页抓取不使用模型白名单。
@@ -188,4 +193,33 @@ pub fn key_choices() -> Vec<Value> {
         }));
     }
     choices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_model_endpoint;
+
+    /// 模型测试是管理面操作，不能再被 `role=user` 的 Key 当成普通模型端点。
+    #[test]
+    fn model_test_is_not_a_user_model_endpoint() {
+        assert!(!is_model_endpoint("/api/models/test"));
+    }
+
+    /// 真正的模型端点保持原样，避免这次收紧误伤 role=user 的正常调用。
+    #[test]
+    fn real_model_endpoints_stay_available_to_user_keys() {
+        assert!(is_model_endpoint("/api/model-access/models"));
+        assert!(is_model_endpoint("/api/assistant/chat"));
+        assert!(is_model_endpoint("/api/assistant/images/generations"));
+        assert!(is_model_endpoint("/api/assistant/images/edits"));
+        assert!(is_model_endpoint("/api/assistant/sessions/s_1/title"));
+    }
+
+    /// 工具端点不受影响。
+    #[test]
+    fn tool_endpoints_remain_unchanged() {
+        assert!(is_model_endpoint("/api/web-search"));
+        assert!(is_model_endpoint("/skill/demo"));
+        assert!(is_model_endpoint("/mcp/demo"));
+    }
 }
