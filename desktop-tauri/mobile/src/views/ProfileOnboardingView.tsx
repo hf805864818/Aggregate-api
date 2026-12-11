@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-import { ApiError, readApiKey, storeApiKey } from '../core/client'
+import { ApiError, hasPanelSession, readApiKey, storeApiKey } from '../core/client'
 import { t } from '../core/i18n'
 import {
   LOCAL_GATEWAY_BASE,
@@ -12,6 +12,7 @@ import {
 } from '../core/local-gateway'
 import { connectToGateway } from '../core/profile-connect'
 import { activateProfile, createProfile, type ProfileKind } from '../core/profiles'
+import { openModePicker } from '../core/onboarding'
 import { store, useStore } from '../core/store'
 import { DashboardCard, SegmentedControl } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
@@ -119,11 +120,14 @@ function keepKeyFailure(error: unknown): Failure {
 }
 
 export function ProfileOnboardingView() {
-  const { profiles, session } = useStore()
+  const { profiles, server, profileWizardOpen, profileWizardPreset } = useStore()
   const { reloadStuck, reload } = useReloadSoon()
-  const [mode, setMode] = useState<WizardMode>('gateway')
+  /** 从首装页「用本机网关」进来时预置 local；否则回落到网关形态。 */
+  const [mode, setMode] = useState<WizardMode>(profileWizardPreset === 'local' ? 'local' : 'gateway')
   const [label, setLabel] = useState(draft.label)
-  const [address, setAddress] = useState(draft.address)
+  // 地址只填一次：已经配好的服务器直接用它的 base（首装页刚写过的那条），
+  // 用户不用在两张表单里各输一遍。
+  const [address, setAddress] = useState(draft.address || server?.base || '')
   const [key, setKey] = useState(draft.key)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<Failure | null>(null)
@@ -143,6 +147,16 @@ export function ProfileOnboardingView() {
   }, [])
 
   const canCancel = profiles.length > 0
+  /**
+   * 门禁外硬打开的向导（首装页「用本机网关」、提示条回到向导）没有下文可退：
+   * 给一个左上角返回，关掉向导并回到二选一，避免整页向导变成第二个死角。
+   */
+  const canBack = profileWizardOpen
+  /**
+   * 已有管理面板会话时，网关档案的 Key 可以留空：`POST /api/profiles` 只要求
+   * 地址，凭据来自会话本身。首装时没有会话才必须填 Key（或先去登录）。
+   */
+  const signedIn = hasPanelSession()
   const gateway = mode === 'gateway'
   /**
    * 本机可用 = 插件在注册表里（`supported`，网页形态为 false）且 native 库能用
@@ -171,6 +185,12 @@ export function ProfileOnboardingView() {
   const goLogin = () => {
     // 整页切到 AuthGateView(mode='login')：这是项目里唯一现成的登录入口。
     store.setAuthLost('login')
+  }
+
+  /** 左上角返回：关向导；本来就没有可回的档案时，退回二选一。 */
+  const handleBack = () => {
+    store.closeProfileWizard()
+    if (!canCancel) openModePicker()
   }
 
   /**
@@ -204,8 +224,10 @@ export function ProfileOnboardingView() {
         setFailure({ text: t('请填写网关地址'), canLogin: false })
         return
       }
-      if (!key.trim()) {
-        setFailure({ text: t('请填写网关 Key'), canLogin: false })
+      // Key 不是必填：已有管理面板会话时凭据来自会话，后端只要求网关地址。
+      // 没有会话才需要一把管理员 Key —— 或者先去登录，登录回来同样可以不填。
+      if (!key.trim() && !signedIn) {
+        setFailure({ text: t('请填写网关 Key'), canLogin: true })
         return
       }
     }
@@ -218,12 +240,16 @@ export function ProfileOnboardingView() {
         //    顺序反了 Key 会落到上一台（或空槽）里，建档那条请求依旧裸奔。
         const entry = store.upsertServer({ name: label.trim(), base: address.trim() })
         // ② 同一个 tick 内写 Key，见文件头的顺序说明。
-        storeApiKey(trimmedKey)
-        if (readApiKey() !== trimmedKey) {
-          // 没写进去（localStorage 拒绝写入）：留着这条地址只会变成一台「没凭据」的死地址，
-          // 下一次会话刷新必然 401。回滚掉，让用户知道本机存储不可用。
-          store.deleteServer(entry.id)
-          throw new ApiError(t('无法在本机保存 Key，已撤销刚添加的服务器'), 0)
+        //    留空 = 这轮不带 Key（会话已能写管理接口）：不要顺手把该地址原有的 Key 清掉，
+        //    会话过期后还得靠它。
+        if (trimmedKey) {
+          storeApiKey(trimmedKey)
+          if (readApiKey() !== trimmedKey) {
+            // 没写进去（localStorage 拒绝写入）：留着这条地址只会变成一台「没凭据」的死地址，
+            // 下一次会话刷新必然 401。回滚掉，让用户知道本机存储不可用。
+            store.deleteServer(entry.id)
+            throw new ApiError(t('无法在本机保存 Key，已撤销刚添加的服务器'), 0)
+          }
         }
       } else if (local) {
         // ① 先把本机网关真拉起来。`start()` 只代表「已提交」，服务是异步起的，
@@ -233,7 +259,22 @@ export function ProfileOnboardingView() {
         // ② 客户端先指到 127.0.0.1:3065：下面的建档 / 激活是发给它自己的。
         //    首装时还没有任何服务器，不先落这条地址，那两条请求没有收件人。
         //    `saveServer` 按 base 去重，后面 connectToGateway 再写一次不会多出一条。
-        store.upsertServer({ name: label.trim() || t('本机网关'), base: LOCAL_GATEWAY_BASE })
+        //    这里**不触发会话刷新**：无凭据时会先撞 401，把人强制弹去登录页，
+        //    而这一步要的是「可取消的登录」，不是没有退路的拦截。
+        const entry = store.upsertServer(
+          { name: label.trim() || t('本机网关'), base: LOCAL_GATEWAY_BASE },
+          true,
+          { deferRefresh: true },
+        )
+        // ③ 建档要管理面板会话（`profiles::guard`），没有就先登录 / 注册管理员。
+        //    登录成功后 AuthGateView 会读取这条待续跑状态，自动把 ③–⑤ 跑完。
+        if (!hasPanelSession()) {
+          store.queuePendingLocalProfile({ label: label.trim(), serverId: entry.id })
+          store.openAuth()
+          store.toast(t('本机网关首次使用需要创建管理员账号'), 'info')
+          setBusy(false)
+          return
+        }
       }
 
       // ③ 服务端建档。Key 在手，这条请求才带得上凭据。
@@ -243,9 +284,10 @@ export function ProfileOnboardingView() {
           kind,
           label: label.trim(),
           // local 不需要 Key：本机网关的凭据是它自己的管理员账号，不是网关 Key。
+          // 地址落常量而不是空串：档案里存的就是客户端真正连的那台（127.0.0.1:3065）。
           ...(gateway
             ? { gatewayUrl: address.trim(), gatewayKey: trimmedKey }
-            : { gatewayUrl: '', gatewayKey: '' }),
+            : { gatewayUrl: LOCAL_GATEWAY_BASE, gatewayKey: '' }),
         })
       } catch (error) {
         // Key 已经落盘：不回滚、不清凭据，用户重试时不用再粘贴一遍。
@@ -286,14 +328,9 @@ export function ProfileOnboardingView() {
       draft.label = ''
       draft.address = ''
       draft.key = ''
-      // 本机网关首次使用还没有管理员会话：登录（首次即注册管理员）之后才用得起来，
-      // 所以不重载、直接把登录页推上来，让这条路短一截。
-      if (!gateway && !session) {
-        store.openAuth()
-        store.toast(t('本机网关首次使用需要创建管理员账号'), 'info')
-        setBusy(false)
-        return
-      }
+      // 向导若是被门禁 / 首装页硬打开的，办完就关掉：否则 `profileWizardOpen`
+      // 会让整页向导继续盖着主界面（档案已经建好，没道理再点一次）。
+      store.closeProfileWizard()
       store.toast(t('已连接到该网关，正在重新加载'), 'success')
       setBusy(false)
       if (outcome.kind === 'switched') reload()
@@ -310,6 +347,19 @@ export function ProfileOnboardingView() {
         style={{ paddingTop: 'calc(var(--fc-safe-top) + 24px)' }}
       >
         <div style={{ margin: 'auto 0', width: '100%', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {canBack ? (
+            <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
+              <button
+                type='button'
+                className='fc-btn is-sm is-pill'
+                disabled={busy}
+                onClick={handleBack}
+              >
+                <GlyphIcon name='arrow-left' size={14} />
+                <span>{t('返回')}</span>
+              </button>
+            </div>
+          ) : null}
           <DashboardCard
             icon='server'
             title={canCancel ? t('添加接入方式') : t('选择接入方式')}
@@ -322,6 +372,8 @@ export function ProfileOnboardingView() {
               onChange={next => {
                 setMode(next)
                 setFailure(null)
+                // 用户自己改过形态：预置完成使命，别在登录回来重挂时又掰回 local。
+                store.clearProfileWizardPreset()
               }}
             />
 
@@ -387,7 +439,11 @@ export function ProfileOnboardingView() {
                   className='fc-input fc-mono'
                   value={key}
                   onChange={e => rememberDraft({ key: e.target.value })}
-                  placeholder={t('粘贴网关管理员 Key 或面板 API Key')}
+                  placeholder={
+                    signedIn
+                      ? t('已登录管理员会话，可留空')
+                      : t('粘贴网关管理员 Key 或面板 API Key')
+                  }
                 />
               </>
             )}
@@ -427,7 +483,11 @@ export function ProfileOnboardingView() {
             <button
               type='button'
               className='fc-btn is-primary'
-              disabled={busy || localDisabled || (gateway && (!address.trim() || !key.trim()))}
+              disabled={
+                busy
+                || localDisabled
+                || (gateway && (!address.trim() || (!signedIn && !key.trim())))
+              }
               onClick={() => void handleSubmit()}
             >
               <GlyphIcon name={mode === 'later' ? 'clock' : 'check'} size={16} />

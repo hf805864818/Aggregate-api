@@ -1,4 +1,4 @@
-import { ApiError, apiCall, readPanelAuth } from './client'
+import { ApiError, apiCall, hasPanelSession } from './client'
 import { t } from './i18n'
 import { serverIdentity } from './servers'
 
@@ -126,10 +126,10 @@ export function resetKeyRoleCache(): void {
 /**
  * 面板会话是否存在 —— 写权限的第一条路。
  * 有会话就不必探测：会话本身就是管理员身份，网关的 `access::session_valid` 已判过。
+ * 判定本体在 `client.hasPanelSession()`：首装向导（先登录、后建档）也要用同一条，
+ * 两处各写一份迟早会漂。这里只做转出，历史调用方（PluginStoreView）不用改。
  */
-export function hasPanelSession(): boolean {
-  return Boolean(readPanelAuth()?.access)
-}
+export { hasPanelSession }
 
 /**
  * 发一发 `GET /api/keys`，问「当前 Key 是不是 admin」。

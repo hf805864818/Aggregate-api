@@ -733,6 +733,7 @@
   "已清除自定义请求头": "Cabeçalhos personalizados limpos",
   "已生效": "Em vigor",
   "已用时 {time}": "Tempo decorrido {time}",
+  "已登录管理员会话，可留空": "Sessão de administrador ativa — pode ficar em branco",
   "已登录，可安装插件、修改接入方式": "Sessão ativa; você pode instalar plugins e alterar o modo de acesso",
   "已禁用账号不进行后台自动查询（手动查询不受影响）": "Ignora consultas automáticas em segundo plano para contas desativadas (consultas manuais não são afetadas)",
   "已禁用账号低频间隔": "Intervalo lento para contas desativadas",

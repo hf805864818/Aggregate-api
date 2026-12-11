@@ -733,6 +733,7 @@
   "已清除自定义请求头": "Custom headers cleared",
   "已生效": "In Effect",
   "已用时 {time}": "Elapsed {time}",
+  "已登录管理员会话，可留空": "Admin session signed in — can be left blank",
   "已登录，可安装插件、修改接入方式": "Signed in; you can install plugins and change access settings",
   "已禁用账号不进行后台自动查询（手动查询不受影响）": "Skip background auto-queries for disabled accounts (manual queries unaffected)",
   "已禁用账号低频间隔": "Disabled account slow interval",

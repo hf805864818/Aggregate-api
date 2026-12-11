@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { useOnboarding } from './core/onboarding'
+import { isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
 import { store, useStore } from './core/store'
 import { ConnectionBanner } from './ui/ConnectionBanner'
 import { ProfileHintBanner } from './ui/ProfileHintBanner'
@@ -116,9 +116,18 @@ export function App() {
       const current = store.getState()
       if (current.authPrompt) {
         // 主动补登的那一页要能被返回键关掉：否则进了「登录管理面板」只能靠按钮出来。
-        store.closeAuth()
+        // 有待续跑的本机接入时，这一步等于取消整段接入（见 store.dismissAuth）。
+        store.dismissAuth()
       } else if (current.sheet) {
         store.closeSheet()
+      } else if (current.packaged && isSetupPending()) {
+        // 地址表单是门禁里的死角：返回键等价于左上角「返回」，回二选一。
+        markSetupPending(false)
+        openModePicker()
+      } else if (current.profileWizardOpen) {
+        // 向导是整屏的：没有档案可回时退回二选一，有档案就回主界面。
+        store.closeProfileWizard()
+        if (!current.profiles.length) openModePicker()
       } else if (!current.navTabs.includes(current.tab)) {
         store.returnFromSubPage()
       } else if (current.tab !== 'dashboard') {
@@ -147,7 +156,9 @@ export function App() {
   }
 
   // 在首装页选了「用网关服务器」但还没填地址：交回原来的地址 + Key 表单。
-  if (packaged && !server && setupPending) {
+  // 不再要求「一台服务器都没有」：首装页可能刚从本机那条路退回来（地址表里留着
+  // 127.0.0.1），此时再选「用网关服务器」也必须能看到表单，而不是掉回主界面。
+  if (packaged && setupPending) {
     return (
       <>
         <ServerSetupView />
@@ -174,7 +185,7 @@ export function App() {
   if (authPrompt) {
     return (
       <>
-        <AuthGateView mode='login' onClose={() => store.closeAuth()} />
+        <AuthGateView mode='login' onClose={() => store.dismissAuth()} />
         <ConnectionBanner />
         <ActiveSheetHost />
         <ToastHost />
@@ -184,7 +195,9 @@ export function App() {
 
   // 首装（档案为空）或用户从提示条点回来时，整屏进向导 —— 这时不该有任何
   // 主界面骨架先闪一下，所以放在 authLost 之后、正常布局之前。
-  if (profilesStatus === 'ready' && (profiles.length === 0 || profileWizardOpen)) {
+  // 「首装页 → 用本机网关」会直接把向导硬打开（profileWizardOpen）；那一瞬
+  // profilesStatus 往往还在 loading，只看 ready 会先闪一下主界面再跳回向导。
+  if (server && (profileWizardOpen || (profilesStatus === 'ready' && profiles.length === 0))) {
     return (
       <>
         <ProfileOnboardingView />

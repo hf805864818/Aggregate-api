@@ -8,11 +8,14 @@ import {
   startOauthLoginUrl,
 } from '../core/auth'
 import { probe, storeApiKey, url } from '../core/client'
+import { markSetupPending, openModePicker } from '../core/onboarding'
 import { apiBase, baseLabel, isPackaged, normalizeBase, openExternalUrl, serverIdentity } from '../core/servers'
 import { t } from '../core/i18n'
+import { resumePendingLocalProfile } from '../core/local-profile-flow'
 import { store, useStore } from '../core/store'
 import { CommonCard, DashboardCard, ListGroup, ListItem, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { useReloadSoon } from '../ui/useReloadSoon'
 
 function TurnstileFrame({
   endpointUrl,
@@ -131,6 +134,18 @@ export function ServerSetupView() {
   const [address, setAddress] = useState('')
   const [busy, setBusy] = useState(false)
 
+  /**
+   * 退出地址表单，回到「本机 / 网关服务器」二选一。
+   *
+   * 这一页是门禁里的死角：`setupPending` 一旦置位、又没有服务器，App 只会渲染它；
+   * 以前没有返回按钮，Android 返回键也没接，用户误点一次「用网关服务器」就出不来。
+   * 取消要同时清掉 `setupPending` 并硬打开首装页 —— 只清一个会掉回主界面或又弹回本页。
+   */
+  const cancel = () => {
+    markSetupPending(false)
+    openModePicker()
+  }
+
   const handleConnect = async () => {
     const normalized = normalizeBase(address)
     if (!normalized) {
@@ -141,6 +156,8 @@ export function ServerSetupView() {
     try {
       const check = await probe(normalized)
       store.upsertServer({ name: name.trim(), base: normalized }, true)
+      // 地址已经交出结果：清掉「待填」中间态，否则 App 的门禁会继续把这一页顶在最前面。
+      markSetupPending(false)
       if (check.ok) {
         store.toast(`已连接网关 (${check.latencyMs ?? 1} ms)`, 'success')
       } else {
@@ -160,6 +177,12 @@ export function ServerSetupView() {
         }}
       >
         <div style={{ margin: 'auto 0', width: '100%' }}>
+          <div style={{ display: 'flex', justifyContent: 'flex-start', marginBottom: 12 }}>
+            <button type='button' className='fc-btn is-sm is-pill' disabled={busy} onClick={cancel}>
+              <GlyphIcon name='arrow-left' size={14} />
+              <span>{t('返回')}</span>
+            </button>
+          </div>
           <DashboardCard
             icon='server'
             title='连接到 Agent2API 网关'
@@ -206,6 +229,7 @@ export function ServerSetupView() {
  */
 export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose?: () => void }) {
   const { server, packaged } = useStore()
+  const { reload } = useReloadSoon()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [apiKey, setApiKey] = useState('')
@@ -301,6 +325,41 @@ export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, server?.base])
 
+  /**
+   * 登录成功后的收尾（密码登录与第三方登录共用）。
+   *
+   * 特殊路径：首装向导里选「本机」时，建档要管理面板会话（`POST /api/profiles`
+   * 无会话必 401），所以向导只把「待续跑」记进 store 就把人送来这里。登录成功后
+   * 在这里把 `createProfile(kind=local) → activateProfile → connectToGateway` 补完，
+   * 用户不用回向导再点一次，也不会出现「向导重挂、形态重置、档案仍为空」的循环。
+   *
+   * 续跑失败时同样清掉待续跑状态并退出登录页：此时会话已在，回向导重试不会被 401
+   * 打断；留着状态反而会在下一次登录时被意外续上。
+   */
+  const finishLogin = async () => {
+    const pending = store.getState().pendingLocalProfile
+    if (!pending) {
+      store.setAuthLost(null)
+      // 主动打开的那一路（设置页「登录管理面板」）登完就退回原页面；强制拦截那一路
+      // 本来就没人设 authPrompt，这里是个空操作。
+      store.closeAuth()
+      store.toast('登录成功', 'success')
+      await store.refresh(true)
+      return
+    }
+    await store.refresh(true)
+    try {
+      const outcome = await resumePendingLocalProfile()
+      store.setAuthLost(null)
+      store.toast(t('已连接到该网关，正在重新加载'), 'success')
+      if (outcome?.kind === 'switched') reload()
+    } catch (err) {
+      store.clearPendingLocalProfile()
+      store.setAuthLost(null)
+      store.toast(err instanceof Error ? err.message : String(err), 'danger')
+    }
+  }
+
   const handleSubmit = async () => {
     if (mode === 'key') {
       if (!apiKey.trim()) return
@@ -321,19 +380,24 @@ export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose
       captcha,
     })
     if (serverIdentity() !== id) return
-    setBusy(false)
     if ('error' in res) {
+      setBusy(false)
       setError(res.error)
       void prepareCaptcha({ preserveError: true })
       return
     }
     clearTimeout(expiryRef.current)
-    store.setAuthLost(null)
-    // 主动打开的那一路（设置页「登录管理面板」）登完就退回原页面；强制拦截那一路
-    // 本来就没人设 authPrompt，这里是个空操作。
-    store.closeAuth()
-    store.toast('登录成功', 'success')
-    await store.refresh(true)
+    if (store.getState().pendingLocalProfile) {
+      // 续跑期间保持 busy：登录按钮不能再点第二次（会重复建档 / 重复激活）。
+      try {
+        await finishLogin()
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+    setBusy(false)
+    await finishLogin()
   }
 
   const handleOauthLogin = async (oauthProvider: 'google' | 'github') => {
@@ -359,10 +423,8 @@ export function AuthGateView({ mode, onClose }: { mode: 'login' | 'key'; onClose
             setError(auth.error)
             return
           }
-          store.setAuthLost(null)
-          store.closeAuth()
-          store.toast('登录成功', 'success')
-          await store.refresh(true)
+          // 与密码登录共用同一段收尾：有待续跑的本机接入就接着建档，否则只关登录页。
+          await finishLogin()
           return
         }
         setError(res.error || '第三方登录失败')

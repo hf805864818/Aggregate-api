@@ -87,6 +87,10 @@ export function ModePickerView() {
       markModePicked()
       markSetupPending(false)
       closeModePicker()
+      // 只写服务器不建档时，登录回来 `profiles` 仍是空 —— 门禁会再拦一次，
+      // 用户等于把首装流程走两遍。这里直接把 S2 向导拉起来（预置 local），
+      // 让「启动网关 → 建档 → 激活 → 切连接」在同一条路上走完。
+      store.openProfileWizard('local')
       store.toast(t('已切到本机网关'), 'success')
       setStarting(false)
       return
