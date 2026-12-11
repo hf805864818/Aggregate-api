@@ -1,12 +1,12 @@
-# 版本号记录：3.6.4-oem.1
+# 版本号记录：3.6.6-oem.1
 
 > 这份文档解释 OEM 渠道的版本号怎么定、改哪几处、tag 怎么起，以及 iOS / Android 两端版本字段的差别。
 > 上游正式发版流程（`v*` tag → 构建仓库派发 → 安装包发布）仍以 `.agents/skills/release-flow/SKILL.md` 为准，本文只补它没覆盖的 OEM 部分。
 
-## 1. 为什么用 `3.6.4-oem.N`
+## 1. 为什么用 `3.6.6-oem.N`
 
-- **基线是上游 3.6.4**：版本号前半段 `3.6.4` 逐字沿用上游，`-oem.N` 是本渠道在它上面的第 N 个 OEM 包。
-- **semver 合法且可判先后**：`3.6.4-oem.2 > 3.6.4-oem.1`，同时 `3.6.4-oem.1 < 3.6.4`（预发布版低于正式版）。客户端「检查更新」按 semver 比较，序号能分出先后。
+- **基线是上游 3.6.6**：版本号前半段 `3.6.6` 逐字沿用上游，`-oem.N` 是本渠道在它上面的第 N 个 OEM 包。
+- **semver 合法且可判先后**：`3.6.6-oem.2 > 3.6.6-oem.1`，同时 `3.6.6-oem.1 < 3.6.6`（预发布版低于正式版）。客户端「检查更新」按 semver 比较，序号能分出先后。
 - **与上游发版彻底隔离**：上游正式版用 `v<版本>` tag，推到源码仓库后由 `build.yml` 派发到构建仓库 `Agent2Builder/agent2api-releases`，产出公开安装包与镜像。OEM 包改用 `oem-v<版本>`，本仓库 CI 里 `ios-ipa.yml` / `ios-build.yml` / `ios-native.yml` 的 `push.tags` 已经是 `['oem-v*']`，正好命中，而上游那条派发链路不会被误触发。
 - **三个生态都认**：Cargo、npm、`tauri.conf.json` 都接受带后缀的版本号（release-flow Skill 的 beta 说明已确认这一点）。
 
@@ -16,12 +16,12 @@
 
 | # | 文件 | 字段 | 本次值 | 谁读它 |
 |---|---|---|---|---|
-| 1 | `package.json` | 顶层 `version` | `3.6.4-oem.1` | 仓库根元信息、npm 脚本 |
-| 2 | `desktop-tauri/package.json` | 顶层 `version` | `3.6.4-oem.1` | 桌面端前端工程的包元信息 |
-| 3 | `desktop-tauri/src-tauri/Cargo.toml` | `[package] version` | `3.6.4-oem.1` | 编译进 `env!("CARGO_PKG_VERSION")`：桌面端「关于」与更新检查 |
-| 4 | `desktop-tauri/src-tauri/tauri.conf.json` | 顶层 `version` | `3.6.4-oem.1` | Tauri 打包的安装包版本与产物名 |
-| 5 | `desktop-tauri/src-tauri/server/Cargo.toml` | `[package] version` | `3.6.4-oem.1` | 网关本体（含 headless `agent2api-server`）的 `CARGO_PKG_VERSION` |
-| 6 | `desktop-tauri/mobile/package.json` | 顶层 `version` | `3.6.4-oem.1` | 手机端一切：Android `versionName`、iOS `CFBundleShortVersionString` 的来源、网页端 `APP_VERSION`、产物名 `Agent2API-<版本>.apk` / `.ipa` |
+| 1 | `package.json` | 顶层 `version` | `3.6.6-oem.1` | 仓库根元信息、npm 脚本 |
+| 2 | `desktop-tauri/package.json` | 顶层 `version` | `3.6.6-oem.1` | 桌面端前端工程的包元信息 |
+| 3 | `desktop-tauri/src-tauri/Cargo.toml` | `[package] version` | `3.6.6-oem.1` | 编译进 `env!("CARGO_PKG_VERSION")`：桌面端「关于」与更新检查 |
+| 4 | `desktop-tauri/src-tauri/tauri.conf.json` | 顶层 `version` | `3.6.6-oem.1` | Tauri 打包的安装包版本与产物名 |
+| 5 | `desktop-tauri/src-tauri/server/Cargo.toml` | `[package] version` | `3.6.6-oem.1` | 网关本体（含 headless `agent2api-server`）的 `CARGO_PKG_VERSION` |
+| 6 | `desktop-tauri/mobile/package.json` | 顶层 `version` | `3.6.6-oem.1` | 手机端一切：Android `versionName`、iOS `CFBundleShortVersionString` 的来源、网页端 `APP_VERSION`、产物名 `Agent2API-<版本>.apk` / `.ipa` |
 
 **只改 `[package]` 段**：两个 `Cargo.toml` 里的 `tauri` / `serde` / `tokio` 等依赖版本与本仓库版本无关，动了就是事故。
 
@@ -29,56 +29,63 @@
 
 | 位置 | 现状 | 谁维护 |
 |---|---|---|
-| `desktop-tauri/mobile/package-lock.json` | 顶层 `version` 与 `packages[""].version` 都是 `3.6.4-oem.1` | 必须跟 `mobile/package.json` 同步（`npm ci` 对不一致静默容忍，但会留下脏 diff，下次谁跑 `npm install` 又改回去） |
-| `desktop-tauri/src-tauri/Cargo.lock` | 只有两个**本地** crate（`workbuddy-proxy-desktop`、`agent2api-server`）的 `version` 改成 `3.6.4-oem.1`，第三方依赖原样 | 正常由 `cargo check` 自动刷新；本次环境没有 cargo，按 crate 名精确定位只改这两行 |
-| Android `versionName` | `3.6.4-oem.1`（含后缀） | `android/variables.gradle` 读 `mobile/package.json`，`app/build.gradle` 只引用 `ext.apkVersionName` |
-| Android `versionCode` | `3060401` | 由 `variables.gradle` 按 `(major*10000 + minor*100 + patch) * 100 + oem序号` 折算（`3.6.4-oem.1` → `30604*100+1 = 3060401`） |
-| iOS `CFBundleShortVersionString` / `CFBundleVersion` | `3.6.4-oem.1` / `1`（字面量，见 §5） | 这次直接写进 `Info.plist` |
+| `desktop-tauri/mobile/package-lock.json` | 顶层 `version` 与 `packages[""].version` 都是 `3.6.6-oem.1` | 必须跟 `mobile/package.json` 同步（`npm ci` 对不一致静默容忍，但会留下脏 diff，下次谁跑 `npm install` 又改回去） |
+| `desktop-tauri/src-tauri/Cargo.lock` | 只有两个**本地** crate（`workbuddy-proxy-desktop`、`agent2api-server`）的 `version` 改成 `3.6.6-oem.1`，第三方依赖原样 | 正常由 `cargo check` 自动刷新；本次环境没有 cargo，按 crate 名精确定位只改这两行 |
+| Android `versionName` | `3.6.6-oem.1`（含后缀） | `android/variables.gradle` 读 `mobile/package.json`，`app/build.gradle` 只引用 `ext.apkVersionName` |
+| Android `versionCode` | `3060601` | 由 `variables.gradle` 按 `(major*10000 + minor*100 + patch) * 100 + oem序号` 折算（`3.6.6-oem.1` → `30606*100+1 = 3060601`） |
+| iOS `CFBundleShortVersionString` / `CFBundleVersion` | `3.6.6-oem.1` / `1`（字面量，见 §5） | 这次直接写进 `Info.plist` |
 | `desktop-tauri/ui/m/mobile.js`、`desktop-tauri/ui/sw.js` | 已随版本号重编（`__APP_VERSION__` 与 SW 缓存内容哈希） | `npm --prefix desktop-tauri/mobile run build`；CI 的 `frontend-artifacts` 会逐字节核对，漏编必红 |
+
+> **`versionCode` 公式（唯一口径）**：
+> `versionCode = (major*10000 + minor*100 + patch) * 100 + oem序号`
+> —— `3.6.6-oem.1` → `(3*10000 + 6*100 + 6) * 100 + 1` = **`3060601`**；
+> `3.6.6-oem.2` → **`3060602`**。`oem.N` 全部落在低两位，所以「同一核心版本内只增不减」
+> 由公式本身保证（`oem.2 > oem.1`），`oem.2 → oem.1` 的降级安装会被系统按
+> `INSTALL_FAILED_VERSION_DOWNGRADE` 拦下。取真实值一律以 `variables.gradle` 的折算为准。
 
 ## 4. tag 规则
 
 ```
-oem-v3.6.4-oem.1
+oem-v3.6.6-oem.1
 └─┬──┘ └────┬────┘
  前缀      版本号（与六处版本号逐字一致，后缀不许省）
 ```
 
 - **前缀 `oem-v`**：命中 `.github/workflows/ios-ipa.yml`、`ios-build.yml`、`ios-native.yml` 的 `push.tags: ['oem-v*']`。
 - **为什么不用 `v*`**：`v*` 是上游正式发版链路（`build.yml` → 构建仓库 → 公开发布安装包与镜像）。OEM 包不该踩进去。
-- **版本号必须与 tag 逐字一致**：比较是按 semver 做的，`3.6.4` 对 `3.6.4-oem.1` 会被判成「当前比线上新」，装 OEM 版的人反而收不到后续 OEM 更新。
+- **版本号必须与 tag 逐字一致**：比较是按 semver 做的，`3.6.6` 对 `3.6.6-oem.1` 会被判成「当前比线上新」，装 OEM 版的人反而收不到后续 OEM 更新。
 - **谁打 tag**：本分支不打 tag。按 `AGENTS.md` 两条红线，tag 由持有发版职责的主代理合并、确认后统一推。
 
 ## 5. iOS 与 Android 的版本字段差异
 
 | 维度 | iOS | Android |
 |---|---|---|
-| 面向用户的版本 | `CFBundleShortVersionString` = `3.6.4-oem.1` | `versionName` = `3.6.4-oem.1` |
-| 构建序号 | `CFBundleVersion` = `1`（纯整数） | `versionCode` = `3060401`（32 位整数） |
+| 面向用户的版本 | `CFBundleShortVersionString` = `3.6.6-oem.1` | `versionName` = `3.6.6-oem.1` |
+| 构建序号 | `CFBundleVersion` = `1`（纯整数） | `versionCode` = `3060601`（32 位整数） |
 | 定义在哪 | `desktop-tauri/mobile/ios/App/App/Info.plist`（本次写成**字面量**） | `desktop-tauri/mobile/android/variables.gradle`（从 `mobile/package.json` **派生**） |
 | 允许后缀吗 | 允许，但 App Store 提交要求 short version 是纯数字点分三段；带 `-oem.N` 的包只能侧载自签 | `versionName` 允许；`versionCode` 必须是整数，后缀被忽略 |
 | 单调性要求 | `CFBundleVersion` 必须递增（同一 App 记录内） | `versionCode` 必须单调不降，否则无法覆盖安装 |
-| 本次的取值规则 | `-oem.N` 的序号即构建号：oem.1 → `1`、oem.2 → `2` | `(major*10000 + minor*100 + patch) * 100 + oem序号`；`3.6.4-oem.1` → `3060401`、`3.6.4-oem.2` → `3060402`，序号落在低两位 |
+| 本次的取值规则 | `-oem.N` 的序号即构建号：oem.1 → `1`、oem.2 → `2` | `(major*10000 + minor*100 + patch) * 100 + oem序号`；`3.6.6-oem.1` → `3060601`、`3.6.6-oem.2` → `3060602`，序号落在低两位 |
 | 谁在 CI 里读它 | `ios-ipa.yml` 直接 `xcodebuild`，**没有**传 `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` | `android-build.yml` 走 `./gradlew`，读 `variables.gradle` 派生的 ext 值 |
 
-> **为什么把 iOS 写成字面量**：`Info.plist` 原本是 `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` 引用，而本仓库的 `xcodebuild` 不传这两个构建设置，它们的实际值来自 `App.xcodeproj/project.pbxproj` 里的 `MARKETING_VERSION = 1.0`、`CURRENT_PROJECT_VERSION = 1` —— 也就是说，此前打出的 IPA，版本号显示的是 `1.0`。写成字面量后，IPA 里的键值才是真正的 `3.6.4-oem.1`。
+> **为什么把 iOS 写成字面量**：`Info.plist` 原本是 `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` 引用，而本仓库的 `xcodebuild` 不传这两个构建设置，它们的实际值来自 `App.xcodeproj/project.pbxproj` 里的 `MARKETING_VERSION = 1.0`、`CURRENT_PROJECT_VERSION = 1` —— 也就是说，此前打出的 IPA，版本号显示的是 `1.0`。写成字面量后，IPA 里的键值才是真正的 `3.6.6-oem.1`。
 > `project.pbxproj` 里那两个构建设置本次**没有改**：plist 已不再引用它们，留着不影响产物。若日后想回到「构建设置驱动」，把 plist 两行还原成 `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)`，并把 pbxproj 里对应的两处置成目标值。
 
 ## 6. 复用脚本 `scripts/bump-version.mjs`
 
 ```bash
 # 预演（不写文件）
-node scripts/bump-version.mjs --version 3.6.4-oem.2 --dry-run
+node scripts/bump-version.mjs --version 3.6.6-oem.2 --dry-run
 
 # 真正落盘
-node scripts/bump-version.mjs --version 3.6.4-oem.2
+node scripts/bump-version.mjs --version 3.6.6-oem.2
 ```
 
 - 覆盖 **9 个文件 / 12 处**：§2 的六处 + 两个 lock 文件的 4 处 + `Info.plist` 的 2 处。
 - 逐个打印 `before → after`，跑完顺带打印派生值（Android `versionName` / `versionCode`、iOS `CFBundleVersion`）。
 - **它打印的 `versionCode` 是旧公式的值**：脚本里 `androidVersionCode()` 仍是
-  `major*10000 + minor*100 + patch`（`3.6.4` → `30604`），而 `variables.gradle` 早已改成
-  `(…)*100 + oem序号`（`3.6.4-oem.1` → `3060401`）。两者对不上是**已知差异**，本次只改文档、不动脚本；
+  `major*10000 + minor*100 + patch`（`3.6.6` → `30606`），而 `variables.gradle` 早已改成
+  `(…)*100 + oem序号`（`3.6.6-oem.1` → `3060601`）。两者对不上是**已知差异**，本次只改文档、不动脚本；
   判断 APK 的真实 `versionCode` 一律以 `variables.gradle` 的折算为准。
 - 先在内存里算完再落盘：任一落点失败（文件缺失、字段数量对不上、JSON 复核失败）→ **一个文件都不写**，退出码 `1`。
 - 幂等：对已经是目标值的版本再跑一次，仍然退出码 `0`。
@@ -118,10 +125,10 @@ grep -c 'versionName' desktop-tauri/mobile/android/app/build.gradle
 ## 8. 本次已知取舍
 
 1. **Android `versionCode` 已折进 `oem.N`（2026-12-10 改）**：`variables.gradle` 现在是
-   `(major*10000 + minor*100 + patch) * 100 + oem序号` —— `3.6.4-oem.1` → `3060401`、`3.6.4-oem.2` → `3060402`。
-   旧折算 `30604` 在同核心版本内不区分 oem 序号：既保证不了「只增不减」，也放行了 `oem.2 → oem.1` 的降级安装
+   `(major*10000 + minor*100 + patch) * 100 + oem序号` —— `3.6.6-oem.1` → `3060601`、`3.6.6-oem.2` → `3060602`。
+   旧折算 `30606` 在同核心版本内不区分 oem 序号：既保证不了「只增不减」，也放行了 `oem.2 → oem.1` 的降级安装
    （`INSTALL_FAILED_VERSION_DOWNGRADE`）。现在序号落在低两位，这条口子已经关上。
-   **脚本没跟上**：`scripts/bump-version.mjs` 打印的仍是旧公式的 `30604`（见 §6），APK 里的实际值以
+   **脚本没跟上**：`scripts/bump-version.mjs` 打印的仍是旧公式的 `30606`（见 §6），APK 里的实际值以
    `variables.gradle` 为准。
 2. **`project.pbxproj` 的版本构建设置仍是 `1.0` / `1`**：理由与影响见 §5。
 3. **`Cargo.lock` 是精确手改**（本机无 cargo）：只动两个本地 crate 的 `version` 行。合并前若有 cargo 环境，跑一次 `cargo check` 复核应无 diff。

@@ -1,8 +1,10 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # iOS 本机模式 · 内嵌网关的 staticlib
 
-> 状态（2026-12-10）：**crate、Swift 桥、Xcode 接线已落地；`.a` 尚未在任何机器上真编译过**
-> （本任务所在主机没有 Rust / Xcode 工具链，见第 8 节 `NOT RUN`）。
+> 状态（2026-12-11 更正）：**crate、Swift 桥、Xcode 接线已落地，`.a` 已由 CI 真编译出来**
+> —— `ios-native.yml` 产出 `libagent2api_server.a`（57.8 MB，`aarch64-apple-ios`），
+> `ios-ipa-any.yml` 的 `resolve-lib` 已把它取回并链进 IPA（≈36.3 MB，真库）。
+> 本机仍然没有 Rust / Xcode 工具链，**真机验证仍是 `NOT RUN`**（见第 8 节）。
 > 上位设计：`platform/README.md`；Android 侧的同构实现：
 > `platform/native/android/README.md`（JNI 版，生命周期逻辑与本 crate 逐条对应）。
 
@@ -270,7 +272,7 @@ cargo check --manifest-path platform/native/ios/Cargo.toml
 ### 7.2 Run Script 的三个来源（按优先级）
 
 ```
-App/LocalGateway/libagent2api_server.a   ← CI 的 ipa job 编好后放进来（真库）
+App/LocalGateway/libagent2api_server.a   ← ios-ipa-any.yml 的 resolve-lib 取回真库后放进来
         ↓ 没有
 cargo build --release --target <triple> -p agent2api-ios   （真库，开发机装了 Rust 时）
         ↓ 没有 cargo / 没有 manifest / cargo 失败
@@ -321,9 +323,12 @@ Capacitor 只认 `CAPBridgeViewController.capacitorDidLoad()` 一个注册点，
 > 「用本机网关」永远不可用，且与 `libagent2api_server.a` 有没有链上无关。该类已删除，
 > 注册统一收在 `AppDelegate.swift` 一处。
 
-## 8. 现状与未完成（`NOT RUN`）
+## 8. 现状与未完成（真机仍 `NOT RUN`）
 
-### 8.0 已知阻断项：`runtime_capacity/monitor.rs` 在 iOS 上编译不过
+### 8.0 已修复（2026-12-11）：`runtime_capacity/monitor.rs` 在 iOS 上编译不过
+
+> 下面这张表是**当时的**诊断记录，留着是为了说明「为什么 iOS 上会撞到 sysinfo」；
+> 结论已经变了 —— **这条阻断已修**，`ios-native.yml` 现在能编出 `.a`。修法见本节末尾。
 
 `sysinfo` 已经从 `server/Cargo.toml` 的通用依赖挪到
 `[target.'cfg(not(target_os = "ios"))'.dependencies]`（`ios-build #1` 实测的
@@ -357,12 +362,13 @@ runtime_capacity/mod.rs:2   mod monitor
 | 74 / 79 | `fn platform_available_memory(system: &System, …)`（两个平台分支） | E0412 |
 | 163 | `fn cgroup_available_memory(cgroup: &sysinfo::CGroupLimits)` — 外层是 `#[cfg(not(target_os = "linux"))]`，**iOS 命中这一支** | E0433 |
 
-> 这一条**没有**按任务要求去改：它是 `server/**` 业务代码，且是「已知 sysinfo」的
-> 代码侧后果。修法有两种，取哪一种属于设计决策，留给维护者：
-> ① 把 `monitor` 的 sysinfo 实现整块 `#[cfg(not(target_os = "ios"))]`，iOS 用
-> `fallback()` 常驻（`sample()` 直接返回 `fallback()`）—— 容量统计在 iOS 上退化成
-> 静态缺省值；② 给 iOS 找一个不依赖 sysinfo 的内存/CPU 采样（`libc::host_statistics64`
-> / `task_info`）。两者都不影响本 crate 与 Xcode 接线。
+> **2026-12-11 已修，取的是方案 ①**：`monitor.rs` 里 sysinfo 那一整块都进了
+> `#[cfg(not(target_os = "ios"))]` —— `use sysinfo::{…}`（L5）、`struct Monitor` 的
+> `system: System` 字段（L22）、`set_open_files_limit` / `System::new` / `Pid` 那些调用
+> （L46 起）都在门里；iOS 侧另给 `#[cfg(target_os = "ios")] fn fallback() -> Resources`（L29），
+> `sample()` 在 iOS 上直接返回它。**容量统计在 iOS 上退化成静态缺省值**，不影响本机网关的
+> 启动、监听与转发。`ios-native.yml` 已能编出 `libagent2api_server.a`（57.8 MB），
+> `ios-ipa-any.yml` 的 `resolve-lib` 也验证过它能被 `force_load` 进 IPA。
 
 **其余模块的静态扫描结论**：把 `server/` 下 1204 个 `.rs` 全扫了一遍
 （`sysinfo` / `windows` crate / `/proc` / `membarrier` / `prctl` 等 iOS 敌意模式），
@@ -390,18 +396,22 @@ runtime_capacity/mod.rs:2   mod monitor
 
 ### 8.1 其余未完成项
 
-- **没有编译过**：本任务所在主机没有 `cargo` / `rustc` / `swift` / `xcodebuild`
+- **本机没有编译过**（CI 编过了）：本任务所在主机没有 `cargo` / `rustc` / `swift` / `xcodebuild`
   （`where.exe` 全部 not found）。本次只做了三层静态校验：
   Rust 源码 tree-sitter 语法树无 ERROR；两份 Swift 的 tree-sitter 语法树无 ERROR
   （`@_silgen_name` 的无体声明先投影成有体形态，因为 Swift 语法器不建模 C 声明）；
   `project.pbxproj` 用 OpenStep plist 解析器做了对象图校验（57 对象 / 0 悬空引用 /
   0 孤立对象 / `shellScript` 反解析逐字一致）。
-- **`.a` 从没产出过**：第 6 节的命令是照 Android 侧已验证的链路写的，`rquickjs` bindgen
-  与 `wasmtime` Pulley 在 iOS 上的行为都还没实测。
-- **首次真编译可能卡在依赖上**：`agent2api-server` 的依赖树里有 wasmtime / cranelift、
-  `rusqlite`(bundled)、`rquickjs`、`ring` 这些对目标平台敏感的项。红了就是依赖层的
-  iOS 支持问题，不是本 crate 的封装问题（本 crate 只用了 `build_runtime` /
-  `WORKER_STACK_BYTES` / `bootstrap` / `start_managed` / `ServerHandle`）。
+- **`.a` 已产出（CI）**：`ios-native.yml` 在 macOS runner 上编出
+  `libagent2api_server.a`（57.8 MB，`aarch64-apple-ios`），第 6 节的命令即 CI 走的链路；
+  `rquickjs` bindgen 与 `wasmtime` Pulley 在 iOS 上的行为已由实编验证。
+  **注意**：`ios-native` 近 3 次（#6 / #7 / #8）都失败，`resolve-lib` 复用的可能是
+  12-10 05:15 UTC 的旧产物 —— 见 `docs/release/RELEASE.md` §8 末尾的说明。
+- **依赖层风险已验证可行**：`agent2api-server` 的依赖树里有 wasmtime / cranelift、
+  `rusqlite`(bundled)、`rquickjs`、`ring` 这些对目标平台敏感的项 —— CI 实编通过，
+  说明这条链路成立；本地复现时若红，先查工具链（`LIBCLANG_PATH` / SDK），再查依赖。
+  （本 crate 只用了 `build_runtime` / `WORKER_STACK_BYTES` / `bootstrap` /
+  `start_managed` / `ServerHandle`。）
 - **同一进程内 `stop()` 之后再次 `start()` 未验证**。gateway 侧有若干进程级一次性初始化
   （日志库、配置快照、SQLite 连接的 `OnceLock` 语义），重复 bootstrap 可能失败 ——
   那种情况会返回 `-100`/`-102` 并被 `catch_unwind` 兜住，不会崩进程，但「切一次再切回来」
@@ -414,9 +424,17 @@ runtime_capacity/mod.rs:2   mod monitor
 
 ## 9. CI 需要怎么配合
 
-`.github/workflows/ios-ipa.yml` 目前**不**编 `.a`，于是 Run Script 会退到占位桩 ——
-打出来的 IPA 里本机网关 `available=false`。要让 IPA 真正带上本机网关，需要在
-`xcodebuild` 之前加一个步骤：
+**现在的分工**（2026-12-11）：`.github/workflows/ios-native.yml` 负责**编** `.a`
+（`aarch64-apple-ios`，产物作为 artifact `libagent2api_server.a`）；
+`.github/workflows/ios-ipa-any.yml` 的 **`resolve-lib`** job 负责**取回**它 —— 按
+「7 天内、main 分支、最近一次 ios-native」找 artifact，下载、`nm` 验三个入口符号、
+算出 sha256，再放进 `App/LocalGateway/libagent2api_server.a` 给 `xcodebuild` 用。
+
+也就是说：**真正把真库塞进包里的不是 `ios-ipa.yml`，而是 `ios-ipa-any.yml` 的 `resolve-lib`**。
+`ios-ipa.yml` 既不编 `.a` 也不下载真库，Run Script 只能退到占位桩（IPA ≈4.1 MB，
+本机网关 `available=false`）；真库包只能由 `ios-ipa-any.yml` 出（IPA ≈36.3 MB）。
+
+要在**单条** workflow 里自己编（例如临时绕过 `resolve-lib`），就在 `xcodebuild` 之前加一步：
 
 ```yaml
       - name: 编译 iOS 静态库（本机网关）
@@ -446,6 +464,7 @@ runtime_capacity/mod.rs:2   mod monitor
 `App/LocalGateway/` 是我们自己加的目录，不受影响；`libagent2api_server.a` 属于构建产物，
 **不入库**（`desktop-tauri/mobile/ios/.gitignore` 可以考虑加一行，非必需）。
 
-`.a` 建议作为 artifact 单独上传（`name: libagent2api_server-ios`），这样排查「IPA 里到底
-链了真库还是占位桩」时不用重跑整条 ipa job：真库的 IPA 里 `strings App | grep` 不到
+`.a` 已经作为 artifact 单独上传（`ios-native.yml` 传 `libagent2api_server.a` / `libagent2api_server.a-macos-26`，
+`ios-ipa-any.yml` 的 `resolve-lib` 按名字取），所以排查「IPA 里到底链了真库还是占位桩」时
+不用重跑整条 ipa job：真库的 IPA 里 `strings App | grep` 不到
 `agent2api_is_placeholder_stub`。

@@ -5,7 +5,8 @@ This repository is a fork of Agent2API (https://github.com/aimod-cc/Agent2API),
 licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only).
 See LICENSE for the full text.
 
-Baseline: upstream v3.6.4 (commit 69152b36), forked 2026-12-08.
+Baseline: upstream v3.6.4 (commit 69152b36), forked 2026-12-08; updated to
+upstream v3.6.6 (commit 10d1a1d2) on 2026-12-11.
 
 Modifications made by this fork (AGPL-3.0 §5(a) notice):
 - 2026-12-08  server/core/plugin_host/wasm/compilation.rs: enable Pulley
@@ -68,6 +69,31 @@ Modifications made by this fork (AGPL-3.0 §5(a) notice):
               (version check -> bump -> rebuild frontend -> tag -> wait for artifacts ->
               SHA256SUMS -> GitHub Release) and the secret-audit script.
 - 2026-12-10  docs/release/**: OEM release runbook (how to ship, verify, roll back).
+- 2026-12-11  Upstream v3.6.6 sync (v3.6.5 0437a7dd + v3.6.6 10d1a1d2):
+              232 files imported verbatim and 39 files resolved by three-way
+              merge (groups of 11 / 8 / 14 / 6), touching server/**,
+              mobile/**, i18n/**, ui/** and .github/workflows/**. Version
+              strings unified to 3.6.6-oem.1 across the 12 release fields
+              (package.json, both Cargo.toml, tauri.conf.json,
+              mobile/package.json, both lock files, Info.plist).
+- 2026-12-11  i18n: 873 missing translations filled in en / ja / ko / pt-BR;
+              scripts/i18n-check.mjs now reports 0 missing and
+              .github/workflows/i18n-check.yml pins --max-missing 0.
+- 2026-12-11  platform/plugin-store/**: bundled plugin-store example catalog
+              (example/index.json, example/packs/*.zip), validate.mjs,
+              build-example-packs.mjs, install-example.sh, README.
+- 2026-12-11  .github/workflows/rebuild-artifacts.yml: rebuild the committed
+              frontend / i18n artifacts and diff them against the tree.
+              .github/workflows/retry-ipa.yml: scheduled re-dispatch of
+              ios-ipa-any when no usable App-ipa* artifact exists.
+- 2026-12-11  S-40 explicit API-key roles: server/src/server/{core/key_scope.rs,
+              api/keys_api.rs, core/api_keys.rs, api/panel_events.rs,
+              api/plugin_desktop_launch.rs, db/schema.rs} (schema v50 backfill
+              plus v51 demotion of restricted legacy keys; the v50 / v51 tests
+              live in db/schema_tests.rs).
+- 2026-12-11  S-26 OEM update source: server/src/server/core/update/version.rs
+              (OEM_REPO / is_oem_release) and desktop-tauri/src-tauri/src/
+              client_update.rs.
 
 Corresponding source: this public repository. Network users of any deployed
 instance may obtain the source at the URL above; every shipped build corresponds

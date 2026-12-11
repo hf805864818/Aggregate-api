@@ -1,6 +1,6 @@
 # OEM 发布操作手册
 
-> 面向本仓库的 OEM 渠道（`3.6.4-oem.N`）。上游正式发版（`v*` tag → 构建仓库）走另一条链路，不在这里。
+> 面向本仓库的 OEM 渠道（`3.6.6-oem.N`）。上游正式发版（`v*` tag → 构建仓库）走另一条链路，不在这里。
 > 版本号怎么定、六处落点、tag 命名规则见 [`docs/VERSIONING-NOTES.md`](../VERSIONING-NOTES.md)；本文只讲**怎么发、怎么验、怎么退**。
 
 ---
@@ -8,7 +8,7 @@
 ## 1 全流程一眼看完
 
 ```
-release.mjs --version 3.6.4-oem.2     改 9 个文件 / 12 处版本 + 重建前端产物 → 提交 → 打 tag oem-v3.6.4-oem.2
+release.mjs --version 3.6.6-oem.2     改 9 个文件 / 12 处版本 + 重建前端产物 → 提交 → 打 tag oem-v3.6.6-oem.2
         ↓ git push（分支 + tag）
 release.yml（tag 触发）                 校验 tag ↔ 版本 → 等 APK/IPA → sha256 → 建 Release（draft）
         ↓
@@ -36,14 +36,14 @@ node scripts/release.mjs --check
 #    退出码 0 = 可以发；1 = 有 ✗ 项（不一致 / tag 已存在 / 无 git）
 
 # 2. 预演：只打印 9 个文件 / 12 处 before → after，不写文件
-node scripts/release.mjs --version 3.6.4-oem.2 --dry-run
+node scripts/release.mjs --version 3.6.6-oem.2 --dry-run
 
 # 3. 真发版：改版本 + 提交 + 打 tag（默认不推）
-node scripts/release.mjs --version 3.6.4-oem.2
+node scripts/release.mjs --version 3.6.6-oem.2
 
 # 4. 看它打印的后续命令，确认无误后推送
 git push origin <当前分支>
-git push origin oem-v3.6.4-oem.2
+git push origin oem-v3.6.6-oem.2
 ```
 
 `release.mjs` 会做的四件事，以及**不做**的事：
@@ -64,16 +64,16 @@ git push origin oem-v3.6.4-oem.2
 ### 2.2 手动路径（脚本不可用时）
 
 ```bash
-node scripts/bump-version.mjs --version 3.6.4-oem.2
+node scripts/bump-version.mjs --version 3.6.6-oem.2
 npm --prefix desktop-tauri/mobile run build
 git add -- package.json desktop-tauri/package.json desktop-tauri/src-tauri/tauri.conf.json \
             desktop-tauri/src-tauri/Cargo.toml desktop-tauri/src-tauri/server/Cargo.toml \
             desktop-tauri/mobile/package.json desktop-tauri/mobile/package-lock.json \
             desktop-tauri/src-tauri/Cargo.lock desktop-tauri/mobile/ios/App/App/Info.plist \
             desktop-tauri/ui
-git commit -m "chore(release): oem-v3.6.4-oem.2"
-git tag -a oem-v3.6.4-oem.2 -m "OEM 发布 3.6.4-oem.2"
-git push origin HEAD && git push origin oem-v3.6.4-oem.2
+git commit -m "chore(release): oem-v3.6.6-oem.2"
+git tag -a oem-v3.6.6-oem.2 -m "OEM 发布 3.6.6-oem.2"
+git push origin HEAD && git push origin oem-v3.6.6-oem.2
 ```
 
 手动路径同样要满足 §1 的第 2 条硬约定，否则 `release.yml` 会拦下来。
@@ -129,7 +129,7 @@ gh run view <run-id> --log-failed        # 只看失败步骤
 Release 建好后（默认 draft），逐条过一遍：
 
 ```bash
-TAG=oem-v3.6.4-oem.2
+TAG=oem-v3.6.6-oem.2
 gh release view "$TAG" --json isDraft,tagName,assets \
   --jq '{draft:.isDraft, tag:.tagName, assets:[.assets[].name]}'
 ```
@@ -147,7 +147,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 - [ ] APK 能装：`adb install -r Agent2API-<版本>.apk`，装完在「关于」里看到的版本号与 tag 一致
 - [ ] 若发了 IPA：它是**未签名**的，需自签（Sideloadly / AltStore / TrollStore）才能装；解包后的 `Info.plist`
-      `CFBundleShortVersionString` 应为 `3.6.4-oem.N`、`CFBundleVersion` 为 `N`
+      `CFBundleShortVersionString` 应为 `3.6.6-oem.N`、`CFBundleVersion` 为 `N`
 - [ ] Release 正文的「IPA 腿」一节写明**本次用的是哪条腿**（`App-ipa` / `App-ipa-macos-15` /
       `App-ipa-macos-26` / `App-ipa-stub`）与 **IPA 的 sha256**（REL-03）
 - [ ] 若用的是 `App-ipa-stub`：正文里有「⚠️ 本次发布用的是占位桩包」的引用块，且 `publish` 日志里有
@@ -157,7 +157,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 **真库 / 占位桩自检**（不看日志，直接验包，REL-01）：
 
 ```bash
-TAG=oem-v3.6.4-oem.2
+TAG=oem-v3.6.6-oem.2
 gh release download "$TAG" -p '*.ipa' -D ipa-check
 IPA="$(find ipa-check -name '*.ipa' -print -quit)"
 unzip -p "$IPA" 'Payload/App.app/App' > /tmp/ipa-app 2>/dev/null || true
@@ -168,12 +168,23 @@ else
 fi
 ```
 
-> **注意**：`ios-ipa.yml`（artifact `App-ipa-stub`）产出的 IPA **不保证**链接真库 ——
-> 它直接 `xcodebuild`，取不到真库就回退现编占位桩（`libagent2api_server.a` 里只有
-> `agent2api_is_placeholder_stub` 一套符号）。**装得上 ≠ iOS 本机网关可用**。
+> **注意**：`release.yml` 产出的 IPA 是「真库包」还是「占位桩包」，**取决于哪条腿出的包**，
+> 不是固定值 —— 最省事的判法是看大小（2026-12-11 实测）：
+>
+> | 来源 | 链接的库 | IPA 大小 |
+> |---|---|---|
+> | `ios-ipa.yml`（artifact **`App-ipa-stub`**） | 现编占位桩（`libagent2api_server.a` 里只有 `agent2api_is_placeholder_stub` 一套符号） | ≈ **4.1 MB** |
+> | `ios-ipa-any.yml` 的三条腿（`App-ipa` / `App-ipa-macos-15` / `App-ipa-macos-26`） | `resolve-lib` 取到的真库 `libagent2api_server.a`（57.8 MB） | ≈ **36.3 MB** |
+>
+> `ios-ipa.yml` 直接 `xcodebuild`，**取不到真库就回退占位桩**，所以它不等于「真库包」；
 > 真库包来自 `ios-ipa-any.yml` 的三条腿（先取 7 天内 `ios-native` 的真库再 `force_load`）。
-> `release.yml` 在 publish 前会解包断言选中的 IPA：命中桩符号就打
-> `::warning::本次发布用的是占位桩包`，并在正文「IPA 腿」一节注明 —— 只告警不 fail，
+> **装得上 ≠ iOS 本机网关可用**。
+>
+> 历史上 `release.yml` **优先复用 `ios-ipa.yml`** 的运行，所以**默认发布路径拿到的就是桩包**；
+> REL-01 之后（artifact 改名 `App-ipa-stub` + 取件顺序固定 + publish 前解包断言）桩包只作
+> 最后兜底 —— 但**只要前三条腿都没出包，最终仍会落到桩包**，所以这条风险是从「默认是桩包」
+> 降级成「兜底是桩包」，不是消失了。命中桩符号时 `publish` 会打
+> `::warning::本次发布用的是占位桩包` 并在正文「IPA 腿」一节注明，只告警不 fail，
 > 这样桩包不会像以前那样**静默**替换掉真库包。
 
 全部通过后发布：
@@ -209,13 +220,13 @@ gh release edit "$TAG" --draft=false
 **只补 IPA（推荐）**：直接重跑 tag 上的 iOS 构建，再重投发布把它挂上去。
 
 ```bash
-TAG=oem-v3.6.4-oem.2
+TAG=oem-v3.6.6-oem.2
 gh workflow run ios-ipa-any.yml --ref "$TAG"        # 排队三条标签，谁先跑完谁出包
 gh run list --workflow=ios-ipa-any.yml --limit 3    # 等它绿
 
 # 有包了，重投发布：复现同样的产物 + 覆盖上传资产
 gh workflow run release.yml --ref "$TAG" \
-  -f version=3.6.4-oem.2 -f draft=true
+  -f version=3.6.6-oem.2 -f draft=true
 ```
 
 重投时 `release.yml` 会**复用**已有的 iOS 运行：先找 `conclusion == success` 的（直接取件），
@@ -233,7 +244,7 @@ gh workflow run release.yml --ref "$TAG" \
 >
 > ```bash
 > gh workflow run release.yml --ref "$TAG" \
->   -f version=3.6.4-oem.2 -f draft=false -f publish=true
+>   -f version=3.6.6-oem.2 -f draft=false -f publish=true
 > ```
 >
 > `publish` 是 `boolean` 输入，只接受 `true` / `false`（`preflight` 会校验，其它值直接 fail），
@@ -243,7 +254,7 @@ gh workflow run release.yml --ref "$TAG" \
 
 ```bash
 gh release delete "$TAG" --yes        # 只删 Release，不动 tag
-gh workflow run release.yml --ref "$TAG" -f version=3.6.4-oem.2 -f draft=true
+gh workflow run release.yml --ref "$TAG" -f version=3.6.6-oem.2 -f draft=true
 ```
 
 **重投会替换资产**：Release 已存在时，`release.yml` 不是重建，而是：
@@ -259,7 +270,7 @@ Release（不再改回 draft），必须显式加 `-f publish=true`：
 
 ```bash
 gh workflow run release.yml --ref "$TAG" \
-  -f version=3.6.4-oem.2 -f draft=false -f publish=true
+  -f version=3.6.6-oem.2 -f draft=false -f publish=true
 ```
 
 **重投的三条纪律**：
@@ -424,8 +435,8 @@ gh release delete "$TAG" --yes           # 或直接删掉（tag 保留）
 ### 6.2 撤版本号（发了 tag 但还没人装）
 
 ```bash
-git tag -d oem-v3.6.4-oem.2                    # 本地删
-git push origin :refs/tags/oem-v3.6.4-oem.2     # 远端删（会连带触发一次 release.yml 失败，忽略即可）
+git tag -d oem-v3.6.6-oem.2                    # 本地删
+git push origin :refs/tags/oem-v3.6.6-oem.2     # 远端删（会连带触发一次 release.yml 失败，忽略即可）
 git revert <chore(release) 那个提交>            # 把 9 个文件 / 12 处版本号与前端产物一起退回去
 git push origin HEAD
 ```
@@ -436,7 +447,7 @@ git push origin HEAD
 
 **不要**重发同版本号。`Android versionCode` 现在是
 `(major*10000 + minor*100 + patch) * 100 + oem序号`（见 `VERSIONING-NOTES.md` §8 第 1 条）：
-`3.6.4-oem.1` → `3060401`，`3.6.4-oem.2` → `3060402`。也就是说 **`oem.N` 已经进 code 的低两位**，
+`3.6.6-oem.1` → `(3*10000 + 6*100 + 6) * 100 + 1` = `3060601`，`3.6.6-oem.2` → `3060602`。也就是说 **`oem.N` 已经进 code 的低两位**，
 `oem.2 → oem.1` 是**降级**，覆盖安装会被系统拦下（`INSTALL_FAILED_VERSION_DOWNGRADE`），
 同 `versionCode` 也不再出现。iOS 侧 `CFBundleVersion` 同样必须递增。所以正确做法是**发 `oem.N+1`**，
 在 Release 正文里写明修了什么、让用户覆盖安装。
@@ -564,8 +575,17 @@ sqlite3 "$CONFIG_DIR/agent2api.db" "DELETE FROM kv WHERE key = 'configMigrated';
 | `.github/workflows/ios-ipa.yml` | 直接 `xcodebuild` 的未签名 IPA，artifact 名 **`App-ipa-stub`**（不保证真库，只作兜底） |
 | `.github/workflows/ios-ipa-any.yml` | 未签名 IPA（先取真库再 `force_load`），三标签矩阵（`macos-26`/`macos-15`/`macos-latest`）；只有 `workflow_dispatch`（§5.3） |
 | `.github/workflows/retry-ipa.yml` | 每 6 小时判定一次，缺包时自动重投 `ios-ipa-any`；`schedule` + `workflow_dispatch` + `repository_dispatch`（§5.3.2） |
+| `.github/workflows/rebuild-artifacts.yml` | 在 Linux runner（ubuntu）上重建入库的前端 / i18n 产物并上传 artifact；**只构建不提交、不推送**。用途：`frontend-artifacts` 门禁要求「与 Linux 重建结果逐字节一致」，而 Windows 本机构建产物与其有差异（Lightning CSS / esbuild 平台二进制），所以用这个入口把 Linux 产物下载回来再提交 |
 | `.github/workflows/frontend-artifacts.yml` | 校验入库前端产物与源码同源；**建议加进 required checks**（§9） |
 | `docs/VERSIONING-NOTES.md` | 版本号规则、tag 命名、iOS/Android 字段差异（既有文档） |
+
+> **真库可能是旧的**（2026-12-11 实测）：`ios-native` 最近 **3 次全失败**
+> （#6 `88f29a35` / #7 `ddf7c7e9` / #8 `f1e1831a`，2026-12-10 15:03 / 18:28 / 23:52 UTC），
+> 最后一次成功是 #5（2026-12-10 03:01 UTC）。`ios-ipa-any.yml` 的 `resolve-lib` 只取
+> 「7 天内、main 分支、最近一次 ios-native」的 `libagent2api_server.a` artifact，
+> 所以现在打出的 36MB「真库包」，链的可能是 **2026-12-10 05:15 UTC** 那次的旧产物 ——
+> 能跑通本机网关，但**不包含那之后 `server/**` 的修改**。要发新代码就先手动重跑
+> `gh workflow run ios-native.yml --ref main`，确认产物是新的再发版。
 
 ---
 

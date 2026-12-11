@@ -55,7 +55,7 @@
 |---|---|---|
 | S-26 | 自更新仓库名运行时由上游 CDN 决定 | **mitigated**：默认更新源已钉到本 fork（`core/update/version.rs` 的 `OEM_REPO`，`DEFAULT_REPO = OEM_REPO`），官网策略里的 `repo` 不再被采信（`resolve_repository` 只认 `version::update_repo`：环境变量 → 内置 OEM 仓库）；另加**OEM 归属闸门**（`version::is_oem_release`），不属于 OEM 的 release 一律按「无候选」处理，所以「上游 3.6.4 > 本地 3.6.4-oem.1」不会再把自己升级成上游包。仍存的口子：`AGENT2API_UPDATE_REPO` 环境变量可把更新源指到任意仓库（需运维显式配置） |
 | S-27 | 无 `.sha256` 生成、无 SHA256SUMS | **fixed**：`release.yml` 在 `out/` 里生成标准 `SHA256SUMS`（`sha256sum ./*.apk`，有 IPA 时追加），随 `gh release upload "$TAG" out/* --clobber` 一起上传，Release 正文写明 `sha256sum -c SHA256SUMS` |
-| S-28 | AGPL §5(a) 修改声明 | fixed（NOTICE） |
+| S-28 | AGPL §5(a) 修改声明 | fixed（NOTICE；2026-12-11 已补 v3.6.6 同步段，声明覆盖到当前 head，不再过时） |
 | S-29 | AGPL §13 源码入口 | open（About 页改指 fork 仓库） |
 | S-30 | 商标/非官方声明 | open（产品名待定） |
 
@@ -80,7 +80,7 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-33 | 日志脱敏：新增 `logging::redact`（**S6-04 起**：短于 16 位整串打码，≥16 位只保留后 4 位，不再保留头 4 位）与 `redact_query` / `redact_url` / `redact_text` 三个派生入口；已接入 **6 处**高风险调用点：入站 query（`http.rs` 的 verbose 请求行）、网页登录 URL（`api/session.rs`）、上游错误体（`core/upstream/error_policy_send.rs`）、模型错误体（`api/chat.rs` 一处、`api/protocol.rs` 两处）。单测：`redact_keeps_tail_four_only`、`redact_masks_short_values_entirely`、`redact_url_masks_userinfo_password_entirely`、`redact_url_masks_userinfo_without_password`、`redact_url_masks_credentials_and_sensitive_query`、`redact_text_masks_bearer_and_prefixed_keys`，以及 S6-01 的六条 JSON 单测（见下方 S-34）。配套只读审计脚本 `scripts/audit-secrets.sh`（扫 `api_key = "..."` / JSON 键值 / `Bearer` / `sk-` / `ghp_`，已排除测试代码；**S6-11 起**由 `compile-check.yml` 的 gates 作业以 `bash` 调用）。**未覆盖**：`log_event` 的结构化 `data` 字段、插件进程 stdout/stderr、`web_shim` 浏览器 console、`debug_traffic`（自带 `[redacted]` 规则，未复用 `logging::redact` 实现） | mitigated（6 个入口已收口；上述四类入口仍靠各自既有规则或不做脱敏） |
+| S-33 | 日志脱敏：新增 `logging::redact`（**S6-04 起**：短于 16 位整串打码，≥16 位只保留后 4 位，不再保留头 4 位）与 `redact_query` / `redact_url` / `redact_text` 三个派生入口；`logging::redact*` 的引用面现为 **14 个文件**（2026-12-11 实测，含 `crate::server::logging::` 写法）：入站 query（`http.rs` 的 verbose 请求行）、网页登录 URL（`api/session.rs`）、上游错误体（`core/upstream/error_policy_send.rs`）、模型错误体（`api/chat.rs`、`api/gemini.rs`、`api/protocol.rs`、`core/plugin_host/stream.rs`、`core/upstream/{mod,provider_loop}.rs`）、账号与插件日志（`api/accounts.rs`、`core/plugin_host/{bootstrap,logs}.rs`、`core/plugin_host/wasm/diagnostics.rs`）、落库前脱敏（`api/record_persist.rs`）。单测：`redact_keeps_tail_four_only`、`redact_masks_short_values_entirely`、`redact_url_masks_userinfo_password_entirely`、`redact_url_masks_userinfo_without_password`、`redact_url_masks_credentials_and_sensitive_query`、`redact_text_masks_bearer_and_prefixed_keys`，以及 S6-01 的六条 JSON 单测（见下方 S-34）。配套只读审计脚本 `scripts/audit-secrets.sh`（扫 `api_key = "..."` / JSON 键值 / `Bearer` / `sk-` / `ghp_`，已排除测试代码；**S6-11 起**由 `compile-check.yml` 的 gates 作业以 `bash` 调用）。**未覆盖**：`log_event` 的结构化 `data` 字段、插件进程 stdout/stderr、`web_shim` 浏览器 console、`debug_traffic`（自带 `[redacted]` 规则，未复用 `logging::redact` 实现） | mitigated（14 个文件的调用面已收口；上述四类入口仍靠各自既有规则或不做脱敏） |
 
 ### S6 复核缺陷（脱敏与审计脚本收口）
 
