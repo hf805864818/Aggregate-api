@@ -1,0 +1,26 @@
+{
+  "plugins": [
+    {
+      "id": "example-hello",
+      "name": "示例 · Hello",
+      "version": "0.1.0",
+      "summary": "最小可解析示例：包内只有 pack.json + wasm.json + plugin.wasm。",
+      "readme": "# 示例 · Hello\n\n这是插件商店的**最小示例包**，用来演示目录解析与安装前校验，不提供任何真实功能。\n\n- 包内文件：`pack.json`、`wasm.json`、`plugin.wasm`\n- 能力声明：无（`requires: []`，`origins: []`）\n- 签名：无（未签名包，安装后界面标黄）\n\n想做一个真插件，把 `plugin.wasm` 换成 SDK 产出的模块即可，其余字段照抄。",
+      "archive": "packs/example-hello-0.1.0.zip",
+      "sha256": "6e06d24bb624dde7709d2a2e5439c62747a2cad7829bd82700cdf6f37ed4191d",
+      "permissions": []
+    },
+    {
+      "id": "example-echo",
+      "name": "示例 · Echo",
+      "version": "0.2.1",
+      "summary": "第二个示例：声明一项宿主能力（clock.v1），演示权限对账。",
+      "readme": "# 示例 · Echo\n\n比 `example-hello` 多一步：`wasm.json` 里声明了 `clock.v1`，\n因此目录条目的 `permissions` 必须包含它 —— 商店只允许「目录多报」，\n不允许「包内有能力但目录没写」。\n\n- 包内文件：`pack.json`、`wasm.json`、`plugin.wasm`\n- 能力声明：`clock.v1`（`origins: []`，不联网）\n- 签名：无",
+      "archive": "packs/example-echo-0.2.1.zip",
+      "sha256": "131e0d37e878498df6cf40dbbd79f7334a8c71c75a28770b67a3463ded7d8151",
+      "permissions": [
+        "clock.v1"
+      ]
+    }
+  ]
+}
