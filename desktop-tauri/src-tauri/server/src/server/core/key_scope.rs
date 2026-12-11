@@ -56,9 +56,10 @@ use crate::server::core::key_usage::KeyUsageLimit;
 /// 网关 Key 的显式角色。
 ///
 /// 序列化形态固定为 `"user"` / `"admin"`（落盘与 HTTP 响应同一口径）。
-/// **缺失或无法识别的值按 `Admin` 读**：老配置没有 `role` 字段，升级后必须
-/// 保持它们原来的管理员行为；读侧宽容是本项目处理存量 Key 的一贯纪律
-/// （见 `core::api_keys` 模块头的硬不变量）。写入侧只产这两个合法值。
+/// **缺失或无法识别的值按 `User` 读（fail-closed）**：读不准的值不给管理面 ——
+/// 「能不能管管理面」不该由一条读不出来的字段决定。存量条目的归一化由 schema v52
+/// 一次性完成（带任一限制 → `user`，否则 → `admin`），所以老 Key 的管理员行为靠
+/// 迁移保住，不靠读侧兜底。写入侧只产这两个合法值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyRole {
     /// 只能调用模型端点，管理面只读（profiles / plugin-store）或直接 403。
@@ -76,11 +77,16 @@ impl Default for KeyRole {
 }
 
 impl KeyRole {
-    /// 读侧解析：缺失 / 未知值 → `Admin`（兼容老 Key，见类型注释）。
+    /// 读侧解析：缺失 / 未知值 → `User`（fail-closed，见类型注释）。
+    ///
+    /// 兜底成 `Admin` 是升级即提权：库里的 `"role": null`、空串、历史脏值都读不
+    /// 出来，而读不出来不等于「没设限制就该是管理员」。schema v52 会按实际限制把
+    /// 这类条目归一化（受限 → `user`，否则 → `admin`），之后库内只剩两个合法值；
+    /// 这一层兜底只负责「万一还有脏值，别给管理面」。
     pub fn from_stored(value: Option<&str>) -> Self {
         match value.map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("user") => Self::User,
-            _ => Self::Admin,
+            Some(value) if value.eq_ignore_ascii_case("admin") => Self::Admin,
+            _ => Self::User,
         }
     }
 
@@ -491,5 +497,28 @@ pub fn allows_model_or_group(scope: Option<&KeyScope>, model: &str) -> bool {
         scope.allows_routing_group(&group.id, &group.model)
     } else {
         scope.allows_model(model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyRole;
+
+    /// D-04：读侧对「读不出来的 role」一律给最小权限，未知值不再落回管理员。
+    #[test]
+    fn from_stored_is_fail_closed_for_missing_and_unknown_values() {
+        assert_eq!(
+            KeyRole::from_stored(None),
+            KeyRole::User,
+            "缺失 role 必须 fail-closed"
+        );
+        assert_eq!(KeyRole::from_stored(Some("")), KeyRole::User);
+        assert_eq!(KeyRole::from_stored(Some("   ")), KeyRole::User);
+        assert_eq!(KeyRole::from_stored(Some("banana")), KeyRole::User);
+        assert_eq!(KeyRole::from_stored(Some("user")), KeyRole::User);
+        assert_eq!(KeyRole::from_stored(Some("USER")), KeyRole::User);
+        // 显式 admin 仍然认（老 Key 靠 v52 归一化到这里，而不是靠读侧兜底）
+        assert_eq!(KeyRole::from_stored(Some("admin")), KeyRole::Admin);
+        assert_eq!(KeyRole::from_stored(Some(" Admin ")), KeyRole::Admin);
     }
 }

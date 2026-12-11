@@ -219,7 +219,7 @@ fn v51_demotes_legacy_key_restricted_by_allowed_models() {
     );
 
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let key = &stored.as_array().expect("apiKeys 应仍是数组")[0];
@@ -251,7 +251,7 @@ fn v51_keeps_unrestricted_legacy_key_as_admin() {
     );
 
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let keys = stored.as_array().expect("apiKeys 应仍是数组");
@@ -275,7 +275,7 @@ fn v51_does_not_re_promote_key_already_set_to_user() {
     );
 
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let keys = stored.as_array().expect("apiKeys 应仍是数组");
@@ -309,7 +309,7 @@ fn v51_demotes_legacy_key_restricted_by_any_model_side_dimension() {
     );
 
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let keys = stored.as_array().expect("apiKeys 应仍是数组");
@@ -333,7 +333,7 @@ fn v51_demotes_legacy_key_restricted_by_allowed_accounts() {
     );
 
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let key = &stored.as_array().expect("apiKeys 应仍是数组")[0];
@@ -364,7 +364,7 @@ fn v51_demotes_legacy_key_restricted_by_allowed_routing_groups() {
     );
 
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let key = &stored.as_array().expect("apiKeys 应仍是数组")[0];
@@ -403,7 +403,7 @@ fn v51_keeps_legacy_key_as_admin_when_account_and_group_dimensions_are_empty() {
     );
 
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let keys = stored.as_array().expect("apiKeys 应仍是数组");
@@ -502,7 +502,7 @@ fn v51_four_whitelist_dimension_matrix_matches_runtime_is_restricted() {
 
     let conn = v49_db_with_api_keys(&serde_json::Value::Array(items).to_string());
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let keys = stored.as_array().expect("apiKeys 应仍是数组");
@@ -547,7 +547,7 @@ fn v51_account_and_group_matrix_demotes_every_combination() {
     );
 
     migrate(&conn).unwrap();
-    assert_eq!(version(&conn), 51);
+    assert_eq!(version(&conn), SCHEMA_VERSION);
 
     let stored = stored_api_keys(&conn);
     let keys = stored.as_array().expect("apiKeys 应仍是数组");
@@ -563,7 +563,7 @@ fn v51_account_and_group_matrix_demotes_every_combination() {
 
 /// v51（R1）：重跑幂等 —— 第二次跑 v51 不命中任何条目、**一条 UPDATE 都不发**
 /// （用 `total_changes` 断言，比只比字符串更能证明没有重写库），再走一次
-/// `migrate()`（版本已是 51）同样不碰 `apiKeys`。
+/// `migrate()`（版本已是 51 时会补跑 v52）同样不碰 `apiKeys`。
 #[test]
 fn v51_demotion_is_idempotent_and_does_not_rewrite_storage() {
     let conn = v49_db_with_api_keys(
@@ -593,7 +593,7 @@ fn v51_demotion_is_idempotent_and_does_not_rewrite_storage() {
     assert_eq!(
         stored_api_keys(&conn).to_string(),
         after_first,
-        "版本已是 51 时 migrate 不应改写 apiKeys"
+        "版本已是 51 时 migrate 先补跑 v52，仍不应改写 apiKeys"
     );
 }
 
@@ -1016,4 +1016,181 @@ fn v43_to_v44_adds_decode_status_preserving_existing_rows() {
     assert_eq!(tokens, Some(120));
     assert_eq!(ms, Some(600));
     assert_eq!(status, "");
+}
+/// 造一个 v51 库（v52 之前）并把一段 `apiKeys` JSON 放进 `kv`（v52 测试的公共前置）。
+///
+/// 与 [`v49_db_with_api_keys`] 同一形状，只把版本停在本版的前一版 —— D-04 的现场
+/// 正是「库已经停在 51、条目里却是 `null` / 脏值」，所以必须从 51 往上真跑一遍。
+fn v51_db_with_api_keys(api_keys: &str) -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cleaned = 0;
+    for old in 1..=51 {
+        apply_version(&conn, old, &mut cleaned).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 51).unwrap();
+    conn.execute(
+        "INSERT INTO kv(key, value) VALUES ('apiKeys', ?1)",
+        [api_keys],
+    )
+    .unwrap();
+    conn
+}
+
+/// v52（D-04）：`"role": null` 的条目 v50 补不到（它只认「键不存在」），v51 也不管
+/// （只认显式 `admin`），运行时 `from_stored` 于是把它读成管理员 —— 升级即提权。
+/// 本测试钉住归一化：**带任一限制 → `user`**，无限制 → `admin`。
+#[test]
+fn v52_normalizes_null_role_by_the_actual_restrictions() {
+    let conn = v51_db_with_api_keys(
+        r#"[
+            {"id":"k-null-limited","name":"null 但有白名单","key":"enc1:n1",
+             "enabled":true,"createdAt":21,"role":null,"allowedModels":["gpt-4o"]},
+            {"id":"k-null-open","name":"null 且无限制","key":"enc1:n2",
+             "enabled":true,"createdAt":22,"role":null}
+        ]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["role"], "user", "null + 受限必须归一化成 user");
+    assert_eq!(keys[1]["role"], "admin", "null + 无限制保持管理员，别误降权");
+    // 归一化只改 role：其余字段一个都不能丢
+    assert_eq!(keys[0]["id"], "k-null-limited");
+    assert_eq!(keys[0]["name"], "null 但有白名单");
+    assert_eq!(keys[0]["key"], "enc1:n1");
+    assert_eq!(keys[0]["createdAt"], 21);
+    assert_eq!(keys[0]["allowedModels"][0], "gpt-4o");
+}
+
+/// v52（D-04）：`"role": "banana"` 这类**读不出来的值**同样归一化 —— 无限制 →
+/// `admin`（保住「不受限 = 能管」的既有行为），受限 → `user`。空串与非字符串一并
+/// 覆盖：判据是「能不能读成合法角色」，不是「等不等于某个字面量」。
+#[test]
+fn v52_normalizes_unknown_and_empty_roles_by_the_actual_restrictions() {
+    let conn = v51_db_with_api_keys(
+        r#"[
+            {"id":"k-banana-open","name":"脏值 无限制","key":"enc1:b1",
+             "enabled":true,"createdAt":31,"role":"banana"},
+            {"id":"k-banana-limited","name":"脏值 受限","key":"enc1:b2",
+             "enabled":true,"createdAt":32,"role":"banana",
+             "allowedAccounts":["acct-1"]},
+            {"id":"k-empty-limited","name":"空串 受限","key":"enc1:b3",
+             "enabled":true,"createdAt":33,"role":"","maxConcurrent":2},
+            {"id":"k-number","name":"非字符串 role","key":"enc1:b4",
+             "enabled":true,"createdAt":34,"role":1,
+             "allowedRoutingGroups":["g1"]}
+        ]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), 4);
+    assert_eq!(keys[0]["role"], "admin", "未知值 + 无限制 → admin");
+    assert_eq!(keys[1]["role"], "user", "未知值 + 受限 → user");
+    assert_eq!(keys[2]["role"], "user", "空串 + 受限 → user");
+    assert_eq!(keys[3]["role"], "user", "非字符串 role + 受限 → user");
+}
+
+/// v52（D-04）：**显式合法**的 `role` 一个字节都不改 —— 尤其是「`admin` 且受限」
+/// 的条目：那是管理员事后授回的权限，v52 不重跑 v51 的降权（见 `SCHEMA_VERSION`
+/// 的 v52 段）。大小写与两端空白按合法值处理，与 `KeyRole::parse` 同口径。
+#[test]
+fn v52_leaves_explicit_roles_untouched() {
+    let conn = v51_db_with_api_keys(
+        r#"[
+            {"id":"k-admin-limited","name":"管理员事后授权","key":"enc1:a1",
+             "enabled":true,"createdAt":41,"role":"admin",
+             "allowedModels":["gpt-4o"]},
+            {"id":"k-admin-upper","name":"大小写变体","key":"enc1:a2",
+             "enabled":true,"createdAt":42,"role":" Admin "},
+            {"id":"k-user-upper","name":"显式 user","key":"enc1:a3",
+             "enabled":true,"createdAt":43,"role":"USER"}
+        ]"#,
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(
+        keys[0]["role"], "admin",
+        "显式 admin 不能被 v52 降权（那是重新授权）"
+    );
+    assert_eq!(keys[1]["role"], " Admin ", "合法值原样保留，不做规范化重写");
+    assert_eq!(keys[2]["role"], "USER", "显式 user 不动");
+}
+
+/// v52（D-04）：重跑幂等 —— 归一化后再跑不再命中、**一条 UPDATE 都不发**
+/// （`total_changes` 比只比字符串更能证明没有重写库）；版本已到 52 时 `migrate()`
+/// 同样不碰 `apiKeys`。
+#[test]
+fn v52_normalization_is_idempotent_and_does_not_rewrite_storage() {
+    let conn = v51_db_with_api_keys(
+        r#"[{"id":"k-null-limited","key":"enc1:i","enabled":true,"createdAt":51,
+             "role":null,"allowedModels":["gpt-4o"]}]"#,
+    );
+    migrate(&conn).unwrap();
+    let first = stored_api_keys(&conn);
+    assert_eq!(first[0]["role"], "user");
+    let after_first = first.to_string();
+
+    let mut cleaned = 0;
+    let before_changes = conn.total_changes();
+    apply_version(&conn, 52, &mut cleaned).unwrap();
+    assert_eq!(
+        conn.total_changes(),
+        before_changes,
+        "v52 重跑不应写库（条目已是合法值，不再命中）"
+    );
+    assert_eq!(
+        stored_api_keys(&conn).to_string(),
+        after_first,
+        "v52 重跑应保持落盘字节不变"
+    );
+
+    migrate(&conn).unwrap();
+    assert_eq!(
+        stored_api_keys(&conn).to_string(),
+        after_first,
+        "版本已是 52 时 migrate 不应改写 apiKeys"
+    );
+}
+
+/// v52（D-04）：停在 v51 的库能正常升到 52 —— 而 v52 只补这一版、不重跑 v51。
+/// 库里同时放 user / admin / null / 脏值时整链结果要稳定，且 `user_version`
+/// 真的推进到 `SCHEMA_VERSION`。
+#[test]
+fn v52_upgrades_a_database_that_stopped_at_v51() {
+    let conn = v51_db_with_api_keys(
+        r#"[
+            {"id":"k-user","key":"enc1:u","enabled":true,"createdAt":61,
+             "role":"user"},
+            {"id":"k-admin","key":"enc1:A","enabled":true,"createdAt":62,
+             "role":"admin"},
+            {"id":"k-null","key":"enc1:n","enabled":true,"createdAt":63,"role":null,
+             "allowedProviders":["workbuddy"]},
+            {"id":"k-banana","key":"enc1:b","enabled":true,"createdAt":64,
+             "role":"banana"}
+        ]"#,
+    );
+    assert_eq!(version(&conn), 51, "前置：库停在 v52 之前那一版");
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION, "v51 的库必须能升上来");
+
+    let stored = stored_api_keys(&conn);
+    let keys = stored.as_array().expect("apiKeys 应仍是数组");
+    assert_eq!(keys.len(), 4);
+    assert_eq!(keys[0]["role"], "user", "显式 user 不动");
+    assert_eq!(keys[1]["role"], "admin", "显式 admin 不动");
+    assert_eq!(keys[2]["role"], "user", "null + 提供商白名单 → user");
+    assert_eq!(keys[3]["role"], "admin", "未知值 + 无限制 → admin");
 }

@@ -486,13 +486,44 @@ pub fn is_reserved(key: &str) -> bool {
 /// `apiKeys` 键直接返回；JSON 解析失败**不阻断启动**（读侧本来就会退回空表，
 /// 下一次保存会以合法形态覆盖）。重跑时已降权的条目不再命中，落盘字节不变。
 ///
-/// 未覆盖（已知残留，不在本次范围）：
-///   - 读侧对**缺失** `role` 仍兜底 `admin`（配置文件形态 / 旧备份恢复）；
-///     v51 只处理库内已经写成 `admin` 的条目；
-///   - 已经被**修正前**的 v51 跑过一遍（`user_version` 已到 51）的库不会重跑 ——
-///     见上段 S-41 的「不新增 v52」论证；这类库按 `docs/SECURITY-BACKLOG.md`
-///     S-41 的只读检测 SQL 自查后在管理页改角色。
-pub const SCHEMA_VERSION: i64 = 51;
+/// 未覆盖（v51 的已知残留，由下一版收口）：
+///   - 读侧对**缺失** `role` 仍兜底 `admin`（配置文件形态 / 旧备份恢复）；v51 期间
+///     只处理库内已经写成 `admin` 的条目 —— 这一条由 v52 一并收口（见下一段）；
+///   - 已经被**修正前**的 v51 跑过一遍（`user_version` 已到 51）的库不会重跑 v51
+///     —— 见上段 S-41 的「不新增 v52」论证（只针对**重跑降权**）；v52 不重跑
+///     降权，只归一化读不出来的值，两者不是一回事。
+///
+/// ── 版本 52：`role` 的 null / 空串 / 未知值归一化（fail-closed）──────────
+/// 现象（升级兼容复核 D-04，中危）：v50 只补「**键**不存在」的条目（判据是
+/// `!contains_key("role")`），v51 只认显式 `"admin"`。于是三种读不出来的值
+/// 一路 fail-open 到管理面：
+///   · `"role": null` —— 键在，v50 不命中，一条都不补；
+///   · `"role": ""` / 非字符串 —— 既不是 `admin` 也不像 `user`，两版都不碰；
+///   · 手工改坏 / 老备份恢复带回来的任意值（`"banana"`）。
+/// 它们运行时都经 `KeyRole::from_stored` 变成 `Admin`，拿到 `/api/keys`、
+/// `/api/config`、`/api/accounts`、`/api/profiles` 的读写权限。
+///
+/// 纠正方式：对 `kv.apiKeys` 里 **`role` 不是合法值**（`"user"` / `"admin"`，
+/// 大小写不敏感、两端空白不计，与 `KeyRole::parse` 同口径）的条目做一次归一化 ——
+/// **带任一模型侧限制 → `"user"`，否则 → `"admin"`**。判据与运行时同源：
+/// `core::api_keys::key_object_is_restricted`（六维：提供商 / 指定账号 / 路由组 /
+/// 模型白名单、用量限额、并发上限）。受限即最小权限；无限制保持 `admin` 是为了
+/// 不伤既有部署 —— 那批 Key 在升级前本来就能管管理面（旧判据 `is_restricted()`
+/// 为假 = 不受限）。
+///
+/// 与上面 S-41 那段「不新增 v52」不冲突：那里的意思是**不再重跑 v51 的降权**
+/// （重跑会把管理员事后授回的 `admin` 又降回去）。本版只碰**读不出来**的值，
+/// 显式 `"admin"` 的条目一个字节都不改 —— 重新授权不会被覆盖，这是它能作为
+/// 独立一版的前提。
+///
+/// 幂等：归一化后条目就是两个合法值之一，再跑不再命中（一条 UPDATE 都不发）；
+/// 没有 `apiKeys` 键直接返回；JSON 解析失败不阻断启动（与 v50 / v51 同取向）。
+///
+/// 读侧同步收紧：`KeyRole::from_stored` 对缺失 / 未知值改为 `User`。两者是一对 ——
+/// 迁移负责把库内归一化，读侧负责「万一还有脏值，别给管理面」。只改读侧会让所有
+/// 缺 `role` 的老 Key 掉成 `user`（管理面锁死）；只改迁移会让配置文件形态与旧备份
+/// 恢复绕开它。所以两处必须一起改。
+pub const SCHEMA_VERSION: i64 = 52;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1360,6 +1391,9 @@ fn apply_version(
         // v51：把 v50 误升成 admin 的受限老 Key 降回 user（对 kv.apiKeys 的
         // JSON 数据迁移，见 SCHEMA_VERSION 的 v51 段；不是 ALTER TABLE）。
         51 => v51_demote_restricted_admin_api_keys(conn),
+        // v52：把 role 的 null / 空串 / 未知值归一化（受限 → user，否则 → admin；
+        // 对 kv.apiKeys 的 JSON 数据迁移，见 SCHEMA_VERSION 的 v52 段；不是 ALTER）。
+        52 => v52_normalize_api_key_roles(conn),
         // 未知版本：**报错**（理由见上面的函数注释）。正常路径走不到这里 ——
         // `migrate` 的循环上界就是 SCHEMA_VERSION；能走到说明「SCHEMA_VERSION
         // 抬了、这一版的迁移臂没写」。那时必须让整个版本事务回滚、`user_version`
@@ -1472,12 +1506,71 @@ fn v51_demote_restricted_admin_api_keys(conn: &Connection) -> rusqlite::Result<(
 /// v51 用：条目是否**显式**写了 `role=admin`（`user` / 缺 `role` / 未知值 → false）。
 ///
 /// 不把缺失当 admin：v50 已经把缺 `role` 的老条目补成 `admin`，走到 v51 还缺的
-/// 只可能是脏数据；迁移不替脏数据发明角色（读侧兜底为 `admin` 是另一层兼容，
-/// 见 `core::key_scope::KeyRole::from_stored`）。
+/// 只可能是脏数据；迁移不替脏数据发明角色 —— 读侧对这类值已改为 fail-closed
+/// （`User`，见 `core::key_scope::KeyRole::from_stored`），v52 会把它们归一化。
 fn is_admin_role(item: &serde_json::Value) -> bool {
     item.get("role")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|role| role.trim().eq_ignore_ascii_case("admin"))
+}
+
+/// 版本 52：把 `role` 读不出来的条目（`null` / 空串 / 未知值）归一化。
+///
+/// 判据：`role` **不是**合法值（`"user"` / `"admin"`，与 `KeyRole::parse` 同口径）
+/// 才处理 —— 显式写了合法角色的条目一个字节都不改（v51 的降权结果与管理员事后
+/// 授回的 `admin` 都在这一侧）。归一化方向看**实际限制**：
+/// `core::api_keys::key_object_is_restricted` 为真 → `"user"`，否则 → `"admin"`。
+///
+/// 幂等：写完就是两个合法值之一，再跑不再命中；没有 `apiKeys` 键直接返回；JSON
+/// 解析失败不阻断启动（与 `v50_upgrade_api_key_roles` 同取向）。
+fn v52_normalize_api_key_roles(conn: &Connection) -> rusqlite::Result<()> {
+    let stored: Option<String> = conn
+        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&stored) else {
+        return Ok(());
+    };
+    let Some(items) = value.as_array_mut() else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for item in items.iter_mut() {
+        if is_readable_role(&*item) {
+            continue;
+        }
+        // 先做不可变判定，再拿可变借用（与 v51 同一写法）：两个判据都只看字段。
+        let restricted = crate::server::core::api_keys::key_object_is_restricted(&*item);
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        let normalized = if restricted { "user" } else { "admin" };
+        object.insert(
+            "role".to_string(),
+            serde_json::Value::String(normalized.to_string()),
+        );
+        changed = true;
+    }
+    if changed {
+        conn.execute(
+            "UPDATE kv SET value = ?1 WHERE key = 'apiKeys'",
+            [value.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// v52 用：条目的 `role` 是否是**读得出来的合法值**（`"user"` / `"admin"`）。
+///
+/// 与读侧 `KeyRole::parse` 同口径（大小写不敏感、两端空白不计）：读侧认的值，
+/// 迁移就不再碰 —— 归一化只发生在「运行时读不准」的那批条目上，两边不会各写一半。
+fn is_readable_role(item: &serde_json::Value) -> bool {
+    item.get("role")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::server::core::key_scope::KeyRole::parse)
+        .is_some()
 }
 
 /// 版本 49：为 `plugin_store_installs` 补 `archive_sha256`（回滚归档摘要）。

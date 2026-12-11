@@ -23,6 +23,36 @@ fn waiting_message(state: &TaskState) -> String {
     state.waiting_message()
 }
 
+/// ── OEM 归属闸门（D-02）─────────────────────────────────────
+///
+/// `fetch_release` 的**每一条**返回路径都经过这里：不属于 OEM 的发布一律折成
+/// `None` 并记一行日志，绝不进入 `guard.latest`、落盘快照或 `install_downloaded`。
+///
+/// 为什么闸门必须在这里：`build_check_result` 里那道同类判据过滤的是**局部变量**
+/// —— 它能让界面不显示上游版本，却挡不住调用方先把同一份 release 写进内存缓存，
+/// 而容器内更新（`install_downloaded`）只读缓存、不读检查结果。收口点因此上移到
+/// 「进入缓存之前」，展示层那道只剩冗余的身份。
+///
+/// 判定复用 [`version::is_oem_release`]（同时认 `tag_name` / `tag` / `name`）：
+/// 这里拿到的是**官网原始对象**，与 `build_check_result` 手里的归一化对象形状不同，
+/// 两处共用同一个判据才不会分叉成「展示层挡住了、缓存没挡住」。
+fn oem_gate(picked: Option<Value>) -> Option<Value> {
+    let release = picked?;
+    if version::is_oem_release(&release) {
+        return Some(release);
+    }
+    let tag = release
+        .get("tag_name")
+        .or_else(|| release.get("tag"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    logging::log(
+        "[Update]",
+        &format!("忽略非 OEM 发布 {tag}：不进入更新缓存，也不作为可安装目标"),
+    );
+    None
+}
+
 impl UpdateManager {
     /// 官网结果按产物标识隔离；排期与检查使用同一个键。
     pub(super) fn check_key(&self) -> String {
@@ -45,15 +75,30 @@ impl UpdateManager {
         })
     }
 
+    /// 写内存缓存里的那一份 Release —— **唯一**的 `guard.latest` 写入点（D-02）。
+    ///
+    /// 两个来源（本轮刚拉到的、落盘快照恢复的）都从这里进，判据只有一条：不是
+    /// OEM 版本就不进缓存。返回值是过滤后的那一份，调用方拿它去写落盘快照 ——
+    /// 否则会出现「内存里干净、盘上留着脏数据」，下次启动恢复时又把它装回内存。
+    fn store_latest(&self, release: Option<Value>) -> Option<Value> {
+        let gated = oem_gate(release);
+        self.lock().latest = gated.clone();
+        gated
+    }
+
     /// 把落盘的那份 Release 装回内存缓存（版本比较与响应组装都读它）。
     fn restore_release(&self, state: &TaskState) {
-        self.lock().latest = state
-            .value
-            .as_ref()
-            .filter(|_| self.current_channel_result(state))
-            .and_then(|value| value.get("release"))
-            .filter(|value| !value.is_null())
-            .cloned();
+        // 直接赋值会给修复前的快照开一扇后门：那时定向分支不过闸门，盘上可能
+        // 存着上游版本。走 `store_latest` 就把这一种来源也一起挡住。
+        let _ = self.store_latest(
+            state
+                .value
+                .as_ref()
+                .filter(|_| self.current_channel_result(state))
+                .and_then(|value| value.get("release"))
+                .filter(|value| !value.is_null())
+                .cloned(),
+        );
     }
 
     pub fn invalidate_channel(&self) {
@@ -148,7 +193,9 @@ impl UpdateManager {
         let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
         match outcome {
             Ok(release) => {
-                self.lock().latest = release.clone();
+                // 第二道闸门（D-02）：即便 `fetch_release` 的出口被将来的改动
+                // 绕过，进内存缓存的那一份也必须是 OEM 版本 —— 容器内更新只读它。
+                let release = self.store_latest(release);
                 let result = self.build_check_result(current_version);
                 let has_update = result.get("hasUpdate").and_then(Value::as_bool) == Some(true);
                 let latest_version = result
@@ -307,6 +354,9 @@ impl UpdateManager {
                 } else {
                     version::pick_listed_release(items, channels).cloned()
                 };
+                // 第一道闸门（D-02）：先判归属，再「记住这份发布」。非 OEM 的条目
+                // 连校验值都不该被记住，更不该顺着 return 流进 `guard.latest`。
+                let picked = oem_gate(picked);
                 if picked.is_some() || required.is_none() {
                     if let Some(release) = picked.as_ref() {
                         super::integrity::remember_website_release(release, &repository);
@@ -348,6 +398,9 @@ impl UpdateManager {
                 || version::is_prerelease_version(payload["tag_name"].as_str().unwrap_or(""));
             (payload["draft"] != true && channels.accepts(prerelease)).then_some(payload)
         };
+        // 三条分支（指定版本 / beta 列表 / `/releases/latest`）在这里合流，所以闸门
+        // 只需要一个出口：`pick_listed_release` 已挡列表挑选，两条单对象分支由这里挡。
+        let raw = oem_gate(raw);
         if let Some(release) = raw.as_ref() {
             super::integrity::remember_website_release(release, &repository);
         }
@@ -448,4 +501,109 @@ fn release_json(payload: &Value, repository: &str) -> Value {
         "serverBundle": bundle_asset.unwrap_or(Value::Null),
         "serverChecksums": bundle_checksums.unwrap_or(Value::Null),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::installable_cached_release;
+    use super::*;
+
+    /// 上游发布（不是我们的版本）：定向分支与 `/releases/latest` 都会拿到这种对象。
+    fn upstream_release() -> Value {
+        json!({
+            "tag_name": "v3.6.4",
+            "name": "3.6.4",
+            "draft": false,
+            "prerelease": false,
+            "assets": [],
+        })
+    }
+
+    /// 我们的 OEM 发布（`-oem.` 构建标记）。
+    fn oem_release() -> Value {
+        json!({
+            "tag_name": "3.6.4-oem.1",
+            "name": "3.6.4-oem.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [],
+        })
+    }
+
+    /// 管理器只用路径本身（本组用例不落盘读写），不需要真实目录：`new` 只做 join。
+    fn manager() -> UpdateManager {
+        UpdateManager::new(std::env::temp_dir().join("agent2api-update-oem-gate-tests"))
+    }
+
+    /// D-02：非 OEM 发布在入口处折成 `None` —— 原始 GitHub 形状与归一化形状都要认。
+    #[test]
+    fn oem_gate_drops_non_oem_and_keeps_oem_release() {
+        assert!(
+            oem_gate(Some(upstream_release())).is_none(),
+            "上游 v3.6.4 不能通过闸门"
+        );
+        // `build_check_result` 手里的是归一化形状（字段叫 `tag`），同一个判据也要认。
+        assert!(
+            oem_gate(Some(json!({ "tag": "3.6.4" }))).is_none(),
+            "归一化形状的上游版本同样不能通过闸门"
+        );
+        assert!(oem_gate(Some(oem_release())).is_some(), "OEM 发布必须通过闸门");
+        assert!(
+            oem_gate(Some(json!({ "tag": "3.6.4-oem.2" }))).is_some(),
+            "OEM 发布用归一化形状也要通过"
+        );
+        // 没有候选不是错误：它与「被挡住」在上层是同一种处置（无更新）。
+        assert!(oem_gate(None).is_none());
+    }
+
+    /// D-02：`guard.latest` 只装 OEM 版本 —— 容器内更新只读它。
+    #[test]
+    fn store_latest_never_keeps_a_non_oem_release() {
+        let manager = manager();
+        assert!(manager.store_latest(Some(upstream_release())).is_none());
+        assert!(
+            manager.lock().latest.is_none(),
+            "非 OEM 发布不得进入内存缓存"
+        );
+
+        let kept = manager
+            .store_latest(Some(oem_release()))
+            .expect("OEM 发布应进缓存");
+        assert_eq!(kept["tag_name"], "3.6.4-oem.1");
+        // 先把缓存 clone 出来再断言：不在宏里跨着一个 MutexGuard 借引用。
+        let cached = {
+            let guard = manager.lock();
+            guard.latest.clone()
+        };
+        assert_eq!(
+            cached.as_ref().and_then(|value| value["tag_name"].as_str()),
+            Some("3.6.4-oem.1")
+        );
+
+        // 下一轮查到的是上游版本：缓存要被清空，而不是留着上一轮的旧版本蒙混过关。
+        assert!(manager.store_latest(Some(upstream_release())).is_none());
+        assert!(
+            manager.lock().latest.is_none(),
+            "新的非 OEM 结果必须把缓存清掉"
+        );
+    }
+
+    /// D-02 第三道闸门：安装只认 OEM 缓存。判据独立可测（`install_downloaded`
+    /// 需要容器环境，见 mod.rs 里那道闸门的注释），接线在安装入口第一行。
+    #[test]
+    fn install_gate_refuses_non_oem_cached_release() {
+        assert!(
+            installable_cached_release(None),
+            "没有缓存时不在这里拦（后面会报「没有可安装的更新包」）"
+        );
+        assert!(
+            !installable_cached_release(Some(&upstream_release())),
+            "非 OEM 缓存必须拒绝安装"
+        );
+        assert!(
+            installable_cached_release(Some(&oem_release())),
+            "OEM 缓存允许继续"
+        );
+        assert!(!installable_cached_release(Some(&json!({ "tag": "3.6.4" }))));
+    }
 }
