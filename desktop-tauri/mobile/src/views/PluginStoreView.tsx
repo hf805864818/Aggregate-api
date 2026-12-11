@@ -388,12 +388,21 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     if (loading && items.length === 0) {
       return <EmptyBlock icon='cube' title={t('正在读取插件目录…')} />
     }
+    /**
+     * 三态在这里分开：
+     *   · 空目录（200 + `plugins: []`）—— 网关确实没配置任何插件，给「放什么、放哪里」；
+     *   · 目录缺失 / 内置回落 —— 服务端已回落到内置目录，`items` 非空，正常列表；
+     *   · HTTP 错误 —— 上面 `listError` 分支（catalog 的 404 是 `catalog-missing`，
+     *     不会显示「插件不存在或已下架」）。
+     * 空态文案不再说「网关还没有公布任何可安装的插件」：手机端读的是网关容器里的
+     * 目录文件，用户要做的动作是「把文件放进去」，而不是等网关公布。
+     */
     if (items.length === 0) {
       return (
         <EmptyBlock
           icon='cube'
-          title={t('插件目录还是空的')}
-          description={t('网关还没有公布任何可安装的插件')}
+          title={t('商店目录还是空的')}
+          description={t('把插件包与 index.json 放到网关的 plugin-store 目录')}
           action={
             <button
               type='button'

@@ -37,6 +37,14 @@
 //! 归档带有效签名，不静默放行未签名的缓存。缓存没了就明确报「回滚点归档
 //! 不可用」，而不是从目录反推一个包出来。
 //!
+//! ── 目录缺失时回落内置目录 ──────────────────────────────────
+//! `{store_dir}/index.json` 不存在时，[`catalog`] 返回编译进二进制的
+//! [`BUILTIN_CATALOG_JSON`]（`server/assets/plugin-store/index.json`，与
+//! `platform/plugin-store/example/index.json` 同形）。这个回落只解决「商店页
+//! 有没有内容」：内置条目的 `archive` 指向 `packs/`，包不在那儿就装不上，
+//! 说明写在 `summary` / `readme` 里。**文件存在但 `plugins` 为空不回落** ——
+//! 那是用户的明确配置，不能被示例覆盖。
+//!
 //! ── 目录索引的损坏口径 ──────────────────────────────────────
 //! 缺字段的条目**跳过并记日志**，不影响同目录里其它条目（照
 //! `PackRegistry::load` 的既有取向：配置坏了不该让整页不可用）；`index.json`
@@ -46,6 +54,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
 
@@ -56,6 +65,20 @@ use super::install::PackSummary;
 
 /// 目录索引的文件名（相对商店目录）。
 const INDEX_FILE: &str = "index.json";
+/// 内置目录：`{store_dir}/index.json` **不存在**时回落到这一份。
+///
+/// ── 为什么需要内置目录 ─────────────────────────────────────
+/// 手机端（内嵌网关）没有「桌面端手工装示例」那条路：`{config_dir}` 落在应用
+/// 沙箱里，用户不会预先放一份 `index.json`，于是商店页只能拿到空列表 / 报错，
+/// 功能等于没做完。内置目录补的是**可读的条目与安装说明**，不是可安装的包：
+/// `archive` 指向商店目录内的 `packs/`，包不在那儿就装不上，`summary` / `readme`
+/// 写明要放到哪里（见 §7 的用例）。
+///
+/// ── 为什么用 include_str! 而不是常量字符串 ──────────────────
+/// 内容与 `platform/plugin-store/example/index.json` 同形，放在 `server/assets`
+/// 下便于对照与校验；文件被删时编译期就报错，不会等到运行期才发现「内置目录
+/// 是空的」。JSON 只有一份来源，`catalog` 与单测解析的是同一份字节。
+const BUILTIN_CATALOG_JSON: &str = include_str!("../../../../assets/plugin-store/index.json");
 /// 归档缓存目录名（相对商店目录）。
 const ARCHIVES_DIR: &str = "archives";
 /// 覆盖商店目录的环境变量（与 `AGENT2API_PROXY_HOME` 同一取向：只做整体覆盖）。
@@ -225,26 +248,26 @@ fn entry_from_value(value: &Value) -> Option<CatalogEntry> {
     })
 }
 
-/// 读整个目录。文件不存在 = 没配置商店（空目录）；文件损坏 = 空目录 + 日志。
-pub(crate) fn catalog() -> Vec<CatalogEntry> {
-    let path = index_path();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            logging::log("PluginStore", &format!("读不到目录索引（{}）：{error}", path.display()));
-            return Vec::new();
-        }
-    };
-    let value: Value = match serde_json::from_str(&text) {
+/// 内置目录回落只记一次日志。
+///
+/// 目录接口每次刷新都会被重读；文件不存在是**稳定的配置事实**，不是每 5 秒一条
+/// 的新事件。逐次刷日志只会把 `PluginStore` 的排障信息淹掉。
+static BUILTIN_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// 解析一份目录 JSON 文本。损坏 / 缺 `plugins` 一律按空目录处理（只记日志）。
+///
+/// `origin` 只用于日志：文件路径与「内置目录」在这里的区分对调用方没意义，
+/// 但排障时要知道读的是哪一份。
+fn parse_catalog(text: &str, origin: &str) -> Vec<CatalogEntry> {
+    let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
-            logging::log("PluginStore", &format!("目录索引不是合法 JSON，按空目录处理：{error}"));
+            logging::log("PluginStore", &format!("{origin}不是合法 JSON，按空目录处理：{error}"));
             return Vec::new();
         }
     };
     let Some(items) = value.get("plugins").and_then(Value::as_array) else {
-        logging::log("PluginStore", "目录索引缺少 plugins 数组，按空目录处理");
+        logging::log("PluginStore", &format!("{origin}缺少 plugins 数组，按空目录处理"));
         return Vec::new();
     };
     let mut seen = BTreeSet::new();
@@ -264,6 +287,48 @@ pub(crate) fn catalog() -> Vec<CatalogEntry> {
         logging::log("PluginStore", &format!("目录里有 {skipped} 条条目缺字段或不合法，已跳过"));
     }
     out
+}
+
+/// 内置目录的条目（`{store_dir}/index.json` 不存在时用）。
+///
+/// 内置 JSON 解析失败只可能是编译产物坏了（单测 `builtin_entries_parse_like_a_real_catalog`
+/// 守这条），但这里仍按「空目录 + 日志」处理 —— 目录解析的老口径。
+fn builtin_catalog() -> Vec<CatalogEntry> {
+    parse_catalog(BUILTIN_CATALOG_JSON, "内置目录")
+}
+
+/// 读整个目录。
+///
+/// 三态（**顺序就是优先级**）：
+///   1. `index.json` 不存在 → **内置目录**（手机端第一次打开商店靠这一档）；
+///   2. 文件存在但为空目录（`plugins: []`）→ 如实返回空列表，**不**回落内置；
+///   3. 文件损坏 / 缺 `plugins` / 读失败 → 空目录 + 日志（既有口径，不变）。
+///
+/// 第 2 条是必须的：用户明确写了「没有插件」时，塞一份示例条目进去等于改写他的
+/// 配置；内置目录只在**没有配置**时兜底。
+pub(crate) fn catalog() -> Vec<CatalogEntry> {
+    let path = index_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !BUILTIN_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+                logging::log(
+                    "PluginStore",
+                    &format!(
+                        "目录索引不存在（{}），回落到内置目录：只展示示例条目，装包需放进 {}/packs/",
+                        path.display(),
+                        store_dir().display()
+                    ),
+                );
+            }
+            return builtin_catalog();
+        }
+        Err(error) => {
+            logging::log("PluginStore", &format!("读不到目录索引（{}）：{error}", path.display()));
+            return Vec::new();
+        }
+    };
+    parse_catalog(&text, &format!("目录索引（{}）", path.display()))
 }
 
 /// 按 id 找一条。找不到即 404（**目录里没有**这个包）。
@@ -1495,7 +1560,8 @@ mod tests {
     fn unreadable_or_malformed_index_is_an_empty_catalog() {
         let root = store_dir();
         std::fs::create_dir_all(&root).expect("建商店目录");
-        assert!(catalog().is_empty(), "索引不存在 = 空目录（不是错误）");
+        // 「索引不存在」走内置目录，见 catalog_falls_back_to_builtin_when_file_is_missing；
+        // 这条只守「文件在但读不懂」的老口径：坏配置退化成空商店，不是 500。
         std::fs::write(index_path(), "{ this is not json").expect("写坏索引");
         assert!(catalog().is_empty(), "坏索引 = 空目录（不是 panic / 500）");
         std::fs::write(index_path(), "{\"plugins\": 42}").expect("写错形状");
@@ -1633,5 +1699,77 @@ mod tests {
             json!(true),
             "必须显式标出未核对 —— 静默当「无权限」正好是这次要修的毛病"
         );
+    }
+
+    // ── ⑨ 目录缺失 → 内置目录（手机端第一次打开商店）───────────────
+
+    #[test]
+    fn catalog_falls_back_to_builtin_when_file_is_missing() {
+        let root = store_dir();
+        std::fs::create_dir_all(&root).expect("建商店目录");
+        // 前一条用例可能留下索引；这里要的是「文件不存在」这一档。
+        let _ = std::fs::remove_file(index_path());
+
+        let entries = catalog();
+
+        assert!(!entries.is_empty(), "缺 index.json 时应回落到内置目录，而不是空列表");
+        assert!(
+            entries.iter().any(|entry| entry.id == "example-hello"),
+            "内置目录要有 example-hello：{:?}",
+            entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            entries.iter().any(|entry| entry.id == "example-echo"),
+            "内置目录要有 example-echo"
+        );
+        // 详情也走同一份目录：否则列表点得进去、详情却 404。
+        assert!(detail_json("example-hello").is_ok(), "内置条目的详情应可读");
+    }
+
+    #[test]
+    fn empty_catalog_file_is_not_replaced_by_builtin() {
+        let root = store_dir();
+        std::fs::create_dir_all(&root).expect("建商店目录");
+        std::fs::write(index_path(), "{\"plugins\": []}").expect("写空目录");
+
+        let entries = catalog();
+
+        assert!(
+            entries.is_empty(),
+            "文件存在且 plugins 为空 = 用户明确说「没有插件」，不能塞内置条目：{:?}",
+            entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn builtin_entries_parse_like_a_real_catalog() {
+        let entries = builtin_catalog();
+
+        assert_eq!(entries.len(), 2, "内置目录保持与 example/index.json 同形的两条示例");
+        let mut ids = BTreeSet::new();
+        for entry in &entries {
+            assert!(ids.insert(entry.id.clone()), "内置目录 id 不能重复：{}", entry.id);
+            assert_eq!(entry.id, entry.id.to_ascii_lowercase(), "id 必须是小写");
+            assert!(is_sha256_hex(&entry.sha256), "sha256 必须是 64 位十六进制：{}", entry.sha256);
+            assert!(entry.archive.starts_with("packs/"), "内置归档放在 packs/ 下：{}", entry.archive);
+            // 内置目录**不伪造可安装的包**：归档必须落在商店目录内、且此刻不存在，
+            // 这样「安装」会明确失败，用户会去读 readme 里「把包放到 packs/」那段。
+            let archive = archive_path(&entry.archive).expect("内置 archive 必须是商店目录内的路径");
+            assert!(
+                !archive.exists(),
+                "内置目录不能声称归档已存在（会让人以为点一下就能装）：{}",
+                archive.display()
+            );
+            assert!(
+                entry.summary.contains("示例条目"),
+                "summary 要写明这是示例条目：{}",
+                entry.summary
+            );
+            assert!(
+                entry.readme.contains("packs/"),
+                "readme 要写清把包放到 packs/ 才能装：{}",
+                entry.readme
+            );
+        }
     }
 }

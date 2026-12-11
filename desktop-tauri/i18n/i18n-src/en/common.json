@@ -728,6 +728,8 @@
   "插件登录选择字段缺少选项列表": "The plugin's sign-in selection field is missing its option list.",
   "插件目录": "Plugin directory",
   "插件目录还是空的": "The plugin catalog is empty",
+  "商店目录还是空的": "The plugin store directory is still empty",
+  "把插件包与 index.json 放到网关的 plugin-store 目录": "Put the plugin packs and index.json into the gateway's plugin-store directory",
   "插件筛选和操作": "Plugin filters and actions",
   "插件类型": "Plugin types",
   "插件维护任务": "Plugin maintenance tasks",

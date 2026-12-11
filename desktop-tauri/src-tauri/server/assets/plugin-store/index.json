@@ -1,0 +1,26 @@
+{
+  "plugins": [
+    {
+      "id": "example-hello",
+      "name": "示例 · Hello",
+      "version": "0.1.0",
+      "summary": "示例条目：需要把包放到 {store_dir}/packs/ 才能装；内置目录不附带归档。",
+      "readme": "# 示例 · Hello\n\n这是网关的**内置目录**里的示例条目：`{config_dir}/plugin-store/index.json` 不存在时，商店页回落到这一份，所以列表里有它；但归档不在商店目录里，点「安装」会失败。\n\n要真的装上，把示例包放进商店目录的 `packs/` 子目录，再刷新商店：\n\n- 桌面端：`~/.agent2api/plugin-store/packs/example-hello-0.1.0.zip`\n- 手机端：本机网关数据目录下的 `plugin-store/packs/`（路径写法见 `platform/plugin-store/README.md` 的「手机端 / 内嵌网关怎么用」）\n\n包内文件：`pack.json`、`wasm.json`、`plugin.wasm`；能力声明：无（`requires: []`）；签名：无。\n\n想放自己的包：把 zip 放进 `packs/`，再在 `index.json` 里写一条同样形状的条目（`sha256` 照 `shasum -a 256` 的结果填）。",
+      "archive": "packs/example-hello-0.1.0.zip",
+      "sha256": "6e06d24bb624dde7709d2a2e5439c62747a2cad7829bd82700cdf6f37ed4191d",
+      "permissions": []
+    },
+    {
+      "id": "example-echo",
+      "name": "示例 · Echo",
+      "version": "0.2.1",
+      "summary": "示例条目：声明一项宿主能力（clock.v1），同样需要先把包放进 {store_dir}/packs/。",
+      "readme": "# 示例 · Echo\n\n比 `example-hello` 多一步：`wasm.json` 里声明了 `clock.v1`，所以目录条目的 `permissions` 必须包含它 —— 商店只允许「目录多报」，不允许「包内有能力但目录没写」。\n\n同样是**内置目录的示例条目**：归档不在商店目录里就装不上。把 `example-echo-0.2.1.zip` 放进 `{store_dir}/packs/`，再刷新商店。\n\n包内文件：`pack.json`、`wasm.json`、`plugin.wasm`；能力声明：`clock.v1`（不联网）；签名：无。",
+      "archive": "packs/example-echo-0.2.1.zip",
+      "sha256": "131e0d37e878498df6cf40dbbd79f7334a8c71c75a28770b67a3463ded7d8151",
+      "permissions": [
+        "clock.v1"
+      ]
+    }
+  ]
+}

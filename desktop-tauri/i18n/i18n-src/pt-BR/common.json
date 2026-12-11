@@ -728,6 +728,8 @@
   "插件登录选择字段缺少选项列表": "O campo de seleção de login do plugin não tem uma lista de opções.",
   "插件目录": "Diretório de plugins",
   "插件目录还是空的": "O catálogo de plugins está vazio",
+  "商店目录还是空的": "O diretório da loja de plugins ainda está vazio",
+  "把插件包与 index.json 放到网关的 plugin-store 目录": "Coloque os pacotes de plugins e o index.json no diretório plugin-store do gateway",
   "插件筛选和操作": "Filtros e ações de plugins",
   "插件类型": "Tipos de plugin",
   "插件维护任务": "Tarefas de manutenção de plugins",
