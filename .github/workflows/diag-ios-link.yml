@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# 诊断 v3：验证「最终可用的链接参数」。
-# 两个候选库都测：ios-real-lib（stable/LLVM23 编的旧库）与 libagent2api_server.a-macos-26（1.92/LLVM21）。
+# 诊断 v4：只想确认「A 命令怎么写才能过」——A 是空 C 源（无 _main），
+# 分别测 dynamic_lookup / 框架 / 两者都不加。
 name: diag-ios-link
 
 on:
@@ -14,22 +14,11 @@ permissions:
 
 jobs:
   diag:
-    name: ios-link-diag (macos-26)
+    name: ios-link-diag-a-variants (macos-26)
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
-      - name: 0 · 环境
-        run: |
-          set -uo pipefail
-          set +e
-          echo "runner=$RUNNER_NAME arch=$RUNNER_ARCH"
-          sw_vers
-          xcodebuild -version
-          xcrun ld -v
-          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-path)"
-          echo "SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)"
-
-      - name: 1 · 取两个候选库
+      - name: 0 · 取库
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -37,112 +26,80 @@ jobs:
           set -uo pipefail
           set +e
           mkdir -p in
-          : > found.txt
-          for NAME in ios-real-lib libagent2api_server.a-macos-26; do
-            echo "===== ${NAME} ====="
-            gh api "repos/${REPO}/actions/artifacts?per_page=100&name=${NAME}" > "art-${NAME}.json" 2> "art-${NAME}.err"
-            ID=$(jq -r '[.artifacts[] | select(.expired == false) | select(.workflow_run.head_branch == "main")] | sort_by(.created_at) | reverse | .[0].id // empty' "art-${NAME}.json")
-            [ -n "${ID}" ] || { echo "没找到"; continue; }
-            jq -r --argjson id "${ID}" '.artifacts[] | select(.id == $id) | "created=\(.created_at) zip=\(.size_in_bytes) run=\(.workflow_run.id)"' "art-${NAME}.json"
-            mkdir -p "in/${NAME}"
-            gh api "repos/${REPO}/actions/artifacts/${ID}/zip" > "in/${NAME}/art.zip" 2> "in/${NAME}/dl.err"
-            unzip -q -o "in/${NAME}/art.zip" -d "in/${NAME}"
-            LIB=$(find "in/${NAME}" -type f -name '*.a' | head -n 1)
-            [ -n "${LIB}" ] || { echo "没有 .a"; continue; }
-            SHA=$(shasum -a 256 "$LIB" | cut -d' ' -f1)
-            echo "lib=${LIB} bytes=$(wc -c < "$LIB") sha256=${SHA}"
-            printf '%s\t%s\t%s\n' "${NAME}" "${LIB}" "${SHA}" >> found.txt
-          done
-          cat found.txt
+          gh api "repos/${REPO}/actions/artifacts?per_page=100&name=ios-real-lib" > art.json
+          ID=$(jq -r '[.artifacts[] | select(.expired == false) | select(.workflow_run.head_branch == "main")] | sort_by(.created_at) | reverse | .[0].id // empty' art.json)
+          echo "artifact id=${ID}"
+          gh api "repos/${REPO}/actions/artifacts/${ID}/zip" > in/art.zip
+          unzip -q -o in/art.zip -d in
+          LIB=$(find in -type f -name '*.a' | head -n 1)
+          cp "$LIB" lib.a
+          echo "lib=${LIB} bytes=$(wc -c < lib.a) sha=$(shasum -a 256 lib.a | cut -d' ' -f1)"
 
-      - name: 2 · 四组链接实验（每个库都跑）
+      - name: 1 · A 的三种写法
         run: |
           set -uo pipefail
           set +e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          printf 'int main(void){return 0;}\n' > main.c
+          L="$PWD/lib.a"
           : > rc.txt
-
           run_test() {
             local name="$1"; shift
             local out="test-${name}.out" err="test-${name}.err"
             echo "===== TEST ${name} ====="
-            printf 'cmd:'; printf ' %q' "$@"; printf '\n'
+            printf '+'; printf ' %q' "$@"; printf '\n'
             "$@" > "$out" 2> "$err"
             local rc=$?
-            echo "exit=${rc}  stderr 行数=$(wc -l < "$err")"
-            echo "--- stderr 去掉 version 警告后 ---"
-            grep -v "was built for newer 'iOS' version" "$err" | sed -n '1,60p'
-            echo "--- stderr 尾部 ---"
-            tail -n 5 "$err"
+            echo "exit=${rc}  stderr=$(wc -l < "$err") 行"
+            grep -v "was built for newer" "$err" | sed -n '1,30p'
             printf '%s\t%s\n' "$name" "$rc" >> rc.txt
             return 0
           }
 
-          while IFS=$'\t' read -r NAME LIB SHA; do
-            echo "################ ${NAME}（${SHA}）################"
-            cp "$LIB" "lib-${NAME}.a"
-            L="$PWD/lib-${NAME}.a"
-            echo "bytes=$(wc -c < "$L")"
+          # A1：空 C 源 + dynamic_lookup（无 _main，应能过）
+          run_test A1 xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
+            -Wl,-force_load,"$L" -Wl,-undefined,dynamic_lookup -o /dev/null -x c /dev/null
 
-            # A：pick-lib 原样（空 C 源、无 _main、无框架）
-            run_test "A_${NAME}" xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
-              -Wl,-force_load,"$L" -o /dev/null -x c /dev/null
+          # A2：空 C 源 + App 框架（无 _main，预计只差 _main）
+          run_test A2 xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
+            -Wl,-force_load,"$L" -lc++ \
+            -framework Security -framework CoreFoundation -framework SystemConfiguration \
+            -o /dev/null -x c /dev/null
 
-            # B：main + dynamic_lookup（pick-lib 的判据）
-            run_test "B_${NAME}" xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
-              -Wl,-force_load,"$L" -Wl,-undefined,dynamic_lookup -o /dev/null main.c
+          # A3：空 C 源 + 框架 + dynamic_lookup
+          run_test A3 xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
+            -Wl,-force_load,"$L" -Wl,-undefined,dynamic_lookup -lc++ \
+            -framework Security -framework CoreFoundation -framework SystemConfiguration \
+            -o /dev/null -x c /dev/null
 
-            # APP：main + App 目标现有的 OTHER_LDFLAGS（-lc++ / Security / CoreFoundation / SystemConfiguration），
-            #      不用 dynamic_lookup —— 这是「真 App 链接」的等价复现
-            run_test "APP_${NAME}" xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
-              -Wl,-force_load,"$L" -lc++ \
-              -framework Security -framework CoreFoundation -framework SystemConfiguration \
-              -o /dev/null main.c
-
-            # R：ld -r，补上 Xcode 26 ld 必需的 -platform_version
-            run_test "R_${NAME}" xcrun ld -r -arch arm64 -platform_version ios 15.0 15.0 \
-              -syslibroot "$SDK" -o "/tmp/reloc-${NAME}.o" "$L"
-            ls -l "/tmp/reloc-${NAME}.o" 2>&1 || true
-          done < found.txt
-
-          echo "===== 汇总 ====="
           cat rc.txt
 
-      - name: 3 · summary
+      - name: 2 · summary
         if: always()
         run: |
           set -uo pipefail
           set +e
           {
-            echo "## diag-ios-link v3（${RUNNER_NAME}）"
-            echo ""
-            while IFS=$'\t' read -r NAME LIB SHA; do
-              echo "- ${NAME}: sha256=\`${SHA}\` bytes=$(wc -c < "$LIB")"
-            done < found.txt 2>/dev/null
+            echo "## A 的三种写法"
             echo ""
             echo "| test | exit |"
             echo "|---|---:|"
             while IFS=$'\t' read -r N R; do echo "| ${N} | ${R} |"; done < rc.txt 2>/dev/null
-            echo ""
             for f in test-*.err; do
               [ -f "$f" ] || continue
               echo "<details><summary>${f}</summary>"
-              echo ""
               echo '```'
-              grep -v "was built for newer 'iOS' version" "$f" | sed -n '1,40p'
+              grep -v "was built for newer" "$f" | sed -n '1,30p'
               echo '```'
               echo "</details>"
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 4 · 上传日志
+      - name: 3 · 日志
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: diag-ios-link-logs-v3
+          name: diag-ios-link-logs-v4
           path: |
-            found.txt
             rc.txt
             test-*.out
             test-*.err
