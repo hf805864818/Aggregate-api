@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# 临时诊断 workflow（分支 diag/ios-link 专用，不改 main 源码）。
-# v2：修掉 bash -e 提前中断（GitHub 默认 /bin/bash -e），并加三种 strip 变体验证修复路径。
+# 诊断 v3：验证「最终可用的链接参数」。
+# 两个候选库都测：ios-real-lib（stable/LLVM23 编的旧库）与 libagent2api_server.a-macos-26（1.92/LLVM21）。
 name: diag-ios-link
 
 on:
@@ -18,34 +18,18 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
-      - name: 0 · runner 身份与工具链版本
+      - name: 0 · 环境
         run: |
           set -uo pipefail
           set +e
-          echo "runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"
-          sw_vers 2>&1 || true
-          uname -a 2>&1 || true
-          echo "--- xcodebuild -version ---"
-          xcodebuild -version 2>&1
-          echo "--- xcode-select -p ---"
-          xcode-select -p 2>&1
-          echo "--- xcrun clang --version ---"
-          xcrun clang --version 2>&1
-          echo "--- xcrun ld -v ---"
-          xcrun ld -v 2>&1
-          echo "--- SDK ---"
-          xcrun --sdk iphoneos --show-sdk-path 2>&1
-          xcrun --sdk iphoneos --show-sdk-version 2>&1
-          echo "--- xcrun 里的工具位置 ---"
-          for t in nm llvm-nm llvm-objcopy llvm-strip llvm-dwarfdump dwarfdump ar libtool lipo otool ld strip; do
-            printf '%-14s %s\n' "$t" "$(xcrun --find "$t" 2>/dev/null || echo '(not found)')"
-          done
-          echo "--- xcrun llvm-nm --version ---"
-          xcrun llvm-nm --version 2>&1 | head -n 3
-          echo "--- rustup 已有工具链 ---"
-          rustup toolchain list 2>&1 || true
+          echo "runner=$RUNNER_NAME arch=$RUNNER_ARCH"
+          sw_vers
+          xcodebuild -version
+          xcrun ld -v
+          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)"
 
-      - name: 1 · 取最近的真库 artifact（三个候选名都试）
+      - name: 1 · 取两个候选库
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -54,100 +38,29 @@ jobs:
           set +e
           mkdir -p in
           : > found.txt
-          for NAME in ios-real-lib libagent2api_server.a libagent2api_server.a-macos-26; do
-            echo "===== artifact: ${NAME} ====="
-            if ! gh api "repos/${REPO}/actions/artifacts?per_page=100&name=${NAME}" > "art-${NAME}.json" 2> "art-${NAME}.err"; then
-              echo "列 artifact 失败："
-              head -n 20 "art-${NAME}.err"
-              continue
-            fi
+          for NAME in ios-real-lib libagent2api_server.a-macos-26; do
+            echo "===== ${NAME} ====="
+            gh api "repos/${REPO}/actions/artifacts?per_page=100&name=${NAME}" > "art-${NAME}.json" 2> "art-${NAME}.err"
             ID=$(jq -r '[.artifacts[] | select(.expired == false) | select(.workflow_run.head_branch == "main")] | sort_by(.created_at) | reverse | .[0].id // empty' "art-${NAME}.json")
-            if [ -z "${ID}" ]; then
-              echo "没有未过期的 main artifact"
-              continue
-            fi
-            jq -r --argjson id "${ID}" '.artifacts[] | select(.id == $id) | "选中 run=\(.workflow_run.id) created=\(.created_at) zip_bytes=\(.size_in_bytes) head=\(.workflow_run.head_sha[0:8])"' "art-${NAME}.json"
+            [ -n "${ID}" ] || { echo "没找到"; continue; }
+            jq -r --argjson id "${ID}" '.artifacts[] | select(.id == $id) | "created=\(.created_at) zip=\(.size_in_bytes) run=\(.workflow_run.id)"' "art-${NAME}.json"
             mkdir -p "in/${NAME}"
-            if ! gh api "repos/${REPO}/actions/artifacts/${ID}/zip" > "in/${NAME}/art.zip" 2> "in/${NAME}/dl.err"; then
-              echo "下载失败："
-              head -n 20 "in/${NAME}/dl.err"
-              continue
-            fi
-            unzip -q -o "in/${NAME}/art.zip" -d "in/${NAME}" || true
+            gh api "repos/${REPO}/actions/artifacts/${ID}/zip" > "in/${NAME}/art.zip" 2> "in/${NAME}/dl.err"
+            unzip -q -o "in/${NAME}/art.zip" -d "in/${NAME}"
             LIB=$(find "in/${NAME}" -type f -name '*.a' | head -n 1)
-            if [ -z "${LIB}" ]; then
-              echo "zip 里没有 .a："
-              find "in/${NAME}" -maxdepth 3 -type f -exec ls -l {} \;
-              continue
-            fi
+            [ -n "${LIB}" ] || { echo "没有 .a"; continue; }
             SHA=$(shasum -a 256 "$LIB" | cut -d' ' -f1)
             echo "lib=${LIB} bytes=$(wc -c < "$LIB") sha256=${SHA}"
             printf '%s\t%s\t%s\n' "${NAME}" "${LIB}" "${SHA}" >> found.txt
           done
-          echo "===== found.txt ====="
           cat found.txt
 
-      - name: 2 · 归档体检（file / lipo / otool / ar / Apple nm / rust llvm-nm）
+      - name: 2 · 四组链接实验（每个库都跑）
         run: |
           set -uo pipefail
           set +e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK=${SDK}"
-          if [ ! -s found.txt ]; then echo "没有拿到任何 artifact，后续步骤跳过"; exit 0; fi
-          echo "===== 安装 rust 1.92 llvm-tools（与编库声明同一套 LLVM）====="
-          rustup toolchain install 1.92 --profile minimal 2>&1 | tail -n 3
-          rustup component add llvm-tools-preview --toolchain 1.92 2>&1 | tail -n 3
-          RS=$(rustc +1.92 --print sysroot 2>/dev/null || rustc --print sysroot)
-          HT=$(rustc +1.92 -vV 2>/dev/null | sed -n 's/^host: //p')
-          RNM="${RS}/lib/rustlib/${HT}/bin/llvm-nm"
-          echo "rust sysroot=${RS} host=${HT}"
-          ls -l "${RNM}"
-          echo "===== 逐个归档体检 ====="
-          while IFS=$'\t' read -r NAME LIB SHA; do
-            echo "############ ${NAME} ############"
-            echo "lib=${LIB} bytes=$(wc -c < "$LIB") sha256=${SHA}"
-            echo "--- file ---"
-            file "$LIB"
-            echo "--- lipo -info ---"
-            lipo -info "$LIB"
-            echo "--- otool -h（前 24 行）---"
-            xcrun otool -h "$LIB" 2>&1 | head -n 24
-            echo "--- ar -t 成员数 ---"
-            ar -t "$LIB" 2>&1 | wc -l
-            echo "--- ar -t 前 8 个成员 ---"
-            ar -t "$LIB" 2>&1 | head -n 8
-            echo "--- xcrun nm -gU ---"
-            xcrun nm -gU "$LIB" > "nm-apple-${NAME}.txt" 2> "nm-apple-${NAME}.err"
-            RC=$?
-            echo "exit=${RC}  stdout 行数=$(wc -l < "nm-apple-${NAME}.txt")  stderr 行数=$(wc -l < "nm-apple-${NAME}.err")"
-            echo "--- xcrun nm stderr（前 6 行）---"
-            sed -n '1,6p' "nm-apple-${NAME}.err"
-            echo "--- rust llvm-nm -gU ---"
-            if [ -x "${RNM}" ]; then
-              "${RNM}" -gU "$LIB" > "nm-rust-${NAME}.txt" 2> "nm-rust-${NAME}.err"
-              RC2=$?
-              echo "exit=${RC2}  stdout 行数=$(wc -l < "nm-rust-${NAME}.txt")  stderr 行数=$(wc -l < "nm-rust-${NAME}.err")"
-              echo "--- rust llvm-nm stderr（前 6 行）---"
-              sed -n '1,6p' "nm-rust-${NAME}.err"
-              echo "--- 关键符号 ---"
-              grep -E '_agent2api_(start|stop|is_running)|agent2api_is_placeholder_stub' "nm-rust-${NAME}.txt" 2>/dev/null | head -n 10
-            else
-              echo "(skip：没有 rust llvm-nm)"
-            fi
-          done < found.txt
-
-      - name: 3 · A/B/C/D 四条链接 + strip 变体 + 补充探针
-        if: always()
-        run: |
-          set -uo pipefail
-          set +e
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          if [ ! -s found.txt ]; then echo "没有 artifact，跳过"; exit 0; fi
-          LIB=$(awk -F'\t' '$1=="ios-real-lib"{print $2}' found.txt | head -n 1)
-          [ -n "${LIB:-}" ] || LIB=$(awk -F'\t' 'NR==1{print $2}' found.txt)
-          cp "$LIB" ./lib.a
-          LIB="$PWD/lib.a"
-          echo "被测库：${LIB} bytes=$(wc -c < "$LIB")"
+          printf 'int main(void){return 0;}\n' > main.c
           : > rc.txt
 
           run_test() {
@@ -158,148 +71,80 @@ jobs:
             "$@" > "$out" 2> "$err"
             local rc=$?
             echo "exit=${rc}  stderr 行数=$(wc -l < "$err")"
-            echo "--- stderr（完整，最多 200 行）---"
-            sed -n '1,200p' "$err"
-            echo "--- stdout（前 10 行）---"
-            sed -n '1,10p' "$out"
+            echo "--- stderr 去掉 version 警告后 ---"
+            grep -v "was built for newer 'iOS' version" "$err" | sed -n '1,60p'
+            echo "--- stderr 尾部 ---"
+            tail -n 5 "$err"
             printf '%s\t%s\n' "$name" "$rc" >> rc.txt
             return 0
           }
 
-          printf 'int main(void){return 0;}\n' > main.c
+          while IFS=$'\t' read -r NAME LIB SHA; do
+            echo "################ ${NAME}（${SHA}）################"
+            cp "$LIB" "lib-${NAME}.a"
+            L="$PWD/lib-${NAME}.a"
+            echo "bytes=$(wc -c < "$L")"
 
-          # A：pick-lib 原样命令（空 C 源，无 _main）
-          run_test A xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
-            -Wl,-force_load,"$LIB" -o /dev/null -x c /dev/null
+            # A：pick-lib 原样（空 C 源、无 _main、无框架）
+            run_test "A_${NAME}" xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
+              -Wl,-force_load,"$L" -o /dev/null -x c /dev/null
 
-          # B：补 main + dynamic_lookup（真正的判别项）
-          run_test B xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
-            -Wl,-force_load,"$LIB" -Wl,-undefined,dynamic_lookup -o /dev/null main.c
+            # B：main + dynamic_lookup（pick-lib 的判据）
+            run_test "B_${NAME}" xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
+              -Wl,-force_load,"$L" -Wl,-undefined,dynamic_lookup -o /dev/null main.c
 
-          # C：relocatable 链接（临时输出文件）
-          run_test C xcrun ld -r -arch arm64 -syslibroot "$SDK" -o /tmp/diag-reloc.o "$LIB"
-          # C2：完全按任务原文 -o /dev/null
-          run_test C2 xcrun ld -r -arch arm64 -syslibroot "$SDK" -o /dev/null "$LIB"
+            # APP：main + App 目标现有的 OTHER_LDFLAGS（-lc++ / Security / CoreFoundation / SystemConfiguration），
+            #      不用 dynamic_lookup —— 这是「真 App 链接」的等价复现
+            run_test "APP_${NAME}" xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
+              -Wl,-force_load,"$L" -lc++ \
+              -framework Security -framework CoreFoundation -framework SystemConfiguration \
+              -o /dev/null main.c
 
-          # G：单个成员对象的 -r 链接（定位是否某个 .o 单独中毒）
-          FIRST=$(ar -t "$LIB" | head -n 1)
-          echo "第一个成员：${FIRST}"
-          mkdir -p objx
-          ( cd objx && ar x "$LIB" "$FIRST" )
-          ONEOBJ="$PWD/objx/${FIRST}"
-          ls -l "$ONEOBJ"
-          if [ -f "$ONEOBJ" ]; then
-            echo "--- 单个对象 otool -l 摘要 ---"
-            xcrun otool -l "$ONEOBJ" 2>&1 | grep -E 'LC_BUILD_VERSION|LC_VERSION_MIN|platform|minos|sdk' | head -n 12
-            echo "--- 单个对象 xcrun nm ---"
-            xcrun nm -gU "$ONEOBJ" > nm-one.out 2> nm-one.err
-            echo "exit=$?  stderr 行数=$(wc -l < nm-one.err)"
-            sed -n '1,10p' nm-one.err
-            run_test G xcrun ld -r -arch arm64 -syslibroot "$SDK" -o /dev/null "$ONEOBJ"
-          fi
+            # R：ld -r，补上 Xcode 26 ld 必需的 -platform_version
+            run_test "R_${NAME}" xcrun ld -r -arch arm64 -platform_version ios 15.0 15.0 \
+              -syslibroot "$SDK" -o "/tmp/reloc-${NAME}.o" "$L"
+            ls -l "/tmp/reloc-${NAME}.o" 2>&1 || true
+          done < found.txt
 
-          # H：bundle 链接（dynamic_lookup，不需要 _main）
-          run_test H xcrun clang -bundle -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
-            -Wl,-undefined,dynamic_lookup -Wl,-force_load,"$LIB" -o /tmp/diag.bundle
-
-          # 三种 strip 变体：都对副本动手，然后重跑 B
-          RS=$(rustc +1.92 --print sysroot 2>/dev/null || rustc --print sysroot)
-          HT=$(rustc +1.92 -vV 2>/dev/null | sed -n 's/^host: //p')
-          OBJCOPY=""
-          if [ -x "${RS}/lib/rustlib/${HT}/bin/llvm-objcopy" ]; then
-            OBJCOPY="${RS}/lib/rustlib/${HT}/bin/llvm-objcopy"
-          fi
-          [ -n "${OBJCOPY}" ] || OBJCOPY=$(xcrun --find llvm-objcopy 2>/dev/null || true)
-          LLVMSTRIP=""
-          if [ -x "${RS}/lib/rustlib/${HT}/bin/llvm-strip" ]; then
-            LLVMSTRIP="${RS}/lib/rustlib/${HT}/bin/llvm-strip"
-          fi
-          echo "objcopy=${OBJCOPY}  llvm-strip=${LLVMSTRIP}"
-
-          strip_and_test() {
-            local tag="$1"; shift
-            cp "$LIB" "lib-${tag}.a"
-            local before after rc
-            before=$(wc -c < "lib-${tag}.a")
-            echo "===== STRIP ${tag}: $* ====="
-            "$@" "lib-${tag}.a" > "strip-${tag}.out" 2> "strip-${tag}.err"
-            rc=$?
-            after=$(wc -c < "lib-${tag}.a")
-            echo "strip exit=${rc}  大小：${before} -> ${after}"
-            echo "--- strip stderr（前 20 行）---"
-            sed -n '1,20p' "strip-${tag}.err"
-            xcrun nm -gU "lib-${tag}.a" > "nm-strip-${tag}.txt" 2> "nm-strip-${tag}.err"
-            echo "apple nm exit=$?  stderr 行数=$(wc -l < "nm-strip-${tag}.err")"
-            sed -n '1,6p' "nm-strip-${tag}.err"
-            run_test "B_${tag}" xcrun clang -arch arm64 -mios-version-min=15.0 -isysroot "$SDK" \
-              -Wl,-force_load,"$PWD/lib-${tag}.a" -Wl,-undefined,dynamic_lookup -o /dev/null main.c
-          }
-
-          if [ -n "${OBJCOPY}" ]; then
-            strip_and_test objcopy "$OBJCOPY" --strip-debug
-          fi
-          strip_and_test applestrip xcrun strip -S
-          if [ -n "${LLVMSTRIP}" ]; then
-            strip_and_test llvmstrip "$LLVMSTRIP" --strip-debug
-          fi
-
-          echo "===== exit code 汇总 ====="
+          echo "===== 汇总 ====="
           cat rc.txt
 
-      - name: 4 · 写入 job summary
+      - name: 3 · summary
         if: always()
         run: |
           set -uo pipefail
           set +e
           {
-            echo "## diag-ios-link（${RUNNER_NAME} / ${RUNNER_ARCH}）"
+            echo "## diag-ios-link v3（${RUNNER_NAME}）"
             echo ""
-            if [ -s found.txt ]; then
-              echo "### artifact"
-              while IFS=$'\t' read -r NAME LIB SHA; do
-                echo "- ${NAME}: bytes=$(wc -c < "$LIB"), sha256=\`${SHA}\`"
-              done < found.txt
-              echo ""
-            fi
-            echo "### exit code"
+            while IFS=$'\t' read -r NAME LIB SHA; do
+              echo "- ${NAME}: sha256=\`${SHA}\` bytes=$(wc -c < "$LIB")"
+            done < found.txt 2>/dev/null
             echo ""
             echo "| test | exit |"
             echo "|---|---:|"
-            if [ -s rc.txt ]; then
-              while IFS=$'\t' read -r N R; do echo "| ${N} | ${R} |"; done < rc.txt
-            fi
+            while IFS=$'\t' read -r N R; do echo "| ${N} | ${R} |"; done < rc.txt 2>/dev/null
             echo ""
-            echo "### stderr 前 40 行"
             for f in test-*.err; do
               [ -f "$f" ] || continue
-              echo ""
-              echo "<details><summary>${f}（前 40 行，共 $(wc -l < "$f") 行）</summary>"
+              echo "<details><summary>${f}</summary>"
               echo ""
               echo '```'
-              sed -n '1,40p' "$f"
+              grep -v "was built for newer 'iOS' version" "$f" | sed -n '1,40p'
               echo '```'
-              echo ""
               echo "</details>"
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 5 · 上传完整日志
+      - name: 4 · 上传日志
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: diag-ios-link-logs
+          name: diag-ios-link-logs-v3
           path: |
             found.txt
             rc.txt
             test-*.out
             test-*.err
-            strip-*.out
-            strip-*.err
-            nm-*.txt
-            nm-*.err
-            nm-one.out
-            nm-one.err
-            art-*.json
           retention-days: 7
           if-no-files-found: warn
-          overwrite: true
