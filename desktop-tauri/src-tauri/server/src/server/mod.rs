@@ -401,6 +401,17 @@ impl ServerState {
         // 于是库里还没配置时（迁移尚未跑、或全新安装）读到的是与改造前一致的
         // 结果 —— 老用户升级后第一次启动拿到的就是他真正的旧配置，
         // 下面日志裁剪天数与旧文件候选目录才不会用错值。
+        // A2A：把库交给 `access`——面板会话、管理员注册状态、ALTCHA 密钥都住在那里。
+        //
+        // 之前这条只有桌面壳（`backend.rs`）与 headless（`bin/agent2api-server.rs`）
+        // 各调一次，**内嵌形态（iOS / Android staticlib）从来没调过**，于是
+        // `access::db()` 恒为 `None`：`kv_get` 读不到 `panelAltchaSecret`，ALTCHA
+        // 每次调用都重新随机生成密钥 → 签发用 S1、校验用 S2 → 手机上的
+        // 「首次创建管理员账号」恒报「机器人校验无效，请刷新页面重试」；
+        // 即便验证码放行，`setup_admin` 也会因为拿不到库而返回 500。
+        // 放在这里而不是各入口，是因为 `bootstrap` 是三种形态共同的那一段；
+        // `attach_db` 内部是 `OnceLock::set(...).ok()`，桌面/headless 的第二次调用自动空操作。
+        crate::server::access::attach_db(db.clone());
         let snapshot = config::init(db.clone());
         core::task_state::install(db.clone());
         core::upstream_versions::install(db.clone());
