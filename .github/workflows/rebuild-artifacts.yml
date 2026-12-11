@@ -27,11 +27,15 @@ jobs:
         with:
           node-version: '22'
 
+      # 与 frontend-artifacts 门禁同款：**必须先装 ui-kit**。岛构建以源码方式接入它
+      # （vite alias → ../ui-kit/src），漏装会让 @base-ui 的类型解析成 any，
+      # 报出来是一屏 TS7006 implicit any，真正原因是依赖没装全。
       - name: 安装依赖
         run: |
-          npm --prefix desktop-tauri/ui-islands ci --replace-registry-host=always
-          npm --prefix desktop-tauri/mobile ci --replace-registry-host=always
-          npm --prefix desktop-tauri/i18n ci --replace-registry-host=always || true
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/ui-islands ci
+          npm --prefix desktop-tauri/mobile ci
+          npm --prefix desktop-tauri/i18n ci
 
       - name: 重建产物
         run: |
