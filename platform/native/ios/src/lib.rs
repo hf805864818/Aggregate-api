@@ -8,8 +8,8 @@
 //! LocalGatewayPlugin.swift   Capacitor 桥（start / stop / status）
 //!         │  LocalGateway.start(home:ui:port:)   后台队列上同步等待
 //!         ▼
-//! LocalGateway.swift         @_silgen_name 三个 C 符号 + 错误码 → 文案
-//!         │  agent2api_{start,stop,is_running}
+//! LocalGateway.swift         @_silgen_name 四个 C 符号 + 错误码 → 文案
+//!         │  agent2api_{start,stop,is_running,capability}
 //!         ▼
 //! libagent2api_server.a      ← 本文件：只做生命周期，不含业务代码
 //!         │
@@ -37,7 +37,7 @@
 //!    `catch_unwind` 根本不返回，一次 panic 就是整进程崩。
 //! 2. **只绑 `127.0.0.1`**：手机上的网关一旦绑 `0.0.0.0`，同一个 Wi-Fi 下
 //!    任何人都能连进来。监听地址在这里写死，不接受调用方参数。
-//! 3. **符号名不能改**：`LocalGateway.swift` 用 `@_silgen_name` 逐字绑定这三个
+//! 3. **符号名不能改**：`LocalGateway.swift` 用 `@_silgen_name` 逐字绑定这四个
 //!    名字，改一个字符就是链接期的 "Undefined symbol"。
 //!
 //! ── 与 Android 的差异：iOS 没有「前台服务」这一层 ─────────────
@@ -71,6 +71,14 @@ const ERR_NOT_INITIALIZED: i32 = -100;
 const ERR_BAD_ARGS: i32 = -101;
 /// 启动失败：端口冲突或监听器装不起来。
 const ERR_START_FAILED: i32 = -102;
+/// `agent2api_capability` 专属：能力令牌还没有生成（网关没起 / 未开启）。
+const ERR_CAPABILITY_UNAVAILABLE: i32 = -103;
+
+/// 能力令牌缓冲区长度：32 字节 → 64 个十六进制字符 + NUL 结尾。
+///
+/// Swift 侧（`LocalGateway.swift` 的 `capabilityBufferLength`）按这个数开缓冲，
+/// 两边必须一致；多 1 个字节就是「截断成 63 位」这种最难查的错。
+pub const CAPABILITY_BUFFER_LEN: usize = 65;
 
 /// 统一日志前缀。iOS 上没有 logcat tag，`eprintln!` 的行首就是这个标记：
 /// Xcode 控制台里过滤 `A2A/GatewayRuntime` 即可，与 Android 侧同名同义。
@@ -211,6 +219,18 @@ fn run_gateway(
     std::env::set_var("AGENT2API_PROXY_PORT", port.to_string());
     // AGENTS.md 要求任何拉起网关的路径都显式声明监听地址，不靠默认值。
     std::env::set_var("AGENT2API_HOST", "127.0.0.1");
+    // ── 本机能力令牌（A2A-PLATFORM S-14）─────────────────────────────
+    // iOS 上的回环**不是应用私有的**：同一台设备上任何 App 都能连
+    // 127.0.0.1:3065。桌面形态「回环 = 我们自己的壳」的等价在这里不成立，
+    // 所以内嵌网关要求管理面请求额外带一枚进程级令牌。
+    //
+    // 这一行是**唯一的开关**：只有本 crate（iOS staticlib）会打开它。
+    // 桌面壳 / headless / Android 都不设 → 网关侧整块判定跳过，行为不变。
+    //
+    // 令牌由网关在 bootstrap 里生成并写进 `AGENT2API_LOCAL_CAPABILITY`，
+    // 本文件只负责用下面的 `agent2api_capability` 把它交给 Swift。
+    // 令牌一个字都不进日志（见 `agent2api_capability` 的说明）。
+    std::env::set_var("AGENT2API_LOCAL_CAPABILITY_REQUIRED", "1");
 
     let runtime = match gateway::build_runtime() {
         Ok(runtime) => runtime,
@@ -417,7 +437,7 @@ fn reap_finished() {
 
 // ── C ABI 入口 ────────────────────────────────────────────────────────────
 //
-// 三个符号名由 `desktop-tauri/mobile/ios/App/App/LocalGateway/LocalGateway.swift`
+// 四个符号名由 `desktop-tauri/mobile/ios/App/App/LocalGateway/LocalGateway.swift`
 // 的 `@_silgen_name` 逐字引用，改名字 = 链接失败。
 
 /// 每个入口的统一保护壳：panic 一律转成错误码，绝不跨过 FFI 边界。
@@ -523,4 +543,57 @@ pub extern "C" fn agent2api_is_running() -> bool {
             false
         }
     }
+}
+
+/// `int32_t agent2api_capability(char *buffer, size_t length)`
+///
+/// 把本进程的能力令牌（64 位十六进制串）以 NUL 结尾写入 `buffer`。
+/// 这是 A2A-PLATFORM S-14 里「Rust → 宿主」那一环：Swift 拿到它之后注入
+/// WebView 的 `window.__A2A_CAPABILITY__`，管理面请求据此带上
+/// `x-a2a-capability`（见 server crate 的 `http::CAPABILITY_HEADER`）。
+///
+/// 令牌由网关在 `ServerState::bootstrap` 里生成（`http::local_capability`），
+/// 本函数**只取值、不生成新的一枚**；网关没起或没开能力令牌时返回
+/// `-103`（令牌尚未生成），缓冲里写空串。
+///
+/// - `buffer`：调用方可写缓冲，不得为 NULL。
+/// - `length`：缓冲长度，至少 `CAPABILITY_BUFFER_LEN`（= 65）。
+///
+/// 返回码：`0` 成功 / `-101` 参数不合法 / `-103` 令牌尚未生成。
+///
+/// **令牌不写日志**：这是它与本文件其它入口的区别 —— 生命周期事件可以记，
+/// 凭据不行。`guard` 的 panic 分支同样不含令牌内容。
+#[no_mangle]
+pub extern "C" fn agent2api_capability(buffer: *mut c_char, length: usize) -> i32 {
+    guard("agent2api_capability", || {
+        if buffer.is_null() {
+            log_error("agent2api_capability: buffer 是空指针");
+            return ERR_BAD_ARGS;
+        }
+        if length < CAPABILITY_BUFFER_LEN {
+            log_error(&format!(
+                "agent2api_capability: 缓冲太小（{length} < {CAPABILITY_BUFFER_LEN}）"
+            ));
+            return ERR_BAD_ARGS;
+        }
+        let Some(token) = gateway::server::http::local_capability() else {
+            // 没启用（桌面 / Android 形态，或还没有网关实例）。写空串让调用方
+            // 拿到的缓冲是确定的，再按「现在没有可注入的值」返回。
+            // SAFETY: buffer 非空且 length ≥ 1（上面两个分支已经排掉）。
+            unsafe { *buffer = 0 };
+            return ERR_CAPABILITY_UNAVAILABLE;
+        };
+        let bytes = token.as_bytes();
+        if bytes.len() + 1 > length {
+            log_error("agent2api_capability: 令牌长度超出缓冲");
+            return ERR_BAD_ARGS;
+        }
+        // SAFETY: 目标缓冲至少 CAPABILITY_BUFFER_LEN 字节，拷贝长度已校验，
+        // NUL 落在 bytes.len() 处，不越界；源是正在借用的 &'static str。
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buffer, bytes.len());
+            *buffer.add(bytes.len()) = 0;
+        }
+        OK
+    })
 }

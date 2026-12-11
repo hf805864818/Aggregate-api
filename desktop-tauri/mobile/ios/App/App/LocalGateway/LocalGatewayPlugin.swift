@@ -131,6 +131,9 @@ public class LocalGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
                 switch result {
                 case .success(let snapshot):
                     self.clearLastError()
+                    // A2A-PLATFORM S-14：网关起来之后第一件事是把能力令牌推给
+                    // WebView —— 它的第一条管理请求就会用到，晚一步就是一轮 401。
+                    self.applyCapability()
                     call.resolve(self.payload(
                         accepted: true,
                         available: snapshot.available,
@@ -158,6 +161,10 @@ public class LocalGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             DispatchQueue.main.async {
+                // 网关已经停了：把页面里的令牌清掉（脚本置空）。不清也不构成
+                // 风险 —— 没有进程在监听，令牌无处可用 —— 但留着会让「开关关了、
+                // 页面里还有一枚活凭据」这种状态过夜，下次排查时说不清。
+                self.applyCapability(clear: true)
                 call.resolve(self.payload(accepted: nil))
             }
         }
@@ -168,6 +175,31 @@ public class LocalGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
     /// 只读快照。不阻塞，主线程直接答。
     @objc func status(_ call: CAPPluginCall) {
         call.resolve(payload(accepted: nil))
+    }
+
+    // MARK: - 能力令牌注入
+
+    /// 把网关的能力令牌推给 WebView（A2A-PLATFORM S-14）。
+    ///
+    /// 链路：native 侧生成 → `agent2api_capability()` 取回（`LocalGateway.capabilityToken()`）
+    /// → `WKUserScript`（`.atDocumentStart`）注入 `window.__A2A_CAPABILITY__`
+    /// → `mobile/src/core/client.ts` 的 `buildHeaders()` 带上 `x-a2a-capability`。
+    ///
+    /// 注入动作放在 `AppDelegate.swift` 的 `LocalGatewayCapability` 里：那里同时
+    /// 负责「页面重载后重新注入」与「直接调 `fetch` 的调用点也带上头」这两件事，
+    /// 插件只做交接，不重复一套 WebView 逻辑。
+    ///
+    /// 失败不 reject：拿不到令牌时网关要么没起（没有管理面可访问）、要么是占位桩
+    /// （`start` 早就失败过）。这时 resolve 出去的那份快照本身已经说明了状态，
+    /// 再抛一个错只会让设置页显示两条重复的失败。
+    ///
+    /// - Parameter clear: `true` = 主动置空（`stop` 用），不读 native 侧令牌。
+    private func applyCapability(clear: Bool = false) {
+        guard let controller = self.bridge?.viewController as? KeepAliveBridgeViewController else {
+            CAPLog.print("⚡️  桥控制器不是 KeepAliveBridgeViewController，能力令牌未注入")
+            return
+        }
+        controller.applyLocalGatewayCapability(clear ? nil : LocalGateway.capabilityToken())
     }
 
     // MARK: - 组装返回体

@@ -30,6 +30,8 @@
 //! `/api/accounts/{*rest}` 这种通配（它会与方法不匹配检查互相干扰）。
 //! 因此这里把每条子路径显式列出来。
 
+use std::sync::OnceLock;
+
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -69,7 +71,140 @@ const CORS_METHODS: &str = "GET, POST, PUT, PATCH, OPTIONS, DELETE";
 /// `require_api_key` 判；且 `Allow-Origin: *` 下浏览器不会替跨源请求带 cookie，
 /// 凭证只能显式放进请求头 —— 这正是手机端要的形态。
 const CORS_HEADERS: &str =
-    "Content-Type, Authorization, x-api-key, x-goog-api-key, x-panel-token, x-panel-refresh, x-panel-auth-mode, x-agent2api-client, x-title, x-client-type, x-cerebras-3rd-party-integration";
+    "Content-Type, Authorization, x-api-key, x-goog-api-key, x-panel-token, x-panel-refresh, x-panel-auth-mode, x-agent2api-client, x-title, x-client-type, x-cerebras-3rd-party-integration, x-a2a-capability";
+
+// ── 本机能力令牌（A2A-PLATFORM S-14）──────────────────────────────────
+//
+// 桌面形态里「请求来自回环」约等于「来自我们自己的壳」：能连上 127.0.0.1
+// 的只有本机进程。手机形态里这条不成立 —— **iOS 上的回环不是应用私有的**，
+// 同一个设备上任何 App 都能连 `127.0.0.1:3065`。于是「无 Key 时回环放行」
+// 在手机上等于把管理面整个敞开：另一个 App 可以直接读 `/api/*`，也可以抢在
+// 用户前面 POST `/api/panel/setup` 把管理员注册成自己的。
+//
+// 修法是一枚**进程级能力令牌**：只有把网关跑起来、并把 WebView 一起托管的
+// 那个宿主（本机壳）拿得到它，也只有它能注入自己的页面。
+//
+// ```text
+//   生成   bootstrap 阶段（ensure_local_capability）：32 字节 CSPRNG → 64 位十六进制
+//   传递   写进进程环境变量 AGENT2API_LOCAL_CAPABILITY；
+//          宿主另可经 C ABI `agent2api_capability()` 取值（iOS 侧走这条）
+//   校验   请求头 `x-a2a-capability`，常量时间比较；缺失或不符 →
+//          「无 Key + 回环」分支 401、`/api/panel/setup` 403
+// ```
+//
+// **开关**是 `AGENT2API_LOCAL_CAPABILITY_REQUIRED=1`，只有
+// `platform/native/ios/src/lib.rs` 会设。桌面 / headless / Android 都不设 →
+// [`local_capability`] 恒为 `None` → 下面那两处判定整块跳过，行为与本次
+// 修复前逐字一致（Android 的 `.so` 同样绑回环，但它要的修复另开任务）。
+//
+// **令牌一个字都不进日志**（含错误路径）：拒绝时只记方法与路径。
+
+/// 能力令牌的请求头名。与 `mobile/src/core/client.ts` 的 `buildHeaders()`
+/// 逐字一致，也与 iOS 侧 `LocalGatewayCapability.headerName` 一致。
+pub const CAPABILITY_HEADER: &str = "x-a2a-capability";
+
+/// 令牌的载体环境变量：宿主可以预置它来指定令牌，否则由网关生成后写回。
+pub const CAPABILITY_ENV: &str = "AGENT2API_LOCAL_CAPABILITY";
+
+/// 是否要求能力令牌。只有内嵌网关的本机壳（iOS）会打开它。
+pub const CAPABILITY_REQUIRED_ENV: &str = "AGENT2API_LOCAL_CAPABILITY_REQUIRED";
+
+/// 令牌熵：32 字节 = 256 位；十六进制后 64 个字符。
+const CAPABILITY_BYTES: usize = 32;
+
+static LOCAL_CAPABILITY: OnceLock<Option<String>> = OnceLock::new();
+
+/// 本进程的能力令牌；`None` = 未开启（桌面 / headless / Android）。
+///
+/// 首次调用时初始化：`AGENT2API_LOCAL_CAPABILITY` 已经有值就采用调用方预置的
+/// 那一枚（同一进程内重复 bootstrap 不会换令牌），否则现生成一枚。
+pub fn local_capability() -> Option<&'static str> {
+    LOCAL_CAPABILITY
+        .get_or_init(|| {
+            if std::env::var(CAPABILITY_REQUIRED_ENV).ok().as_deref() != Some("1") {
+                return None;
+            }
+            let token = match std::env::var(CAPABILITY_ENV) {
+                Ok(preset) if preset.len() >= 32 => preset,
+                _ => crate::server::access::random_hex(CAPABILITY_BYTES),
+            };
+            // `set_var` 的时间线与 `platform/native/ios` 里那几个
+            // `AGENT2API_PROXY_*` 相同：bootstrap 阶段、监听之前、由同一线程设。
+            // 写进环境变量是为了让宿主（本机壳）在进程内取得到它 —— 环境变量
+            // 不出进程，不构成新的泄漏面。
+            std::env::set_var(CAPABILITY_ENV, &token);
+            Some(token)
+        })
+        .as_deref()
+}
+
+/// 把令牌初始化提到「有人来连之前」：由 `ServerState::bootstrap` 调。
+///
+/// 提前生成的唯一目的，是让宿主在 `agent2api_start()` 返回后立刻取得到值 ——
+/// 否则要等第一条管理请求才生成，而第一条请求正是需要令牌的那条。
+pub fn ensure_local_capability() {
+    let _ = local_capability();
+}
+
+/// 常量时间比较：长度先并进 diff，再逐字节累积 XOR，最后只判一次。
+///
+/// 令牌是固定长度的十六进制串，长度本身不是秘密；要防的是「按首个不同字节
+/// 提前返回」把逐字节猜测变成可测量的时间差。
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = (left.len() ^ right.len()) as u32;
+    for index in 0..left.len().min(right.len()) {
+        diff |= (left[index] ^ right[index]) as u32;
+    }
+    diff == 0
+}
+
+/// 请求头里的令牌与期望值是否一致。没带、不是合法 header 值、或对不上 → false。
+fn capability_matches(headers: &axum::http::HeaderMap, expected: &str) -> bool {
+    let Some(value) = headers.get(CAPABILITY_HEADER) else {
+        return false;
+    };
+    let Ok(provided) = value.to_str() else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), expected.as_bytes())
+}
+
+/// 能力令牌缺失 / 不符时的响应。
+///
+/// 形状与 `errors::panel_login_required_response` 同档（OpenAI 风格
+/// `error.type`）：前端能显示人话，也把它与「Key 无效（invalid_api_key）」
+/// 区分开 —— 后者会被清凭证，这一条不该清。
+fn capability_denied_response(status: StatusCode) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": "缺少本机能力令牌：本机网关只接受 App 自身发起的请求，请在 App 内打开管理界面",
+                "type": "capability_required",
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// `/api/panel/setup` 专用闸门（注册点见 `panel_router_inner` 里的说明）。
+///
+/// 只在开了能力令牌的部署上生效；桌面 / headless / Android 上它就是纯透传。
+async fn require_local_capability(request: Request, next: Next) -> Response {
+    if let Some(token) = local_capability() {
+        if !capability_matches(request.headers(), token) {
+            logging::log(
+                "[Security]",
+                &format!(
+                    "⛔ 拒绝缺少本机能力令牌的首次注册请求: POST {}",
+                    request.uri().path()
+                ),
+            );
+            return capability_denied_response(StatusCode::FORBIDDEN);
+        }
+    }
+    next.run(request).await
+}
 
 /// 组装完整路由（面板 + 网关**同端口**：默认形态与桌面壳）。
 ///
@@ -118,7 +253,9 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/panel/status", get(api::panel::panel_status))
         .route("/api/panel/branding", get(api::branding::get))
         .route("/api/panel/branding/logo", get(api::branding::logo))
-        .route("/api/panel/setup", post(api::panel::panel_setup))
+        // `/api/panel/setup` **不在这里**：它仍然免会话（调用方还没有任何凭证），
+        // 但要额外挂一层本机能力令牌。见 `setup_guard`（`panel_router_inner` 末尾）
+        // 与文件头的 A2A-PLATFORM S-14 说明。
         .route("/api/panel/refresh", post(api::panel::panel_refresh))
         .route("/api/panel/logout", post(api::panel::panel_logout))
         // ALTCHA 领题：与 status / setup 同为「认证边界」端点 —— 领题时
@@ -1139,12 +1276,27 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         public = public.route("/health", get(api::health::handle));
     }
 
+    // ── 首次注册的独立闸门（A2A-PLATFORM S-14）────────────────────────
+    // `/api/panel/setup` 仍然免会话（调用方还没有任何凭证），但**不再对
+    // 「同机」无条件放行**：手机上的回环不是应用私有的，另一个 App 抢注管理员
+    // 只需要发一条 POST。判定与 `require_api_key` 的「无 Key + 回环」分支
+    // 用同一枚令牌 —— 宿主把它注入自己的 WebView，别的 App 没有。
+    //
+    // 单独一个 Router + `route_layer`：`route_layer` 只作用于**本 Router 里
+    // 已注册的路由**，把它挂进 `public` 的链上会顺手罩住 login / status /
+    // branding —— 那几条必须保持完全免鉴权。合并写法与 `gateway_router` 里
+    // 那两条 REST 搜索端点同一形态。
+    let setup_guard = Router::new()
+        .route("/api/panel/setup", post(api::panel::panel_setup))
+        .route_layer(middleware::from_fn(require_local_capability));
+
     // 静态托管：headless 走磁盘 `ui_dir`，桌面形态发布版走随壳内嵌的 `ui_assets`
     // （避免安装包里额外带第二份 `ui/`）。两者都未设置时网关未知路径保持纯 404。
     let ui_dir = state.ui_dir().cloned();
     let ui_assets = state.ui_assets().cloned();
     Router::new()
         .merge(public)
+        .merge(setup_guard)
         .merge(protected)
         .fallback(move |request: Request| {
             let ui_dir = ui_dir.clone();
@@ -1750,6 +1902,18 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
                     401,
                     "尚未创建网关 Key，且请求不来自本机；请先在网关上创建 Key 后重试",
                 );
+            }
+        }
+        // A2A-PLATFORM S-14：回环放行只在**桌面**等价于「我们自己的壳」。
+        // 手机上「同设备」不等于「同应用」—— 另一个 App 也是回环来源。
+        // 所以还要求一枚只有宿主拿得到的能力令牌（见文件头那一节）。
+        if let Some(token) = local_capability() {
+            if !capability_matches(request.headers(), token) {
+                logging::log(
+                    "[Security]",
+                    &format!("⛔ 拒绝缺少本机能力令牌的请求: {method} {path}"),
+                );
+                return capability_denied_response(StatusCode::UNAUTHORIZED);
             }
         }
         request.extensions_mut().insert(crate::server::request_stats::ApiKeyIdentity {
