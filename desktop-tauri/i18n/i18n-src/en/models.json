@@ -848,5 +848,8 @@
   "随机整数探针示例（每轮从 5 种语言随机抽取）": "Sample random-integer probe (randomly sampled from 5 languages per round)",
   "首字 {ttfb}": "TTFT {ttfb}",
   "默认不指定（盲测），仅用于核对最匹配结果是否与标称一致，不影响候选排名。": "Unspecified by default (blind test). Used only to compare whether the top match aligns with the claimed model; does not affect ranking.",
-  "（{n} 个基准模型{date}）": " ({n} reference models{date})"
+  "（{n} 个基准模型{date}）": " ({n} reference models{date})",
+  "改图": "Edit image",
+  "嵌入": "Embedding",
+  "重排": "Rerank"
 }

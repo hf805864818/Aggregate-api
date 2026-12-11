@@ -848,5 +848,8 @@
   "随机整数探针示例（每轮从 5 种语言随机抽取）": "Exemplo de sonda (sorteada entre 5 idiomas por rodada)",
   "首字 {ttfb}": "TTFT {ttfb}",
   "默认不指定（盲测），仅用于核对最匹配结果是否与标称一致，不影响候选排名。": "Não especificado por padrão (teste cego). Usado apenas para conferir se o topo coincide com o modelo anunciado; não altera o ranking.",
-  "（{n} 个基准模型{date}）": " ({n} modelos de referência{date})"
+  "（{n} 个基准模型{date}）": " ({n} modelos de referência{date})",
+  "改图": "Editar imagem",
+  "嵌入": "Embedding",
+  "重排": "Rerank"
 }

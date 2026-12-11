@@ -135,5 +135,15 @@
   "仅调用模型": "Model access only",
   "管理员": "Administrator",
   "仅调模型": "Model only",
-  "仅调用模型的 Key 只能调用模型接口，不能访问管理面；管理员 Key 可读写全部管理接口。": "Model-only keys can call model endpoints but cannot access the management API; administrator keys have full read/write access to the management API."
+  "仅调用模型的 Key 只能调用模型接口，不能访问管理面；管理员 Key 可读写全部管理接口。": "Model-only keys can call model endpoints but cannot access the management API; administrator keys have full read/write access to the management API.",
+  "限 {n} 路由组": "Allowed routing groups: {n}",
+  "限 {n} 账号": "Allowed accounts: {n}",
+  "并发 {cur}/{max}": "Concurrency {cur}/{max}",
+  "绑定路由组": "Bound routing groups",
+  "指定账号": "Specified accounts",
+  "全部账号（不限）": "All accounts (no restriction)",
+  "全部路由组（不限）": "All routing groups (no restriction)",
+  "{n} 个路由组": "{n} routing groups",
+  "路由组：{name}": "Routing group: {name}",
+  "指定账号：{names}": "Specified accounts: {names}"
 }
