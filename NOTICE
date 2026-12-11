@@ -6,7 +6,7 @@ licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only).
 See LICENSE for the full text.
 
 Baseline: upstream v3.6.4 (commit 69152b36), forked 2026-12-08; updated to
-upstream v3.6.6 (commit 10d1a1d2) on 2026-12-11.
+upstream v3.6.6 (commit 10d1a1d2) and then v3.6.7 (commit 3facdfe4) on 2026-12-11.
 
 Modifications made by this fork (AGPL-3.0 §5(a) notice):
 - 2026-12-08  server/core/plugin_host/wasm/compilation.rs: enable Pulley
@@ -94,6 +94,15 @@ Modifications made by this fork (AGPL-3.0 §5(a) notice):
 - 2026-12-11  S-26 OEM update source: server/src/server/core/update/version.rs
               (OEM_REPO / is_oem_release) and desktop-tauri/src-tauri/src/
               client_update.rs.
+- 2026-12-11  Upstream v3.6.7 sync (commit 3facdfe4): of the 357 changed paths
+              upstream, 303 were imported verbatim and 54 were resolved by
+              three-way merge, touching server/**, mobile/**, i18n/**, ui/** and
+              .github/workflows/**. server/db/schema.rs: our migrations v47 .. v52
+              are kept unchanged; the two migrations added upstream collided with
+              our numbering, so they were renumbered to v53 / v54, which makes
+              SCHEMA_VERSION = 54. Version strings unified to 3.6.7-oem.1 across
+              the 12 release fields (package.json, both Cargo.toml, tauri.conf.json,
+              mobile/package.json, both lock files, Info.plist).
 
 Corresponding source: this public repository. Network users of any deployed
 instance may obtain the source at the URL above; every shipped build corresponds
