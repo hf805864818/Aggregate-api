@@ -85,6 +85,19 @@ fn notice_oem_feed_missing(reason: &str) {
     });
 }
 
+/// 安装闸门的判据（D-02 第三道）：缓存里的那一份必须是 OEM 版本。
+///
+/// `None` 放行：没有候选时的正确回答是「没有可安装的更新包」（调用方后面按缺包
+/// 报错），不该在这里再发明一个拒绝理由。判定与另外两道闸门共用
+/// [`version::is_oem_release`]（`fetch_release` 出口 / `store_latest` / 这里），
+/// 三处不会各自漂移。
+///
+/// 抽成自由函数是为了能直接测：`install_downloaded` 要容器环境
+/// （`selfupdate::supported()`）才走得到判据，判据本身不需要。
+fn installable_cached_release(latest: Option<&Value>) -> bool {
+    latest.is_none_or(is_oem_release)
+}
+
 // ─── 下载任务状态 ───────────────────────────────────────────
 
 /// 下载任务（对应 Node 版闭包里的 `task` 对象）。
@@ -268,11 +281,11 @@ impl UpdateManager {
         let force_update = self.force_update(current_version);
         // ── OEM 归属闸门 ───────────────────────────────────────────
         // 不属于 OEM 的发布不进后续任何计算：`latestVersion` / `hasUpdate` /
-        // 资产一律按「无候选」处理。这是「上游 3.6.4 > 本地 3.6.4-oem.1」
-        // 那条路径收口的地方 —— `compare_versions` 只回答谁大，它不认识
-        // 「这一版是不是我们的」。`pick_listed_release` 已挡列表挑选，这里
-        // 再挡一遍单对象入口：正式通道走 `/releases/latest`、强制更新走指定
-        // 版本，两者都不经过列表。
+        // 资产一律按「无候选」处理。**收口点已经上移**（D-02）：`fetch_release`
+        // 的每个返回路径先过 `oem_gate`，`store_latest` 再兜一次写入缓存，上游版本
+        // 进不了 `guard.latest`，也就进不了 `install_downloaded`。这里保留同一判据
+        // 是**冗余**而不是主判据 —— 它过滤的是本函数的局部变量，挡得住界面显示，
+        // 挡不住缓存。别把这段删掉：将来若有人新增写入路径，这一侧仍显示「无候选」。
         let latest = match latest {
             Some(release) if version::is_oem_release(&release) => Some(release),
             Some(_) => {
@@ -421,6 +434,26 @@ impl UpdateManager {
     /// 下载目录里的文件按**固定文件名**取（`safe_file_name(包名)`），不接受
     /// 调用方传路径 —— 少一个「把任意文件当成更新包解包替换」的入口。
     pub async fn install_downloaded(&self, ui_dir: Option<&Path>) -> Result<Value, UpdateError> {
+        // 第三道 OEM 闸门（D-02）：先判归属，再判平台能力。缓存里的那份 release 必须
+        // 是 OEM 版本 —— 它可能来自**修复前**的落盘快照（那时定向分支不过闸门），
+        // 也可能被将来的改动绕开前两道。判据独立于下载与解包：宁可按「不归属本产品」
+        // 拒绝，也不拿一个上游包替换自己的二进制。
+        let cached = self.lock().latest.clone();
+        if !installable_cached_release(cached.as_ref()) {
+            let tag = cached
+                .as_ref()
+                .and_then(|value| value.get("tag"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            logging::log(
+                "[Update]",
+                &format!("拒绝安装非 OEM 发布 {tag}：更新缓存里的这一份不归属本产品"),
+            );
+            return Err(UpdateError::with_status(
+                400,
+                "更新缓存中的版本不归属本产品，已放弃安装",
+            ));
+        }
         if !selfupdate::supported() {
             return Err(UpdateError::with_status(
                 400,
