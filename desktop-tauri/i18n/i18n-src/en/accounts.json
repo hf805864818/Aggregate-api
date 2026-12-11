@@ -126,6 +126,7 @@
   "{scope}余额查询完成（有 {n} 个失败）": "{scope} balance query done ({n} failed)",
   "{scope}余额查询已取消": "{scope} balance query cancelled",
   "{sec} 秒": "{sec}s",
+  "{shown} / {total} 个": "{shown} / {total}",
   "{text}过期": "Expires {text}",
   "{text}过期（{full}）": "Expires {text} ({full})",
   "{time} 到期": "expires {time}",
@@ -404,6 +405,8 @@
   "剩余比例": "Remaining percentage",
   "剩余额度": "Remaining quota",
   "加载异常": "Load failed",
+  "加载更多失败": "Failed to load more",
+  "加载更多（已显示 {shown} / {total}）": "Load more (showing {shown} / {total})",
   "北京时间（UTC+8）": "Beijing time (UTC+8)",
   "协议": "Protocol",
   "单位不一致": "Mixed units",
@@ -414,6 +417,7 @@
   "历史余额，尚未按新配置验证": "Previous balance, not yet verified with the new settings",
   "历史读数": "Previous reading",
   "原代理来源已下线，请选择已保存的代理、自定义地址或直连": "The previous proxy source has been discontinued. Choose a saved proxy, a custom address or a direct connection.",
+  "原代理来源已下线，请选择系统代理、直连、已保存的代理或自定义地址": "The previous proxy source has been discontinued. Choose system proxy, direct, a saved proxy, or a custom address.",
   "去「插件」页": "Open Plugins",
   "去「插件」页启用": "Enable on the Plugins page",
   "去「插件」页安装": "Install on the Plugins page",
@@ -1143,6 +1147,7 @@
   "该账号今日累计消耗积分（基于余额快照分段统计）；点击查看明细": "Credits used today for this account (summed from balance snapshots); click for details",
   "该账号出网走的代理（Clash 出口 / 自定义 / 直连）；点击可修改": "The proxy this account uses for outbound traffic (Clash exit / custom / direct); click to change",
   "该账号出网走的代理（已保存的代理 / 自定义 / 直连）；点击可修改": "Proxy used by this account (saved proxy / custom / direct); click to change.",
+  "该账号出网走的代理（系统代理 / 直连 / 已保存的代理 / 自定义）；点击可修改": "Proxy used by this account (system proxy / direct / saved proxy / custom); click to change.",
   "该账号当前限流中的模型；点徽章看明细": "Models this account is currently rate-limited on; click the badge for details",
   "该账号没有套餐登录态（jwt），套餐池通道会失败：请重新登录该账号": "This account has no plan login state (JWT); the plan-pool channel will fail — sign in to this account again",
   "该账号没有套餐登录态（jwt），活动套餐会失败：请重新登录该账号": "This account has no plan login state (JWT); Start Plan will fail — sign in to this account again",
@@ -1409,8 +1414,5 @@
   "，只对 OpenCode Zen 这类上游有意义，别的家请关掉。": ", so it only matters for upstreams like OpenCode Zen — turn it off for other providers.",
   "，已达到上限": ", limit reached",
   "：到「网络代理」页的「订阅管理」里点「同步 Clash Verge」把出口导进池后即可选 —— 那样能集中测试、也能被多个账号共用。": ": on the Network proxy page, open \"Manage subscriptions\" and click \"Sync Clash Verge\" to import exits into the pool and then select them — that centralizes testing and lets several accounts share them.",
-  "；": "; ",
-  "加载更多（已显示 {shown} / {total}）": "Load more (showing {shown} / {total})",
-  "{shown} / {total} 个": "{shown} / {total}",
-  "加载更多失败": "Failed to load more"
+  "；": "; "
 }
