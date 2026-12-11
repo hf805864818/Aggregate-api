@@ -445,6 +445,8 @@ pub async fn change_lan_access(app: AppHandle, enabled: bool, panel: bool) -> Re
             crate::server::core::key_scope::KeyRole::User,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
             None,
             None,
         )
