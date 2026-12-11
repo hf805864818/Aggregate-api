@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react'
+
 import { t } from '../core/i18n'
 import {
   LOCAL_GATEWAY_BASE,
+  PROFILE_BOOT_TIMEOUT_MS,
   ensureLocalGateway,
+  localGatewayReasonText,
   readLocalGatewayStatus,
   type LocalGatewayStatus,
 } from '../core/local-gateway'
@@ -36,15 +39,21 @@ import { useReloadSoon } from '../ui/useReloadSoon'
  * 上一版把「设为当前」当成「切换」并整页重载，界面说切了、客户端还连着旧的 ——
  * 这是本次修掉的 P0。
  *
- * ── local 档案：网关真能用时才算可用项 ───────────────────────
- * 内嵌网关（Android 的 `LocalGateway` 插件 + native 库）可用时，「连接到这个网关」
- * 会先把本机网关拉起来，再按常规流程把客户端切到 127.0.0.1:3065；网关不可用
- * （iOS 没有内嵌网关、安装包没打进 native 库）时仍是「尚未支持」的占位，不提供按钮。
+ * ── local 档案：能不能用是运行时判定的 ───────────────────────
+ * 不再写死「本机（尚未支持）」。判据只有一条：
+ *   `Capacitor.isPluginAvailable('LocalGateway')` 为真且 `status().available === true`
+ * `readLocalGatewayStatus()` 把三种「不能用」分在 `reason` 里（`web` / `plugin` /
+ * `library`），界面按它说清楚缺什么，而不是一律「尚未支持」。可用时：
+ *   · 「连接到这个网关」先把本机网关拉起来（最多等 10 秒进 running）→ 设为当前档案
+ *     → 再把客户端切到 `http://127.0.0.1:3065`；
+ *   · 新建 local 档案同理：先起网关，建档后直接设为当前；
+ *   · 本机网关首次使用还没有管理员账号，切过去之后没有会话就地把登录页推上来。
+ * 顺序不能反 —— 先切连接再启动，中间那一瞬客户端连的是一台没在监听的端口。
  */
 
 const KIND_OPTIONS: ReadonlyArray<{ id: ProfileKind; label: string }> = [
   { id: 'gateway', label: '用网关服务器' },
-  { id: 'local', label: '本机（尚未支持）' },
+  { id: 'local', label: '本机' },
 ]
 
 function kindLabel(profile: ProfileEntry): string {
@@ -53,6 +62,21 @@ function kindLabel(profile: ProfileEntry): string {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** local 档案能不能连 / 能不能新建：插件在注册表里且 native 库可用。 */
+function localGatewayReady(status: LocalGatewayStatus | null): boolean {
+  return status?.supported === true && status.available === true
+}
+
+/**
+ * local 那一段说明。可用时讲清「不需要 Key + 要先有管理员账号」，
+ * 不可用时按 `reason` 说缺的是插件、native 库，还是网页形态根本没有这条路。
+ */
+function localGatewayNote(status: LocalGatewayStatus | null): string {
+  if (!status) return t('正在检查本机网关…')
+  if (localGatewayReady(status)) return t('本机网关首次使用需要创建管理员账号，本机档案不需要 Key。')
+  return localGatewayReasonText(status.reason)
 }
 
 export function ProfileSettingsSection() {
@@ -76,7 +100,7 @@ export function ProfileSettingsSection() {
     }
   }, [])
 
-  const localReady = localGateway?.supported === true && localGateway.available === true
+  const localReady = localGatewayReady(localGateway)
 
   const currentBase = server?.base || ''
   const loading = profilesStatus === 'idle' || profilesStatus === 'loading'
@@ -115,18 +139,27 @@ export function ProfileSettingsSection() {
   }
 
   /**
-   * local 档案的连接：先起本机网关，再走和 gateway 档案完全一样的落点逻辑。
-   * 顺序不能反——先切过去再启动，中间那一瞬客户端连的是一台没在监听的端口。
+   * local 档案的连接：先起本机网关、再设为当前档案，最后才切客户端连接。
+   * 顺序不能反 —— 先切过去再启动，中间那一瞬客户端连的是一台没在监听的端口；
+   * 「设为当前」放在连接之前，是为了让新连上的那台网关自己也知道用哪份档案。
    */
   const handleConnectLocal = async (profile: ProfileEntry) => {
     setActionError('')
     setConnecting(profile.id)
     try {
-      await ensureLocalGateway()
+      // 10 秒：档案这一步没有别的退路，早判失败只会把人推回去填服务器地址。
+      await ensureLocalGateway(PROFILE_BOOT_TIMEOUT_MS)
+      await activateProfile(profile.id)
       const outcome = connectToGateway({
         label: profile.label || t('本机'),
         gatewayUrl: LOCAL_GATEWAY_BASE,
       })
+      // 本机网关首次使用还没有管理员账号：把登录页推上来，别让人对着 401 猜。
+      if (!store.getState().session) {
+        store.openAuth()
+        store.toast(t('本机网关首次使用需要创建管理员账号'), 'info')
+        return
+      }
       store.toast(t('已连接到该网关，正在重新加载'), 'success')
       if (outcome.kind === 'switched') reload()
     } catch (error) {
@@ -199,22 +232,27 @@ export function ProfileSettingsSection() {
             const base = resolveGatewayBase(local ? LOCAL_GATEWAY_BASE : item.gatewayUrl)
             const connected = Boolean(base) && base === currentBase
             const connectable = local ? localReady : Boolean(item.gatewayUrl)
+            // 第二行：网关档案给地址，local 给「固定地址」或「为什么用不了」——
+            // 只说「尚未支持」等于把「缺 .so」和「网页形态」混成一句。
+            const endpoint = local
+              ? localReady
+                ? LOCAL_GATEWAY_BASE
+                : localGateway
+                  ? localGatewayNote(localGateway)
+                  : null
+              : item.gatewayUrl || null
             return (
               <ListItem
                 key={item.id}
                 icon={local ? 'server' : 'globe'}
                 title={item.label || kindLabel(item)}
-                subtitle={[
-                  kindLabel(item),
-                  item.gatewayUrl || null,
-                  item.hasKey ? t('已保存密钥') : t('未设置密钥'),
-                ]
+                subtitle={[kindLabel(item), endpoint, item.hasKey ? t('已保存密钥') : t('未设置密钥')]
                   .filter(Boolean)
                   .join(' · ')}
                 trailing={
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     {local && !localReady ? (
-                      <TonalChip tone='warning'>{t('尚未支持')}</TonalChip>
+                      <TonalChip tone='warning'>{t('不可用')}</TonalChip>
                     ) : null}
                     {!local && item.active ? (
                       <TonalChip tone='success'>{t('当前档案')}</TonalChip>
@@ -278,6 +316,7 @@ export function ProfileSettingsSection() {
         <ProfileEditorSheet
           key={editing?.id || 'new'}
           profile={editing}
+          localGateway={localGateway}
           onClose={() => setEditorOpen(false)}
         />
       ) : null}
@@ -287,9 +326,11 @@ export function ProfileSettingsSection() {
 
 function ProfileEditorSheet({
   profile,
+  localGateway,
   onClose,
 }: {
   profile: ProfileEntry | null
+  localGateway: LocalGatewayStatus | null
   onClose: () => void
 }) {
   const creating = !profile
@@ -303,9 +344,11 @@ function ProfileEditorSheet({
 
   const local = kind === 'local'
   const gateway = !local
+  // 新建 local 档案 = 现在就要用本机网关，所以和列表同一判据，不写死禁用。
+  const localReady = localGatewayReady(localGateway)
 
   const handleSave = async () => {
-    if (busy || local) return
+    if (busy || (local && !localReady)) return
     setError('')
     if (gateway && !address.trim()) {
       setError(t('请填写网关地址'))
@@ -314,11 +357,34 @@ function ProfileEditorSheet({
     setBusy(true)
     try {
       if (creating) {
-        await createProfile({
-          kind,
-          label: label.trim(),
-          ...(gateway ? { gatewayUrl: address.trim(), gatewayKey: key.trim() } : {}),
-        })
+        if (local) {
+          // ① 本机网关先真起来（最多 10 秒）：档案建出来就是给它的，
+          //    网关没跑起来就激活，只会得到一个指向未监听端口的「当前档案」。
+          await ensureLocalGateway(PROFILE_BOOT_TIMEOUT_MS)
+          const made = await createProfile({
+            kind,
+            label: label.trim(),
+            // local 不需要 Key：本机网关的凭据是它自己的管理员账号，不是网关 Key。
+            gatewayUrl: '',
+            gatewayKey: '',
+          })
+          // ② 建完直接设为当前：用户在这一步的意图就是「用它」。
+          if (made?.profile?.id) {
+            await activateProfile(made.profile.id)
+            // ③ 本机网关首次使用还没有管理员账号：切过去之后没有会话就推登录页。
+            if (!store.getState().session) {
+              store.openAuth()
+              store.toast(t('本机网关首次使用需要创建管理员账号'), 'info')
+            }
+          }
+        } else {
+          await createProfile({
+            kind,
+            label: label.trim(),
+            gatewayUrl: address.trim(),
+            gatewayKey: key.trim(),
+          })
+        }
       } else if (profile) {
         await updateProfile(profile.id, {
           label: label.trim(),
@@ -338,10 +404,12 @@ function ProfileEditorSheet({
   }
 
   const handleActivate = async () => {
-    if (!profile || busy || local) return
+    if (!profile || busy) return
     setError('')
     setBusy(true)
     try {
+      // local：「设为当前」之前得先确认网关在跑，不然当前档案指向的是个没监听的端口。
+      if (local) await ensureLocalGateway(PROFILE_BOOT_TIMEOUT_MS)
       await activateProfile(profile.id)
       await store.refreshProfiles()
       store.toast(t('已设为当前档案'), 'success')
@@ -410,10 +478,14 @@ function ProfileEditorSheet({
             type='button'
             className='fc-btn is-primary'
             style={{ flex: 1 }}
-            disabled={busy || local || (gateway && !address.trim())}
+            disabled={busy || (local && !localReady) || (gateway && !address.trim())}
             onClick={() => void handleSave()}
           >
-            {local ? t('本机接入尚未开放') : busy ? t('保存中…') : t('保存')}
+            {local && !localReady
+              ? t('本机接入尚未开放')
+              : busy
+                ? t('保存中…')
+                : t('保存')}
           </button>
         </div>
       }
@@ -459,17 +531,23 @@ function ProfileEditorSheet({
           </>
         ) : (
           <div className='fc-inner-block' style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-            {t('本机接入尚未开放：需要内嵌网关，S5 完成后可用。')}
+            {localGatewayNote(localGateway)}
+            {localReady ? (
+              <>
+                {' '}
+                <span className='fc-mono'>{LOCAL_GATEWAY_BASE}</span>
+              </>
+            ) : null}
           </div>
         )}
 
-        {!creating && !local ? (
+        {!creating ? (
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {profile && !profile.active ? (
               <button
                 type='button'
                 className='fc-btn is-tonal is-sm is-pill'
-                disabled={busy}
+                disabled={busy || (local && !localReady)}
                 onClick={() => void handleActivate()}
               >
                 {t('设为当前')}

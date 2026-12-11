@@ -1,6 +1,15 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+
 import { ApiError, readApiKey, storeApiKey } from '../core/client'
 import { t } from '../core/i18n'
+import {
+  LOCAL_GATEWAY_BASE,
+  PROFILE_BOOT_TIMEOUT_MS,
+  ensureLocalGateway,
+  localGatewayReasonText,
+  readLocalGatewayStatus,
+  type LocalGatewayStatus,
+} from '../core/local-gateway'
 import { connectToGateway } from '../core/profile-connect'
 import { activateProfile, createProfile, type ProfileKind } from '../core/profiles'
 import { store, useStore } from '../core/store'
@@ -15,18 +24,29 @@ import { useReloadSoon } from '../ui/useReloadSoon'
  *   gateway  用网关服务器：地址 + Key 都必填。创建后**串起五件事**：
  *            地址落库 → Key 落盘 → 建档 → 设为当前（服务端记录）→ 连接到这个网关
  *            （客户端地址表），然后整页重载。
- *   local    用本机：**占位、不可提交**。内嵌网关（native crate）还没实现，
- *            选它就是「提示已切换、其实什么都没发生」。保留选项是为了让用户
- *            看得到 S5 的位置，而不是把这条路藏起来。
+ *   local    用本机：**按实际可用性决定**（不再写死禁用）。先
+ *            `LocalGateway.start({home:'',ui:'',port:3065})` 再 10 秒轮询 `status()`，
+ *            真进运行态才建档 / 激活，然后在没有管理员会话时把人送去登录。
+ *            能不能选由安装包决定，见下面「local 三态」。
  *   later    稍后再说：创建本机档案但**不激活** —— 留空档案而不是什么都不建，
  *            让「当前没有接入方式」成为可枚举状态（主界面顶部提示条），
  *            而不是每次冷启动都再弹一次整页向导。
  *
+ * ── local 三态：可用 / 明确不可用 / 网页形态 ──────────────────
+ * `readLocalGatewayStatus()` 已经把三种「不能用」分开（`reason`）：
+ *   ''        可用 —— 插件在注册表里，且 `status().available === true`
+ *             （Android 的 .so 打进了包、iOS 的 .a 链上了）；
+ *   'plugin'  安装包没把 `LocalGateway` 插件编进去；
+ *   'library' 插件在、native 库没链上（iOS 缺 .a，Android 缺 .so）；
+ *   'web'     网页形态压根没有本机网关这条路。
+ * 后三种一律禁用提交，但文案按 `reason` 说清楚缺什么 —— 混成一句「尚未支持」
+ * 会让三种人朝同一个错方向查。
+ *
  * ── 为什么 Key 必须比建档先落盘 ────────────────────────────────
- * `storeApiKey()` 写的是「**当前服务器**」那一格（`agent2api.webKey.<id>`），
- * 而建档 / 激活这两条请求本身就走 `buildHeaders()` —— 它们带的是**当时已有**的
- * 凭据。首装时本机没有任何凭据，先建档就是 401 `panel_login_required`：用户填了
- * Key 却被要求「先登录」。所以顺序必须是
+ * 下面 gateway 分支的顺序有硬约束，别调。`storeApiKey()` 写的是「**当前服务器**」
+ * 那一格（`agent2api.webKey.<id>`），而建档 / 激活这两条请求本身就走
+ * `buildHeaders()` —— 它们带的是**当时已有**的凭据。首装时本机没有任何凭据，
+ * 先建档就是 401 `panel_login_required`：用户填了 Key 却被要求「先登录」。所以顺序：
  *
  *     upsertServer({name, base})  →  storeApiKey(key)  →  createProfile  →  activateProfile
  *
@@ -34,8 +54,12 @@ import { useReloadSoon } from '../ui/useReloadSoon'
  * 触发一次会话刷新（`void store.refresh(true)`），那次刷新在同一个 tick 的微任务里
  * 读 header，Key 必须已经在那里了。
  *
+ * local 分支没有 Key，但顺序同样是硬的：本机网关先真的跑起来 → 把客户端指到
+ * 127.0.0.1:3065 → 建档 → 激活。反过来的话，建档请求会发给一台还没监听的本机端口。
+ *
  * ── 失败怎么收 ────────────────────────────────────────────────
- *   Key 没写进本机（localStorage 不可用）→ 回滚刚建的地址，报错；
+ *   网关起不来                       → 原样报（含库缺失 / 插件缺失的具体原因）；
+ *   Key 没写进本机（localStorage 拒写）→ 回滚刚建的地址，报错；
  *   Key 写进去了、建档失败            → **保留 Key**，重试不用重填；
  *   401 panel_login_required        → 没凭据 / Key 不被认可：提示用管理员账号登录，
  *                                      并把人送到登录页；
@@ -47,9 +71,14 @@ import { useReloadSoon } from '../ui/useReloadSoon'
 
 type WizardMode = 'gateway' | 'local' | 'later'
 
+/**
+ * 选项名不写「尚未支持」：本机到底能不能用是**这个安装包**决定的，进页面读一次
+ * `status()` 才知道，把结论写死进标签等于替用户先下结论。不可用时的原因由下方
+ * 说明块按 `reason` 给出。
+ */
 const MODE_OPTIONS: ReadonlyArray<{ id: WizardMode; label: string }> = [
   { id: 'gateway', label: '用网关服务器' },
-  { id: 'local', label: '本机（尚未支持）' },
+  { id: 'local', label: '本机' },
   { id: 'later', label: '稍后再说' },
 ]
 
@@ -90,7 +119,7 @@ function keepKeyFailure(error: unknown): Failure {
 }
 
 export function ProfileOnboardingView() {
-  const { profiles } = useStore()
+  const { profiles, session } = useStore()
   const { reloadStuck, reload } = useReloadSoon()
   const [mode, setMode] = useState<WizardMode>('gateway')
   const [label, setLabel] = useState(draft.label)
@@ -98,10 +127,31 @@ export function ProfileOnboardingView() {
   const [key, setKey] = useState(draft.key)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<Failure | null>(null)
+  /** 读不到状态时是 null：还没结论，按「不可提交」处理，文案说正在检查。 */
+  const [localGateway, setLocalGateway] = useState<LocalGatewayStatus | null>(null)
+
+  // 本机网关能不能用是「安装包 + native 库」决定的，和用户点没点过无关 ——
+  // 进页面读一次就够，`available` 不会在会话中途变。
+  useEffect(() => {
+    let alive = true
+    void readLocalGatewayStatus().then(next => {
+      if (alive) setLocalGateway(next)
+    })
+    return () => {
+      alive = false
+    }
+  }, [])
 
   const canCancel = profiles.length > 0
   const gateway = mode === 'gateway'
-  const localDisabled = mode === 'local'
+  /**
+   * 本机可用 = 插件在注册表里（`supported`，网页形态为 false）且 native 库能用
+   * （`available`，缺 .so / .a 时为 false）。两个条件缺一不可：只看 supported
+   * 会把「库是占位桩」的包也放进来，点了才发现起不来。
+   */
+  const localReady = localGateway?.supported === true && localGateway.available === true
+  const local = mode === 'local'
+  const localDisabled = local && !localReady
 
   const rememberDraft = (next: { label?: string; address?: string; key?: string }) => {
     if (next.label !== undefined) {
@@ -131,6 +181,13 @@ export function ProfileOnboardingView() {
     setFailure(failure)
     if (failure.canLogin && error instanceof ApiError && error.status === 401) goLogin()
     setBusy(false)
+  }
+
+  /** 本机那一段说明：检查中 / 具体缺什么 / 可用时讲清地址与管理员账号。 */
+  const localNote = (): string => {
+    if (!localGateway) return t('正在检查本机网关…')
+    if (localReady) return t('本机网关首次使用需要创建管理员账号，本机档案不需要 Key。')
+    return localGatewayReasonText(localGateway.reason)
   }
 
   const handleSubmit = async () => {
@@ -168,6 +225,15 @@ export function ProfileOnboardingView() {
           store.deleteServer(entry.id)
           throw new ApiError(t('无法在本机保存 Key，已撤销刚添加的服务器'), 0)
         }
+      } else if (local) {
+        // ① 先把本机网关真拉起来。`start()` 只代表「已提交」，服务是异步起的，
+        //    所以这里等到 running 为止（最多 10 秒）；起不来就整段失败，
+        //    绝不让「当前档案指向一个还没监听的端口」这种状态落地。
+        await ensureLocalGateway(PROFILE_BOOT_TIMEOUT_MS)
+        // ② 客户端先指到 127.0.0.1:3065：下面的建档 / 激活是发给它自己的。
+        //    首装时还没有任何服务器，不先落这条地址，那两条请求没有收件人。
+        //    `saveServer` 按 base 去重，后面 connectToGateway 再写一次不会多出一条。
+        store.upsertServer({ name: label.trim() || t('本机网关'), base: LOCAL_GATEWAY_BASE })
       }
 
       // ③ 服务端建档。Key 在手，这条请求才带得上凭据。
@@ -176,6 +242,7 @@ export function ProfileOnboardingView() {
         created = await createProfile({
           kind,
           label: label.trim(),
+          // local 不需要 Key：本机网关的凭据是它自己的管理员账号，不是网关 Key。
           ...(gateway
             ? { gatewayUrl: address.trim(), gatewayKey: trimmedKey }
             : { gatewayUrl: '', gatewayKey: '' }),
@@ -201,26 +268,37 @@ export function ProfileOnboardingView() {
       }
 
       // ④ 服务端记录：让这条档案成为「当前档案」（generation 推进，缓存按代失效）。
+      //    local 这里已经是「网关在跑」之后了，顺序不会反。
       try {
         await activateProfile(profile.id)
       } catch (error) {
         failWith(gateway ? keepKeyFailure(error) : classifyFailure(error), error)
         return
       }
-      // ⑤ 客户端连接：真正把请求切到这条网关地址上。网页形态会直接跳转，
-      //    打包形态写入地址表后由下面的 reload 生效。
+      // ⑤ 客户端连接：真正把请求切到这条网关地址上。local 固定 127.0.0.1:3065
+      //    （档案里存的那条不作数）；网页形态会直接跳转，打包形态写入地址表后
+      //    由下面的 reload 生效。
+      const target = gateway ? profile.gatewayUrl : LOCAL_GATEWAY_BASE
       const outcome = connectToGateway({
-        label: profile.label || profile.gatewayUrl,
-        gatewayUrl: profile.gatewayUrl,
+        label: profile.label || target,
+        gatewayUrl: target,
       })
       draft.label = ''
       draft.address = ''
       draft.key = ''
+      // 本机网关首次使用还没有管理员会话：登录（首次即注册管理员）之后才用得起来，
+      // 所以不重载、直接把登录页推上来，让这条路短一截。
+      if (!gateway && !session) {
+        store.openAuth()
+        store.toast(t('本机网关首次使用需要创建管理员账号'), 'info')
+        setBusy(false)
+        return
+      }
       store.toast(t('已连接到该网关，正在重新加载'), 'success')
       setBusy(false)
       if (outcome.kind === 'switched') reload()
     } catch (error) {
-      // 走到这里的是「落库 / 写 Key」阶段的失败：401 同样送登录页。
+      // 走到这里的是「起网关 / 落库 / 写 Key」阶段的失败：401 同样送登录页。
       failWith(classifyFailure(error), error)
     }
   }
@@ -257,16 +335,35 @@ export function ProfileOnboardingView() {
                   {t('先创建一份本机档案但不激活，主界面顶部会提示你回来选择接入方式。')}
                 </span>
               </div>
-            ) : localDisabled ? (
-              <div
-                className='fc-inner-block'
-                style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}
-              >
-                <GlyphIcon name='alert' size={16} />
-                <span style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-                  {t('本机接入尚未开放：需要内嵌网关，S5 完成后可用。')}
-                </span>
-              </div>
+            ) : local ? (
+              <>
+                <input
+                  type='text'
+                  className='fc-input'
+                  value={label}
+                  onChange={e => rememberDraft({ label: e.target.value })}
+                  placeholder={t('备注名（选填）')}
+                />
+                <div
+                  className='fc-inner-block'
+                  style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}
+                >
+                  <GlyphIcon name={localReady ? 'server' : 'alert'} size={16} />
+                  <span style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                    {localNote()}
+                  </span>
+                </div>
+                {localReady ? (
+                  <div
+                    className='fc-inner-block'
+                    style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}
+                  >
+                    <span className='fc-mono'>{LOCAL_GATEWAY_BASE}</span>
+                    {' · '}
+                    {t('本机网关的地址固定 http://127.0.0.1:3065。')}
+                  </div>
+                ) : null}
+              </>
             ) : (
               <>
                 <input
@@ -338,7 +435,9 @@ export function ProfileOnboardingView() {
                 {localDisabled
                   ? t('本机接入尚未开放')
                   : busy
-                    ? t('正在创建…')
+                    ? local
+                      ? t('正在启动本机网关…')
+                      : t('正在创建…')
                     : mode === 'later'
                       ? t('稍后再说')
                       : t('创建并进入')}

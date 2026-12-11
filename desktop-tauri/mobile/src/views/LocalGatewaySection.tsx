@@ -2,14 +2,13 @@ import { useCallback, useEffect, useState } from 'react'
 import { t } from '../core/i18n'
 import {
   LOCAL_GATEWAY_BASE,
+  localGatewayReasonText,
   readLocalGatewayStatus,
   startLocalGateway,
   stopLocalGateway,
   type LocalGatewayStatus,
-  type LocalGatewayUnavailableReason,
 } from '../core/local-gateway'
 import { store } from '../core/store'
-import { nativePlatform } from '../core/servers'
 import { ListGroup, ListItem, SectionHeader, TonalChip } from '../ui/components'
 
 /** 启动请求被接受后按这个间隔读 status()；2.5s 一次，5s 内没起来就如实报超时。 */
@@ -112,23 +111,14 @@ export function LocalGatewaySection() {
 
   // 不可用的原因按 `status.reason` 说，不按平台猜：
   //   plugin  —— 这个安装包没内置插件（换包才有救）；
-  //   library —— 插件在、native 库没链上（iOS 缺 .a，Android 缺 .so）。
-  // 两种补救方式完全不同，一句话兜不住，所以分两条词条。
-  const unavailableNote = (reason: LocalGatewayUnavailableReason): string => {
-    if (reason === 'plugin') return t('此安装包未内置本机网关插件')
-    if (reason === 'library') {
-      return nativePlatform() === 'ios'
-        ? t('本机网关库未链接（libagent2api_server.a）')
-        : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
-    }
-    return t('本机网关尚未编入此安装包')
-  }
-
+  //   library —— 插件在、native 库没链上（iOS 缺 .a，Android 缺 .so）；
+  //   web     —— 网页形态没有这条路。
+  // 词条统一在 core/local-gateway.ts 的 `localGatewayReasonText`，三处在用同一份。
   const subtitle = !status
     ? t('正在读取本机网关状态…')
     : status.available
       ? `${LOCAL_GATEWAY_BASE} · ${status.running ? t('运行中') : t('未启动')}`
-      : unavailableNote(status.reason)
+      : localGatewayReasonText(status.reason)
 
   return (
     <>
