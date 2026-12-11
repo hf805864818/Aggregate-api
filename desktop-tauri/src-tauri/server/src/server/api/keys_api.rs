@@ -1352,7 +1352,9 @@ mod tests {
                         Method::POST,
                         "/api/keys",
                         None,
-                        Some(json!({ "name": "管理员" })),
+                        // S-40：新建 Key 默认 role=user，而本用例后面要拿它调管理面
+                        // （/api/custom-providers 等），必须显式建管理员 Key。
+                        Some(json!({ "name": "管理员", "role": "admin" })),
                     )
                     .await;
                     assert_eq!(st, StatusCode::OK);
