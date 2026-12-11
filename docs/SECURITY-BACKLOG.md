@@ -102,7 +102,7 @@
 
 | ID | 项 | 状态 |
 |---|---|---|
-| S-40 | **「一把没设任何限制的网关 Key」= 管理员**：`KeyScope::is_restricted()` 只看 provider/model 白名单、用量限额、并发上限；新建 Key 这四项默认全空 → 判为 unrestricted → 能改 profiles，还能进 `/api/keys`、`/api/config`、`/api/accounts`（这三处没有二次闸门）。终端用户手里那种「只用来调模型」的 Key 实际拿到了管理面 | **fixed**：API Key 增加**显式角色**（schema **v50**），管理面准入只认会话或 `role=admin` 的 Key。**升级兼容复核 R1 发现 v50 引入新的提权（受限老 Key 被回填成 `admin`），已由 schema v51 纠正**，见下方「升级兼容复核 R1」。 |
+| S-40 | **「一把没设任何限制的网关 Key」= 管理员**：`KeyScope::is_restricted()` 只看 provider/model 白名单、用量限额、并发上限；新建 Key 这四项默认全空 → 判为 unrestricted → 能改 profiles，还能进 `/api/keys`、`/api/config`、`/api/accounts`（这三处没有二次闸门）。终端用户手里那种「只用来调模型」的 Key 实际拿到了管理面 | **fixed**：API Key 增加**显式角色**（schema **v50**），管理面准入只认会话或 `role=admin` 的 Key。**升级兼容复核 R1 发现 v50 引入新的提权（受限老 Key 被回填成 `admin`），已由 schema v51 纠正**，见下方「升级兼容复核 R1」。**S-41 起受限判据为六维**（上游 v3.6.6 追加 `allowedAccounts` / `allowedRoutingGroups`，本仓库 v51 判据已补齐），见下方维度表与 S-41。 |
 
 ### 权限矩阵（S-40，与 `core::key_scope` 模块头同步维护）
 
@@ -120,6 +120,27 @@
 - `api::plugin_store`：写 = 会话或 `role=admin`（`role=user` 与匿名都 403）。
 另外 `api::panel_events::authorized` 与 `api::plugin_desktop_launch::resolve_caller`
 也从「没限制」改成「显式 admin」。
+
+#### 「受限」的六个维度（S-40 判定口径；与 `core::key_scope` 模块头同步）
+
+管理面准入判的是**角色**，不是「有没有设限制」；但这张表决定 v51 把哪些老 Key 降回
+`user`，所以两个判据必须逐维一致 —— `KeyScope::is_restricted()` 与
+`core::api_keys::key_object_is_restricted` 认的是同一组维度：
+
+| # | 维度 | 落盘字段（`kv.apiKeys`） | 运行时判据 | 空 / 缺失的含义 | 管理面（`role=user` 时） |
+|---|---|---|---|---|---|
+| 1 | 提供商 | `allowedProviders` | `restricts_providers()` | 不限制 | 403（`/api/keys`、`/api/config`、`/api/accounts` 一律拒绝） |
+| 2 | **指定账号** | `allowedAccounts` | `restricts_accounts()`（记录侧只看本字段） | 不限制 | 同上 |
+| 3 | **路由组** | `allowedRoutingGroups` | `restricts_routing_groups()` | 不限制 | 同上 |
+| 4 | 模型 | `allowedModels` | `restricts_models()` | 不限制 | 同上 |
+| 5 | 用量 | `usageLimit`（四项上限至少一个正数） | `restricts_usage()` | 不限制 | 同上 |
+| 6 | 并发 | `maxConcurrent`（正整数） | `restricts_concurrency()` | 不限制 | 同上 |
+
+第 2 / 3 维是上游 v3.6.6 新加进 `is_restricted()` 的；本仓库的 v51 判据起初漏了
+这两维（**S-41**：只被它们限制的老 Key 保持 `admin` = 升级即提权），已补齐。
+`restricts_accounts()` 额外含**请求级**的 `account_id`（图片请求被钉在单个账号上），
+落盘记录里没有这个字段，所以迁移侧只判 `allowedAccounts` —— 差别在「记录能表达
+什么」，不在判据。
 
 ### 迁移与兼容
 
@@ -139,17 +160,21 @@
 新造出来的权限。
 
 - **问题（高危）**：v50 的一次性回填把**所有**缺 `role` 的旧 Key 写成 `admin`，
-  但旧 Key 里有大量**受限 Key**（带 `allowedProviders` / `allowedModels` / 用量限额 /
-  并发上限）。这类 Key 在升级前被 `KeyScope::is_restricted()` 挡在管理面之外（403），
+  但旧 Key 里有大量**受限 Key**（带 `allowedProviders` / `allowedAccounts` /
+  `allowedRoutingGroups` / `allowedModels` / 用量限额 / 并发上限）。这类 Key 在升级前
+  被 `KeyScope::is_restricted()` 挡在管理面之外（403），
   升级后却变成管理员：可读写 `/api/config`、`/api/keys`、`/api/accounts`、
   `/api/profiles`。这是**升级引入的权限提升**，不是 S-40 的既有缺陷。
 - **v50 的原始口径（保留原样，不回收）**：缺 `role` 的老 Key 一律补 `admin`，
   读侧对缺失 `role` 也兜底 `admin`。它对**无限制**的 Key 成立。
 - **v51 的纠正**：对 `kv.apiKeys` 里 `role=admin` 且实际带限制的条目改写 `role=user`。
-  判据与运行时**同源**：`core::api_keys::key_object_is_restricted`
-  （白名单非空 / 用量限额生效（四项上限至少一个正数）/ `maxConcurrent` 为正整数），
-  与 `KeyScope::is_restricted()` 一致；`allowedProviders: []`、`allowedModels: []`、
-  `usageLimit: null`、四项全零、`maxConcurrent: 0` 都算**不限制**，保持 `admin`。
+  判据与运行时**逐维同源**：`core::api_keys::key_object_is_restricted` 认的六维与
+  `KeyScope::is_restricted()` 完全一致 —— 提供商 / 指定账号 / 路由组 / 模型四个白名单
+  任一非空、用量限额生效（四项上限至少一个正数）、`maxConcurrent` 为正整数。
+  `allowedProviders: []`、`allowedAccounts: []`、`allowedRoutingGroups: []`、
+  `allowedModels: []`、`usageLimit: null`、四项全零、`maxConcurrent: 0` 都算
+  **不限制**，保持 `admin`。**账号 / 路由组两维是 S-41 补齐的**（补之前只被这两维
+  限制的老 Key 保持 `admin`，即升级即提权），详见下方 S-41。
 - **为什么按「admin 且受限」判，而不是按「v50 写过」判**：v50 是纯批量写入，落盘后
   无法区分它写的 `admin` 与用户在 v50 上手工授的 `admin`，而两者在受限 Key 上恰好是
   同一种越权形态。代价：**在 v50 上手工给受限 Key 授过 `admin` 的部署会被降权**，
@@ -184,6 +209,18 @@
   （R1：手工设成 `user` 的条目不被改回，无论是否受限）
 - `db::schema_tests::v51_demotes_legacy_key_restricted_by_any_model_side_dimension`
   （R1：`allowedProviders` / `usageLimit` / `maxConcurrent` 任一维度都触发降权）
+- `db::schema_tests::v51_demotes_legacy_key_restricted_by_allowed_accounts`
+  （S-41：只被 `allowedAccounts` 限制的老 Key 升级后是 `user`，其余字段原样）
+- `db::schema_tests::v51_demotes_legacy_key_restricted_by_allowed_routing_groups`
+  （S-41：只被 `allowedRoutingGroups` 限制的老 Key 升级后是 `user`）
+- `db::schema_tests::v51_keeps_legacy_key_as_admin_when_account_and_group_dimensions_are_empty`
+  （S-41：两维缺失 / `[]` / `null` / 空白项 / 非字符串 / 非数组脏值都算不限制 → `admin`）
+- `db::schema_tests::v51_four_whitelist_dimension_matrix_matches_runtime_is_restricted`
+  （S-41：四个白名单维度单维 × 两两组合 × 全开共 11 格全部降权，且每格断言
+  `key_object_is_restricted` == `KeyScope::from_allowlists_full(..).is_restricted()`，
+  两侧维度集合一旦漂移即红）
+- `db::schema_tests::v51_account_and_group_matrix_demotes_every_combination`
+  （S-41：账号 / 路由组单独、同时、与用量 / 并发 / 提供商叠加、六维全开共 7 格全部降权）
 - `db::schema_tests::v51_demotion_is_idempotent_and_does_not_rewrite_storage`
   （R1：重跑不命中、`total_changes` 不增、落盘字节不变）
 - `api::profiles::tests::may_proceed_matrix` / `user_key_denial_mentions_the_key_not_the_login`
@@ -192,3 +229,64 @@
 - `api::keys_api::tests::key_roles_gate_management_surface`（新建默认 user、user 对
   profiles 读 200 / 写 403、keys·config·accounts 全 403、plugin-store 只读、admin 全通）
 - `api::keys_api::tests::env_key_is_admin_for_management_surface`
+
+## 新增（S-41 · v51 受限判据补齐账号 / 路由组两维）
+
+| ID | 项 | 状态 |
+|---|---|---|
+| S-41 | **升级即提权：v51 的受限判据漏了 `allowedAccounts` / `allowedRoutingGroups`**。上游 v3.6.6 给网关 Key 新增这两个限制维度，并已把它们算进 `KeyScope::is_restricted()`（`core/key_scope.rs`），但 v51 迁移用的 `core::api_keys::key_object_is_restricted`（`core/api_keys.rs`）只查 `allowedProviders` / `allowedModels` / `usageLimit` / `maxConcurrent`，注释却写着「与 `KeyScope::is_restricted()` 逐条对齐」。后果：**只**被账号或路由组限制的老 Key（来自上游 3.6.6 的库、或恢复的旧配置）在 v50 回填后保持 `admin`，v51 判成「不受限」不再降级 → 升级后即可读写 `/api/keys`、`/api/config`、`/api/accounts` | **fixed**：判据补齐两维（解析复用读侧 `exact_string_list`，空数组 / `null` / 非数组一律算不限制），注释改为逐维对照表并写明「新增维度必须同步」。**不新增 schema 版本**：仓库没有任何 release / tag 载过 v51（最高 tag `v3.6.4`，v51 只在未发布主线），修正随同一版 v51 一起发；已停在 51 的库见下方「残留」。文件：`core/api_keys.rs`（判据 + 注释）、`db/schema.rs`（仅 v51 注释）、`db/schema_tests.rs`（5 条新单测）。 |
+
+### 判据对齐：修前 / 修后逐维对照
+
+| # | 维度 | 落盘字段（`kv.apiKeys`） | `KeyScope::is_restricted()`（上游 3.6.6 起） | `key_object_is_restricted` 修前 | 修后 |
+|---|---|---|---|---|---|
+| 1 | 提供商 | `allowedProviders` | ✅ `restricts_providers()` | ✅ | ✅ |
+| 2 | **指定账号** | `allowedAccounts` | ✅ `restricts_accounts()` | **❌ 漏（本次修）** | ✅ |
+| 3 | **路由组** | `allowedRoutingGroups` | ✅ `restricts_routing_groups()` | **❌ 漏（本次修）** | ✅ |
+| 4 | 模型 | `allowedModels` | ✅ `restricts_models()` | ✅ | ✅ |
+| 5 | 用量 | `usageLimit` | ✅ `restricts_usage()` | ✅ | ✅ |
+| 6 | 并发 | `maxConcurrent` | ✅ `restricts_concurrency()` | ✅ | ✅ |
+
+- 修前：2 + 3 任一为「限制」且其余四维全空 → 判成**不受限** → v51 不降级 → 保持 `admin`。
+- 修后：六维任一非空/生效 → 判成**受限** → v51 降为 `user`；六维全空 → 保持 `admin`。
+- 唯一的非逐字对应：`restricts_accounts()` 还含**请求级** `account_id`（图片请求被
+  `restrict_image_target` 钉在单账号上）。落盘记录没有这个字段，迁移侧只判
+  `allowedAccounts`；差别在「记录能表达什么」，不在判据。
+
+### 单测（本次新增 5 条，全部在 `db/schema_tests.rs`）
+
+- `v51_demotes_legacy_key_restricted_by_allowed_accounts` —— ①只被 `allowedAccounts` 限制 → `user`，其余字段原样
+- `v51_demotes_legacy_key_restricted_by_allowed_routing_groups` —— ②只被 `allowedRoutingGroups` 限制 → `user`
+- `v51_keeps_legacy_key_as_admin_when_account_and_group_dimensions_are_empty` —— ③两维缺失 / `[]` / `null` / 空白项 / 非字符串 / 非数组脏值 → 保持 `admin`
+- `v51_four_whitelist_dimension_matrix_matches_runtime_is_restricted` —— ④四维白名单矩阵：4 单维 + 6 两两组合 + 全开共 11 格全部降权，**每格同时断言** `key_object_is_restricted(json) == KeyScope::from_allowlists_full(..).is_restricted()`（两侧维度集合漂移即红）
+- `v51_account_and_group_matrix_demotes_every_combination` —— ⑤账号 / 路由组两维矩阵：单独、同时、与用量 / 并发 / 提供商叠加、六维全开共 7 格全部降权
+
+### 未验证（NOT RUN）
+
+本环境**无 cargo**，`cargo test` / `cargo check` 一条都没跑（CI 按任务要求也未触发）。
+已做的是人工核对：判据语义与 `KeyScope::is_restricted()` 逐维对照、`db/schema.rs` 的
+`is_admin_role` 与 `key_object_is_restricted` 调用点未改、括号配平（见 commit 说明）。
+编译期风险点：新增用例用了 `crate::server::core::key_scope::KeyScope` 与
+`serde_json::json!`，两者在 `db` 模块内均可见（`core::key_scope` 是 `pub mod`）。
+
+### 残留（开放项，不影响本次修复）
+
+- **已停在 schema 51 的库不会重跑 v51**。不加 v52 的理由：v51 的口径是「只跑一次」，
+  管理员事后重新授成 `admin` 的受限 Key 不会被改回去；再加一版重跑会把这类**有意
+  授权**又降下去，代价大于收益。而仓库没有任何 release / tag 载过 v51，能停在 51 的
+  只可能是跑了未发布构建的机器。
+  这类库用只读 SQL 自查（`{config_dir}/agent2api.db`，`sqlite3` 命令行）：
+
+  ```sql
+  SELECT json_extract(j.value, '$.id'), json_extract(j.value, '$.role')
+  FROM kv, json_each(kv.value) AS j
+  WHERE kv.key = 'apiKeys'
+    AND json_extract(j.value, '$.role') = 'admin'
+    AND (json_array_length(COALESCE(json_extract(j.value, '$.allowedAccounts'), '[]')) > 0
+      OR json_array_length(COALESCE(json_extract(j.value, '$.allowedRoutingGroups'), '[]')) > 0);
+  ```
+
+  命中项在管理页把角色改回「仅调用模型」（`user`）即可。这是**粗筛**：它按「字段非空」
+  判，不排除只含空白项的数组（迁移侧会把这类读成不限制）。
+- 读侧对**缺失** `role` 仍兜底 `admin`（配置文件形态 / 旧备份恢复），v51 只处理库内
+  已经写成 `admin` 的条目 —— 与 R1 的既有残留同一条，本次不变。

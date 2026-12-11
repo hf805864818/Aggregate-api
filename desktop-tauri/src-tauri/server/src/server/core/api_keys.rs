@@ -197,23 +197,51 @@ fn parse_max_concurrent_tolerant(value: Option<&Value>) -> Option<u32> {
 
 /// 一条落盘的 Key 记录（`kv.apiKeys` 数组里的对象）是否**带模型侧限制**。
 ///
-/// 判据与 `KeyScope::is_restricted()` 逐条对齐：`allowedProviders` /
-/// `allowedModels` 非空、`usageLimit` 生效（四项上限至少一个正数）、
-/// `maxConcurrent` 为正整数。解析容错完全复用本模块的读侧口径
-/// (`string_list` / `KeyUsageLimit::from_value` / `parse_max_concurrent_tolerant`)：
-/// 读不出来的字段一律按「不限制」—— 与读侧「缺失 = 不限制」的既有语义一致，
-/// 也避免把一条旧记录误判成受限后错误降权。
+/// ── 与 `KeyScope::is_restricted()` 逐维一致，新增维度必须同步 ──────
+/// 判据与 `core::key_scope::KeyScope::is_restricted()` **逐维一致**：两边的
+/// 维度集合是一个整体，**任何一侧新增维度都必须同时改这里**（S-41 就是这么
+/// 漏的 —— 上游 v3.6.6 给 `is_restricted()` 补了账号 / 路由组两维，本函数
+/// 没跟上，于是只被这两维限制的老 Key 在 v51 里保住了 `admin`）。
+///
+/// | 维度 | 落盘字段（`kv.apiKeys`） | 运行时判据 |
+/// |---|---|---|
+/// | 提供商 | `allowedProviders` | `restricts_providers()` |
+/// | 指定账号 | `allowedAccounts` | `restricts_accounts()` |
+/// | 路由组 | `allowedRoutingGroups` | `restricts_routing_groups()` |
+/// | 模型 | `allowedModels` | `restricts_models()` |
+/// | 用量 | `usageLimit`（四项上限至少一个正数） | `restricts_usage()` |
+/// | 并发 | `maxConcurrent`（正整数） | `restricts_concurrency()` |
+///
+/// 唯一**不**逐字对应的维度是 `restricts_accounts()`：它除 `allowed_accounts`
+/// 外还含**请求级**的 `account_id`（`KeyScope::restrict_image_target` 把一次
+/// 图片请求钉在单个账号上）。那是请求期状态，落盘记录里没有这个字段，所以
+/// 迁移侧只看 `allowedAccounts` —— 两边的差别在「记录能表达的字段」上，不在
+/// 判据上。
+///
+/// ── 解析容错 ────────────────────────────────────────────────
+/// 完全复用本模块的读侧口径（`string_list` / `exact_string_list` /
+/// `KeyUsageLimit::from_value` / `parse_max_concurrent_tolerant`）：读不出来的
+/// 字段一律按「不限制」—— 与读侧「缺失 = 不限制」的既有语义一致，也避免把
+/// 一条旧记录误判成受限后错误降权。账号 / 路由组是**精确 ID**，用
+/// `exact_string_list`（正是 `ApiKeyEntry::from_value` 对这两个字段用的那个
+/// 函数）；它与 `string_list` 的容错形状相同（非数组 / `null` / 非字符串 /
+/// 空白项一律跳过），只差去重是否忽略大小写，**空集判定完全一致**。
+/// 因此 `allowedAccounts: []`、`allowedRoutingGroups: null`、非数组的脏值
+/// 都不算受限。
 ///
 /// 唯一的消费者是 schema v51 迁移（`db::schema::v51_demote_restricted_admin_api_keys`）：
 /// v50 把缺 `role` 的老 Key 一律补成 `admin`，受限的那批因此在升级后拿到了
 /// 管理面权限；v51 用它把「admin 且受限」的条目降回 `user`。放在本模块而不是
 /// 抄进迁移里，是为了让「什么算受限」只有这一处定义 —— 迁移与运行时判定
-/// 分叉会让白名单 / 限额的语义在两处漂移。
+/// 分叉会让白名单 / 限额的语义在两处漂移（S-41 正是那次漂移的实例）。
 pub fn key_object_is_restricted(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
+    // 顺序跟着 `KeyScope::is_restricted()` 走，便于逐行对读。
     !string_list(object.get("allowedProviders")).is_empty()
+        || !exact_string_list(object.get("allowedAccounts")).is_empty()
+        || !exact_string_list(object.get("allowedRoutingGroups")).is_empty()
         || !string_list(object.get("allowedModels")).is_empty()
         || KeyUsageLimit::from_value(object.get("usageLimit")).is_some()
         || parse_max_concurrent_tolerant(object.get("maxConcurrent")).is_some()
