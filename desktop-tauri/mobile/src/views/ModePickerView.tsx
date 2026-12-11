@@ -4,12 +4,12 @@ import {
   LOCAL_GATEWAY_BASE,
   LOCAL_GATEWAY_UNSUPPORTED,
   bootLocalGatewayForOnboarding,
+  localGatewayReasonText,
   readLocalGatewayStatus,
   type LocalGatewayStatus,
-  type LocalGatewayUnavailableReason,
 } from '../core/local-gateway'
 import { closeModePicker, markModePicked, markSetupPending } from '../core/onboarding'
-import { isPackaged, nativePlatform } from '../core/servers'
+import { isPackaged } from '../core/servers'
 import { store } from '../core/store'
 import { DashboardCard, ListGroup, ListItem, TonalChip } from '../ui/components'
 
@@ -46,28 +46,10 @@ export function ModePickerView() {
   const [error, setError] = useState('')
 
   const native = isPackaged()
-  const platform = nativePlatform()
   // iOS 与 Android 同一判据：插件在注册表里（supported），且 native 库可用。
   // iOS 上 `available` 等价于「IPA 有没有链上 libagent2api_server.a」，不按平台写死。
   const localReady = native && status?.supported === true && status.available === true
   const localRunning = localReady && status?.running === true
-
-  /**
-   * 不可用原因 → 一句人话。三个原因分别对应三种补救：
-   *   plugin  —— 安装包没把 LocalGateway 插件编进去（换包才有救）；
-   *   library —— 插件在、native 库没链上（iOS 缺 .a，Android 缺 .so）；
-   *   web     —— 网页形态，压根没有本机网关这条路。
-   * 词条要能被 t() 查到，所以这里写字面量，不拼字符串。
-   */
-  const reasonCopy = (reason: LocalGatewayUnavailableReason): string => {
-    if (reason === 'plugin') return t('此安装包未内置本机网关插件')
-    if (reason === 'library') {
-      return platform === 'ios'
-        ? t('本机网关库未链接（libagent2api_server.a）')
-        : t('本机网关尚未编入此安装包（缺 libagent2api_server.so）')
-    }
-    return t('网页版没有本机网关，请用网关服务器')
-  }
 
   useEffect(() => {
     let alive = true
@@ -84,8 +66,8 @@ export function ModePickerView() {
     if (!status) return t('正在检查本机网关…')
     if (status.available) return t('在手机上直接跑网关，不需要再找一台服务器')
     // 两种「不可用」分开说：插件没注册 ≠ 库没链上。补救方式不同，
-    // 一句笼统的「不支持」帮不到任何一边的人。
-    return reasonCopy(status.reason)
+    // 一句笼统的「不支持」帮不到任何一边的人。词条统一走 core/local-gateway.ts。
+    return localGatewayReasonText(status.reason)
   }
 
   const useLocal = async () => {
@@ -112,7 +94,7 @@ export function ModePickerView() {
     setStatus(boot.status)
     // 失败原因若已定位到「插件没注册 / 库没链上」，用界面语言说；其余（启动被 native
     // 拒绝之类）保留原生给的原话，那里往往带错误码，翻译反而丢信息。
-    setError(boot.status.reason ? reasonCopy(boot.status.reason) : boot.error || LOCAL_GATEWAY_UNSUPPORTED)
+    setError(boot.status.reason ? localGatewayReasonText(boot.status.reason) : boot.error || LOCAL_GATEWAY_UNSUPPORTED)
     setStarting(false)
   }
 
