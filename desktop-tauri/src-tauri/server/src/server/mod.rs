@@ -319,6 +319,13 @@ impl ServerState {
         // 最前面 —— 后面每一步都可能耗时（开库、迁移、模型清单预热），
         // 那些时间同样是「这个进程已经跑了多久」的一部分。
         crate::server::core::system_info::record_start();
+        // A2A-PLATFORM S-14：本机能力令牌（iOS 内嵌形态）。
+        //
+        // 放在最前面，是因为它的值要在 `agent2api_start()` 返回前就绪 ——
+        // 宿主要拿它去注入 WebView，而第一条管理请求就是需要它的那条。
+        // 桌面 / headless / Android 不设 `AGENT2API_LOCAL_CAPABILITY_REQUIRED`，
+        // 这里等同于一次空调用，不生成任何东西。
+        crate::server::http::ensure_local_capability();
         // 网页登录的端口不在网关里设了：各家的实现（含授权地址拼接与回调监听）
         // 都在插件里，插件自己 bind 空闲端口，或从握手的 `HostEnv.loopback_port`
         // 读端口。

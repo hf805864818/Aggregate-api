@@ -102,6 +102,40 @@ export function setAuthLostHandler(handler: ((mode: 'login' | 'key') => void) | 
   onAuthLost = handler
 }
 
+/**
+ * 本机网关的能力令牌（A2A-PLATFORM S-14）。
+ *
+ * 只在 iOS 内嵌形态有值：宿主（`AppDelegate.swift` 的 `LocalGatewayCapability`）
+ * 在 documentStart 把网关进程内存里那枚令牌写进 `window.__A2A_CAPABILITY__`。
+ * **不读也不写 localStorage，不进日志** —— 它和 API Key 同级，写出去就等于泄漏。
+ *
+ * 桌面壳 / Android / 网页上恒为空串：那几个形态的网关不要求这个头
+ * （开关是 server crate `http.rs` 的 `AGENT2API_LOCAL_CAPABILITY_REQUIRED`，
+ * 只有 iOS native 侧会设）。
+ */
+function localCapability(): string {
+  if (typeof window === 'undefined') return ''
+  const value = (window as Window & { __A2A_CAPABILITY__?: unknown }).__A2A_CAPABILITY__
+  return typeof value === 'string' ? value : ''
+}
+
+/**
+ * 当前服务器地址是不是回环。
+ *
+ * 令牌只对**本机**网关有意义：手机端「添加服务器」里那台局域网网关是另一个
+ * 进程、另一枚令牌（它根本不要求这个头），把本机的令牌发给它只是白送凭据。
+ */
+function isLoopbackTarget(): boolean {
+  const base = apiBase()
+  if (!base) return false
+  try {
+    const host = new URL(base).hostname
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+  } catch {
+    return false
+  }
+}
+
 function buildHeaders(extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = { Accept: 'application/json', ...extra }
   const apiKey = readApiKey()
@@ -111,6 +145,10 @@ function buildHeaders(extra?: Record<string, string>): Record<string, string> {
     headers['x-panel-token'] = auth.access
     headers.Authorization = `Bearer ${auth.access}`
   }
+  // A2A-PLATFORM S-14：iOS 内嵌网关的「无 Key + 回环」那一档不再无条件放行，
+  // 额外要求这枚只有 App 自己拿得到的令牌（服务端常量时间比较）。
+  const capability = isLoopbackTarget() ? localCapability() : ''
+  if (capability) headers['x-a2a-capability'] = capability
   return headers
 }
 

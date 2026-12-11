@@ -4,7 +4,7 @@
 //  Agent2API · iOS 本机模式（platform/native/ios/README.md）
 //
 //  这一层只做两件事：
-//    1. 把 `libagent2api_server.a` 导出的三个 C 符号绑成 Swift 函数（@_silgen_name）；
+//    1. 把 `libagent2api_server.a` 导出的四个 C 符号绑成 Swift 函数（@_silgen_name）；
 //    2. 把返回值翻译成 Swift 的 Result + 可读文案，供 LocalGatewayPlugin 直接落 lastError。
 //
 //  它**不含**任何业务逻辑，也不管理线程。阻塞语义（start 最长 60 秒、stop 最长 5 秒）
@@ -29,12 +29,13 @@ import Darwin
 
 // MARK: - C ABI
 
-// 这三个函数由 platform/native/ios/src/lib.rs 导出（`#[no_mangle] pub extern "C"`）。
+// 这四个函数由 platform/native/ios/src/lib.rs 导出（`#[no_mangle] pub extern "C"`）。
 //
 // 签名逐字对照：
 //   int32_t agent2api_start(const char *home, const char *ui, uint16_t port)
 //   int32_t agent2api_stop(void)
 //   bool    agent2api_is_running(void)
+//   int32_t agent2api_capability(char *buffer, size_t length)
 //
 // 类型映射依据：
 //   * Rust `i32`  ↔ Swift `Int32`
@@ -42,6 +43,8 @@ import Darwin
 //   * Rust `bool` ↔ Swift `Bool` —— 两者都是 1 字节，C 侧同一个 `_Bool`
 //   * Rust `*const c_char`（= `*const i8`）↔ Swift `UnsafePointer<CChar>?`
 //     （`CChar` 在 Darwin 上就是 `Int8`，与 Rust 的 `c_char` 对齐）
+//   * Rust `*mut c_char` ↔ Swift `UnsafeMutablePointer<CChar>?`
+//   * Rust `usize` ↔ Swift `Int`（`size_t`）
 //
 // `private` 只是不给其它文件用；@_silgen_name 的符号名不受访问级别影响。
 
@@ -53,6 +56,9 @@ private func a2aGatewayStop() -> Int32
 
 @_silgen_name("agent2api_is_running")
 private func a2aGatewayIsRunning() -> Bool
+
+@_silgen_name("agent2api_capability")
+private func a2aGatewayCapability(_ buffer: UnsafeMutablePointer<CChar>?, _ length: Int) -> Int32
 
 // MARK: - 可用性探针
 
@@ -185,6 +191,44 @@ enum LocalGateway {
     /// 网关此刻是否在跑。取不到结论一律 false（与 native 侧口径一致）。
     static var isRunning: Bool {
         a2aGatewayIsRunning()
+    }
+
+    // MARK: 能力令牌
+
+    /// 能力令牌缓冲长度：32 字节 → 64 个十六进制字符 + NUL。
+    /// 与 `platform/native/ios/src/lib.rs` 的 `CAPABILITY_BUFFER_LEN` 必须相等。
+    private static let capabilityBufferLength = 65
+
+    /// 取本进程的能力令牌（A2A-PLATFORM S-14）；`nil` = 现在还没有。
+    ///
+    /// ## 为什么需要它
+    /// iOS 上的回环不是应用私有的：同设备任何 App 都能连 `127.0.0.1:3065`。
+    /// 网关因此在「无 Key + 回环」那一档额外要求请求带 `x-a2a-capability`，
+    /// 值就是这枚进程级令牌 —— 只有本 App 拿得到，因为它只在本进程内存里。
+    ///
+    /// ## 时机
+    /// 令牌由网关在 bootstrap 里生成，`agent2api_start` **成功返回后**一定能取到。
+    /// 网关没起时返回 `nil`（不是错误）：此时没有网关在监听，也就没有可访问的
+    /// 管理面。取到后由 `LocalGatewayPlugin.start` 推给 WebView
+    /// （见 `AppDelegate.swift` 的 `LocalGatewayCapability`）。
+    ///
+    /// ## 不落盘、不进日志
+    /// 只在内存里用一次：不写 UserDefaults / localStorage，也不进 `lastError`
+    /// （那一项会原样显示在设置页）。进程结束即消失，网关下次启动换新的一枚。
+    static func capabilityToken() -> String? {
+        guard available else { return nil }
+        var buffer = [CChar](repeating: 0, count: capabilityBufferLength)
+        let code = buffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
+            // buffer 非空（上面刚按固定长度分配），baseAddress 一定可用。
+            guard let base = pointer.baseAddress else { return -101 }
+            return a2aGatewayCapability(base, pointer.count)
+        }
+        guard code == 0 else { return nil }
+        // native 侧已写 NUL 结尾；这里按字节拼 UTF-8（令牌是 ASCII 十六进制）。
+        // 不用 `String(cString:)`：它在 Swift 6 里被标记为待废弃的宽松解码入口。
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        let token = String(decoding: bytes, as: UTF8.self)
+        return token.isEmpty ? nil : token
     }
 
     // MARK: 起停
