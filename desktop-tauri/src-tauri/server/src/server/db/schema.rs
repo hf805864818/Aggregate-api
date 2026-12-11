@@ -539,7 +539,24 @@ pub fn is_reserved(key: &str) -> bool {
 /// （`api::upgrade_api::run_upgrade`）、云同步提交前。少了这一层，缺 `role` 的
 /// 受限 Key 读侧是 `User` → 管理面 403，而一旦被任何写路径回写
 /// （`ApiKeyEntry::to_value` 会写 `"role":"user"`）就**固化**了。
-pub const SCHEMA_VERSION: i64 = 52;
+///
+/// ── 版本 53：`task_plugins` 补人机验证声明与用户开关两列（上游 v3.6.7 的「版本 47」）──
+/// 任务插件新增人机验证（captcha）能力位：`declares_captcha`（插件是否声明自己
+/// 会要求人机验证，默认 `0`）与 `captcha_allowed`（用户是否允许该插件触发验证，
+/// 默认 `1`）。列由 `v53_upgrade_task_plugins_captcha` 按「先查
+/// `pragma_table_info` 再补列」的写法维护（`ADD COLUMN` 没有 `IF NOT EXISTS`）。
+///
+/// **版本号顺延说明**：本仓库的 47–52 已被插件商店安装记录 / Key 角色各版占用，
+/// 且已发布（既有安装的 `user_version` 落在 52 或更低），不能挪动。上游 v3.6.7
+/// 新增的「版本 47」「版本 48」因此按「上游新版本号顺延、我们保持在其之前」
+/// 排到本仓库的 53、54 —— 迁移顺序对本仓库用户仍然连续，也不会与已发布版本撞号。
+///
+/// ── 版本 54：报表 24 小时趋势覆盖索引补齐测速列（上游 v3.6.7 的「版本 48」）──
+/// 近 24 小时趋势新增「输出速度（tok/s）」折线，重建 `idx_requests_summary` 覆盖
+/// `is_stream` / `decode_tokens` / `decode_ms` / `decode_status` / `duration_ms` /
+/// `first_response_ms`，保持纯索引扫描、避免在共享连接锁内逐行回表。
+/// 语句放在 `schema_summary_speed_index.sql`，`include_str!` 进来整段执行（幂等）。
+pub const SCHEMA_VERSION: i64 = 54;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1410,6 +1427,12 @@ fn apply_version(
         // v52：把 role 的 null / 空串 / 未知值归一化（受限 → user，否则 → admin；
         // 对 kv.apiKeys 的 JSON 数据迁移，见 SCHEMA_VERSION 的 v52 段；不是 ALTER）。
         52 => v52_normalize_api_key_roles(conn),
+        // v53：task_plugins 补人机验证声明与用户开关两列（上游 v3.6.7 的「版本 47」，
+        // 按「上游版本号顺延」排到这里；见 SCHEMA_VERSION 的 v53 段）。
+        53 => v53_upgrade_task_plugins_captcha(conn),
+        // v54：重建报表 24 小时趋势覆盖索引（上游 v3.6.7 的「版本 48」，
+        // 语句见 schema_summary_speed_index.sql）。
+        54 => conn.execute_batch(include_str!("schema_summary_speed_index.sql")),
         // 未知版本：**报错**（理由见上面的函数注释）。正常路径走不到这里 ——
         // `migrate` 的循环上界就是 SCHEMA_VERSION；能走到说明「SCHEMA_VERSION
         // 抬了、这一版的迁移臂没写」。那时必须让整个版本事务回滚、`user_version`
@@ -1612,6 +1635,31 @@ fn v46_upgrade_request_ids(conn: &Connection) -> rusqlite::Result<()> {
     if has_upstream == 0 {
         conn.execute_batch(
             "ALTER TABLE requests ADD COLUMN upstream_request_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 53（上游 v3.6.7 的「版本 47」）：为 `task_plugins` 补充人机验证权限声明与用户开关列。
+fn v53_upgrade_task_plugins_captcha(conn: &Connection) -> rusqlite::Result<()> {
+    let has_declares: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'declares_captcha'",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_allowed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'captcha_allowed'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_declares == 0 {
+        conn.execute_batch(
+            "ALTER TABLE task_plugins ADD COLUMN declares_captcha INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if has_allowed == 0 {
+        conn.execute_batch(
+            "ALTER TABLE task_plugins ADD COLUMN captcha_allowed INTEGER NOT NULL DEFAULT 1;",
         )?;
     }
     Ok(())
