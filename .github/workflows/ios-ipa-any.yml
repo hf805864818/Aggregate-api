@@ -202,33 +202,24 @@ jobs:
     # macos-26 是权威腿：它绿就代表整条 run 有结论。macos-15 / macos-latest 是
     # experimental 腿，排队被取消或失败不再把整条 run 判红（macOS 队列拿不到机器是常态）。
     continue-on-error: ${{ matrix.experimental }}
-    # 手动重投只跑权威腿：macOS 池紧张时几条腿会一起排队 15 分钟后被取消（steps=0），只要一条跑成即可。tag/push 仍跑全矩阵，保留多 LLVM 交叉验证。
-    if: ${{ !matrix.experimental || github.event_name != 'workflow_dispatch' }}
     timeout-minutes: 50
     strategy:
       # 三条腿互不牵连：一条被取消/失败，另外两条继续排队。
       fail-fast: false
       # 三条腿同时进各自的标签队列（默认也是 3，这里写死避免以后加腿时排队变慢）。
       max-parallel: 3
+      # 手动重投只跑权威腿（理由见 ios-native；job 级 if 不能引用 matrix）。
       matrix:
-        include:
-          # artifact 名与 release.yml 的取件名对齐：只有 App-ipa / App-ipa-macos-15 /
-          # App-ipa-macos-26 三个名字会被 release.yml 取走。
-          # macos-26 是权威腿：它绿 = 整条 run 绿。
-          - runner: macos-26
-            artifact: App-ipa-macos-26
-            experimental: false
-          # macos-15 是 experimental 腿：失败/被取消只当参考信号。
-          - runner: macos-15
-            artifact: App-ipa-macos-15
-            experimental: true
-          # macos-latest 腿用 canonical 名 App-ipa：release.yml 取件时按
-          # App-ipa → App-ipa-macos-15 → App-ipa-macos-26 依次尝试，用这个名字，
-          # 即使只有这一条腿排上，release.yml 不改也能取到包。
-          # 它同样是 experimental 腿：通配标签，随时可能被上游改指（包括改到 x64 池）。
-          - runner: macos-latest
-            artifact: App-ipa
-            experimental: true
+        include: ${{
+          github.event_name == 'workflow_dispatch'
+            && fromJSON('[{"runner":"macos-26","artifact":"App-ipa-macos-26","experimental":false}]')
+            || fromJSON('[{"runner":"macos-26","artifact":"App-ipa-macos-26","experimental":false},
+                         {"runner":"macos-15","artifact":"App-ipa-macos-15","experimental":true},
+                         {"runner":"macos-latest","artifact":"App-ipa","experimental":true}]')
+          }}
+        # artifact 名与 release.yml 的取件名对齐：App-ipa / App-ipa-macos-15 /
+        # App-ipa-macos-26。macos-26 是权威腿：它绿 = 整条 run 绿。
+        # App-ipa 用 canonical 名，release.yml 的取件顺序里排在最后作为兜底。
     steps:
       # 排队被取消时整条 job 是 steps=0、日志为空、没有 runner 名；下面这一行是
       # 「真的分配到了 runner」的唯一凭据（也顺便给出真实架构，用来校验 macos-latest 到底排到哪个池）。

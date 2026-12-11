@@ -49,22 +49,22 @@ jobs:
     # 只有权威腿（macos-26）绿才算整条 run 绿。experimental 腿（macos-15）失败/被取消
     # 只当参考信号：macOS runner 排队被取消是常态，不该因此把整条 run 判红。
     continue-on-error: ${{ matrix.experimental }}
-    # 手动重投只跑权威腿：macOS 池紧张时几条腿会一起排队 15 分钟后被取消（steps=0），只要一条跑成即可。tag/push 仍跑全矩阵，保留多 LLVM 交叉验证。
-    if: ${{ !matrix.experimental || github.event_name != 'workflow_dispatch' }}
     strategy:
       fail-fast: false
+      # 手动重投只跑权威腿：macOS 池紧张时几条腿会一起排队 15 分钟后被取消（steps=0），
+      # 一条能跑成就够。tag/push 仍跑全矩阵，保留多 LLVM 交叉验证。
+      # 注：不能在 job 级 `if` 里判 `matrix`（GitHub 在展开矩阵之前求值 job `if`，
+      # 用了会直接 422 "failed to parse workflow"），所以这里用表达式裁 include。
       matrix:
-        include:
-          # macos-26 是权威腿：它绿 = 整条 run 绿。同名会撞 artifact，加后缀。
-          - runner: macos-26
-            artifact: libagent2api_server.a-macos-26
-            experimental: false
-          # macos-15 降为 experimental：失败/被取消不再判红整条 run。
-          # artifact 名保持 canonical（契约里的 libagent2api_server.a），
-          # ios-ipa-any 的 resolve-lib 取件名不变。
-          - runner: macos-15
-            artifact: libagent2api_server.a
-            experimental: true
+        include: ${{
+          github.event_name == 'workflow_dispatch'
+            && fromJSON('[{"runner":"macos-26","artifact":"libagent2api_server.a-macos-26","experimental":false}]')
+            || fromJSON('[{"runner":"macos-26","artifact":"libagent2api_server.a-macos-26","experimental":false},
+                         {"runner":"macos-15","artifact":"libagent2api_server.a","experimental":true}]')
+          }}
+        # macos-26 是权威腿：它绿 = 整条 run 绿。同名会撞 artifact，加后缀。
+        # macos-15 是 experimental：artifact 名保持 canonical（契约里的
+        # libagent2api_server.a），ios-ipa-any 的 resolve-lib 取件名不变。
     steps:
       - uses: actions/checkout@v4
 
