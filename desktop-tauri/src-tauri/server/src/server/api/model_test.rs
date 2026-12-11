@@ -1603,11 +1603,11 @@ mod tests {
         let error = authorize_as(KeyRole::User, true, &scope, "gpt-4o", "openai", "B").unwrap_err();
         assert_status(error, 403, "account_scope_mismatch");
         // 模型维度同理：会话不越过 Key 的 allowedModels
-        let models_only = KeyScope::from_allowlists_full(&[], &[], &[], &["gpt-4o-mini"]);
+        let models_only = KeyScope::from_allowlists_full(&[], &[], &[], &["gpt-4o-mini".to_string()]);
         let error = authorize_as(KeyRole::User, true, &models_only, "gpt-4o", "openai", "").unwrap_err();
         assert_status(error, 404, "model_not_found");
         // 提供商维度同理
-        let providers_only = KeyScope::from_allowlists_full(&["anthropic"], &[], &[], &[]);
+        let providers_only = KeyScope::from_allowlists_full(&["anthropic".to_string()], &[], &[], &[]);
         let error = authorize_as(KeyRole::User, true, &providers_only, "gpt-4o", "openai", "").unwrap_err();
         assert_status(error, 403, "provider_scope_mismatch");
     }
