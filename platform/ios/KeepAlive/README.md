@@ -8,7 +8,8 @@
 > 设计依据：`docs/ADR-001-gateway-ownership.md`
 > 状态：**已落地（2026-12-10）**。桥与 Xcode 接线都在 `mobile/` 下；`AppDelegate.swift` 仍是 Capacitor 默认实现，
 > 保活的启停由桥（`KeepAlivePlugin`）从 JS 侧驱动。
-> 编译 / 真机验证：`NOT RUN` —— 本任务所在主机无 Xcode、无 iOS 工具链；设备侧 8 小时探针、中断重连都未跑。
+> 编译 / 真机验证：**Swift 已由 CI 编译进 App target**（`App-ipa*` 出包即证明
+> `xcodebuild` 编过了这几份 `.swift`）；**真机未验证** —— 设备侧 8 小时探针、中断重连都还没跑。
 > 保守写法：只用 `AVFoundation` / `UIKit` / `Foundation` / `Darwin`，不引用仓库外类型，不引第三方库，
 > `final class` + 单例，所有状态读写都在私有串行队列上。
 > Info.plist 已用 Python `plistlib` 解析验证（见第 7 节）；**BGTask 相关键并不存在**，见第 7 节的说明。
@@ -227,7 +228,7 @@ log show --archive ~/Downloads/sysdiagnose_*/system_logs.logarchive --last 8h \
 | 项 | 状态 | 说明 |
 |---|---|---|
 | `plistlib` 解析 Info.plist | PASS | 见提交回报里的校验输出（键数、新增键、已有键未变） |
-| Swift 编译 | **NOT RUN** | 本机无 Xcode；按 iOS 15+ API 契约手写，保守写法（无外部依赖） |
+| Swift 编译 | **PASS（CI）** | 已由 `xcodebuild` 编译进 App target（`App-ipa*` 出包即证据）；本机仍无 Xcode，未在本地产物上复验 |
 | 8h 真机探针 | **NOT RUN** | 需要签名安装 + 网关；按第 8.1 节执行 |
 | 中断 / 媒体服务重置回放 | **NOT RUN** | 按第 8.3 节执行 |
 | 单元级字节断言 | **NOT RUN** | 用例写在 8.4，尚未建测试 target |

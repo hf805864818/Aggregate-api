@@ -22,11 +22,11 @@ features/  全量自研功能（对应 docs/PRD.md）
 docs/      PRD、验收、踩坑
 ```
 
-现状摘要（2026-12-10）：
+现状摘要（2026-12-11）：
 
 | 项 | 状态 |
 |---|---|
 | `platform/native/android` | 已落地，CI 真编 `libagent2api_server.so`（`android-build.yml` 的 `native-lib` job） |
-| `platform/native/ios` | 已落地，`ios-native.yml` 编 `libagent2api_server.a`；本机未编过（`NOT RUN`） |
+| `platform/native/ios` | 已落地，CI（`ios-native.yml`）已产出 `libagent2api_server.a`（**57.8 MB**）；`ios-ipa-any.yml` 的 `resolve-lib` 已验证并把它链进 IPA（**≈36.3 MB**）。**近 3 次 `ios-native` 失败**，所以复用的可能是 12-10 05:15 UTC 的旧库；**真机 NOT RUN** |
 | `platform/android`、`platform/ios` | 已被 `mobile/` 下的交付实现取代，仅作参考 |
 | 真机验证 | `NOT RUN`（没有设备侧证据） |
