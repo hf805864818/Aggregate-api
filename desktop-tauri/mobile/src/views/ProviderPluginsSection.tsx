@@ -133,6 +133,7 @@ export function ProviderPluginsSection({
   reloadToken,
   resetToken,
   writeProps,
+  locked,
   onGoLogin,
   onDetailName,
 }: {
@@ -148,6 +149,11 @@ export function ProviderPluginsSection({
   resetToken: number
   /** 写按钮属性（可写 → 执行；锁定 → 去登录；探测中 → 不动作）。 */
   writeProps: (action: () => void) => ProviderWriteProps
+  /**
+   * 外层判定的「不可写」。这里不自己判一遍（两处判据会漂），只用它把
+   * 「插件源」这一层的开关 / 全部刷新也按同一口径挡在写权限后面。
+   */
+  locked: boolean
   /** 动作失败且需要重新登录时的出口（与商店页其它位置同一个入口）。 */
   onGoLogin: () => void
   /** 选中条目的名字（外层用来画标题 / 返回键）。 */
@@ -171,6 +177,22 @@ export function ProviderPluginsSection({
    * 加原生插件会把「打个前端包」变成「重新签一次 App」，不值得。
    */
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  /**
+   * 当前在途的写动作 / 文件安装的取消句柄。
+   *
+   * 组件被卸载（父层换页签、商店被关掉）时，请求不该继续挂在网上：它改的是网关
+   * 那份磁盘状态，界面已经没了 → 失败没人看见，成功也没人刷新。更要紧的是
+   * 「卸载 → 重新挂载」会渲染出一个 `busy = null` 的新实例，用户能立刻再点一次
+   * 同一个安装，而第一发还在跑 —— 服务端只会回 409。所以卸载时统一 abort。
+   */
+  const actionControllerRef = useRef<AbortController | null>(null)
+  useEffect(
+    () => () => {
+      actionControllerRef.current?.abort()
+      actionControllerRef.current = null
+    },
+    [],
+  )
 
   const selected = useMemo(
     () => (selectedId ? items.find(item => item.id === selectedId) ?? null : null),
@@ -221,11 +243,23 @@ export function ProviderPluginsSection({
     setSelectedId(null)
   }, [items, loading, selectedId])
 
+  /**
+   * 退回列表时清掉「确认卸载」的二次确认。
+   *
+   * 它是挂在某一条上的状态：不跟着 `selectedId` 走，下次点进同一个插件会直接
+   * 看到红色「确认卸载」，一次误触就留在那里。外层返回键（`resetToken`）那条
+   * 分支本来就清了，这里补的是「选中项自己变空」的路径（卸载成功、条目消失）。
+   */
+  useEffect(() => {
+    if (!selectedId) setConfirmUninstall(null)
+  }, [selectedId])
+
   const runAction = async (kind: ProviderAction, item: ProviderPlugin): Promise<void> => {
     if (busy) return
     setBusy({ id: item.id, kind })
     setActionError(null)
     const controller = new AbortController()
+    actionControllerRef.current = controller
     try {
       if (kind === 'install') {
         await installProviderPlugin(item.id, controller.signal)
@@ -260,6 +294,7 @@ export function ProviderPluginsSection({
       // 的定时任务插件走同一个判断）。
       if (selectedId !== item.id) store.toast(failure.message, 'danger')
     } finally {
+      if (actionControllerRef.current === controller) actionControllerRef.current = null
       setBusy(null)
     }
   }
@@ -278,8 +313,13 @@ export function ProviderPluginsSection({
     setFileError(null)
     setActionError(null)
     let stage: PluginFileStage = 'read'
+    // 文件安装同样是写动作，同样挂到那一个取消句柄上：卸载时一并 abort，
+    // 免得「界面已经关了、上传还在跑」。
+    const controller = new AbortController()
+    actionControllerRef.current = controller
     try {
       const result = await installPluginFromFile(file, {
+        signal: controller.signal,
         onStage: next => {
           stage = next
           setFileStage(next)
@@ -296,6 +336,7 @@ export function ProviderPluginsSection({
       // 与其它动作同一条判断：详情页上的红块已经写了同一句话，再弹顶部红条就是重复。
       if (selectedId === null) store.toast(failure.failure.message, 'danger')
     } finally {
+      if (actionControllerRef.current === controller) actionControllerRef.current = null
       setFileStage(null)
     }
   }
@@ -744,6 +785,7 @@ export function ProviderPluginsSection({
         open={sourcesOpen}
         onClose={() => setSourcesOpen(false)}
         writeProps={writeProps}
+        locked={locked}
         onGoLogin={onGoLogin}
         onSourcesChanged={() => {
           // 源一变，目录就要重拉：启用 / 停用 / 删除都会改「有哪些条目」。

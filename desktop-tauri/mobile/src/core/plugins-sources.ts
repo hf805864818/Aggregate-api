@@ -204,9 +204,19 @@ export function describePluginSourceError(error: unknown, action: PluginSourceAc
 const SOURCES_PATH = '/api/plugins/sources'
 const REFRESH_PATH = '/api/plugins/sources/refresh'
 
-/** 读全部自定义源。`role=user` 的 Key 也能读（GET 在网关白名单里）。 */
+/**
+ * 读全部自定义源。
+ *
+ * ── 为什么是 `quiet` ────────────────────────────────────────────
+ * 安全侧把 `role=user` 的读豁免收窄成显式路径表后，`GET /api/plugins/sources`
+ * **不在**表里（源列表含用户自填的 URL，不该给只读 Key 看），只读身份一律 403。
+ * 不 quiet 的话，`client.ts` 的 403 `management_access_denied` 拦截会直接把整个
+ * 界面顶成整页登录门禁 —— 用户只是想看一眼「插件源」这一屏，结果商店被关掉、
+ * 眼前只剩登录页。这里 quiet 掉，让这一页自己画「需要管理员」的锁定态（含登录
+ * 入口），与商店里其它写按钮同一条引导。401 同理：锁定态里已经有「登录」按钮。
+ */
 export async function fetchPluginSources(signal?: AbortSignal): Promise<PluginSource[]> {
-  const payload = await apiCall<unknown>(SOURCES_PATH, { signal })
+  const payload = await apiCall<unknown>(SOURCES_PATH, { signal, quiet: true })
   return normalizePluginSources(payload)
 }
 

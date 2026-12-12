@@ -423,10 +423,90 @@ function profilesResetPatch(
   }
 }
 
+/* ─── 返回键拦截栈（后进先出） ───────────────────────────── */
+
+/**
+ * 覆盖层内部「再退一级」的处理器。
+ *
+ * ── 为什么需要它 ────────────────────────────────────────────────
+ * `App` 的 Android `backButton` 原来只看 `current.sheet`：有覆盖层就
+ * `store.closeSheet()`。可商店 / 插件源是**多层**的 —— 商店里有「列表 → 详情」，
+ * 提供商插件里还能再叠一层「插件源」管理。一层一个 `sheet` 字段表达不了深度，
+ * 于是「提供商详情」「定时任务详情」「插件源」里按返回键会**整层退出商店**，
+ * 源管理里填了一半的表单直接没了。
+ *
+ * ── 约定 ────────────────────────────────────────────────────────
+ * 覆盖层把自己「后退一级」的实现压进这个栈，卸载 / 关闭时弹出；`App` 的
+ * 返回键先 `runBackHandler()`，返回 `true` 就**不再** `closeSheet()`。
+ * 谁后压谁先被调用（LIFO），与视觉上的覆盖层先后顺序一致。
+ *
+ * ── 为什么弹出要能按函数身份 ────────────────────────────────────
+ * React 的 effect 清理顺序不保证「先挂载的先清理」：插件源那一层可能晚于商店
+ * 挂载却先卸载。无参弹出只会弹栈顶，弹错层会让栈越用越歪 —— 所以
+ * `pushBackHandler` 直接返回一个按身份移除的句柄，调用方不必自己记住配对关系。
+ */
+export type BackHandler = () => void
+
+const backHandlers: Array<{ fn: BackHandler }> = []
+
+/** 压入一个返回键处理器，返回「弹出它」的句柄（供 effect 清理直接使用）。 */
+export function pushBackHandler(fn: BackHandler): () => void {
+  const entry = { fn }
+  backHandlers.push(entry)
+  return () => popBackHandler(entry.fn)
+}
+
+/**
+ * 弹出返回键处理器。
+ *
+ * 不传参数时弹栈顶；传了函数就按身份移除那一层（见上文「为什么弹出要能按函数
+ * 身份」）。传了一个不在栈里的函数时什么都不做 —— 清理跑两次是常态
+ * （StrictMode 双挂载、组件被 React 主动卸载），第二次不该误伤别的层。
+ */
+export function popBackHandler(fn?: BackHandler): void {
+  if (!fn) {
+    backHandlers.pop()
+    return
+  }
+  for (let index = backHandlers.length - 1; index >= 0; index -= 1) {
+    if (backHandlers[index].fn === fn) {
+      backHandlers.splice(index, 1)
+      return
+    }
+  }
+}
+
+/**
+ * 跑一次栈顶处理器。
+ *
+ * 返回 `true` = 这一层接住了返回键（外层不要自己关覆盖层）；
+ * 返回 `false` = 覆盖层内部没有「上一级」，交给 `App` 原有逻辑收尾。
+ */
+export function runBackHandler(): boolean {
+  const top = backHandlers[backHandlers.length - 1]
+  if (!top) return false
+  top.fn()
+  return true
+}
+
+/** 当前压了几层（自检 / 调试用，不参与渲染）。 */
+export function backHandlerDepth(): number {
+  return backHandlers.length
+}
+
 export const store = {
   getState(): AppState {
     return state
   },
+
+  /**
+   * 覆盖层压栈 / 出栈 / 跑栈顶 —— 挂到 `store` 上只为让视图层统一从一处拿，
+   * 不想为三个小函数多造一个模块。实现见模块顶部的同名自由函数。
+   */
+  pushBackHandler,
+  popBackHandler,
+  runBackHandler,
+  backHandlerDepth,
 
   subscribe(listener: () => void): () => void {
     listeners.add(listener)
@@ -479,7 +559,25 @@ export const store = {
     patchState({ theme, resolvedDark })
   },
 
+  /**
+   * 凭证失守（或被引导去登录）时的整页拦截状态。
+   *
+   * ── 为什么这里必须顺手清 `sheet` ──────────────────────────────
+   * `AuthGateView` 渲染在普通文档流（`.fc-app-shell`，没有定位、没有层级），而
+   * 商店 `/ 插件源 / 其它覆盖层是 `position: fixed; z-index: 60` 的 portal。
+   * 覆盖层留着不关，登录页就被压在**下面**：用户看到的是「点了去登录，什么都没
+   * 发生」，按返回键又只会清掉 `authLost`（`App` 的第一条分支），覆盖层仍在，
+   * 原样回到进店那一屏 —— 问题一步没解决。
+   *
+   * 把清 `sheet` 放在这一个入口，是因为触发点很多：商店里的「去登录」、
+   * `client.ts` 的 401 / 403 全局拦截、设置页的连接检查……逐个改必然漏一个。
+   * 传 `null`（退出登录页）时**不动** `sheet`：那一路是「回到原来的界面」。
+   */
   setAuthLost(authLost: 'login' | 'key' | null): void {
+    if (authLost) {
+      patchState({ authLost, sheet: null })
+      return
+    }
     patchState({ authLost })
   },
 
@@ -637,6 +735,8 @@ export const store = {
     storeApiKey('')
     patchState({
       authLost: 'login',
+      // 与 `setAuthLost` 同一条理由：登录页是没有层级的整页，覆盖层必须先卸掉。
+      sheet: null,
       session: null,
     })
   },

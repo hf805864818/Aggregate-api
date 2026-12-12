@@ -20,7 +20,7 @@ import {
   type PluginStoreFailure,
   type PluginStoreItem,
 } from '../core/plugin-store'
-import { store, useStore } from '../core/store'
+import { pushBackHandler, store, useStore } from '../core/store'
 import {
   CommonScaffold,
   EmptyBlock,
@@ -336,6 +336,9 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       setDetailError(null)
       setDetailLoading(false)
       setReadmeOpen(false)
+      // 「确认卸载」是挂在某个条目上的二次确认；退回列表（含卸载成功后自动退回）
+      // 时不清，下次点进同一个插件会直接看到红色「确认卸载」，把一次误触留在那里。
+      setConfirmUninstall(null)
       return
     }
     const controller = new AbortController()
@@ -464,7 +467,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
 
   /**
    * 写操作按钮的公共属性：锁定（判定为不可写）时保持禁用观感、但仍可点击 ——
-   * 点击不是执行动作，而是把人送到登录页；探测未返回时点击无动作（见 `probing`）。
+   * 点击不是执行动作，而是把人送到登录页；探测未返回时点击给一句说明（见 `probing`）。
    *
    * 返回形状与 `ProviderPluginsSection` 的 `ProviderWriteProps` 同一份，
    * 两类插件（提供商 / 定时任务）共用这条口径，不各写一套。
@@ -472,7 +475,10 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   const writeProps = (action: () => void): ProviderWriteProps => {
     if (!locked) return { onClick: action }
     return {
-      onClick: probing ? () => {} : goLogin,
+      // 探测期按钮已经是灰的，但还没判完「是不是 admin Key」：这时跳登录页可能白跳
+      // （admin Key 用户一进来就有写权限）。给一句 toast 说明为什么点了没反应，
+      // 比一个完全不响的按钮好 —— 否则用户会以为界面卡死。
+      onClick: probing ? () => store.toast(t('正在确认写权限…')) : goLogin,
       'aria-disabled': true as const,
       style: LOCKED_BUTTON_STYLE,
     }
@@ -496,9 +502,23 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
    */
   const firstRun = locked && !probing && gatewayRegistered === false
 
-  /** 不可写时的说明条：写操作要管理员会话或管理员 Key，不是「权限不足」。 */
-  const renderSessionNotice = () =>
-    locked ? (
+  /**
+   * 不可写时的说明条：写操作要管理员会话或管理员 Key，不是「权限不足」。
+   *
+   * 判定还没回来（`probing`）时先给一条「正在确认」：这段时间按钮已经是灰的，
+   * 但**不是**「不可写」，写成「需要管理员 Key」等于先把 admin Key 用户冤一遍。
+   */
+  const renderSessionNotice = () => {
+    if (!locked) return null
+    if (probing) {
+      return (
+        <div className='fc-plugin-note' style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <GlyphIcon name='shield' size={14} />
+          <span>{t('正在确认写权限…')}</span>
+        </div>
+      )
+    }
+    return (
       <div
         className='fc-plugin-note'
         style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
@@ -517,7 +537,8 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
           {firstRun ? t('还没有管理员账号 · 立即创建') : t('去登录')}
         </button>
       </div>
-    ) : null
+    )
+  }
 
   /* ─── 渲染：权限角标 ─────────────────────────────────── */
 
@@ -1030,6 +1051,22 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     else onClose()
   }
 
+  /**
+   * 把「后退一级」交给返回键。
+   *
+   * ── 为什么压栈只能做一次 ────────────────────────────────────────
+   * `goBack` 闭包着 `source` / `providerDetailName` / `selectedId`，每次渲染都是
+   * 一个新函数。每渲染一次压一层会立刻把栈撑爆；更糟的是压实例的话，按返回键时
+   * 跑的是**最早那一版**闭包（那时永远是「列表态」），一按就退出商店 —— 正是要修的
+   * 那个 bug 换了个形状。所以这里压一个只读 ref 的稳定包装，ref 由下面的 effect
+   * 每次渲染后刷新。
+   */
+  const goBackRef = useRef<() => void>(goBack)
+  useEffect(() => {
+    goBackRef.current = goBack
+  })
+  useEffect(() => pushBackHandler(() => goBackRef.current()), [])
+
   /** 顶部刷新：提供商插件栏重拉目录，定时任务商店重拉自己的目录。 */
   const refreshCurrent = () => {
     if (source === 'provider') setProviderReload(token => token + 1)
@@ -1071,19 +1108,28 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
             <SegmentedControl options={sourceOptions} value={source} onChange={changeSource} />
           </div>
         ) : null}
-        {source === 'provider' ? (
+        {/*
+          两个来源**都保持挂载**，只切显隐。
+          切页签就卸载 `ProviderPluginsSection` 会连带丢掉三样东西：安装 / 轮询中的
+          `busy`、文件安装的 `fileStage`、以及那个 `AbortController`（组件没了，
+          没人 abort）。回来后按钮已恢复可点，用户再点一次安装就是**第二个写动作**，
+          服务端只会回 409 —— 而真正在跑的那一次还在后台改磁盘。
+          `hidden` 属性而非只写 `display:none`：它同时把子树移出可访问性树与 Tab 序，
+          不会留下能被读屏 / 键盘够到的隐藏按钮。
+        */}
+        <div hidden={source !== 'provider'}>
           <ProviderPluginsSection
             reloadToken={providerReload}
             resetToken={providerReset}
             writeProps={writeProps}
+            locked={locked}
             onGoLogin={goLogin}
             onDetailName={setProviderDetailName}
           />
-        ) : selectedId ? (
-          renderDetail()
-        ) : (
-          renderList()
-        )}
+        </div>
+        <div hidden={source !== 'tasks'}>
+          {selectedId ? renderDetail() : renderList()}
+        </div>
       </CommonScaffold>
     </div>
   )

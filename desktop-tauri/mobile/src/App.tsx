@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { t } from './core/i18n'
 import { isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
-import { store, useStore } from './core/store'
+import { runBackHandler, store, useStore } from './core/store'
 import { ConnectionBanner } from './ui/ConnectionBanner'
 import { ProfileHintBanner } from './ui/ProfileHintBanner'
 import { NavigationDock, ToastHost } from './ui/components'
@@ -127,7 +127,11 @@ export function App() {
         // 有待续跑的本机接入时，这一步等于取消整段接入（见 store.dismissAuth）。
         store.dismissAuth()
       } else if (current.sheet) {
-        store.closeSheet()
+        // 覆盖层先问内部还有没有「上一级」：商店是「列表 → 详情」两级，提供商插件
+        // 里面还能再叠一层「插件源」。不先问就直接 `closeSheet()`，会从详情 / 插件源
+        // 一步退出整个商店 —— 源管理里填了一半的表单跟着被销毁（见 store 的返回键
+        // 拦截栈）。`runBackHandler()` 返回 true 表示这一层已经自己退完了。
+        if (!runBackHandler()) store.closeSheet()
       } else if (current.packaged && isSetupPending()) {
         // 地址表单是门禁里的死角：返回键等价于左上角「返回」，回二选一。
         markSetupPending(false)

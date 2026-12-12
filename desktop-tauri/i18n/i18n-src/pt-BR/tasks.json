@@ -476,5 +476,8 @@
   "定时规则无效": "Agendamento inválido",
   "复制中…": "Duplicando…",
   "已复制定时任务": "Tarefa agendada duplicada",
-  "已复制为「{name}」": "Duplicado como “{name}”"
+  "已复制为「{name}」": "Duplicado como “{name}”",
+  "这条规则在可预见范围内不再触发": "Este agendamento não será executado novamente no intervalo previsível",
+  "预览请求没有成功：{reason}": "A solicitação de pré-visualização não foi concluída: {reason}",
+  "接下来 {count} 次运行#one": "Próxima {count} execução"
 }
