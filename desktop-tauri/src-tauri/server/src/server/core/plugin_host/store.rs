@@ -791,9 +791,8 @@ pub(crate) async fn catalog() -> CatalogSnapshot {
                 logging::log(
                     "PluginStore",
                     &format!(
-                        "本地目录索引不存在（{}）且远端没有可用目录，回落到内置目录：只展示示例条目，装包需放进 {}/packs/ 或用远端源",
-                        index_path().display(),
-                        store_dir().display()
+                        "本地目录索引不存在（{}）且远端没有可用目录，回落到内置目录：条目归档使用编进程序的内置副本（仍按目录 sha256 校验），不需要联网或手工放包",
+                        index_path().display()
                     ),
                 );
             }
@@ -1088,15 +1087,50 @@ fn read_archive_file(path: &Path) -> Result<Vec<u8>, StoreError> {
 }
 
 /// 比对归档字节与目录登记的 `sha256`（本地与远端两条路共用）。
+///
+/// 不一致时写一行日志：这一条会同时出现在「远端拿到的字节不对」「商店目录里
+/// 那份文件被换过」「内置副本与目录不同步」三种情形的现场，光看返回给界面的
+/// 400 分不清是哪一种。
 fn verify_archive_digest(entry: &CatalogEntry, bytes: &[u8]) -> Result<(), StoreError> {
     let actual = super::install::sha256_hex(bytes);
     if actual != entry.sha256 {
+        logging::log(
+            "PluginStore",
+            &format!(
+                "归档摘要不一致，已拒绝安装（{} {}）：目录登记 {}，实际 {}",
+                entry.id, entry.version, entry.sha256, actual
+            ),
+        );
         return Err(StoreError::invalid(format!(
             "归档 sha256 与目录登记不一致：目录登记 {}，实际 {}。已拒绝安装，磁盘上没有写入任何文件。",
             entry.sha256, actual
         )));
     }
     Ok(())
+}
+
+/// 按归档文件名取**内置副本**（编进二进制的那一份，见 [`super::bundled`]）。
+///
+/// 只解决「拿不到」，不解决「信任谁」：字节交回调用方后照旧过
+/// [`verify_archive_digest`]，摘要不符一律拒绝。
+fn bundled_archive(entry: &CatalogEntry) -> Option<Vec<u8>> {
+    // 远端写法 `https://…/packs/x.zip` 与本地写法 `packs/x.zip` 的最后一段同名字，
+    // 所以按文件名查表，两种形态共用一张表。
+    let name = entry
+        .archive
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let bytes = super::bundled::archive(name)?;
+    logging::log(
+        "PluginStore",
+        &format!(
+            "归档改用内置副本（{} {} / {name}）：远端或商店目录不可用，仍按目录 sha256 校验",
+            entry.id, entry.version
+        ),
+    );
+    Some(bytes.to_vec())
 }
 
 /// 取归档字节：本地直接读，远端下载 + 校验 + 落盘到 `archives/`。
@@ -1110,27 +1144,46 @@ fn verify_archive_digest(entry: &CatalogEntry, bytes: &[u8]) -> Result<(), Store
 /// ── 校验顺序 ────────────────────────────────────────────────
 /// 先验后写：校验不过的字节一个字节都不落盘（与本地那条路的「校验失败连解包
 /// 都不做」同一取向）。
+///
+/// ── 三级顺序：远端 → 内置副本 → 报错 ────────────────────────
+/// 目标网络里 `raw.githubusercontent.com` 被 RST，CDN 对 `packs/*.zip` 又会
+/// 301 跳回 raw —— 归档这一跳是「列表能看、包下不下来」。手机端尤其没有
+/// 「把 zip 拷进沙箱」这条顺手路，所以下载失败（或商店目录里没有这个文件）时
+/// 退到编进二进制的同一份字节，**仍然按目录 sha256 校验**。
+///
+/// 只有两处不兜底，因为那已经不属于「拿不到」：
+///   · 远端**下载成功**但摘要不符 —— 字节被换过，必须拒（不能悄悄换成内置的，
+///     否则「有人改过远端」这件事会被掩盖）；
+///   · 内置副本摘要不符 —— 目录与二进制不同步，同样必须拒。
 async fn read_archive(entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
     match archive_ref(&entry.archive)? {
         ArchiveRef::Local(path) => {
-            let bytes = read_archive_file(&path)?;
+            let bytes = match read_archive_file(&path) {
+                Ok(bytes) => bytes,
+                // 商店目录里没有这个文件（新装的应用 / 手机沙箱）：退内置副本
+                Err(missing) => bundled_archive(entry).ok_or(missing)?,
+            };
             verify_archive_digest(entry, &bytes)?;
             Ok(bytes)
         }
         ArchiveRef::Remote(url) => {
-            let (bytes, _) = super::third_party::net::fetch_public_bytes(
+            let downloaded = super::third_party::net::fetch_public_bytes(
                 &url,
                 "application/octet-stream",
                 super::packages::MAX_PACK_BYTES,
                 REMOTE_ARCHIVE_TIMEOUT_MS,
             )
-            .await
-            .map_err(|error| {
-                StoreError::invalid(format!(
-                    "下载远端归档失败（{}）：{error}。已拒绝安装，磁盘上没有写入任何文件。",
-                    entry.archive
-                ))
-            })?;
+            .await;
+            let bytes = match downloaded {
+                Ok((bytes, _)) => bytes,
+                // 连不上 / 被 RST / 超时：退内置副本（下载成功但摘要不符不会走到这里）
+                Err(reason) => bundled_archive(entry).ok_or_else(|| {
+                    StoreError::invalid(format!(
+                        "下载远端归档失败（{}）：{reason}。已拒绝安装，磁盘上没有写入任何文件。",
+                        entry.archive
+                    ))
+                })?,
+            };
             verify_archive_digest(entry, &bytes)?;
             cache_archive(&entry.id, &entry.version, &bytes);
             Ok(bytes)
@@ -2754,5 +2807,79 @@ mod tests {
 
         // 收尾：不留插件目录，避免影响同目录里的其他用例
         let _ = super::super::install::uninstall("example-echo-live");
+    }
+
+    // ── ⑬ 内置兜底：远端拿不到归档时，用编进二进制的那一份 ────────────────
+    //
+    // 目标网络里 `raw.githubusercontent.com` 被 RST（`curl: (56)`），CDN 对
+    // `packs/*.zip` 又会 301 跳回 raw —— 归档这一跳就是「列表能看、包下不下来」。
+    // 手机端还没有「把 zip 拷进沙箱」这条顺手路。
+    //
+    // 这三条锁住 `read_archive` 的三级顺序（远端 → 内置 → 报错）与一条底线：
+    // 内置只解决「拿不到」，不解决「信任谁」—— 字节回来仍然要过目录 sha256。
+    //
+    // 都直接打 `read_archive`：不写归档文件、不碰注册表，所以与同目录其他用例
+    // 没有共享状态。
+
+    /// 造一条目录条目（没有落盘副作用）。
+    fn catalog_entry(archive: &str, digest: &str) -> CatalogEntry {
+        CatalogEntry {
+            id: "example-echo-live".to_string(),
+            name: "示例 · Echo Live（真模块）".to_string(),
+            version: "0.1.0".to_string(),
+            summary: "内置兜底用例".to_string(),
+            readme: "# 测试".to_string(),
+            archive: archive.to_string(),
+            sha256: digest.to_string(),
+            signature: None,
+            permissions: Vec::new(),
+            source: CatalogSource::Builtin,
+        }
+    }
+
+    fn bundled_bytes() -> &'static [u8] {
+        super::super::bundled::archive("example-echo-live-0.1.0.zip")
+            .expect("内置表里必须有 example-echo-live-0.1.0.zip")
+    }
+
+    #[test]
+    fn bundled_archive_is_used_when_download_fails() {
+        // `.invalid` 是 RFC 2606 保留的、保证解析不到的顶级域：这条必定失败，
+        // 且不依赖当前机器能不能连外网。
+        let entry = catalog_entry(
+            "https://download.invalid/packs/example-echo-live-0.1.0.zip",
+            &sha256(bundled_bytes()),
+        );
+        let bytes = crate::test_support::runtime()
+            .block_on(async { read_archive(&entry).await })
+            .expect("远端下载失败时应当退到内置副本");
+        assert_eq!(bytes, bundled_bytes(), "拿到的必须是内置那一份字节");
+        assert_eq!(sha256(&bytes), entry.sha256, "内置副本仍要按目录 sha256 校验通过");
+    }
+
+    #[test]
+    fn bundled_archive_is_used_when_the_store_copy_is_missing() {
+        // 手机沙箱的常态：`{store_dir}/packs/` 里根本没有这个文件。
+        let entry = catalog_entry("packs/example-echo-live-0.1.0.zip", &sha256(bundled_bytes()));
+        let bytes = crate::test_support::runtime()
+            .block_on(async { read_archive(&entry).await })
+            .expect("商店目录缺文件时应当退到内置副本");
+        assert_eq!(bytes, bundled_bytes());
+        assert_eq!(sha256(&bytes), entry.sha256);
+    }
+
+    #[test]
+    fn bundled_archive_with_wrong_digest_is_rejected() {
+        // 目录与二进制不同步：内置副本取得到，但摘要对不上 —— 必须拒。
+        let entry = catalog_entry("packs/example-echo-live-0.1.0.zip", &"0".repeat(64));
+        let error = crate::test_support::runtime()
+            .block_on(async { read_archive(&entry).await })
+            .expect_err("内置副本与目录 sha256 不一致必须被拒");
+        assert_eq!(error.status, 400, "摘要不一致属于 400");
+        assert!(
+            error.message.contains("sha256"),
+            "错误要指明是摘要不一致：{}",
+            error.message
+        );
     }
 }

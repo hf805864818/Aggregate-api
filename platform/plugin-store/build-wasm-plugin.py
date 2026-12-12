@@ -52,6 +52,11 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 PACKS_DIR = os.path.join(HERE, "packs")
 INDEX_FILE = os.path.join(HERE, "index.json")
+# 编进二进制的副本（`plugin_host/bundled.rs` 的 `include_bytes!` 指向这里）。
+# 远端 raw 在目标网络被 RST、CDN 对 zip 会 301 回 raw，所以归档必须有内置兜底。
+ASSETS_PACKS_DIR = os.path.join(
+    HERE, "..", "..", "desktop-tauri", "src-tauri", "server", "assets", "plugin-store", "packs"
+)
 
 REPO = "hf805864818/Aggregate-api"
 RAW = f"https://raw.githubusercontent.com/{REPO}/main/platform/plugin-store"
@@ -461,6 +466,15 @@ def main() -> int:
                    indent=2, ensure_ascii=False) + "\n"
     ).encode("utf-8")
 
+    # 内置副本要覆盖**目录里的每一个包**（不只是本脚本产的这个），否则
+    # `plugin_host/bundled.rs` 那张表会有一个指向不存在的文件。
+    def bundled_names() -> list[str]:
+        if not os.path.isdir(PACKS_DIR):
+            return []
+        return sorted(name for name in os.listdir(PACKS_DIR) if name.endswith(".zip"))
+
+    bundled = bundled_names()
+
     if args.check:
         problems = []
         if not os.path.exists(archive_path):
@@ -473,21 +487,38 @@ def main() -> int:
             with open(INDEX_FILE, "rb") as handle:
                 if handle.read() != index_text:
                     problems.append("index.json 与本脚本推算的目录不一致")
+        for name in bundled:
+            source = os.path.join(PACKS_DIR, name)
+            copy = os.path.join(ASSETS_PACKS_DIR, name)
+            if not os.path.exists(copy):
+                problems.append(f"内置副本缺少 {name}")
+            elif sha256(open(copy, "rb").read()) != sha256(open(source, "rb").read()):
+                problems.append(f"内置副本 {name} 与 packs/ 不一致（需要重建）")
         for problem in problems:
             print(f"DRIFT {problem}")
         if problems:
             return 1
         print(f"OK    {archive_name}  wasm={len(wasm_bytes)}B  zip={len(zip_bytes)}B  sha256={digest[:12]}…")
-        print("OK    index.json 一致")
+        print(f"OK    index.json 一致")
+        print(f"OK    内置副本 {len(bundled)} 个与 packs/ 逐字节一致")
         return 0
 
     os.makedirs(PACKS_DIR, exist_ok=True)
     with open(archive_path, "wb") as handle:
         handle.write(zip_bytes)
+    os.makedirs(ASSETS_PACKS_DIR, exist_ok=True)
+    bundled = bundled_names()  # 新包写完之后重新枚举，否则会漏掉它自己
+    for name in bundled:
+        with open(os.path.join(PACKS_DIR, name), "rb") as source:
+            payload = source.read()
+        target = os.path.join(ASSETS_PACKS_DIR, name)
+        with open(target, "wb") as handle:
+            handle.write(payload)
     with open(INDEX_FILE, "wb") as handle:
         handle.write(index_text)
     print(f"write {archive_name}  wasm={len(wasm_bytes)}B  zip={len(zip_bytes)}B  sha256={digest}")
     print(f"write {os.path.relpath(INDEX_FILE, HERE)}")
+    print(f"write 内置副本 {len(bundled)} 个 → {os.path.relpath(ASSETS_PACKS_DIR, HERE)}")
     return 0
 
 

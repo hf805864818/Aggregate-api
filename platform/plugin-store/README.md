@@ -309,6 +309,61 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 > 它把仓库里这一份 zip 走真实 `install()`，再按 bootstrap 的装配方式起宿主，
 > 断言 `Host::ensure()` 成功、`ping` 回 `null`、`chat` 回可读错误。
 
+### 7.2 归档内置兜底：为什么 iPhone 上不联网到 GitHub 也能装
+
+**现象**（在目标网络里实测）：
+
+| 地址 | 结果 |
+| --- | --- |
+| `https://cdn.jsdelivr.net/gh/…/plugin-store/index.json` | 200，可读 |
+| `https://cdn.jsdelivr.net/gh/…/plugin-store/packs/*.zip` | **301 跳回 `raw.githubusercontent.com`** |
+| `https://raw.githubusercontent.com/…` | **被 RST**（`curl: (56) Recv failure`） |
+
+也就是：**目录（列表）可能读得到，归档（zip）一定下不下来**。这条链断在最后一步，
+表现就是「商店能刷出条目，点安装失败」。
+
+**办法**：把归档字节编进二进制。
+
+- 位置：`desktop-tauri/src-tauri/server/assets/plugin-store/packs/*.zip`；
+- 表：`plugin_host/bundled.rs` 的 `(文件名 → include_bytes!(…))`；
+- 取用顺序（`store.rs::read_archive`）：**远端 https 下载 → 失败则内置副本 → 再失败才报错**。
+  「商店目录里没有这个文件」（手机沙箱、全新安装）也走内置副本 —— 因为对用户来说
+  那同样是「拿不到」。
+- 命中内置副本时日志里会有一行（tag `PluginStore`）：
+  `归档改用内置副本（<id> <version> / <文件名>）：远端或商店目录不可用，仍按目录 sha256 校验`
+  —— 只写名字与版本，不输出字节内容。
+
+**内置的是字节，不是信任**：取到内置副本之后照样按目录条目登记的 `sha256` 校验，
+不一致一律拒绝安装（一个字节都不落盘），并记一行摘要不一致的日志。两处**故意不兜底**：
+
+| 情形 | 处置 | 为什么 |
+| --- | --- | --- |
+| 远端**下载成功**但摘要不符 | 拒绝 | 字节被换过；悄悄换成内置的会把「远端被改」这件事掩盖掉 |
+| 内置副本摘要不符 | 拒绝 | 目录与二进制不同步，装上去等于装了个身份不明的包 |
+
+**协议没变**：`index.json` 的 `archive` 字段仍然写远端 `https://…` 或商店目录内的
+相对路径，内置只是兜底。将来 raw 恢复可达，就自动走远端（内置那份不再被用到）。
+
+**内置目录也跟着能装了**：`server/assets/plugin-store/index.json`（商店页回落到的那一份）
+条目用的是相对写法 `packs/*.zip`，以前必须在 `{store_dir}/packs/` 里放文件才能装；
+现在有内置副本，**内嵌网关 / 手机端零文件零网络也能装上**。
+
+**换包**：
+
+1. 新 zip 放进 `platform/plugin-store/packs/`；
+2. 跑 `python platform/plugin-store/build-wasm-plugin.py`（会把 `packs/` 全部同步进
+   `server/assets/plugin-store/packs/`；`--check` 只比对）；
+3. 在 `plugin_host/bundled.rs` 的表里加一行文件名；
+4. `python platform/plugin-store/build-builtin-catalog.py` 重建内置目录摘要。
+
+**单测**（`store.rs`）：`bundled_archive_is_used_when_download_fails`（必定失败的
+`.invalid` 域名 → 拿内置字节且 sha256 一致）、
+`bundled_archive_is_used_when_the_store_copy_is_missing`（商店目录缺文件 → 同一份字节）、
+`bundled_archive_with_wrong_digest_is_rejected`（摘要不符 → 拒绝）。
+
+> 内置副本不是「只镜像本仓库的包」：`bundled.rs` 是白名单，表里没有的文件名一律
+> 走原有报错路径，所以它不会把任意远端条目都变成「离线可装」。
+
 ---
 
 ## 8. 工具
@@ -317,7 +372,8 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 | --- | --- |
 | `validate.mjs` | 静态校验：字段齐全 / 类型 / id 与版本形态 / `sha256` 与归档一致 / `archive` 不越界 / zip 结构 / `pack.json`、`wasm.json` 字段 / 目录权限覆盖包内能力。`node validate.mjs [目录]`，退出码 0/1 |
 | `build-example-packs.mjs` | 确定性重建示例 zip 与 `index.json` 摘要；`--check` 只比对不写盘 |
-| `build-wasm-plugin.py` | **手写 wasm32 字节**并装配 `example-echo-live` 的 zip 与目录摘要；`--check` 只比对不写盘（不需要 cargo/rustc/wasm 工具链） |
+| `build-wasm-plugin.py` | **手写 wasm32 字节**并装配 `example-echo-live` 的 zip、目录摘要，以及 `server/assets/plugin-store/packs/` 下的**内置副本**；`--check` 只比对不写盘（不需要 cargo/rustc/wasm 工具链） |
+| `build-builtin-catalog.py` | 重建内置目录 `server/assets/plugin-store/index.json`（条目 + 摘要）；`--check` 只比对 |
 | `verify-wasm-plugin.mjs` | 用 Node 原生 `WebAssembly` 按宿主的调用顺序跑一遍握手（需要 `node`，不需要 Rust） |
 | `install-example.sh` | 装进本机商店目录；`--dry-run` / `--force` / `--uninstall`；重复执行幂等；检测到 `node` 时自动跑 `validate.mjs` |
 
