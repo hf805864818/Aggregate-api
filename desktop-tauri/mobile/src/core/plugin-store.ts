@@ -1,4 +1,4 @@
-import { ApiError, apiCall, hasPanelSession } from './client'
+import { ApiError, CAPABILITY_REQUIRED_TYPE, apiCall, hasPanelSession } from './client'
 import { t } from './i18n'
 import { serverIdentity } from './servers'
 
@@ -28,7 +28,10 @@ import { serverIdentity } from './servers'
  * ── 错误为什么按状态码归族 ──────────────────────────────────────
  * 四个状态码对应四件不同的事，用户要做的动作也不同：
  *   400 请求参数不被接受 —— 界面构造错了，刷新重来
- *   403 没有写权限       —— 缺面板会话或用了受限 Key，去登录（重试没用）
+ *   401 面板会话过期     —— 重新登录
+ *   401 **能力令牌缺失** —— 重启本机网关 / App（登录治不好，登录页拿不到令牌）
+ *   403 没有写权限       —— 缺面板会话或用了受限 Key，去登录（重试没用）；
+ *                          带着会话仍 403 则改说「当前账号没有管理权限」
  *   404 插件不存在/下架  —— 目录过期，刷新列表
  *   409 状态已变化       —— 别人（或另一个端）先动了，刷新再操作
  * 统一成「插件操作失败」会把上面四种差别吃掉。文案键集中在 PLUGIN_STORE_ERROR_KEYS，
@@ -101,6 +104,17 @@ export type PluginStoreErrorKind =
   | 'catalog-missing'
   | 'conflict'
   | 'auth'
+  /**
+   * 本机能力令牌缺失 / 不符（服务端 `http.rs::capability_denied_response`）。
+   *
+   * ── 为什么不能并进 `auth` ────────────────────────────────────
+   * 两者都是 401，但用户要做的事完全相反：`auth` 是「会话过期 → 重新登录」，
+   * 而这一条是「App 与网关之间的进程内令牌没同步（网关重启后最常见）」——
+   * 清凭证、跳登录页都治不好，只有重启本机网关（或重启 App）能让宿主把新令牌
+   * 重新写进 `window.__A2A_CAPABILITY__`。归进 `auth` 会把人送去登录页，登录
+   * 一遍回来还是 401，看起来就是「登录彻底坏了」。
+   */
+  | 'capability'
   | 'network'
   | 'unknown'
   /**
@@ -125,8 +139,11 @@ export type PluginStoreFailure = {
   /** HTTP 状态码；网络层失败为 0。 */
   status: number
   /**
-   * 这次失败是不是「再登录一次就能解决」：401 / 403 都属于这一类。
-   * 界面据此显示「去登录」，而不是只甩一句「没有权限」。
+   * 这次失败是不是「再登录一次就能解决」。
+   *
+   * 401（会话过期）/ 403（没有可写凭据）通常是 —— 界面据此显示「去登录」。
+   * 两个例外：能力令牌缺失（重启网关，不是登录）与「已经有会话仍 403」
+   * （账号角色不够，登录回来还是同一页）。判定见 `needsLoginFor`。
    */
   needsLogin: boolean
 }
@@ -202,6 +219,9 @@ export function describePluginStoreActionError(
   const failure = describePluginStoreError(error)
   if (
     failure.kind === 'auth' ||
+    // 能力令牌缺失同样是「这一步之前就败了」：把它重写成「安装「X」失败：<原文>」
+    // 会把「去重启本机网关」这条唯一有用的指引降级成下面那行灰色详情。
+    failure.kind === 'capability' ||
     failure.kind === 'forbidden' ||
     failure.kind === 'not-found' ||
     !failure.detail
@@ -328,6 +348,9 @@ export const PLUGIN_STORE_ERROR_KEYS: Record<PluginStoreErrorKind, string> = {
   'catalog-missing': '当前网关版本还没有插件商店接口',
   conflict: '插件状态已变化，请刷新后重试',
   auth: '网关登录状态已失效，请重新登录',
+  // 401 的第二种：能力令牌缺失。不能复用 auth 那句 —— 登录治不好，要重启本机网关。
+  capability:
+    '本机网关能力令牌缺失（通常是网关重启后未同步）：请在「设置 → 本机网关」停止后重新启动，或重启 App',
   network: '无法连接网关，请检查服务器地址',
   unknown: '插件操作失败，请稍后重试',
   // 这一族由 `describePluginStoreActionError` 按动作拼出「安装「X」失败：<原因>」，
@@ -366,9 +389,16 @@ export function pluginStoreErrorText(kind: PluginStoreErrorKind, detail = ''): s
       //   · user 角色 ——「只读 API Key（role=user）不能写入插件商店…」
       //   · 没有可写凭据 ——「插件商店的写入需要面板管理员会话或本机壳会话…」
       // 前者换一把 admin Key 就能解决，后者只能去登录；合成一句用户没法动手。
-      return isUserKeyDenial(detail)
-        ? t('这把 Key 是只读角色（role=user），不能管理插件；请换一把管理员 Key，或用管理员账号登录')
-        : t('需要管理员会话或管理员 Key 才能安装或更新插件，请用管理员账号登录')
+      // 第三种来自管理面中间件（`http.rs` 的 `management_access_denied`）：带会话却
+      // 仍被拒，说明是账号角色不够，**不是没登录** —— 这时再把人送去登录页，
+      // 他登进来会落在同一个 403 上，看起来像「登录没用」。分开说。
+      if (isUserKeyDenial(detail)) {
+        return t('这把 Key 是只读角色（role=user），不能管理插件；请换一把管理员 Key，或用管理员账号登录')
+      }
+      if (hasPanelSession()) {
+        return t('当前账号没有插件商店的管理权限')
+      }
+      return t('需要管理员会话或管理员 Key 才能安装或更新插件，请用管理员账号登录')
     case 'not-found':
       return t('插件不存在或已下架，请刷新列表')
     case 'catalog-missing':
@@ -379,6 +409,14 @@ export function pluginStoreErrorText(kind: PluginStoreErrorKind, detail = ''): s
       return t('插件状态已变化，请刷新后重试')
     case 'auth':
       return t('网关登录状态已失效，请重新登录')
+    case 'capability':
+      // 401 的第二种，与 `auth` 只共享状态码：服务端返回的是
+      // `{"error":{"type":"capability_required", ...}}`（`http.rs::capability_denied_response`），
+      // 意思是 App 没带上宿主写进 `window.__A2A_CAPABILITY__` 的那枚令牌。
+      // 重新登录不会让令牌出现，只有重启本机网关 / App 会 —— 文案必须指到那一步。
+      return t(
+        '本机网关能力令牌缺失（通常是网关重启后未同步）：请在「设置 → 本机网关」停止后重新启动，或重启 App',
+      )
     case 'network':
       return t('无法连接网关，请检查服务器地址')
     case 'action-failed':
@@ -418,8 +456,26 @@ function kindOfStatus(status: number): PluginStoreErrorKind {
  */
 const CATALOG_MISSING_TYPE = 'catalog-missing'
 
-/** 异常 → 失败族：目录接口的 404 先按标记判，其余仍按状态码。 */
+/**
+ * 能力令牌缺失的标记 `error.type` = `CAPABILITY_REQUIRED_TYPE`，定义住在
+ * `client.ts` —— 全局 401 拦截与这里要判同一件事，两处各写一个字面量迟早会漂。
+ * 服务端出处：`http.rs::capability_denied_response`（状态 401）。
+ */
+
+/** 这条异常是不是「本机能力令牌」问题（而不是会话过期 / Key 无效）。 */
+export function isCapabilityFailure(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false
+  if (error.type === CAPABILITY_REQUIRED_TYPE) return true
+  const message = (error.message || '').toLowerCase()
+  return message.includes(CAPABILITY_REQUIRED_TYPE) || message.includes('capability') || message.includes('能力令牌')
+}
+
+/** 管理面中间件把「Key 只读 / 没有会话」报成 403 且带 type 的情形。 */
+export const MANAGEMENT_ACCESS_DENIED_TYPE = 'management_access_denied'
+
+/** 异常 → 失败族：能力令牌与目录 404 先按 type 判，其余仍按状态码。 */
 function kindOfError(error: unknown): PluginStoreErrorKind {
+  if (isCapabilityFailure(error)) return 'capability'
   if (error instanceof ApiError && error.type === CATALOG_MISSING_TYPE) return 'catalog-missing'
   return kindOfStatus(error instanceof ApiError ? error.status : 0)
 }
@@ -441,9 +497,24 @@ export function describePluginStoreError(error: unknown): PluginStoreFailure {
     message: pluginStoreErrorText(kind, detail),
     detail,
     status,
-    // 401 是会话过期，403 是没有写权限（Key 不够 / 受限 Key）——两条都靠「去登录」解决。
-    needsLogin: status === 401 || status === 403,
+    needsLogin: needsLoginFor(kind, status, error instanceof ApiError ? error.type : ''),
   }
+}
+
+/**
+ * 「再登录一次」是不是这条失败的解药。
+ *
+ *   · 401 会话过期、403 没有可写凭据 —— 是（去登录能解决）；
+ *   · 401 **能力令牌缺失** —— 不是。令牌由宿主进程写进页面，登录页拿不到它，
+ *     只有重启本机网关 / App 会重新同步（见 `capability` 那一族）；
+ *   · 403 且已经带着会话 —— 也不是。会话本身就是管理员身份，再登一次还是它，
+ *     文案该说的是「当前账号没有权限」而不是「去登录」。
+ */
+function needsLoginFor(kind: PluginStoreErrorKind, status: number, type: string): boolean {
+  if (kind === 'capability') return false
+  if (type === MANAGEMENT_ACCESS_DENIED_TYPE && hasPanelSession()) return false
+  if (kind === 'forbidden' && hasPanelSession()) return false
+  return status === 401 || status === 403
 }
 
 /** 失败是否值得「重试」按钮：权限与登录问题重试没意义。 */
@@ -454,7 +525,9 @@ export function isRetriableFailure(failure: PluginStoreFailure | null): boolean 
     failure.kind === 'unknown' ||
     failure.kind === 'not-found' ||
     // 目录接口 404 多半是网关旧版本；重启/升级网关后重试有意义。
-    failure.kind === 'catalog-missing'
+    failure.kind === 'catalog-missing' ||
+    // 能力令牌缺失：重启本机网关（或 App）后宿主会重新写入令牌，原地重试就有意义。
+    failure.kind === 'capability'
   )
 }
 

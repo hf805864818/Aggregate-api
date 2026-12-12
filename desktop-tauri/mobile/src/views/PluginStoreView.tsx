@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { panelStatus } from '../core/client'
 import { t } from '../core/i18n'
 import {
   describePluginStoreActionError,
@@ -57,6 +58,8 @@ import { GlyphIcon } from '../ui/icons'
  * 判定结果是 `canWrite = hasPanelSession() || role === 'admin'`：
  *   · `canWrite=false` —— 四个写按钮置灰，说明条写「需要管理员会话或管理员 Key」，
  *     点任何一个都把人送到登录页（`AuthGateView`，`store.setAuthLost('login')`）；
+ *     唯一的例外是**首启**（网关还没有管理员账号，`panelStatus().registered === false`）：
+ *     那时「去登录」无解，动作换成「还没有管理员账号 · 立即创建」，直接进可取消的注册页。
  *   · `canWrite=true` —— 按钮可用，admin Key 用户不必再登一次面板。
  * 旧版只看「有没有会话」，把 `role=admin` 的 Key 用户也一起挡在门外，和服务端口径对不上。
  */
@@ -163,6 +166,34 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
    * 的 Key 用户，判定一回来按钮就亮，点一下等于白跳一次登录页。
    */
   const probing = !sessionReady && writable === null
+
+  /**
+   * 网关是不是**还没有管理员账号**（首启）。
+   *
+   * `null` = 还不知道（读不到状态、或不需要这条信息）。只在「判定为不可写」之后
+   * 才去问 —— 可写说明已经有管理员会话 / 管理员 Key，注册状态对界面没有影响。
+   * 读失败保持 `null`：把未知画成「首启」会误导已经有账号的用户。
+   */
+  const [gatewayRegistered, setGatewayRegistered] = useState<boolean | null>(null)
+
+  useEffect(() => {
+    if (!locked || probing) {
+      setGatewayRegistered(null)
+      return
+    }
+    let cancelled = false
+    void panelStatus()
+      .then(status => {
+        if (cancelled) return
+        setGatewayRegistered(typeof status.registered === 'boolean' ? status.registered : null)
+      })
+      .catch(() => {
+        if (!cancelled) setGatewayRegistered(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [locked, probing, server?.id])
 
   /** id → 权限清单。目录带来的直接用，没带的靠补读填。 */
   const [permissionsById, setPermissionsById] = useState<Record<string, PluginStoreItem['permissions']>>({})
@@ -346,6 +377,24 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     }
   }
 
+  /**
+   * 用户主动打开的注册页。与 `goLogin` 的区别是**不带** `authLost`：注册是一条
+   * 正常的路，取消得掉（`AuthGateView` 的 `onClose` → `store.dismissAuth()`）。
+   */
+  const createAdmin = () => {
+    store.closeSheet()
+    store.openAuth()
+  }
+
+  /**
+   * 首启：网关还没有管理员账号（`registered === false`）。
+   *
+   * iOS 内嵌网关没有本机会话，`may_write` 只认 Owner / Admin，首启时按钮必然是灰的 ——
+   * 这是**正确的安全取舍**，但「灰 + 去登录」读起来像「本机禁止安装」。这时「去登录」
+   * 本来也无解（没账号可登），把动作换成直接进注册页。
+   */
+  const firstRun = locked && !probing && gatewayRegistered === false
+
   /** 不可写时的说明条：写操作要管理员会话或管理员 Key，不是「权限不足」。 */
   const renderSessionNotice = () =>
     locked ? (
@@ -355,10 +404,16 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       >
         <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <GlyphIcon name='shield' size={14} />
-          {t('需要管理员会话或管理员 Key')}
+          {firstRun
+            ? t('这个网关还没有管理员账号，创建后即可安装插件')
+            : t('需要管理员会话或管理员 Key')}
         </span>
-        <button type='button' className='fc-btn is-tonal is-sm is-pill' onClick={goLogin}>
-          {t('去登录')}
+        <button
+          type='button'
+          className='fc-btn is-tonal is-sm is-pill'
+          onClick={firstRun ? createAdmin : goLogin}
+        >
+          {firstRun ? t('还没有管理员账号 · 立即创建') : t('去登录')}
         </button>
       </div>
     ) : null

@@ -291,7 +291,13 @@ async function requestApi<T>(
 
   if (response.status === 401 && !init.quiet) {
     const type = readErrorType(payload)
-    if (type === 'panel_login_required') {
+    if (type === CAPABILITY_REQUIRED_TYPE || isCapabilityPayload(payload)) {
+      // 能力令牌缺失是**本机宿主与网关之间**的事（`http.rs::capability_denied_response`）：
+      // 令牌由宿主在 documentStart 写进 `window.__A2A_CAPABILITY__`，登录页既拿不到也补不上。
+      // 所以这里既不 `clearPanelAuth()` 也不 `onAuthLost()` —— 那会把人送进登录页，
+      // 登录一遍回来仍是 401，看起来像「登录彻底坏了」。文案交给调用方（商店等）去说，
+      // 用户该做的是重启本机网关 / App。
+    } else if (type === 'panel_login_required') {
       const refreshed = retry && (await tryRefresh())
       requireCurrentServer(identity)
       if (refreshed && !noAuthReplay) return requestApi<T>(path, init, identity, false)
@@ -337,6 +343,31 @@ async function requestApi<T>(
     )
   }
   return (envelope && 'data' in envelope ? envelope.data : envelope) as T
+}
+
+/**
+ * 401 的第二类：**本机能力令牌缺失 / 不符**。
+ *
+ * `http.rs::capability_denied_response` 把类型钉成这个字面量，状态 401
+ * （`/api/panel/setup` 那条路线是 403，靠正文识别）。它与「会话过期」只共享
+ * 状态码，处理方式相反：令牌由宿主写进页面，登录补不上，只能重启本机网关 / App。
+ * 因此全局 401 拦截必须把它排除在 `onAuthLost` 之外（见 `requestApi`）。
+ * `core/plugin-store.ts` 也读这个常量，别在两处各写一个字面量。
+ */
+export const CAPABILITY_REQUIRED_TYPE = 'capability_required'
+
+/** 正文里像不像能力令牌问题（老服务端没给 type、或给的是字符串 error 时兜底）。 */
+function isCapabilityPayload(payload: unknown): boolean {
+  const error = (payload as { error?: unknown } | null)?.error
+  const message =
+    typeof error === 'string'
+      ? error
+      : error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+        ? (error as { message: string }).message
+        : ''
+  if (!message) return false
+  const lowered = message.toLowerCase()
+  return lowered.includes(CAPABILITY_REQUIRED_TYPE) || lowered.includes('capability') || message.includes('能力令牌')
 }
 
 function readErrorType(payload: unknown): string {
