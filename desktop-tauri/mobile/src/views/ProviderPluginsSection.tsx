@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ChangeEvent, CSSProperties } from 'react'
 import { t } from '../core/i18n'
 import {
   describeProviderActionError,
@@ -13,10 +13,18 @@ import {
   type ProviderAction,
   type ProviderPlugin,
 } from '../core/provider-plugins'
+import {
+  describeFileInstallResult,
+  describePluginFileError,
+  installPluginFromFile,
+  type PluginFileFailure,
+  type PluginFileStage,
+} from '../core/plugins-file-install'
 import { describePluginStoreError, type PluginStoreFailure } from '../core/plugin-store'
 import { store } from '../core/store'
 import { EmptyBlock, ListGroup, ListItem, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { PluginsSourcesSheet } from './PluginsSourcesSheet'
 
 /**
  * 插件商店 → **提供商插件**栏（手机端）。
@@ -44,6 +52,15 @@ import { GlyphIcon } from '../ui/icons'
  * 动作仍要管理员会话或 `role=admin` 的 Key。判定与提示条由外层
  * `PluginStoreView` 统一给（与定时任务插件商店同一套「去登录 / 立即创建」引导），
  * 这里只负责把按钮画成「点了会去登录」的样子。
+ *
+ * ── 本轮补的两个入口（桌面有、手机原来没有）──────────────────────
+ *   · **插件源**：列表顶部那一行打开 `PluginsSourcesSheet`（自定义源的增删改刷，
+ *     服务端 `/api/plugins/sources`）。只读身份照样能看源，写按钮沿用上面的锁定口径。
+ *   · **从文件安装**：系统文件选择器（`<input type="file" accept=".zip,.js">`，
+ *     iOS WKWebView 与 Android WebView 都支持，不引入新的原生插件）→ 读成 base64
+ *     走 `POST /api/plugins/install?background=true` → 与网络安装同一套进度轮询
+ *     （`/api/plugins/progress`）→ 重拉目录。zip 里到底是 wasm 提供商包、定时任务
+ *     包还是采集包，**由服务端判**（依次试三种解析器），前端不猜。
  */
 
 /** 外层给出的写按钮属性（锁定态点一下是去登录，不是执行动作）。 */
@@ -51,6 +68,22 @@ export type ProviderWriteProps = {
   onClick: () => void
   'aria-disabled'?: true
   style?: CSSProperties
+}
+
+/** 文件安装阶段 → 「正在…」文案（失败时同一套措辞说明停在哪一步）。 */
+function fileStageLabel(stage: PluginFileStage): string {
+  switch (stage) {
+    case 'read':
+      return t('正在读取文件…')
+    case 'encode':
+      return t('正在准备上传…')
+    case 'upload':
+      return t('正在上传插件包…')
+    case 'verify':
+      return t('正在校验插件包…')
+    default:
+      return t('正在激活插件…')
+  }
 }
 
 type BusyState = { id: string; kind: ProviderAction } | null
@@ -127,6 +160,17 @@ export function ProviderPluginsSection({
   const [busy, setBusy] = useState<BusyState>(null)
   const [actionError, setActionError] = useState<PluginStoreFailure | null>(null)
   const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
+  /** 自定义源管理层（整屏覆盖）开没开。 */
+  const [sourcesOpen, setSourcesOpen] = useState(false)
+  /** 文件安装当前停在哪一步；`null` 表示没在装。 */
+  const [fileStage, setFileStage] = useState<PluginFileStage | null>(null)
+  const [fileError, setFileError] = useState<PluginFileFailure | null>(null)
+  /**
+   * 文件选择器是隐藏的原生 input（不是 Capacitor 插件）：iOS WKWebView 与
+   * Android WebView 都原生支持 `<input type="file">`，点一下弹系统选择器。
+   * 加原生插件会把「打个前端包」变成「重新签一次 App」，不值得。
+   */
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const selected = useMemo(
     () => (selectedId ? items.find(item => item.id === selectedId) ?? null : null),
@@ -219,6 +263,111 @@ export function ProviderPluginsSection({
       setBusy(null)
     }
   }
+
+  /* ─── 从文件安装 ─────────────────────────────────────── */
+
+  /**
+   * 选中文件 → 上传 → 等后台任务 → 重拉目录。
+   *
+   * 与网络安装共用同一个 `busy` 闸门：两边改的是同一份磁盘状态，允许并发只会把
+   * 服务端推到 409。失败按阶段说清（读文件 / 上传 / 校验 / 激活），因为用户要改的
+   * 东西不一样 —— 换文件、查网络、还是等网关。
+   */
+  const runFileInstall = async (file: File): Promise<void> => {
+    if (busy || fileStage) return
+    setFileError(null)
+    setActionError(null)
+    let stage: PluginFileStage = 'read'
+    try {
+      const result = await installPluginFromFile(file, {
+        onStage: next => {
+          stage = next
+          setFileStage(next)
+        },
+      })
+      store.toast(describeFileInstallResult(result), 'success')
+      await load(undefined, true)
+    } catch (error) {
+      if (isAbort(error)) return
+      // 阶段以最后一次回调为准：`installPluginFromFile` 抛的错可能是网络层的，
+      // 也可能是服务端 400，只有当时那一步才知道「该叫什么名字」。
+      const failure = describePluginFileError(error, stage)
+      setFileError(failure)
+      // 与其它动作同一条判断：详情页上的红块已经写了同一句话，再弹顶部红条就是重复。
+      if (selectedId === null) store.toast(failure.failure.message, 'danger')
+    } finally {
+      setFileStage(null)
+    }
+  }
+
+  const openFilePicker = (): void => {
+    setFileError(null)
+    fileInputRef.current?.click()
+  }
+
+  const onFileChosen = (event: ChangeEvent<HTMLInputElement>): void => {
+    const file = event.target.files?.[0] ?? null
+    // 先把 value 抹掉：同一个文件再选一次也要能触发 change（否则「就这样，再试一次」
+    // 会毫无反应，看起来像按钮坏了）。
+    event.target.value = ''
+    if (!file) return
+    void runFileInstall(file)
+  }
+
+  /* ─── 渲染：入口行 + 文件安装状态 ─────────────────────── */
+
+  const renderEntry = () => (
+    <>
+      <div className='fc-plugin-entry-row'>
+        <button
+          type='button'
+          className='fc-btn is-tonal is-sm is-pill'
+          onClick={() => setSourcesOpen(true)}
+        >
+          <GlyphIcon name='globe' size={14} />
+          {t('插件源')}
+        </button>
+        <button
+          type='button'
+          className='fc-btn is-tonal is-sm is-pill'
+          disabled={Boolean(busy) || Boolean(fileStage)}
+          {...writeProps(openFilePicker)}
+        >
+          <GlyphIcon name='plus' size={14} />
+          {fileStage ? t('安装中…') : t('从文件安装')}
+        </button>
+      </div>
+
+      {fileStage ? (
+        <div className='fc-plugin-note' style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <GlyphIcon name='cube' size={13} />
+          <span>{fileStageLabel(fileStage)}</span>
+        </div>
+      ) : null}
+
+      {fileError ? (
+        <div className='fc-plugin-error'>
+          <GlyphIcon name='alert' size={14} />
+          <div>
+            <div>{fileError.failure.message}</div>
+            {fileError.failure.detail ? (
+              <div className='fc-plugin-error-detail'>{fileError.failure.detail}</div>
+            ) : null}
+            {fileError.failure.needsLogin ? (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                style={{ marginTop: 8 }}
+                onClick={onGoLogin}
+              >
+                {t('去登录')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </>
+  )
 
   /* ─── 渲染：权限角标 ─────────────────────────────────── */
 
@@ -566,6 +715,41 @@ export function ProviderPluginsSection({
   /**
    * 锁定态由外层 `writeProps` 统一处理（点了去登录 / 探测中不动作），
    * 这里不再自己判一次 —— 两处判据并行会漂，而写权限口径只有网关那一份。
+   *
+   * 入口行（插件源 / 从文件安装）只在**列表态**出现：详情页的顶栏是「返回 + 插件名」，
+   * 再塞两排按钮会把「这个插件能不能装」这条主线挤掉。
    */
-  return <>{selectedId ? renderDetail() : renderList()}</>
+  return (
+    <>
+      {selectedId ? (
+        renderDetail()
+      ) : (
+        <>
+          {renderEntry()}
+          {renderList()}
+        </>
+      )}
+
+      {/* 隐藏的原生文件选择器：`.zip` 走 `/api/plugins/install`（服务端判形态），
+          `.js` 走 `/api/task-plugins/import`（裸脚本只有那条接口吃）。 */}
+      <input
+        ref={fileInputRef}
+        type='file'
+        accept='.zip,.js'
+        style={{ display: 'none' }}
+        onChange={onFileChosen}
+      />
+
+      <PluginsSourcesSheet
+        open={sourcesOpen}
+        onClose={() => setSourcesOpen(false)}
+        writeProps={writeProps}
+        onGoLogin={onGoLogin}
+        onSourcesChanged={() => {
+          // 源一变，目录就要重拉：启用 / 停用 / 删除都会改「有哪些条目」。
+          void load(undefined, true)
+        }}
+      />
+    </>
+  )
 }
