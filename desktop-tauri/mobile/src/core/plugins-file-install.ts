@@ -1,4 +1,4 @@
-import { apiCall } from './client'
+import { ApiError, apiCall } from './client'
 import { t } from './i18n'
 import { describePluginStoreError, type PluginStoreFailure } from './plugin-store'
 import { waitForProviderOperation, type ProviderOperation } from './provider-plugins'
@@ -85,21 +85,34 @@ function isAbort(error: unknown): boolean {
 }
 
 /**
- * 二进制 → base64。
+ * 二进制 → base64（分块 yield，不卡 UI）。
  *
  * 不用 `FileReader.readAsDataURL`：那条路要先在 JS 里留一整份 data URL 字符串
  * （比原文件大 1/3），40 MB 的包在手机上是几百兆的瞬时内存。这里按 32 KiB 分块
- * 走 `String.fromCharCode`，只多一份同尺寸的 binary 字符串。
+ * 走 `String.fromCharCode`，只多一份同尺寸的 binary 片段数组。
  * （`String.fromCharCode.apply` 一次传太多参数会爆栈，分块是必须的。）
+ *
+ * ── 为什么要 `await` ────────────────────────────────────────────
+ * 96 MiB 的包要切约 3000 块。整段同步跑完是一秒级的**主线程独占**：进度文案
+ * 停在「正在准备上传…」不动、返回键点不动、iOS 会开始算「无响应」。每 2 MiB
+ * 让出一次宏任务，界面就能重绘一次，进度与取消都还活着。
  */
-function bytesToBase64(bytes: Uint8Array): string {
-  const CHUNK = 0x8000
-  let binary = ''
-  for (let offset = 0; offset < bytes.length; offset += CHUNK) {
-    const slice = bytes.subarray(offset, Math.min(offset + CHUNK, bytes.length))
-    binary += String.fromCharCode.apply(null, Array.from(slice))
+const BASE64_CHUNK = 0x8000
+/** 每这么多块让出一次主线程（32 KiB × 64 = 2 MiB）。 */
+const BASE64_YIELD_EVERY = 64
+
+async function bytesToBase64(bytes: Uint8Array): Promise<string> {
+  const parts: string[] = []
+  for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK) {
+    const slice = bytes.subarray(offset, Math.min(offset + BASE64_CHUNK, bytes.length))
+    parts.push(String.fromCharCode.apply(null, Array.from(slice)))
+    if (parts.length % BASE64_YIELD_EVERY === 0) {
+      await new Promise<void>(resolve => {
+        setTimeout(resolve, 0)
+      })
+    }
   }
-  return btoa(binary)
+  return btoa(parts.join(''))
 }
 
 /** `.js` 走单脚本接口（裸脚本不是 zip）；其余按 zip 发，由服务端认形态。 */
@@ -205,6 +218,39 @@ export function describePluginFileError(error: unknown, stage: PluginFileStage):
   }
 }
 
+/* ─── 本地失败：不是网络问题 ───────────────────────────── */
+
+/**
+ * 前端自己判「这个文件装不了」时用的错误类型。
+ *
+ * ── 为什么要带 400 ──────────────────────────────────────────────
+ * `describePluginStoreError` 按状态码归族，而裸 `Error` 的状态码是 0 —— 那是
+ * 「请求没打到网关」这个位置，于是「文件是空的 / 超过上限」会被翻译成
+ * **「无法连接网关，请检查服务器地址」**：用户会跑去翻服务器设置，怎么翻都不对，
+ * 而真正该做的是换个文件。
+ *
+ * 抛成带 400 的 `ApiError` 之后：`plugin-store.ts` 按「请求参数不被接受」归族，
+ * `describePluginFileError` 再补上「停在哪一步」，最终落到
+ * 「读取文件失败：这个文件是空的」这种能直接动手的文案。
+ * `type` 单独钉住，便于调用方与测试分辨这两种**本地**失败。
+ */
+const FILE_EMPTY_TYPE = 'file-empty'
+const FILE_TOO_LARGE_TYPE = 'file-too-large'
+
+/** 把阶段标记挂到错误上（调用方也自己跟踪 `onStage`，双保险）。 */
+function stagedFileError(error: Error, stage: PluginFileStage): Error & { stage: PluginFileStage } {
+  return Object.assign(error, { stage })
+}
+
+/** 本地失败统一出口：带 400 的 `ApiError` + 阶段，不再抛裸 `Error`。 */
+function localFileFailure(
+  message: string,
+  type: string,
+  stage: PluginFileStage,
+): Error & { stage: PluginFileStage } {
+  return stagedFileError(new ApiError(message, 400, type), stage)
+}
+
 /* ─── 安装 ─────────────────────────────────────────────── */
 
 type ParsedResponse = { kind: PluginFileKind; name: string; operationId: string }
@@ -246,6 +292,29 @@ export async function installPluginFromFile(
 ): Promise<PluginFileInstallResult> {
   const stage = (next: PluginFileStage) => hooks.onStage?.(next)
   const signal = hooks.signal
+  const isScript = looksLikeScript(file.name)
+
+  /*
+   * ⓪ 上限先判，再读内容。
+   *
+   * `file.size` 是文件元数据，读它不碰内容；而 `new Uint8Array(await
+   * file.arrayBuffer())` 会把整包读进 **JS 堆**，base64 再乘一份 4/3、UTF-16
+   * 字符串按 2 字节算 —— 96 MiB 的包峰值能到四五百兆，中端机直接开始换页、
+   * 界面冻住十几秒，最后才被告知「超过上限」。
+   *
+   * `resolveMaxPackBytes` 的结果模块级缓存（`cachedMaxPackBytes`），所以第二次
+   * 选文件起就是纯本地判断，不多打一发 `/api/plugins/progress`。
+   */
+  if (!isScript) {
+    const maxBytes = await resolveMaxPackBytes(signal)
+    if (file.size > maxBytes) {
+      throw localFileFailure(
+        t('插件包超过网关上限（{size}）', { size: formatMiB(maxBytes) }),
+        FILE_TOO_LARGE_TYPE,
+        'read',
+      )
+    }
+  }
 
   /* ① 读文件 */
   stage('read')
@@ -253,20 +322,23 @@ export async function installPluginFromFile(
   try {
     bytes = new Uint8Array(await file.arrayBuffer())
   } catch (error) {
-    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'read' })
+    if (isAbort(error)) throw error
+    throw stagedFileError(error instanceof Error ? error : new Error(String(error)), 'read')
   }
   if (bytes.length === 0) {
-    throw Object.assign(new Error(t('这个文件是空的')), { stage: 'read' })
+    // 空文件是**本地**判出来的：抛 400，别让它落进「无法连接网关」那一族。
+    throw localFileFailure(t('这个文件是空的'), FILE_EMPTY_TYPE, 'read')
   }
 
   /* ② 编码 / 上传（`.js` 走单脚本接口，原文直发） */
-  if (looksLikeScript(file.name)) {
+  if (isScript) {
     stage('encode')
     let script = ''
     try {
       script = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
     } catch (error) {
-      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'encode' })
+      if (isAbort(error)) throw error
+      throw stagedFileError(error instanceof Error ? error : new Error(String(error)), 'encode')
     }
     stage('upload')
     let scriptPayload: unknown
@@ -280,7 +352,7 @@ export async function installPluginFromFile(
       if (isAbort(error)) throw error
       // 单脚本没有「上传后异步安装」这一段：请求回来就是结果，400 全是脚本本身的
       // 问题（缺 `@agent2api-task-plugin` 头、版本号不合法），所以归到 `verify`。
-      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'verify' })
+      throw stagedFileError(error instanceof Error ? error : new Error(String(error)), 'verify')
     }
     const container = isObject(scriptPayload) ? scriptPayload : {}
     const plugin = isObject(container.plugin) ? container.plugin : {}
@@ -292,19 +364,13 @@ export async function installPluginFromFile(
     }
   }
 
-  const maxBytes = await resolveMaxPackBytes(signal)
-  if (bytes.length > maxBytes) {
-    throw Object.assign(new Error(t('插件包超过网关上限（{size}）', { size: formatMiB(maxBytes) })), {
-      stage: 'read',
-    })
-  }
-
   stage('encode')
   let packB64 = ''
   try {
-    packB64 = bytesToBase64(bytes)
+    packB64 = await bytesToBase64(bytes)
   } catch (error) {
-    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'encode' })
+    if (isAbort(error)) throw error
+    throw stagedFileError(error instanceof Error ? error : new Error(String(error)), 'encode')
   }
 
   /* ③ 上传：服务端先校验（400 都落在这里） */
@@ -318,7 +384,7 @@ export async function installPluginFromFile(
     })
   } catch (error) {
     if (isAbort(error)) throw error
-    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'verify' })
+    throw stagedFileError(error instanceof Error ? error : new Error(String(error)), 'verify')
   }
 
   const parsed = readInstallResponse(payload, file.name)
@@ -333,11 +399,11 @@ export async function installPluginFromFile(
     operation = await waitForProviderOperation(parsed.operationId, signal)
   } catch (error) {
     if (isAbort(error)) throw error
-    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'activate' })
+    throw stagedFileError(error instanceof Error ? error : new Error(String(error)), 'activate')
   }
   if (operation?.error) {
     const failure = new Error(operation.error)
-    throw Object.assign(failure, { stage: 'activate' })
+    throw stagedFileError(failure, 'activate')
   }
   return {
     kind: parsed.kind,

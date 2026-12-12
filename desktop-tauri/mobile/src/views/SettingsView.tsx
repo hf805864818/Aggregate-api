@@ -10,9 +10,10 @@ import {
   type UpdateProxyState,
 } from '../core/api-plugin-settings'
 import { logout } from '../core/auth'
-import { probe, readPanelAuth } from '../core/client'
+import { ApiError, probe, readPanelAuth } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
 import { localeOptions, rawLocale, setLocale, t } from '../core/i18n'
+import { resolveCanWrite } from '../core/plugin-store'
 import { isChineseUnits, type UnitsPreference } from '../core/units'
 import { baseLabel, nativePlatform, openExternalUrl, serverIdentity } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
@@ -105,6 +106,35 @@ export function SettingsView() {
    * 登录 / 退出都会走 store 的 refresh / clearCredentials，组件随之重渲染重读。
    */
   const adminSession = Boolean(readPanelAuth()?.access)
+  /**
+   * 能不能写**插件设置** = 面板会话 **或** `role=admin` 的网关 Key。
+   *
+   * 这里不能用上面的 `adminSession`：网关的插件写入口（`may_write`）认两种凭据，
+   * 只用 admin Key 登录的用户**没有**会话令牌，但在服务端是能写的。旧代码拿
+   * 「有没有会话」当唯一判据，把这批人整节画成只读 —— 能看到值却改不了，和服务端
+   * 口径对不上。判定本身（`GET /api/keys` 探测 + 60 秒内存缓存）在
+   * `core/plugin-store.ts::resolveCanWrite`，商店页用的是同一个入口。
+   *
+   * 初始值取 `adminSession`：有会话时不必等探测；没有时先按不可写画，探测回来再解锁
+   * （多灰几百毫秒，好过让 user Key 点出一次 403）。
+   */
+  const [canWritePluginSettings, setCanWritePluginSettings] = useState(adminSession)
+  useEffect(() => {
+    let cancelled = false
+    setCanWritePluginSettings(adminSession)
+    void resolveCanWrite()
+      .then(next => {
+        if (!cancelled) setCanWritePluginSettings(next)
+      })
+      .catch(() => {
+        // 数据层已把失败收口成「不可写」；这里再兜一次，免得探测函数自己坏掉时
+        // 开关永远灰着。
+        if (!cancelled) setCanWritePluginSettings(adminSession)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [adminSession, revision, server?.id])
   const [loginNoAutoOpen, setLoginNoAutoOpen] = useLoginNoAutoOpen()
   const [langPickerOpen, setLangPickerOpen] = useState(false)
   const [storage, setStorage] = useState<StorageSummary | null>(null)
@@ -118,6 +148,15 @@ export function SettingsView() {
   const [updateProxy, setUpdateProxy] = useState<UpdateProxyState | null>(null)
   const [pluginError, setPluginError] = useState('')
   const [pluginSaving, setPluginSaving] = useState(false)
+  /**
+   * 这一节对当前身份**不开放**（读路径 403）。
+   *
+   * 安全侧收窄 `role=user` 的读豁免后，`/api/plugins/settings` 与
+   * `/api/plugins/capacity` 都不在显式路径表里 —— 全局配置不给只读 Key 看。
+   * 这是设计，不是故障：所以不往 `pluginError` 里塞红字，改用 `pluginLocked`
+   * 画成锁定态（中性说明 + 登录入口）。
+   */
+  const [pluginLocked, setPluginLocked] = useState(false)
 
   const [updatePhase, setUpdatePhase] = useState<
     'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'downloaded'
@@ -186,11 +225,20 @@ export function SettingsView() {
       if (serverIdentity() !== id) return
       if (settingsRes.status === 'fulfilled') {
         setPluginSettings(settingsRes.value)
+        setPluginLocked(false)
       } else {
+        // 401 / 403 = 只读 Key 看不到全局插件配置（或会话已过期）：走锁定态，不报错。
+        // 两种的唯一出路都是「用管理员账号登录」，所以合在一处（见 `pluginLocked`）。
+        const reason = settingsRes.reason
+        const denied =
+          reason instanceof ApiError && (reason.status === 403 || reason.status === 401)
+        setPluginLocked(denied)
         setPluginError(
-          settingsRes.reason instanceof Error
-            ? settingsRes.reason.message
-            : t('读取插件设置失败'),
+          denied
+            ? ''
+            : reason instanceof Error
+              ? reason.message
+              : t('读取插件设置失败'),
         )
       }
       if (capacityRes.status === 'fulfilled') setPluginCapacity(capacityRes.value)
@@ -199,14 +247,19 @@ export function SettingsView() {
     return () => controller.abort()
   }, [revision, server?.base])
 
-  /** 写插件设置：只允许管理员会话，服务端 `write_denied` 是同一道闸。 */
+  /**
+   * 写插件设置：面板会话或 `role=admin` 的 Key 都行，服务端 `write_denied` 是同一道闸。
+   *
+   * 判据用 `canWritePluginSettings`（见上），不是 `adminSession` —— 否则 admin Key
+   * 用户界面能点、请求发不出去。
+   */
   const applyPluginSettings = async (
     patch: { autoUpdate: boolean } | { stable: boolean; beta: boolean },
     successText: string,
   ) => {
     // 没读到当前值就写，等于拿「界面上显示的默认档」覆盖真实配置
     // （通道那两个布尔是 patch 语义，不是「保持不变」），所以先等首屏读完。
-    if (!adminSession || pluginSaving || !pluginSettings) return
+    if (!canWritePluginSettings || pluginLocked || pluginSaving || !pluginSettings) return
     setPluginSaving(true)
     try {
       const saved = await savePluginSettings(patch)
@@ -356,6 +409,14 @@ export function SettingsView() {
   const egressLabel = updateProxy?.proxy?.label || t('直连')
   const channelFollowsApp = pluginSettings?.channelMode === 'follow'
   const checkFollowsApp = pluginSettings?.checkMode === 'follow'
+  /**
+   * 「插件」这一节能不能改 = 身份够（面板会话或 admin Key）**且**读路径没被 403 锁掉。
+   *
+   * 两个条件是两件事：`canWritePluginSettings` 说的是「你有写凭据」，
+   * `pluginLocked` 说的是「服务端连这一节的读都不给你」。只看前者会在只读 Key 上
+   * 画出一排可点的控件，点下去才是 403。
+   */
+  const pluginEditable = canWritePluginSettings && !pluginLocked
   const navSummary = navTabs.map(id => t(getTabMeta(id).label)).join(' · ')
 
   return (
@@ -500,7 +561,7 @@ export function SettingsView() {
           {channelFollowsApp ? <TonalChip tone='neutral'>{t('跟随软件')}</TonalChip> : null}
         </div>
 
-        {adminSession ? (
+        {pluginEditable ? (
           <SegmentedControl
             inCard
             options={channelOptions}
@@ -528,7 +589,7 @@ export function SettingsView() {
             </span>
             <span style={{ fontSize: 14.5, fontWeight: 600 }}>{t('自动更新')}</span>
           </div>
-          {adminSession ? (
+          {pluginEditable ? (
             <CommonSwitch
               checked={Boolean(pluginSettings?.autoUpdate)}
               disabled={pluginSaving || !pluginSettings}
@@ -542,9 +603,30 @@ export function SettingsView() {
             </TonalChip>
           )}
         </div>
-        {adminSession ? null : (
+        {pluginLocked ? (
+          // 读路径 403：这一节对只读 Key 不开放。中性说明 + 下一步，不打红字。
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <span style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+              {t('这些设置需要管理员会话或管理员 Key')}
+            </span>
+            <button
+              type='button'
+              className='fc-btn is-tonal is-sm is-pill'
+              onClick={() => store.openAuth()}
+            >
+              {t('用管理员账号登录')}
+            </button>
+          </div>
+        ) : pluginEditable ? null : (
           <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
-            {t('需管理员会话')}
+            {t('需要管理员会话或管理员 Key')}
           </div>
         )}
       </CommonCard>

@@ -490,8 +490,6 @@ function kindOfStatus(status: number): PluginStoreErrorKind {
       return 'not-found'
     case 409:
       return 'conflict'
-    case 0:
-      return 'network'
     default:
       return 'unknown'
   }
@@ -523,12 +521,25 @@ export function isCapabilityFailure(error: unknown): boolean {
 /** 管理面中间件把「Key 只读 / 没有会话」报成 403 且带 type 的情形。 */
 export const MANAGEMENT_ACCESS_DENIED_TYPE = 'management_access_denied'
 
-/** 异常 → 失败族：能力令牌 / 目录超时 / 目录 404 先按 type 判，其余仍按状态码。 */
+/**
+ * 异常 → 失败族：能力令牌 / 目录超时 / 目录 404 先按 type 判，其余按状态码。
+ *
+ * ── `network` 只认「请求没打到网关」 ──────────────────────────
+ * `apiCall` 把 fetch 失败统一转成 **`ApiError` + `status: 0`**
+ * （`client.ts::requestApi` 的 catch 分支）。而前端自己抛的裸 `Error`
+ * （本地读文件失败、base64 编码失败、包超过上限……）根本没有状态码，按旧写法
+ * 也会被当成 0 → `network`，于是「这个文件是空的」显示成
+ * 「无法连接网关，请检查服务器地址」—— 用户会去翻服务器设置，方向全错。
+ * 所以这里要求「是 `ApiError` 且状态码为 0」才算网络问题；其余裸 `Error`
+ * 落到 `unknown`，由调用方（`describePluginFileError` 等）按语境说明。
+ */
 function kindOfError(error: unknown): PluginStoreErrorKind {
   if (isCapabilityFailure(error)) return 'capability'
   if (error instanceof ApiError && error.type === CATALOG_MISSING_TYPE) return 'catalog-missing'
   if (error instanceof ApiError && error.type === CATALOG_TIMEOUT_TYPE) return 'catalog-timeout'
-  return kindOfStatus(error instanceof ApiError ? error.status : 0)
+  if (!(error instanceof ApiError)) return 'unknown'
+  if (error.status === 0) return 'network'
+  return kindOfStatus(error.status)
 }
 
 /**

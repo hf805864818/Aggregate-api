@@ -1427,5 +1427,15 @@
   "读取文件失败：{reason}": "Failed to read the file: {reason}",
   "还没有成功拉取过": "Never fetched successfully",
   "还没有自定义插件源": "No custom plugin sources yet",
-  "这个文件是空的": "This file is empty"
+  "这个文件是空的": "This file is empty",
+  "正在确认写权限…": "Checking write access…",
+  "这些设置需要管理员会话或管理员 Key": "These settings require an administrator session or administrator Key",
+  "插件源地址属于全局插件配置，不对只读 Key 开放；用管理员账号登录后即可查看与修改。": "Plugin source URLs are part of the global plugin configuration and are not exposed to read-only keys; sign in with an administrator account to view and edit them.",
+  "用管理员账号登录": "Sign in with an administrator account",
+  "{count} 项权限#one": "{count} permission",
+  "共 {count} 项#one": "{count} item in total",
+  "共 {count} 个#one": "{count} item total",
+  "{count} 个条目#one": "{count} entry",
+  "可更新 {count}#one": "{count} update",
+  "已装 {count}#one": "{count} plugin installed"
 }

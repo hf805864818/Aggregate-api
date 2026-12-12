@@ -1427,5 +1427,15 @@
   "读取文件失败：{reason}": "Falha ao ler o arquivo: {reason}",
   "还没有成功拉取过": "Nunca buscada com sucesso",
   "还没有自定义插件源": "Ainda não há fontes de plugins personalizadas",
-  "这个文件是空的": "Este arquivo está vazio"
+  "这个文件是空的": "Este arquivo está vazio",
+  "正在确认写权限…": "Verificando permissão de escrita…",
+  "这些设置需要管理员会话或管理员 Key": "Estas configurações exigem uma sessão de administrador ou uma chave de administrador",
+  "插件源地址属于全局插件配置，不对只读 Key 开放；用管理员账号登录后即可查看与修改。": "Os endereços de fontes de plugins fazem parte da configuração global e não são expostos a chaves somente leitura; entre com uma conta de administrador para ver e editar.",
+  "用管理员账号登录": "Entrar com uma conta de administrador",
+  "{count} 项权限#one": "{count} permissão",
+  "共 {count} 项#one": "{count} item no total",
+  "共 {count} 个#one": "{count} item no total",
+  "{count} 个条目#one": "{count} entrada",
+  "可更新 {count}#one": "{count} atualização",
+  "已装 {count}#one": "{count} instalado"
 }

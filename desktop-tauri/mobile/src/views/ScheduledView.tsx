@@ -15,7 +15,6 @@ import {
   updateTaskJob,
   updateTaskPluginCaptchaPermission,
   updateTaskPluginNotifyPermission,
-  type CronPreviewResult,
 } from '../core/api-task-plugins'
 import { locale, t } from '../core/i18n'
 import { serverIdentity } from '../core/servers'
@@ -114,6 +113,21 @@ function makeDraftFromJob(job: TaskJob, plugin?: TaskPlugin): MobileJobDraft {
   }
 }
 
+/**
+ * Cron 预览的三种结果 —— **「规则不合法」和「没问出来」必须分开**。
+ *
+ * `POST /api/task-jobs/cron-preview` 的两条路：
+ *   · 正常返回 `{ valid: false, error }` —— 表达式本身有问题（用户该改规则）；
+ *   · 请求抛异常 —— 网络断了 / 会话过期 / 网关 5xx（用户该看网络或重试）。
+ * 旧代码把两者都塞进 `{ valid:false, error }` 一个形状里、用同一行红字画出来，
+ * 于是断网时显示的是「定时规则无效」：用户会去反复改一条本来正确的 cron。
+ * 所以这里按 `kind` 分开：`invalid` 走红字（规则问题），`failed` 走中性提示 + 重试。
+ */
+type CronPreviewState =
+  | { kind: 'ok'; nextRuns: number[] }
+  | { kind: 'invalid'; error: string }
+  | { kind: 'failed'; error: string }
+
 export function ScheduledView() {
   const { server, revision, navTabs } = useStore()
   const [plugins, setPlugins] = useState<TaskPlugin[]>([])
@@ -134,7 +148,7 @@ export function ScheduledView() {
   const [confirmDelete, setConfirmDelete] = useState(false)
 
   // Cron 预览（桌面端「定时任务」页那个校验预览的手机版）
-  const [cronPreview, setCronPreview] = useState<CronPreviewResult | null>(null)
+  const [cronPreview, setCronPreview] = useState<CronPreviewState | null>(null)
   const [cronPreviewing, setCronPreviewing] = useState(false)
   const [duplicatingId, setDuplicatingId] = useState('')
 
@@ -359,16 +373,21 @@ export function ScheduledView() {
     if (!draft || cronPreviewing) return
     const expression = draft.cronExpression.trim()
     if (!expression) {
-      setCronPreview({ valid: false, error: t('请先填写定时规则') })
+      setCronPreview({ kind: 'invalid', error: t('请先填写定时规则') })
       return
     }
     setCronPreviewing(true)
     try {
       const res = await previewTaskCron(expression, draft.timezone)
-      setCronPreview(res)
+      // 服务端说「不合法」= 规则问题（`invalid`）；抛出来的才是「没问出来」（`failed`）。
+      setCronPreview(
+        res.valid
+          ? { kind: 'ok', nextRuns: res.nextRuns || [] }
+          : { kind: 'invalid', error: res.error || t('定时规则无效') },
+      )
     } catch (err) {
       setCronPreview({
-        valid: false,
+        kind: 'failed',
         error: err instanceof Error ? err.message : t('预览失败'),
       })
     } finally {
@@ -750,26 +769,67 @@ export function ScheduledView() {
                     }}
                   />
                   {cronPreview ? (
-                    cronPreview.valid ? (
+                    cronPreview.kind === 'ok' ? (
                       <div
                         className='fc-inner-block'
                         style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}
                       >
-                        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text)' }}>
-                          {t('接下来 {count} 次运行', { count: cronPreview.nextRuns?.length || 0 })}
-                        </span>
-                        {(cronPreview.nextRuns || []).map(run => (
-                          <span
-                            key={run}
-                            style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontFamily: 'monospace' }}
-                          >
-                            {formatTimeShort(run)}
+                        {cronPreview.nextRuns.length === 0 ? (
+                          // 服务端只算固定条数的下一次执行。一条都算不出来时，画面原来是
+                          // 「接下来 0 次运行」下面一片空白 —— 读起来像预览没跑成。这里
+                          // 直接说清结论：这条规则在可预见范围内不会再触发。
+                          <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+                            {t('这条规则在可预见范围内不再触发')}
                           </span>
-                        ))}
+                        ) : (
+                          <>
+                            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text)' }}>
+                              {t('接下来 {count} 次运行', { count: cronPreview.nextRuns.length })}
+                            </span>
+                            {cronPreview.nextRuns.map(run => (
+                              <span
+                                key={run}
+                                style={{
+                                  fontSize: 12,
+                                  color: 'var(--fc-text-secondary)',
+                                  fontFamily: 'monospace',
+                                }}
+                              >
+                                {formatTimeShort(run)}
+                              </span>
+                            ))}
+                          </>
+                        )}
                       </div>
-                    ) : (
+                    ) : cronPreview.kind === 'invalid' ? (
+                      // 规则问题：红字，用户要做的是改表达式。
                       <div style={{ marginTop: 8, fontSize: 12, color: 'var(--fc-danger)' }}>
                         {cronPreview.error || t('定时规则无效')}
+                      </div>
+                    ) : (
+                      // 没问出来（断网 / 会话过期 / 网关 5xx）：中性提示 + 重试。
+                      // 不能说「定时规则无效」—— 那条规则可能完全正确。
+                      <div
+                        className='fc-inner-block'
+                        style={{
+                          marginTop: 8,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+                          {t('预览请求没有成功：{reason}', { reason: cronPreview.error })}
+                        </span>
+                        <button
+                          type='button'
+                          className='fc-btn is-sm'
+                          disabled={cronPreviewing}
+                          onClick={() => void handlePreviewCron()}
+                        >
+                          {t('重试')}
+                        </button>
                       </div>
                     )
                   ) : null}
@@ -959,6 +1019,10 @@ export function ScheduledView() {
           const found = plugins.find(item => item.id === next)
           if (found) {
             setActionOutcome(null)
+            // 换插件会把 `cronExpression` 换成该插件的 `defaultCron`，旧预览算的是
+            // 上一个插件的规则 —— 不清就是一行**属于别的插件**的执行时间挂在下面。
+            // 与「改表达式」「换时区」同一条判断。
+            setCronPreview(null)
             setDraft(makeDraftFromPlugin(found))
           }
           setPickerKind(null)

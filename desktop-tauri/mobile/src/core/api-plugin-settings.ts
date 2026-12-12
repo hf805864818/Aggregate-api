@@ -68,8 +68,17 @@ export type UpdateProxyState = {
   } | null
 }
 
+/**
+ * 两条**读**路径都是 `quiet`。
+ *
+ * 安全侧把 `role=user` 的读豁免收窄成显式路径表之后，`/api/plugins/settings` 与
+ * `/api/plugins/capacity` 都不在表里（它们含全局配置），只读 Key 一律 403。
+ * 不 quiet 的话，`client.ts` 的 403 `management_access_denied` 拦截会把整个 App
+ * 顶成整页登录门禁 —— 用户只是想看设置页。交给调用方画锁定态（见
+ * `SettingsView` 的 `pluginLocked`），登录按钮也在那里。
+ */
 export function fetchPluginSettings(signal?: AbortSignal): Promise<PluginSettings> {
-  return apiCall<PluginSettings>('/api/plugins/settings', { signal })
+  return apiCall<PluginSettings>('/api/plugins/settings', { signal, quiet: true })
 }
 
 export function savePluginSettings(patch: PluginSettingsPatch): Promise<PluginSettings> {
@@ -77,7 +86,7 @@ export function savePluginSettings(patch: PluginSettingsPatch): Promise<PluginSe
 }
 
 export function fetchPluginCapacity(signal?: AbortSignal): Promise<PluginCapacitySnapshot> {
-  return apiCall<PluginCapacitySnapshot>('/api/plugins/capacity', { signal })
+  return apiCall<PluginCapacitySnapshot>('/api/plugins/capacity', { signal, quiet: true })
 }
 
 export function fetchUpdateProxy(signal?: AbortSignal): Promise<UpdateProxyState> {

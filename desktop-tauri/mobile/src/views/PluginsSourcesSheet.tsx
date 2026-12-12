@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { formatRelativeTime } from '../core/format'
 import { t } from '../core/i18n'
@@ -14,7 +14,7 @@ import {
   type PluginSourceAction,
 } from '../core/plugins-sources'
 import { describePluginStoreError, type PluginStoreFailure } from '../core/plugin-store'
-import { store } from '../core/store'
+import { pushBackHandler, store } from '../core/store'
 import {
   CommonScaffold,
   CommonSwitch,
@@ -78,6 +78,7 @@ export function PluginsSourcesSheet({
   open,
   onClose,
   writeProps,
+  locked,
   onGoLogin,
   onSourcesChanged,
 }: {
@@ -85,6 +86,15 @@ export function PluginsSourcesSheet({
   onClose: () => void
   /** 写按钮属性（可写 → 执行；锁定 → 去登录；探测中 → 不动作）。 */
   writeProps: (action: () => void) => ProviderWriteProps
+  /**
+   * 外层判定的「不可写」。
+   *
+   * 两个控件不吃 `writeProps`，必须自己判：**每行的启停开关**（`CommonSwitch`
+   * 只受 `busy` 约束，点一下直接 PATCH `/api/plugins/sources`）和**顶栏「全部刷新」**
+   * （`TonalIconButton` 同理）。旧代码这两处完全绕过了写权限判定，只读身份一点
+   * 就把服务端撞成 403 —— 而界面上还画着「可以点」。
+   */
+  locked: boolean
   /** 动作失败且需要重新登录时的出口（与商店页其它位置同一个入口）。 */
   onGoLogin: () => void
   /** 源有变化（增 / 删 / 启停 / 刷新成功）时通知外层重拉目录。 */
@@ -93,6 +103,15 @@ export function PluginsSourcesSheet({
   const [sources, setSources] = useState<PluginSource[]>([])
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState<PluginStoreFailure | null>(null)
+  /**
+   * 这屏对当前身份**不开放**（读路径 403）。
+   *
+   * 安全侧把 `role=user` 的读豁免收窄成显式路径表后，`GET /api/plugins/sources`
+   * 不在表里 —— 源列表含用户自填的 URL，不该给只读 Key 看。这是有意为之，不是
+   * 故障：所以这里不画红字错误，画「需要管理员会话或管理员 Key」+ 登录入口。
+   * 与上面 `locked`（写动作被挡）的区别只是**读**也被挡了，视觉与下一步一致。
+   */
+  const [accessDenied, setAccessDenied] = useState(false)
   const [busy, setBusy] = useState<BusyState>(null)
   const [actionError, setActionError] = useState<PluginStoreFailure | null>(null)
   /** 中性提示（源已加好但这次没拉到 / 刷新完成）。 */
@@ -107,9 +126,20 @@ export function PluginsSourcesSheet({
       const list = await fetchPluginSources(signal)
       if (signal?.aborted) return
       setSources(list)
+      setAccessDenied(false)
     } catch (error) {
       if (isAbort(error)) return
-      setListError(describePluginStoreError(error))
+      const failure = describePluginStoreError(error)
+      if (failure.status === 401 || failure.status === 403) {
+        // 只读身份 / 会话过期：服务端有意不给看，按「锁定态」处理，别报错。
+        // 401 也归进来：这一页的唯一出路同样是「用管理员账号登录」，而请求是
+        // `quiet` 的（见 `core/plugins-sources.ts`），全局拦截不会替我们把人送去登录。
+        setAccessDenied(true)
+        setSources([])
+      } else {
+        setAccessDenied(false)
+        setListError(failure)
+      }
     } finally {
       if (!signal?.aborted && !silent) setLoading(false)
     }
@@ -127,6 +157,25 @@ export function PluginsSourcesSheet({
     void load(controller.signal)
     return () => controller.abort()
   }, [open, load])
+
+  /**
+   * Android 返回键：这一层开着的时候，把「关掉插件源」压进返回键拦截栈。
+   *
+   * 不压的话，返回键会落到 `App` 的 `closeSheet()` 上 —— 那是**整个商店**关掉，
+   * 源管理里填了一半的「名称 / 地址」表单连同这一层一起消失，用户回来得重填。
+   * 压了之后第一次返回只回商店，源列表也在。
+   *
+   * `onClose` 是父层每次渲染新建的箭头函数，所以经 ref 取最新那份；压栈本身只在
+   * `open` 变 true 时发生一次。
+   */
+  const onCloseRef = useRef(onClose)
+  useEffect(() => {
+    onCloseRef.current = onClose
+  })
+  useEffect(() => {
+    if (!open) return undefined
+    return pushBackHandler(() => onCloseRef.current())
+  }, [open])
 
   const canSubmit = draft.name.trim().length > 0 && draft.url.trim().length > 0 && !busy
 
@@ -212,6 +261,9 @@ export function PluginsSourcesSheet({
 
   /** 刷全部源（`refresh_all`：自定义源 + 社区目录一起）。 */
   const runRefreshAll = async (): Promise<void> => {
+    // 顶栏按钮不吃 `writeProps`，锁定时必须自己先挡住 —— 否则只读身份一点
+    // 就是一发写请求，服务端回 403，界面却什么都没有。
+    if (locked) return onGoLogin()
     if (busy) return
     setBusy({ kind: 'refresh' })
     setActionError(null)
@@ -236,6 +288,10 @@ export function PluginsSourcesSheet({
 
   /** 启停一个源。停用后目录里它的条目立刻消失（服务端不再给 `plugins`）。 */
   const runToggle = async (source: PluginSource, enabled: boolean): Promise<void> => {
+    // 开关本身不是 `writeProps` 那种按钮：`CommonSwitch` 只认 `busy`，所以
+    // 「只读身份点开关」这条路径必须在这里拦。拦住之后走同一个去登录出口，
+    // 与加 / 改 / 删 / 刷四个按钮的引导一致。
+    if (locked) return onGoLogin()
     if (busy) return
     setBusy({ kind: 'update', id: source.id })
     setActionError(null)
@@ -286,6 +342,7 @@ export function PluginsSourcesSheet({
             <CommonSwitch
               checked={source.enabled}
               disabled={disabled}
+              locked={locked}
               onChange={next => void runToggle(source, next)}
             />
           </span>
@@ -349,6 +406,29 @@ export function PluginsSourcesSheet({
   }
 
   const renderBody = () => {
+    /*
+      读路径 403：整屏换成中性说明 + 登录入口。
+      这不是错误 —— 服务端有意不给只读 Key 看源地址，所以不打红字、不给「重试」
+      （重试永远是同一个 403），只给下一步：用管理员账号登录。
+    */
+    if (accessDenied) {
+      return (
+        <EmptyBlock
+          icon='shield'
+          title={t('这些设置需要管理员会话或管理员 Key')}
+          description={t('插件源地址属于全局插件配置，不对只读 Key 开放；用管理员账号登录后即可查看与修改。')}
+          action={
+            <button
+              type='button'
+              className='fc-btn is-tonal is-sm is-pill'
+              onClick={onGoLogin}
+            >
+              {t('用管理员账号登录')}
+            </button>
+          }
+        />
+      )
+    }
     if (listError && sources.length === 0) {
       return (
         <EmptyBlock
@@ -370,6 +450,23 @@ export function PluginsSourcesSheet({
     }
     return (
       <>
+        {/*
+          已有数据时失败不能整屏换成错误块（那会把「上一次成功拉到的源」藏起来，
+          用户还可能以为源没了），但原来这里干脆什么都不画 —— 刷新失败后旧列表
+          仍在屏上，看起来就像刷新成功了。折中：顶部补一行错误，列表保留。
+        */}
+        {listError && sources.length > 0 ? (
+          <div className='fc-plugin-error'>
+            <GlyphIcon name='alert' size={14} />
+            <div>
+              <div>{listError.message}</div>
+              {listError.detail ? (
+                <div className='fc-plugin-error-detail'>{listError.detail}</div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
         <div className='fc-plugin-note'>
           {t('自定义源是一个 index.json 地址，网关按目录格式拉取；添加后会立刻拉一次。')}
         </div>

@@ -475,5 +475,8 @@
   "定时规则无效": "Invalid schedule",
   "复制中…": "Duplicating…",
   "已复制定时任务": "Scheduled task duplicated",
-  "已复制为「{name}」": "Duplicated as “{name}”"
+  "已复制为「{name}」": "Duplicated as “{name}”",
+  "这条规则在可预见范围内不再触发": "This schedule will not fire again within the foreseeable range",
+  "预览请求没有成功：{reason}": "The preview request did not succeed: {reason}",
+  "接下来 {count} 次运行#one": "Next {count} run"
 }
