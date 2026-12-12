@@ -2729,9 +2729,12 @@ mod tests {
             assert_eq!(providers[0].id.as_str(), "echo-live", "握手回来的身份必须与安装清单一致");
             assert!(!providers[0].capabilities.chat, "本包不声明对话能力（诚实申报，不假称可对话）");
 
-            // ⑤ 宿主真调用它：`ping` 按协议立刻回 null
+            // ⑤ 宿主真调用它：`ping` 按协议立刻回 null。
+            //    注意 `params.provider`：除 INIT 之外，宿主会核对
+            //    `params["provider"] == options.provider`（runtime.rs
+            //    「调用不属于当前插件提供商」那道门），所以普通调用都要带 provider。
             let pong = host
-                .call_wasm("ping", json!({}), Duration::from_secs(10))
+                .call_wasm("ping", json!({ "provider": "echo-live" }), Duration::from_secs(10))
                 .await
                 .expect("已就绪的插件必须能应答 ping");
             assert!(pong.is_null(), "ping 应回 null，实际 {pong}");
@@ -2739,7 +2742,7 @@ mod tests {
             // ⑥ 没实现的方法回一条可读的协议错误，而不是假的成功 ——
             //    这条同时证明 a2a_call 真的读了入参：不同方法名拿到不同回包。
             let unsupported = host
-                .call_wasm("chat", json!({ "model": "echo" }), Duration::from_secs(10))
+                .call_wasm("chat", json!({ "provider": "echo-live", "model": "echo" }), Duration::from_secs(10))
                 .await
                 .expect_err("本包没有实现 chat，必须报错而不是返回成功");
             assert!(

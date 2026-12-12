@@ -280,6 +280,10 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 | `ping`（存活探测） | `{"result":null}` |
 | 其他任何方法 | `{"error":{"message":"echo-live 是链路验证插件：…","code":"unsupported"}}` |
 
+> 除 `init` 之外，宿主会先核对 `params["provider"]` 是否等于插件自己的 provider id
+> （`wasm/runtime.rs`「调用不属于当前插件提供商」那道门），所以普通调用都要带
+> `"provider": "echo-live"`；不带会被宿主挡在进实例之前。
+
 也就是说：**它能被装上、能被实例化、能完成 INIT 握手、能被宿主调用并回一条合法回包**；
 它**不**转发对话、不联网、不读账号。`requires: []`、`origins: []`、零 import ——
 它连宿主的 `agent2api.call` / `agent2api.read` 都没导入，所以不可能越权做别的。
