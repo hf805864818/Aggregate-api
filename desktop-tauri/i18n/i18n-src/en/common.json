@@ -1437,5 +1437,6 @@
   "共 {count} 个#one": "{count} item total",
   "{count} 个条目#one": "{count} entry",
   "可更新 {count}#one": "{count} update",
+  "后台仍在安装，稍后刷新列表": "Still installing in the background; refresh the list later",
   "已装 {count}#one": "{count} plugin installed"
 }

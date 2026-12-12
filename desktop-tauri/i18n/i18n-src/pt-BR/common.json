@@ -1437,5 +1437,6 @@
   "共 {count} 个#one": "{count} item no total",
   "{count} 个条目#one": "{count} entrada",
   "可更新 {count}#one": "{count} atualização",
+  "后台仍在安装，稍后刷新列表": "A instalação continua em segundo plano; atualize a lista mais tarde",
   "已装 {count}#one": "{count} instalado"
 }

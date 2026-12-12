@@ -1,7 +1,12 @@
 import { ApiError, apiCall } from './client'
 import { t } from './i18n'
 import { describePluginStoreError, type PluginStoreFailure } from './plugin-store'
-import { waitForProviderOperation, type ProviderOperation } from './provider-plugins'
+import {
+  waitForProviderOperation,
+  type ProviderOperation,
+  type ProviderOperationState,
+  type ProviderOperationWait,
+} from './provider-plugins'
 
 /**
  * 从本地文件安装插件（手机端）—— 数据层。
@@ -53,6 +58,11 @@ export type PluginFileInstallResult = {
   operationId: string
   /** 后台任务结束时服务端给的最后快照（没有任务时为 null）。 */
   operation: ProviderOperation | null
+  /**
+   * 后台任务停在哪：`done` 才是真装完。`timeout` / `unknown` / `failed` 都要让
+   * 界面说「后台仍在安装，稍后刷新列表」，不能按成功处理（D6）。
+   */
+  operationState: ProviderOperationState
 }
 
 export type PluginFileFailure = {
@@ -123,13 +133,16 @@ function looksLikeScript(fileName: string): boolean {
 /* ─── 上限 ─────────────────────────────────────────────── */
 
 /**
- * 服务端上限（`MAX_PACK_BYTES`，默认 96 MiB）。
+ * 服务端上限的兜底值（`api::plugins` 的 `MAX_PACK_BYTES`，当前 24 MiB）。
  *
- * 不写死：`GET /api/plugins/progress` 的响应里带着 `maxPackBytes`，那才是这台
- * 网关的真实口径（不同版本会改）。读不到就退回 96 MiB —— 宁可早一点给出
- * 「这个包太大」的提示，也不要让用户传完 128 MiB 的 base64 才被 400 打回来。
+ * ── 为什么先读接口、兜底值还要贴着常量 ────────────────────────
+ * `GET /api/plugins/progress` 的响应里带着 `maxPackBytes`，那才是这台网关的真实
+ * 口径（不同版本会改），**优先用它**。读不到时用这里的兜底值：上一版写的是
+ * 96 MiB，而服务端早已收紧到 24 MiB —— 24–33 MiB 的包会在手机上白传一整份
+ * base64 才被 400 打回来（D8）。兜底值必须与服务端常量同一个数，且宁可报早了
+ * 也不要报晚了。
  */
-const FALLBACK_MAX_PACK_BYTES = 96 * 1024 * 1024
+const FALLBACK_MAX_PACK_BYTES = 24 * 1024 * 1024
 let cachedMaxPackBytes = 0
 
 async function resolveMaxPackBytes(signal?: AbortSignal): Promise<number> {
@@ -361,6 +374,7 @@ export async function installPluginFromFile(
       name: text(plugin.name) || file.name,
       operationId: '',
       operation: null,
+      operationState: 'done',
     }
   }
 
@@ -391,25 +405,27 @@ export async function installPluginFromFile(
 
   /* ④ 后台任务：等它结束（下载 / 落地 / 激活都在后面跑） */
   if (!parsed.operationId) {
-    return { ...parsed, operation: null }
+    return { ...parsed, operation: null, operationState: 'done' }
   }
   stage('activate')
-  let operation: ProviderOperation | null = null
+  let settled: ProviderOperationWait = { state: 'done', operation: null }
   try {
-    operation = await waitForProviderOperation(parsed.operationId, signal)
+    settled = await waitForProviderOperation(parsed.operationId, signal)
   } catch (error) {
     if (isAbort(error)) throw error
     throw stagedFileError(error instanceof Error ? error : new Error(String(error)), 'activate')
   }
-  if (operation?.error) {
-    const failure = new Error(operation.error)
+  // 只有服务端明确说失败时才抛：超时 / 未见任务都不代表失败，交给界面说「仍在装」。
+  if (settled.state === 'failed' && settled.operation?.error) {
+    const failure = new Error(settled.operation.error)
     throw stagedFileError(failure, 'activate')
   }
   return {
     kind: parsed.kind,
     name: parsed.name,
     operationId: parsed.operationId,
-    operation,
+    operation: settled.operation,
+    operationState: settled.state,
   }
 }
 
@@ -427,6 +443,8 @@ function formatMiB(bytes: number): string {
  * 不说清楚的话，用户会在当前列表里找一个明明装成功了的插件。
  */
 export function describeFileInstallResult(result: PluginFileInstallResult): string {
+  // 等不到 `done` 就不能说「装好了」：后台可能还在下载 / 激活（D6）。
+  if (result.operationState !== 'done') return t('后台仍在安装，稍后刷新列表')
   switch (result.kind) {
     case 'provider':
       return t('已从文件安装 {name}', { name: result.name })
