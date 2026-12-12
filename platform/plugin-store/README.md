@@ -526,15 +526,17 @@ release 包不允许 `run-as`。要么用 `adb backup`/厂商文件管理器拿�
 | --- | --- | --- |
 | 1 | 环境变量 `AGENT2API_PLUGIN_STORE_REMOTE` | 绝对 `https://` 地址；`off` / `none` / `disabled` / `false` / `0` / 空串 = **整体关闭** |
 | 2 | `<商店目录>/remote.json` | `{"url": "https://…"}`，或整份文件就是一个 JSON 字符串；同样支持 `"off"` |
-| 3 | 默认值（**候选链**：按顺序试，第一个成功就停） | ① jsDelivr **tag** 引用：`https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v{crate_version}/platform/plugin-store/index.json`<br>② jsDelivr **分支**兜底：`https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/index.json` |
+| 3 | 默认值（**并集**：tag 与 `main` 两份都拉，按 id 合并） | ① jsDelivr **tag** 引用：`https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v{crate_version}/platform/plugin-store/index.json`<br>② jsDelivr **分支**兜底：`https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/index.json` |
 
 - **设了环境变量就完全接管**：写成 `off` 时不会再去读 `remote.json`，方便临时
   关掉远端源而不必改文件；指到具体地址时**只试那一个**，不会再拿默认候选兜底
   （自建源的运维要能确定「拉的是哪一份」）。
 - 默认候选链的第一条是**版本 tag**，`{crate_version}` 取编译期的
   `env!("CARGO_PKG_VERSION")`（例如 `3.6.7-oem.1` → tag `v3.6.7-oem.1`）。
-  为什么 tag 在前、`main` 只兜底：jsDelivr 对**分支引用**的缓存很久不失效，
-  改了目录手机端可能看不到（见 [§11.8](#118-jsdelivr-的两种引用语义发版才有新目录)）。
+  两条候选**都会拉**，按 id 合并成并集：tag 保证「发版时刻的内容一定可见」，
+  `main` 让新条目不必发版就能出现（见
+  [§11.8](#118-jsdelivr-的两种引用语义tag-钉内容main-出新条目)）。
+  tag 还决定「同版本时采信谁」：版本相等的条目按 tag > `main` > 本地 > 内置取。
   候选链只用于默认值这一档：显式配置的地址不会被默认值顶掉。
 - 这里刻意**没有用 `kv` 存配置**：`kv` 的固定键必须登记进
   `db::schema::RESERVED_KV_KEYS`，否则 `config::sql::write_conn` 的「删掉新配置里
@@ -561,8 +563,10 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 1. **`archive` 可以是绝对 `https://` 地址**，也可以写相对路径 —— 相对写法按
    `index.json` 自己的地址补全（`packs/x.zip` → `https://…/plugin-store/packs/x.zip`）。
    补不成 `https` 的条目**直接跳过**（`file://`、`http://` 一律不认），不会进列表。
-2. 远端条目在响应里带 `source: "remote"`（本地 `local`、内置 `builtin`），
-   手机端据此画来源角标。
+2. 远端条目在响应里带来源：tag 目录来的是 `source: "tag"`，`main` 目录来的
+   是 `source: "branch"`（覆盖成单个地址的自建源是 `remote`；本地 `local`、
+   内置 `builtin`）。手机端据此画来源角标 —— 并集之后「这条是从哪份目录来的」
+   是排障第一问，不能再混成一个 `remote`。
 
 ```json
 {
@@ -573,7 +577,7 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
       "version": "0.1.0",
       "summary": "一句话简介",
       "readme": "# Markdown 说明",
-      "archive": "https://raw.githubusercontent.com/<owner>/<repo>/main/platform/plugin-store/packs/example-hello-0.1.0.zip",
+      "archive": "https://cdn.jsdelivr.net/gh/<owner>/<repo>@v<version>/platform/plugin-store/packs/example-hello-0.1.0.zip",
       "sha256": "6e06d24bb624dde7709d2a2e5439c62747a2cad7829bd82700cdf6f37ed4191d",
       "permissions": []
     }
@@ -591,7 +595,7 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 | 地址 | 禁止 `localhost` / 私网 / 回环 / 保留 IP / 链路本地（`169.254.169.254` 这种云元数据）/ 带账号密码 / 带锚点 —— 判据是 `third_party/net.rs::validate_public_https_url` |
 | 跳转 | 最多 5 跳，**每次跳转都重新校验**，不能借 302 落到私网 |
 | 体积 | 24 MiB（`packages::MAX_PACK_BYTES`），`Content-Length` 与流式累计双重限长 |
-| 超时 | 目录 5s；归档 60s（连接阶段最多 25s） |
+| 超时 | 目录 **2.5s**（两条候选串行最坏 5s，且 60 秒内只试一轮，见 §11.10）；归档 60s（连接阶段最多 25s） |
 | 摘要 | **下载后强制比对目录登记的 `sha256`**，不一致就拒绝，磁盘上一个字节都不写 |
 | 落点 | 校验通过后写 `<商店目录>/archives/<id>/<version>.zip` —— 回滚因此不必再联网 |
 
@@ -611,14 +615,15 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 | 项 | 行为 |
 | --- | --- |
 | 缓存 | 成功拉到的目录在内存里缓存 **10 分钟**（`REMOTE_CACHE_TTL_MS`），刷新页面不会重复打远端 |
-| 缓存粒度 | 按 URL 绑定：换 registry 地址立刻失效；候选链里每条各占一份，**tag 命中过就不会被 `main` 顶掉** |
-| 候选链 | 默认两条（tag → `main`），按顺序试、**第一个成功就停**；命中的是哪条会写进日志（tag `PluginStore`） |
-| 命中地址 | `remoteUrl` 回的是**实际命中**的那条 —— tag 404 时能看到它变成了 `@main` |
-| 全部失败 | 每个候选的原因按尝试顺序拼成一行（`地址 → 原因；地址 → 原因`）送进 `remoteError`；超时最坏 2×5s |
-| 发版 | tag 引用**不可变**：目录更新必须打新 tag 才会出现在 CDN 上，见 §11.8 |
+| 缓存粒度 | **按 URL 各存一份**：换 registry 地址立刻失效；tag 与 `main` 各自占一份，并集之后不会互相顶掉 |
+| 候选链 | 默认两条（tag → `main`），**两份都拉**，按 id 合并成并集；同 id 取版本更高的那条，相等时 tag > `main` > 本地 > 内置 |
+| 命中地址 | `remoteUrl` 回的是**最先拿到条目**的那条 —— tag 404 时能看到它变成了 `@main`；两条都拿到时是 tag |
+| 全部失败 | 每个候选的原因按尝试顺序拼成一行（`地址 → 原因；地址 → 原因`）送进 `remoteError`；超时最坏 2×2.5s |
+| 负缓存 | 全部候选失败后写 **60 秒**内存负缓存（`REMOTE_NEGATIVE_TTL_MS`）：窗口内一次远端都不打，直接重放上一轮结论（含旧缓存与错误）；任一候选成功立刻清掉；命中时日志打一行 `远端目录负缓存命中` |
+| 发版 | 新条目**不必**发版：`main` 上新增的条目会以并集身份出现；tag 决定「发版时刻的内容」与同版本时的优先级，见 §11.8 |
 | 拉取失败 | **不会让商店报错**：先退回上次成功的缓存（附一行「正在使用缓存」），没有缓存就只用本地 / 内置目录 |
 | 失败提示 | 响应里多一个 `remoteError` 字段，手机端在列表上方显示一行；条目照常可浏览可安装 |
-| 超时 | 5s（`REMOTE_TIMEOUT_MS`），不拖住商店页 |
+| 超时 | 2.5s（`REMOTE_TIMEOUT_MS`）；两条候选串行最坏 5s，之后一分钟不再试（负缓存） |
 | 体积 / 条数 | 目录 ≤ 512 KiB、条目 ≤ 200 条，超出的部分忽略并记日志 |
 | 内置目录 | 只在「本地没有 `index.json` **且** 远端一条都没拿到」时兜底 |
 
@@ -626,7 +631,7 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 
 ```json
 {
-  "items": [ { "id": "example-hello", "source": "remote", "…": "…" } ],
+  "items": [ { "id": "example-echo-live", "source": "tag", "…": "…" } ],
   "remoteUrl": "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v3.6.7-oem.1/platform/plugin-store/index.json",
   "remoteError": "…@v3.6.7-oem.1/… → 远端返回 HTTP 404；…@main/… → 连接 cdn.jsdelivr.net 超时（正在使用上次成功拉取的目录缓存）"
 }
@@ -686,7 +691,16 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 ### 11.7 本仓库的远端目录
 
 `platform/plugin-store/index.json`（**根级**，与 `example/index.json` 不是一个东西）
-就是默认远端源指向的文件，条目指向 `platform/plugin-store/packs/*.zip` 的 raw 地址。
+就是默认远端源指向的文件。条目的 `archive` **钉在 tag 上**：
+
+```
+https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v3.6.7-oem.1/platform/plugin-store/packs/<file>.zip
+```
+
+为什么不是 `@main` / `raw/main`：目录在 tag、归档在分支是**时间炸弹** —— `main` 上的
+zip 一旦被重打包（同一份 `packs/` 被重新生成），登记过的 `sha256` 就对不上，装包会
+被拒（而且「摘要不符」是**故意**不回落内置的）。两边同引用、同生命周期才有的可复现，
+见 [§11.9](#119-归档地址也要钉不可变引用)。
 
 两条条目，都是「点得动、装得上、跑得起来」：
 
@@ -705,7 +719,7 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 
 要装完真能跑业务，得用插件 SDK 编出真模块替换 `plugin.wasm`。
 
-### 11.8 jsDelivr 的两种引用语义：发版才有新目录
+### 11.8 jsDelivr 的两种引用语义：tag 钉内容，main 出新条目
 
 默认源走 jsDelivr 的 GitHub 镜像（`cdn.jsdelivr.net/gh/<owner>/<repo>@<ref>/<path>`），
 因为目标网络对 `raw.githubusercontent.com` 有 RST 阻断（§7.2 有实测表）。
@@ -716,13 +730,22 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 | 分支引用 | `@main` | CDN 缓存**很久不失效**（实测：目录改过、也合进 main 了，仍返回旧内容） | 手机端看到旧目录：列着已撤下 / 注定装不上的条目，点安装必然失败 |
 | tag 引用 | `@v3.6.7-oem.1` | **不可变**：同一 tag 的内容永远不变 | 读到的一定是那次发版的目录，不会「改了不生效」，也不会读到一半被换掉 |
 
-**为什么默认用 tag**：商店目录是「用户点安装」的唯一依据。分支缓存最坏的失败
-形态是「网关一切正常、日志没有报错，用户点旧条目却装不上」。tag 把目录钉死在
-一次发版上，内容与版本一一对应，出问题可复现、可回滚（把地址指到上一个 tag）。
+**为什么两份都要**：商店目录是「用户点安装」的唯一依据，两种引用各解决一半问题。
 
-**代价（必须知道）**：**目录更新要伴随发版**。只改 `index.json` 不打 tag，CDN 上
-不会出现新内容 —— 此时候选链会回落到 `@main`，于是你可能又看到旧目录。这不是
-bug，是 tag 语义的另一面。
+- 只读 tag：分支缓存带来的「撤下了还在列表里」彻底消失，但也**永远看不到新条目**
+  —— tag 不可变，每加一条插件都得发一次版。这是「商店里就两条，用户判定为没有
+  插件」的直接成因。
+- 只读 `main`：新条目立刻能看见，但 CDN 分支缓存会让「撤下的条目」继续被列出。
+
+所以 `store.rs` 把两份目录**都拉下来做并集**（`merge_layers`）：tag 那一层保证
+「发版时刻的内容一定可见」，`main` 那一层负责「新条目不必发版就能出现」。同一个
+id 两边都有时取**版本号更高**的一条；版本相等时按 tag > `main` > 本地 > 内置
+（tag 不可变，优先采信）。条目上的 `source`（`tag` / `branch`）如实标出胜出的
+那一层，界面据此画来源角标。
+
+**没有代价了吗**：有，但是可控的。并集意味着 `main` 上一份写坏的目录也会立刻
+显示出来 —— 因此改 `index.json` 之后发布前必须跑 §12.3 的校验，且**新条目的
+`archive` 必须钉在不可变引用上**（§11.9），否则又会回到「点了装不上」。
 
 发版流程（本仓库默认源）：
 
@@ -754,6 +777,40 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 Accept-Encoding，不接受自定义请求头；要发它就得在 `store.rs` 里重写
 「DNS 绑定 + 每跳重新校验」那套边界，不值得（而且 jsDelivr 也不保证遵守）。
 真正的 cache-busting 由 tag 引用承担：**不可变内容不需要请求头来破缓存**。
+
+### 11.9 归档地址也要钉不可变引用
+
+`archive` 与目录**同引用**是硬要求：
+
+| 写法 | 能不能用 | 说明 |
+| --- | --- | --- |
+| `@v<version>/…/packs/x.zip` | ✅ 推荐 | 发版条目就用它：标签不可变，zip 与目录同生命周期 |
+| `@<commit-sha>/…/packs/x.zip` | ✅ 未发版的新条目 | 提交 SHA 同样不可变 —— 新条目在打 tag 之前用这一档 |
+| `@main/…` / `raw/…/main/…` | ❌ | `main` 上的 zip 一旦被重打包，登记的 `sha256` 就失效，装包必被拒 |
+| 同目录相对路径 `packs/x.zip` | ✅ 仅内置目录 | 远端目录里的相对写法会按 `index.json` 的地址补全 —— 也就是又回到「目录在 tag、归档跟着目录」的同引用，可接受但不如显式钉 tag 清楚 |
+
+`sha256` 是唯一的字节锚点，但**它只防「归档被换而索引没换」**：索引与归档一起
+被换时拦不住（§11.4）。把两边都钉在不可变引用上，才是「同一份目录永远指向同一
+份字节」。
+
+发版流程里对应的一句话：**先合 `main`（新条目用 SHA 引用），再打 tag，再把条目
+改成 `@v<version>`** —— 顺序反了会出现「tag 里没有这个 zip」的 404。
+
+### 11.10 弱网：2.5 秒超时 + 60 秒负缓存
+
+候选是两条，串行拉取最坏 `2 × REMOTE_TIMEOUT_MS`。旧值是 5s ⇒ **弱网下每次进
+商店都要干等 10 秒**才出列表。现在两档一起收：
+
+| 机制 | 值 | 行为 |
+| --- | --- | --- |
+| 单候选超时 | `REMOTE_TIMEOUT_MS = 2_500` | 一次目录请求最多等 2.5 秒 |
+| 负缓存 | `REMOTE_NEGATIVE_TTL_MS = 60_000` | 全部候选失败后 60 秒内**一次远端都不打**，直接重放上一轮结论（空目录 + 原错误，或当时还能用的旧缓存） |
+| 清除 | 任一候选成功 | 立刻清负缓存，下一次照常拉 |
+| 日志 | 命中负缓存 | 打一行 `远端目录负缓存命中（… 毫秒前全部候选失败，… 毫秒内不再请求远端）` |
+
+窗口内商店直接用本地 / 内置目录，列表照常可浏览；`remoteError` 里保留上一轮的
+失败原因，所以界面那行提示不会凭空消失。用户改完网络最多等**一分钟**就能重新
+探测（重启网关也会清掉这份内存状态）。
 
 ## 12. 定时任务插件（`target: task-script`）
 

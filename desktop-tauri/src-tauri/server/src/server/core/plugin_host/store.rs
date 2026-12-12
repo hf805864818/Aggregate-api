@@ -45,35 +45,51 @@
 //! 说明写在 `summary` / `readme` 里。**文件存在但 `plugins` 为空不回落** ——
 //! 那是用户的明确配置，不能被示例覆盖。
 //!
-//! ── 远端源：候选链 + 三层目录降级 ───────────────────────────
+//! ── 远端源：tag ∪ main 并集 + 一分钟负缓存 ─────────────────
 //! 只有本地目录时，手机端永远看不到任何插件（`{config_dir}` 落在应用沙箱里，
 //! 用户不会预先放一份 `index.json`），商店等于没做完。所以 [`catalog`] 合并
-//! **三层**，优先级从高到低：
+//! **四层**，优先级从高到低：
 //!
-//!   1. **远端**：`https://` 上的 `index.json`，地址是一张**候选链**
-//!      （[`default_index_candidates`]：版本 tag → `main`；可用
-//!      [`REMOTE_INDEX_ENV`] 或 `{store_dir}/remote.json` 整体覆盖成单个地址），
-//!      按顺序试、**第一个成功就停**；
-//!   2. **本地**：`{store_dir}/index.json`；
-//!   3. **内置**：仅当**本地文件不存在**且**远端一条都没拿到**时兜底。
+//!   1. **tag 目录**：`https://…@v{crate_version}/…/index.json`，按版本不可变；
+//!   2. **main 目录**：`https://…@main/…/index.json`，随时可以改；
+//!      （[`REMOTE_INDEX_ENV`] 或 `{store_dir}/remote.json` 可以把这两层整体
+//!      覆盖成单个地址，那一档的来源记 `remote`；）
+//!   3. **本地**：`{store_dir}/index.json`；
+//!   4. **内置**：仅当**本地文件不存在**且**远端一条都没拿到**时兜底。
 //!
-//! ── 为什么远端是候选链而不是一个地址 ────────────────────────
-//! 默认两条候选都在 jsDelivr 上（目标网络对 raw.githubusercontent.com 有 RST
-//! 阻断，指过去等于「远端源永远不可用」），但两种引用的缓存语义不同：`@main`
-//! 是**分支引用**，被 CDN 缓存很久，改了 `index.json` 并合进 main 之后手机端仍
-//! 可能拿到旧目录（实测还列着早已撤下的 `example-hello` / `example-echo`，点旧
-//! 条目的安装必然失败）；`@v{crate_version}` 是 **tag 引用**，按版本不可变，
-//! 读到的一定是那次发版的目录。tag 在前、`main` 兜底：既能拿到新目录，又不会
-//! 因为 tag 还没打出来就把商店变成空列表。代价是**目录更新必须伴随发版**，
-//! 见 `platform/plugin-store/README.md` §11.8。
+//! ── 为什么 tag 与 main 是并集，而不是「首个成功即停」 ────────
+//! 两条默认候选都在 jsDelivr 上（目标网络对 raw.githubusercontent.com 有 RST
+//! 阻断，指过去等于「远端源永远不可用」），两种引用的缓存语义不同：`@main`
+//! 是**分支引用**，被 CDN 缓存很久（实测会列着早已撤下的 `example-hello` /
+//! `example-echo`，点旧条目的安装必然失败）；`@v{crate_version}` 是 **tag
+//! 引用**，按版本不可变，读到的一定是那次发版的目录。
 //!
-//! 同 `id` 以远端为准（远端是发布者的权威副本，本地那份可能是旧的手工副本），
-//! 每条条目都带 `source`（`remote` / `local` / `builtin`）供界面画来源角标。
+//! 旧实现按候选顺序试、**第一个成功就停**，于是 tag 一旦能读，**main 上新加的
+//! 条目在 tag 引用下永远看不到** —— tag 不可变，想上一条新插件只能发一次版。
+//! 现在两份目录都拉、按 id 合并成**并集**：tag 保证「发版时刻的内容一定可见」，
+//! main 让新条目不必发版就能出现。
+//!
+//! 同一个 `id` 两份目录都有时取**版本号更高**的一条（语义化版本比较；相等时按
+//! tag > main > 本地 > 内置）。`source` 如实标来源（`tag` / `branch` /
+//! `local` / `builtin`，覆盖成单个地址时是 `remote`）供界面画来源角标。
+//!
+//! ── 归档也钉到 tag ──────────────────────────────────────────
+//! 目录在 tag、归档在 `@main` 是**时间炸弹**：main 上的 zip 被重打包之后，装包
+//! 会因 sha256 不符被拒（「摘要不符」是故意不回落内置的）。远端目录里的
+//! `archive` 因此一律钉在不可变引用上（`@v{version}/…/packs/<file>.zip`），与
+//! 目录同生命周期；见 `platform/plugin-store/README.md` §11.9。
 //!
 //! 远端**永远不能让商店报错**：候选全失败（离线、超时、404、DNS 解析到私网）时
 //! 退回上一次成功的缓存；没有缓存就只用本地 / 内置，并把**每个候选**的失败原因
 //! 汇总进响应里的 `remoteError` 让界面提示一行。命中候选的结果按**它自己的 URL**
 //! 缓存 [`REMOTE_CACHE_TTL_MS`]，避免每次刷新都打远端。
+//!
+//! ── 全部候选失败之后要闭嘴一分钟 ────────────────────────────
+//! 两条候选各 2.5 秒超时，弱网下**每次进商店都要等 5 秒才出列表**。所以一次
+//! 全失败会写一份 60 秒的内存负缓存（[`REMOTE_NEGATIVE_TTL_MS`]）：窗口内直接
+//! 重放上一轮的结论（空目录 + 原错误，或当时还能用的旧缓存），一次远端都不打；
+//! 任一候选成功就立刻清掉。命中负缓存会打一行日志 —— 排障时要能区分「真的没有
+//! 插件」和「这一分钟里不再试」。
 //!
 //! ── 远端归档 ────────────────────────────────────────────────
 //! `archive` 除了「商店目录内的相对路径」，还接受**绝对 `https://` 地址**
@@ -128,18 +144,24 @@ const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 手机端仍可能拿到旧内容（实测仍列着早已撤下的 `example-hello` /
 /// `example-echo`，点旧条目的安装必然失败）。**tag 引用**按版本不可变缓存，
 /// 读到的一定是那次发版的目录，既不会「改了不生效」也不会「读到一半被换掉」。
-/// 代价：**目录更新必须伴随发版** —— 只有打了新 tag，CDN 上才有新目录
-/// （`platform/plugin-store/README.md` §11.8）。
+/// 它同时决定了**同版本时采信谁**（见 [`merge_layers`]）：发版时刻的内容一定有据
+/// 可查；新条目由 `@main` 那一层以「版本更高」的身份补进来，不必为一条新插件发
+/// 一次版（`platform/plugin-store/README.md` §11.8）。
 const DEFAULT_INDEX_TAG_TEMPLATE: &str =
     "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v{version}/platform/plugin-store/index.json";
-/// 默认远端目录的**兜底候选**：本仓库 `main` 分支上的商店目录。
+/// 默认远端目录的**第二层候选**：本仓库 `main` 分支上的商店目录。
 ///
-/// tag 还没打出来（发版前）、或 tag 被删 / 打错时，商店不能变成空列表，所以
-/// 分支引用留在候选链末尾。分支引用可能给出旧目录，但那是「可能旧」，比「没有」好。
+/// 两个职责：tag 还没打出来（发版前）、或 tag 被删 / 打错时商店不能变成空列表；
+/// 以及并集之后更重要的那个 —— **新条目不必发版就能出现**（tag 不可变，只读 tag
+/// 的话每加一条插件都要发一次版）。分支引用可能给出旧目录，但条目按版本号合并，
+/// 旧目录盖不掉 tag 上更高的版本。
 const DEFAULT_INDEX_BRANCH: &str =
     "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/index.json";
-/// 远端目录拉取的超时（毫秒）。商店页在等这一发，5 秒已经够宽。
-const REMOTE_TIMEOUT_MS: u64 = 5_000;
+/// 远端目录拉取的超时（毫秒）。
+///
+/// 2.5 秒是弱网取值：候选有两条，串行最坏 2×2.5 秒，再加 60 秒负缓存
+/// （[`REMOTE_NEGATIVE_TTL_MS`]）才不会「每次进商店都干等 5 秒」。
+const REMOTE_TIMEOUT_MS: u64 = 2_500;
 /// 远端归档下载的超时（毫秒）：24 MiB 上限配慢链路，给足时间。
 const REMOTE_ARCHIVE_TIMEOUT_MS: u64 = 60_000;
 /// 远端目录的体积上限：目录是纯 JSON，512 KiB 足够几百条条目。
@@ -153,6 +175,13 @@ const MAX_REMOTE_ENTRIES: usize = 200;
 /// 一屏列表就能打出几十次远端请求，GitHub raw 那边会先限流。10 分钟是
 /// 「发布新插件后最多等这么久」与「别把远端当本地文件读」之间的折中。
 const REMOTE_CACHE_TTL_MS: i64 = 10 * 60 * 1_000;
+
+/// 全部候选失败之后的**负缓存**有效期（毫秒）。
+///
+/// 弱网下「一次全失败」几乎总是稳定事实（断网、DNS 被劫、CDN 不可达），隔一秒
+/// 重试不会变好。60 秒是「用户改完网络再回商店最多等一分钟」与「别把超时空转
+/// 变成每屏一次」之间的折中；任一候选成功都会立刻清掉它。
+const REMOTE_NEGATIVE_TTL_MS: i64 = 60_000;
 
 /// 内置目录：`{store_dir}/index.json` **不存在**时回落到这一份。
 ///
@@ -297,10 +326,15 @@ fn absolutely(path: PathBuf) -> PathBuf {
 
 /// 一条条目「从哪一层目录来的」。
 ///
-/// 三层的存在理由见模块头；界面需要它画来源角标，排障时需要它回答「这个
-/// 插件到底是从远端还是本地那份 `index.json` 读出来的」。
+/// 各层的存在理由见模块头；界面需要它画来源角标，排障时需要它回答「这个插件
+/// 到底是从 tag 目录、main 目录、本地那份 `index.json` 还是内置目录读出来的」。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CatalogSource {
+    /// 版本 tag 上的目录（不可变引用，发版时刻的内容一定可见）。
+    Tag,
+    /// `main` 分支上的目录（可变引用，新条目不必发版就能出现）。
+    Branch,
+    /// `remote.json` / 环境变量指定的单个地址（自建 registry）。
     Remote,
     Local,
     Builtin,
@@ -309,6 +343,8 @@ pub(crate) enum CatalogSource {
 impl CatalogSource {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Tag => "tag",
+            Self::Branch => "branch",
             Self::Remote => "remote",
             Self::Local => "local",
             Self::Builtin => "builtin",
@@ -517,15 +553,18 @@ fn parse_remote_setting(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// 默认候选链（生产默认值）：**版本 tag → `main`**。
+/// 默认候选链（生产默认值）：**版本 tag → `main`**，各自带来源标记。
 ///
-/// 单独抽出来是为了让单测能直接断言「默认先试哪个地址」：运行期入口
-/// [`remote_registry_candidates`] 在 `cfg!(test)` 下恒为空（见那里的注释），
-/// 候选顺序就无处可测了。
-fn default_index_candidates() -> Vec<String> {
+/// 单独抽出来是为了让单测能直接断言「默认先 tag、再 main，而且两条都要拉」。
+/// 运行期入口 [`remote_registry_candidates`] 在 `cfg!(test)` 下恒为空（见那里的
+/// 注释），候选顺序就无处可测了。
+fn default_index_candidates() -> Vec<(CatalogSource, String)> {
     vec![
-        DEFAULT_INDEX_TAG_TEMPLATE.replace("{version}", CRATE_VERSION),
-        DEFAULT_INDEX_BRANCH.to_string(),
+        (
+            CatalogSource::Tag,
+            DEFAULT_INDEX_TAG_TEMPLATE.replace("{version}", CRATE_VERSION),
+        ),
+        (CatalogSource::Branch, DEFAULT_INDEX_BRANCH.to_string()),
     ]
 }
 
@@ -571,23 +610,25 @@ fn configured_remote_file() -> Option<Option<String>> {
 /// 差别是「设了就完全接管」—— 环境变量写成 `off` 时不会再去读文件，否则运维
 /// 想临时关掉远端源还得先把配置文件删了。空列表表示远端源关闭。
 ///
-/// 显式指到具体地址时**只试那一个**：用户说的源就是用户要的源，不该再拿我们的
-/// 默认地址去兜底（自建 registry 的运维要能确定「拉的是哪一份」）。候选链只用于
-/// 默认值这一档。
+/// 显式指到具体地址时**只试那一个**，来源记 `remote`：用户说的源就是用户要的
+/// 源，不该再拿我们的默认地址去兜底（自建 registry 的运维要能确定「拉的是哪
+/// 一份」）。tag ∪ main 的并集只发生在默认值这一档。
 ///
 /// ── 单测里恒为空 ───────────────────────────────────────────
 /// 默认值会让每一条目录用例都去打一次公网：CI 无外网时用例随机失败，有外网时
-/// 又把测试变成网络探测。候选链行为由 [`fetch_remote_candidates`]（纯函数，
-/// 注入 fetcher）覆盖，不需要真实网络。
-fn remote_registry_candidates() -> Vec<String> {
+/// 又把测试变成网络探测。候选链行为由 [`collect_remote_layers`]（注入 fetcher
+/// 与假时钟）覆盖，不需要真实网络。
+fn remote_registry_candidates() -> Vec<(CatalogSource, String)> {
     if cfg!(test) {
         return Vec::new();
     }
     if let Ok(value) = std::env::var(REMOTE_INDEX_ENV) {
-        return parse_remote_setting(&value).into_iter().collect();
+        return parse_remote_setting(&value)
+            .map(|url| vec![(CatalogSource::Remote, url)])
+            .unwrap_or_default();
     }
     match configured_remote_file() {
-        Some(setting) => setting.into_iter().collect(),
+        Some(setting) => setting.map(|url| vec![(CatalogSource::Remote, url)]).unwrap_or_default(),
         None => default_index_candidates(),
     }
 }
@@ -599,7 +640,7 @@ struct RemoteFetch {
     error: Option<String>,
 }
 
-/// 最近一次成功的远端快照。
+/// 最近一次成功的远端快照（按 URL 各存一份）。
 #[derive(Clone, Debug)]
 struct RemoteCacheEntry {
     url: String,
@@ -607,28 +648,36 @@ struct RemoteCacheEntry {
     fetched_at_ms: i64,
 }
 
-/// 远端目录的内存缓存。
+/// 远端目录的内存缓存：**每个候选地址各一份**。
+///
+/// 旧实现只有一个槽位。并集之后 tag 与 main 会相继成功，单槽位只会让后写的那条
+/// 把前一条顶掉，于是每次刷新至少有一个候选要吃一次网络。按 URL 存不再有这个
+/// 问题。
 ///
 /// 只用一把 `std::sync::Mutex` 而不是 `tokio::sync::Mutex`：临界区里没有
 /// `await`（取值 / 放值都是克隆与赋值），用异步锁反而会把「持有锁」和
 /// 「等网络」搅在一起。锁中毒（持锁线程 panic）当作「没有缓存」——缓存是
 /// 加速项，不是事实来源，丢掉它只是多打一次远端。
-static REMOTE_CACHE: Mutex<Option<RemoteCacheEntry>> = Mutex::new(None);
+static REMOTE_CACHE: Mutex<Vec<RemoteCacheEntry>> = Mutex::new(Vec::new());
 
 fn cache_read(url: &str) -> Option<RemoteCacheEntry> {
     match REMOTE_CACHE.lock() {
-        Ok(guard) => guard.as_ref().filter(|entry| entry.url == url).cloned(),
+        Ok(guard) => guard.iter().find(|entry| entry.url == url).cloned(),
         Err(_) => None,
     }
 }
 
 fn cache_write(url: &str, entries: Vec<CatalogEntry>) {
     if let Ok(mut guard) = REMOTE_CACHE.lock() {
-        *guard = Some(RemoteCacheEntry {
+        let fresh = RemoteCacheEntry {
             url: url.to_string(),
             entries,
             fetched_at_ms: logging::now_ms(),
-        });
+        };
+        match guard.iter_mut().find(|entry| entry.url == url) {
+            Some(slot) => *slot = fresh,
+            None => guard.push(fresh),
+        }
     }
 }
 
@@ -639,7 +688,7 @@ fn cache_write(url: &str, entries: Vec<CatalogEntry>) {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn clear_remote_cache() {
     if let Ok(mut guard) = REMOTE_CACHE.lock() {
-        *guard = None;
+        guard.clear();
     }
 }
 
@@ -652,12 +701,57 @@ fn cache_fresh(entry: &RemoteCacheEntry, now_ms: i64) -> bool {
     now_ms - entry.fetched_at_ms < REMOTE_CACHE_TTL_MS
 }
 
-/// 拉一次远端目录并解析。`fetch` 是注入点：生产传
+/// 一次「候选全失败」的结论：窗口内要重放的内容与错误一起记住。
+///
+/// 只记错误不记内容的话，负缓存窗口里商店会从「有旧缓存可看」退化成空列表；
+/// 只记内容的话，界面会以为远端是好的。两样一起记才等价于「这一分钟不再试，
+/// 但上一轮的结论照给」。
+#[derive(Clone, Debug)]
+struct RemoteNegative {
+    at_ms: i64,
+    outcome: RemoteLayersOutcome,
+}
+
+/// 全局负缓存（单槽：候选链是同一张链，任何一档的结论都适用于下一次）。
+static REMOTE_NEGATIVE: Mutex<Option<RemoteNegative>> = Mutex::new(None);
+
+/// 负缓存是否还在窗口内，返回 `(写入时刻, 上一轮结论)`。
+///
+/// 时钟回拨按过期处理（与 [`cache_fresh`] 同口径）：宁可多试一次，也不要在
+/// 回拨后的整段时间里一直吃「远端不可用」。
+fn negative_read(now_ms: i64) -> Option<(i64, RemoteLayersOutcome)> {
+    let guard = match REMOTE_NEGATIVE.lock() {
+        Ok(guard) => guard,
+        Err(_) => return None,
+    };
+    let failure = guard.as_ref()?;
+    if now_ms < failure.at_ms {
+        return None;
+    }
+    (now_ms - failure.at_ms < REMOTE_NEGATIVE_TTL_MS)
+        .then(|| (failure.at_ms, failure.outcome.clone()))
+}
+
+fn negative_write(outcome: RemoteLayersOutcome, now_ms: i64) {
+    if let Ok(mut guard) = REMOTE_NEGATIVE.lock() {
+        *guard = Some(RemoteNegative { at_ms: now_ms, outcome });
+    }
+}
+
+/// 清掉负缓存（任一候选成功、或单测之间隔离时用）。
+fn clear_negative_cache() {
+    if let Ok(mut guard) = REMOTE_NEGATIVE.lock() {
+        *guard = None;
+    }
+}
+
+/// 拉一次远端目录并解析。`source` 决定条目上的来源标记（`tag` / `branch` /
+/// `remote`），`fetch` 是注入点：生产传
 /// [`super::third_party::net::fetch_public_bytes`]，单测传假 fetcher。
 ///
-/// 这个函数只负责「拿字节 → 解析 → 归类错误」，**不读写缓存**；降级策略在
-/// [`remote_layer`] 里，这样两件事都能单独测。
-async fn fetch_remote_at<F, Fut>(url: &str, fetch: F) -> RemoteFetch
+/// 这个函数只负责「拿字节 → 解析 → 归类错误」，**不读写缓存**；缓存与降级策略
+/// 在 [`collect_remote_layers`] 里，这样两件事都能单独测。
+async fn fetch_remote_at<F, Fut>(url: &str, source: CatalogSource, fetch: F) -> RemoteFetch
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
@@ -694,7 +788,7 @@ where
         }
     };
     let base = url::Url::parse(url).ok();
-    let mut entries = parse_catalog(text, &format!("远端目录（{url}）"), CatalogSource::Remote, base.as_ref());
+    let mut entries = parse_catalog(text, &format!("远端目录（{url}）"), source, base.as_ref());
     if entries.len() > MAX_REMOTE_ENTRIES {
         logging::log(
             "PluginStore",
@@ -709,141 +803,209 @@ where
     RemoteFetch { entries, error: None }
 }
 
-/// 一次候选链拉取的结果（**不碰缓存**，便于单测直接喂 fetcher）。
+/// 一次候选扫描的结果（**含缓存与负缓存的效果**，便于单测直接断言）。
 #[derive(Clone, Debug, Default)]
-struct RemoteCandidatesOutcome {
-    entries: Vec<CatalogEntry>,
-    /// 命中的候选地址（全失败时为 `None`）。
-    hit_url: Option<String>,
-    /// 每个候选的失败原因，按尝试顺序；全失败时拼进 `remoteError`。
+struct RemoteLayersOutcome {
+    /// 每个成功候选一层（条目上的 `source` 已按候选来源标好），按候选顺序。
+    layers: Vec<(CatalogSource, Vec<CatalogEntry>)>,
+    /// 本轮真正拿到条目的候选地址（新鲜缓存与旧缓存都算，按候选顺序）。
+    hit_urls: Vec<String>,
+    /// 其中来自**旧缓存**的那部分地址：界面要据此提示「可能不是最新的」。
+    stale_urls: Vec<String>,
+    /// 每个候选的失败原因，按尝试顺序；全失败时由调用方汇总进 `remoteError`。
     errors: Vec<String>,
 }
 
-/// 按顺序试候选，**第一个成功就停**。`fetch` 是注入点：生产传
-/// [`super::third_party::net::fetch_public_bytes`]，单测传假 fetcher。
+/// 远端那一层：各候选的条目 + 失败原因 + 生效地址。
+#[derive(Debug, Default)]
+struct RemoteLayers {
+    layers: Vec<(CatalogSource, Vec<CatalogEntry>)>,
+    error: Option<String>,
+    url: Option<String>,
+}
+
+/// 扫一遍候选链：**每个候选都拉**，能拿到的各自成层，全失败时写负缓存。
 ///
-/// 只负责「顺序 + 首个成功 + 失败汇总」，不读写缓存、不做降级 —— 那两件事在
-/// [`remote_layer`] 里。拆开的好处是候选顺序能对着纯函数测，不用联网。
+/// 与旧实现的区别只有一条，但它决定产品行为：**不再「首个成功就停」**。
+/// tag 目录成功也照样拉 main —— 否则 main 上新加的条目在 tag 引用下永远看不到
+/// （tag 不可变，新插件非得发版才可见）。两份目录的条目由 [`merge_layers`] 按
+/// id 取版本更高的那条合起来。
 ///
-/// 每个候选都走完整的 [`fetch_remote_at`]：同样的 5s 超时、同样的体积 / 条数
-/// 上限、同样的坏 JSON 口径。代价是两条候选都挂时最坏 2×5s；商店页宁可多等
-/// 一个超时，也不要在 tag 404 时直接掉到「本地 + 内置」。
-async fn fetch_remote_candidates<F, Fut>(candidates: &[String], fetch: F) -> RemoteCandidatesOutcome
+/// `now_ms` 与 `fetch` 都是注入点：单测直接喂假 fetcher 与假时钟，不联网。
+async fn collect_remote_layers<F, Fut>(
+    candidates: &[(CatalogSource, String)],
+    fetch: F,
+    now_ms: i64,
+) -> RemoteLayersOutcome
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
 {
-    let mut errors = Vec::new();
-    for candidate in candidates {
-        let outcome = fetch_remote_at(candidate, |target| fetch(target)).await;
-        match outcome.error {
+    let mut outcome = RemoteLayersOutcome::default();
+
+    // ① 负缓存：上一分钟里全部候选都失败过，这一分钟里一次远端都不打。
+    if let Some((at_ms, cached)) = negative_read(now_ms) {
+        let age = now_ms - at_ms;
+        logging::log(
+            "PluginStore",
+            &format!(
+                "远端目录负缓存命中（{age} 毫秒前全部候选失败，{} 毫秒内不再请求远端）：{}",
+                REMOTE_NEGATIVE_TTL_MS - age,
+                cached.errors.join("；")
+            ),
+        );
+        return cached;
+    }
+
+    // ② 逐候选：新鲜缓存直接用，否则拉一次。任一条成功都不影响后面那条 ——
+    //    并集要的就是「两条都试」。
+    let mut stale: Vec<(CatalogSource, String, Vec<CatalogEntry>)> = Vec::new();
+    for (source, url) in candidates {
+        if let Some(hit) = cache_read(url).filter(|hit| cache_fresh(hit, now_ms)) {
+            logging::log(
+                "PluginStore",
+                &format!("远端目录命中缓存（{url}）：{} 条条目", hit.entries.len()),
+            );
+            outcome.hit_urls.push(url.clone());
+            outcome.layers.push((*source, hit.entries));
+            continue;
+        }
+        let fetched = fetch_remote_at(url, *source, |target| fetch(target)).await;
+        match fetched.error {
             None => {
-                return RemoteCandidatesOutcome {
-                    entries: outcome.entries,
-                    hit_url: Some(candidate.clone()),
-                    errors,
+                logging::log(
+                    "PluginStore",
+                    &format!("远端目录命中候选（{url}）：{} 条条目", fetched.entries.len()),
+                );
+                cache_write(url, fetched.entries.clone());
+                outcome.hit_urls.push(url.clone());
+                outcome.layers.push((*source, fetched.entries));
+            }
+            Some(error) => {
+                logging::log("PluginStore", &format!("远端目录候选失败（{url} → {error}）"));
+                outcome.errors.push(format!("{url} → {error}"));
+                if let Some(previous) = cache_read(url) {
+                    stale.push((*source, url.clone(), previous.entries));
                 }
             }
-            Some(error) => errors.push(format!("{candidate} → {error}")),
         }
     }
-    RemoteCandidatesOutcome { entries: Vec::new(), hit_url: None, errors }
+
+    if !outcome.hit_urls.is_empty() {
+        // 成功即清负缓存：窗口是为了「别再空转」，不是「成功之后还要闭嘴」。
+        clear_negative_cache();
+        return outcome;
+    }
+
+    // ③ 全失败：能用的旧缓存照给（界面会带一行「可能不是最新的」），并把这一轮
+    //    的结论写进负缓存 —— 内容与错误一起记住，窗口内既不打远端，也不把
+    //    「有旧缓存可看」退化成空列表。
+    for (source, url, entries) in stale {
+        outcome.hit_urls.push(url.clone());
+        outcome.stale_urls.push(url);
+        outcome.layers.push((source, entries));
+    }
+    negative_write(outcome.clone(), now_ms);
+    outcome
 }
 
-/// 远端那一层的条目 + 失败原因 + 实际命中的候选地址。
+/// 远端那一层（生产入口）：候选链 + 失败汇总。
 ///
 /// 降级顺序（模块头那条「远端永远不能让商店报错」的落实）：
-///   · 任一候选的缓存新鲜 → 直接用，不发请求（按候选顺序取最靠前的那条）；
-///   · 按候选顺序拉，**第一个成功就停** → 按该候选自己的 URL 写缓存；
-///   · 全失败但**有旧缓存** → 用旧条目 + 带上错误（界面提示「目录可能不是最新的」）；
-///   · 全失败且无缓存 → 空条目 + 带上错误（商店退化成「本地 + 内置」）。
+///   · 负缓存还在窗口内 → 直接重放上一轮结论，一次远端都不打；
+///   · 任一候选的缓存新鲜 → 直接用，不发请求（各候选独立判断）；
+///   · 否则逐个候选拉，**能拿到的都留下**（并集）；
+///   · 全失败但**有旧缓存** → 用旧条目 + 带上错误（界面提示「可能不是最新的」）；
+///   · 全失败且无缓存 → 空条目 + 带上错误（商店退化成「本地 + 内置」），并写负缓存。
 ///
-/// 「命中的是哪一条」既进日志（`PluginStore` tag）也进响应的 `remoteUrl`：
-/// 排障时要能区分「读的是 tag 目录」和「tag 404 之后落到了 main」。
-async fn remote_layer() -> (Vec<CatalogEntry>, Option<String>, Option<String>) {
+/// 「拿到了哪几条候选」既进日志（`PluginStore` tag）也进响应的 `remoteUrl`：
+/// 排障时要能区分「读的是 tag 目录」和「tag 404 之后补上了 main」。
+async fn remote_layers() -> RemoteLayers {
     let candidates = remote_registry_candidates();
-    let Some(first_candidate) = candidates.first().cloned() else {
-        return (Vec::new(), None, None);
+    let Some((_, first_candidate)) = candidates.first().cloned() else {
+        return RemoteLayers::default();
     };
-    // 缓存按 URL 绑定：只要有任一条候选在 TTL 内就直接用它。先取最靠前的候选，
-    // 等于「tag 一旦成功过，就不会再被兜底的 main 顶掉」——两条候选的内容可能
-    // 差一个版本，来回切换会让商店里的条目忽新忽旧。
-    let now = logging::now_ms();
-    if let Some((url, hit)) = candidates.iter().find_map(|candidate| {
-        cache_read(candidate)
-            .filter(|hit| cache_fresh(hit, now))
-            .map(|hit| (candidate.clone(), hit))
-    }) {
-        return (hit.entries, None, Some(url));
-    }
     // 这里刻意**不发** `Cache-Control: no-cache`：出网层
     // （`third_party::net::fetch_public_bytes`）固定了自己的 UA / Accept /
     // Accept-Encoding，不接受自定义请求头；要发这个头就得在 store.rs 里重写
     // 「DNS 绑定 + 每跳重新校验」那套边界，安全上不可接受，收益也只是「CDN 也许
-    // 会遵守」。真正的 cache-busting 由候选链第一条（tag 引用）承担：tag 在
-    // jsDelivr 上按版本不可变，内容随发版走，不需要请求头来破缓存；
+    // 会遵守」。真正的 cache-busting 由候选链里的 tag 引用承担：tag 在 jsDelivr
+    // 上按版本不可变，内容随发版走，不需要请求头来破缓存；
     // 见 `platform/plugin-store/README.md` §11.8。
-    let outcome = fetch_remote_candidates(&candidates, |target| async move {
-        super::third_party::net::fetch_public_bytes(
-            &target,
-            "application/json",
-            MAX_REMOTE_INDEX_BYTES,
-            REMOTE_TIMEOUT_MS,
-        )
-        .await
-        // 目录只要字节：`content_type` 是给第三方插件图标那类调用方用的，
-        // 这里判断的是 JSON 正文本身，不看头。
-        .map(|(bytes, _content_type)| bytes)
-    })
+    let outcome = collect_remote_layers(
+        &candidates,
+        |target| async move {
+            super::third_party::net::fetch_public_bytes(
+                &target,
+                "application/json",
+                MAX_REMOTE_INDEX_BYTES,
+                REMOTE_TIMEOUT_MS,
+            )
+            .await
+            // 目录只要字节：`content_type` 是给第三方插件图标那类调用方用的，
+            // 这里判断的是 JSON 正文本身，不看头。
+            .map(|(bytes, _content_type)| bytes)
+        },
+        logging::now_ms(),
+    )
     .await;
-    let RemoteCandidatesOutcome { entries, hit_url, errors } = outcome;
-    for failure in &errors {
-        logging::log("PluginStore", &format!("远端目录候选失败（{failure}）"));
+
+    let RemoteLayersOutcome { layers, hit_urls, stale_urls, errors } = outcome;
+    let mut error = (!errors.is_empty()).then(|| errors.join("；"));
+    if error.is_some() && !stale_urls.is_empty() {
+        // 带上「用了旧缓存」这件事：否则用户看到的是「远端源不可用」
+        // 却在列表里看到远端的插件，两句自相矛盾。
+        error = error.map(|text| format!("{text}（正在使用上次成功拉取的目录缓存）"));
     }
-    if let Some(url) = hit_url {
-        logging::log(
-            "PluginStore",
-            &format!("远端目录命中候选（{url}）：{} 条条目", entries.len()),
-        );
-        cache_write(&url, entries.clone());
-        return (entries, None, Some(url));
+    if let Some(text) = error.as_deref() {
+        logging::log("PluginStore", &format!("远端目录本轮有失败（{text}）"));
     }
-    let error = errors.join("；");
-    logging::log("PluginStore", &format!("远端目录全部候选失败（{error}）"));
-    match candidates
-        .iter()
-        .find_map(|candidate| cache_read(candidate).map(|stale| (candidate.clone(), stale)))
-    {
-        Some((url, stale)) => {
-            // 带上「用了旧缓存」这件事：否则用户看到的是「远端源不可用」
-            // 却在列表里看到远端的插件，两句自相矛盾。
-            let notice = format!("{error}（正在使用上次成功拉取的目录缓存）");
-            (stale.entries, Some(notice), Some(url))
-        }
-        // 一条都没成功过：地址仍报首选候选，界面那行提示才有指向。
-        None => (Vec::new(), Some(error), Some(first_candidate)),
-    }
+    // 一条都没拿到时地址仍报首选候选，界面那行提示才有指向。
+    let url = hit_urls.first().cloned().or(Some(first_candidate));
+    RemoteLayers { layers, error, url }
 }
 
-/// 合并三层目录：同 `id` 保留**先出现**的那条（参数顺序即优先级）。
+/// 合并各层目录：同 `id` 保留**版本更高**的一条。
 ///
-/// 顺序由 [`catalog`] 决定（远端 → 本地 → 内置）；这里不做「哪层更权威」的
-/// 判断，只负责去重，因此可以直接对着单测跑。
+/// ── 为什么不是「参数里先出现的赢」 ───────────────────────────
+/// 参数顺序现在表达的是**同版本时的优先级**（tag → main → 本地 → 内置），而不是
+/// 「谁覆盖谁」：tag 目录 ∪ main 目录是并集，main 上新加的条目必须能出现（否则
+/// 新插件非发版不可见），而 tag 保证发版时刻的内容一定可见。同一个 id 两边都有
+/// 的时候，用户要的是**更新的那一版**；版本相等才回落到层优先级（tag 不可变，
+/// 优先采信它）。
+///
+/// 版本号解析不出来（[`crate::server::core::update::compare_versions`] 返回
+/// `None`）时按「不更高」处理：留着先出现的那条，别让一条手写坏的 `version`
+/// 把好条目顶掉。
 fn merge_layers(layers: &[(CatalogSource, Vec<CatalogEntry>)]) -> Vec<CatalogEntry> {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out: Vec<CatalogEntry> = Vec::new();
+    let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (source, entries) in layers {
         for entry in entries {
-            if seen.insert(entry.id.clone()) {
-                let mut entry = entry.clone();
-                // `source` 以「这条实际来自哪一层」为准：远端条目即使和本地同名，
-                // 留下的也是远端那条（含它的 archive / sha256）。
-                entry.source = *source;
-                out.push(entry);
+            let mut entry = entry.clone();
+            // `source` 以「这条实际来自哪一层」为准：胜出的那条连同它的
+            // archive / sha256 / source 一起留下。
+            entry.source = *source;
+            match positions.get(&entry.id).copied() {
+                None => {
+                    positions.insert(entry.id.clone(), out.len());
+                    out.push(entry);
+                }
+                Some(position) => {
+                    // 位置不变：列表顺序按 id 首次出现的地方定，不随版本跳来跳去。
+                    if version_is_newer(&entry.version, &out[position].version) {
+                        out[position] = entry;
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// `candidate` 的版本比 `current` 高（语义化比较；解析不出来一律算「不更高」）。
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    crate::server::core::update::compare_versions(candidate, current) == Some(1)
 }
 
 /// 本地目录这一层。`None` = 索引文件**不存在**（与「存在但为空」区分）。
@@ -877,20 +1039,22 @@ pub(crate) struct CatalogSnapshot {
     pub remote_url: Option<String>,
 }
 
-/// 读整个目录：**远端 → 本地 → 内置**，同 `id` 以远端为准。
+/// 读整个目录：**tag → main → 本地 → 内置**，同 `id` 取版本更高的那条。
 ///
-/// 三层各自的缺席口径见 [`remote_layer`] / [`local_layer`] / [`builtin_catalog`]：
+/// 各层的缺席口径见 [`remote_layers`] / [`local_layer`] / [`builtin_catalog`]：
 ///   · 本地 `index.json` 不存在 → 用内置兜底（手机端第一次打开商店靠这一档）；
 ///   · 本地文件存在但 `plugins: []` → 用户的明确配置，**不**塞内置条目；
 ///   · 本地文件读不懂 → 空目录 + 日志（既有口径，不变）；
-///   · 远端拉不到 → 旧缓存 / 本地 / 内置，并把原因带在 `remote_error` 里。
+///   · 远端拉不到 → 旧缓存 / 本地 / 内置，并把原因带在 `remote_error` 里；
+///   · 远端在一个负缓存窗口内 → 直接用本地 / 内置，不再等超时。
 ///
 /// 内置只在「本地没文件 **且** 远端一条都没拿到」时出现：远端已经给出真目录时，
 /// 再混进两条装不上的示例条目只会让人以为商店里有一半是坏的。
 pub(crate) async fn catalog() -> CatalogSnapshot {
-    let (remote_entries, remote_error, remote_url) = remote_layer().await;
+    let remote = remote_layers().await;
     let local = local_layer();
-    let builtin = match (&local, remote_entries.is_empty()) {
+    let remote_count: usize = remote.layers.iter().map(|(_, entries)| entries.len()).sum();
+    let builtin = match (&local, remote_count == 0) {
         (None, true) => {
             if !BUILTIN_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
                 logging::log(
@@ -905,13 +1069,11 @@ pub(crate) async fn catalog() -> CatalogSnapshot {
         }
         _ => Vec::new(),
     };
-    let local_entries = local.unwrap_or_default();
-    let entries = merge_layers(&[
-        (CatalogSource::Remote, remote_entries),
-        (CatalogSource::Local, local_entries),
-        (CatalogSource::Builtin, builtin),
-    ]);
-    CatalogSnapshot { entries, remote_error, remote_url }
+    let mut layers = remote.layers;
+    layers.push((CatalogSource::Local, local.unwrap_or_default()));
+    layers.push((CatalogSource::Builtin, builtin));
+    let entries = merge_layers(&layers);
+    CatalogSnapshot { entries, remote_error: remote.error, remote_url: remote.url }
 }
 
 /// 按 id 找一条。找不到即 404（**目录里没有**这个包）。
@@ -2762,7 +2924,7 @@ mod tests {
 
         // ① 拉取直接失败 → 条目为空 + 带错误，**不 panic、不 Err**。
         let failed = runtime.block_on(async {
-            fetch_remote_at(REMOTE_BASE, |_url| async {
+            fetch_remote_at(REMOTE_BASE, CatalogSource::Remote, |_url| async {
                 Err::<Vec<u8>, String>("连接 raw.githubusercontent.com 超时".to_string())
             })
             .await
@@ -2776,7 +2938,7 @@ mod tests {
 
         // ② 远端 404 / 非 JSON → 同样是「空条目 + 错误」，而不是把商店打崩。
         let not_json = runtime.block_on(async {
-            fetch_remote_at(REMOTE_BASE, |_url| async { Ok::<Vec<u8>, String>(b"<html>404</html>".to_vec()) })
+            fetch_remote_at(REMOTE_BASE, CatalogSource::Remote, |_url| async { Ok::<Vec<u8>, String>(b"<html>404</html>".to_vec()) })
                 .await
         });
         assert!(not_json.entries.is_empty());
@@ -2784,7 +2946,7 @@ mod tests {
 
         // ③ 超限响应：直接拒，避免一份超大目录把界面打爆。
         let too_big = runtime.block_on(async {
-            fetch_remote_at(REMOTE_BASE, |_url| async {
+            fetch_remote_at(REMOTE_BASE, CatalogSource::Remote, |_url| async {
                 Ok::<Vec<u8>, String>(vec![b'a'; MAX_REMOTE_INDEX_BYTES + 1])
             })
             .await
@@ -2800,18 +2962,17 @@ mod tests {
     #[test]
     fn remote_off_degrades_to_local_without_reporting_an_error() {
         // 远端整体的关闭态（单测默认，也是 `AGENT2API_PLUGIN_STORE_REMOTE=off` 的形态）：
-        // remote 层为空、无错误、无地址，合并后退化成「本地 → 内置」的老行为。
+        // 远端层为空、无错误、无地址，合并后退化成「本地 → 内置」的老行为。
         //
         // 这条刻意**不写** `{store_dir}/index.json`：单测共用同一个商店目录，
         // 再插一条改索引的用例只会给并行执行添一份互相踩的机会。目录合并本身由
         // `merge_keeps_remote_first_and_dedupes_by_id` 覆盖。
         let runtime = crate::test_support::runtime();
-        let (remote_entries, remote_error, remote_url) =
-            runtime.block_on(async { remote_layer().await });
+        let remote = runtime.block_on(async { remote_layers().await });
 
-        assert!(remote_entries.is_empty(), "远端关闭时这一层是空的");
-        assert!(remote_error.is_none(), "远端关闭是配置事实，不是失败，不该报错");
-        assert!(remote_url.is_none(), "远端关闭时不给出地址");
+        assert!(remote.layers.is_empty(), "远端关闭时这一层是空的");
+        assert!(remote.error.is_none(), "远端关闭是配置事实，不是失败，不该报错");
+        assert!(remote.url.is_none(), "远端关闭时不给出地址");
 
         let local = CatalogEntry {
             id: "local-only".to_string(),
@@ -2825,10 +2986,9 @@ mod tests {
             permissions: Vec::new(),
             source: CatalogSource::Local,
         };
-        let merged = merge_layers(&[
-            (CatalogSource::Remote, remote_entries),
-            (CatalogSource::Local, vec![local]),
-        ]);
+        let mut layers = remote.layers;
+        layers.push((CatalogSource::Local, vec![local]));
+        let merged = merge_layers(&layers);
 
         assert_eq!(merged.len(), 1, "远端不可用时本地条目仍要留在列表里");
         assert_eq!(merged[0].id, "local-only");
@@ -2866,6 +3026,94 @@ mod tests {
         assert_eq!(local.source, CatalogSource::Local);
     }
 
+    /// 一条同 id 的目录条目：`archive` 带上版本，方便断言「赢的那条的 archive 也赢了」。
+    fn merge_entry(id: &str, version: &str, source: CatalogSource) -> CatalogEntry {
+        CatalogEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: version.to_string(),
+            summary: String::new(),
+            readme: String::new(),
+            archive: format!("packs/{id}-{version}.zip"),
+            sha256: "a".repeat(64),
+            signature: None,
+            permissions: Vec::new(),
+            source,
+        }
+    }
+
+    #[test]
+    fn tag_and_branch_catalogs_are_union_merged() {
+        // 并集：tag 目录与 main 目录各有一条独有的插件，合并后两条都在。
+        // 这正是「新条目不必发版就能出现、而发版时刻的内容一定可见」的落点。
+        let merged = merge_layers(&[
+            (
+                CatalogSource::Tag,
+                vec![
+                    merge_entry("shared", "1.0.0", CatalogSource::Tag),
+                    merge_entry("tag-only", "1.0.0", CatalogSource::Tag),
+                ],
+            ),
+            (
+                CatalogSource::Branch,
+                vec![
+                    merge_entry("shared", "1.0.0", CatalogSource::Branch),
+                    merge_entry("branch-only", "1.0.0", CatalogSource::Branch),
+                ],
+            ),
+        ]);
+
+        let ids: Vec<&str> = merged.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["shared", "tag-only", "branch-only"], "两边独有的条目都要留下");
+        let tag_only = merged.iter().find(|entry| entry.id == "tag-only").expect("tag-only 应在结果里");
+        assert_eq!(tag_only.source, CatalogSource::Tag, "tag 独有的条目来源是 tag");
+        let branch_only =
+            merged.iter().find(|entry| entry.id == "branch-only").expect("branch-only 应在结果里");
+        assert_eq!(branch_only.source, CatalogSource::Branch, "main 独有的条目来源是 branch");
+    }
+
+    #[test]
+    fn higher_version_wins_across_sources() {
+        // main 上是 0.2.0、tag 上是 0.1.0：要 0.2.0 那条（含它的 archive），
+        // 而且来源要如实标成 branch —— 否则界面会把「main 上的新版本」画成 tag。
+        let merged = merge_layers(&[
+            (CatalogSource::Tag, vec![merge_entry("dual", "0.1.0", CatalogSource::Tag)]),
+            (CatalogSource::Branch, vec![merge_entry("dual", "0.2.0", CatalogSource::Branch)]),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].version, "0.2.0", "同 id 取版本更高的那条");
+        assert_eq!(merged[0].source, CatalogSource::Branch, "来源跟着胜出的那条走");
+        assert_eq!(merged[0].archive, "packs/dual-0.2.0.zip", "archive 也要是胜出那条的");
+
+        // 反方向同样成立：tag 更高时不能被后来的低版本顶掉。
+        let merged = merge_layers(&[
+            (CatalogSource::Tag, vec![merge_entry("dual", "0.3.0", CatalogSource::Tag)]),
+            (CatalogSource::Branch, vec![merge_entry("dual", "0.2.0", CatalogSource::Branch)]),
+        ]);
+        assert_eq!(merged[0].version, "0.3.0", "后来的低版本不该覆盖更高的那条");
+        assert_eq!(merged[0].source, CatalogSource::Tag);
+    }
+
+    #[test]
+    fn equal_version_prefers_the_immutable_tag() {
+        // 版本相同 → 按层优先级，tag 是不可变引用，优先采信它。
+        let merged = merge_layers(&[
+            (CatalogSource::Tag, vec![merge_entry("dual", "1.0.0", CatalogSource::Tag)]),
+            (CatalogSource::Branch, vec![merge_entry("dual", "1.0.0", CatalogSource::Branch)]),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source, CatalogSource::Tag, "同版本要选 tag 那条");
+
+        // 本地 / 内置同理：同版本时先出现的那层赢，版本更高时照样按版本赢。
+        let merged = merge_layers(&[
+            (CatalogSource::Local, vec![merge_entry("dual", "1.0.0", CatalogSource::Local)]),
+            (CatalogSource::Builtin, vec![merge_entry("dual", "1.0.0", CatalogSource::Builtin)]),
+            (CatalogSource::Tag, vec![merge_entry("dual", "0.9.0", CatalogSource::Tag)]),
+        ]);
+        assert_eq!(merged[0].source, CatalogSource::Local, "本地与内置同版本时本地赢");
+        assert_eq!(merged[0].version, "1.0.0", "版本更高的本地条目也压过低版本 tag");
+    }
+
     #[test]
     fn remote_settings_accept_off_and_reject_empty() {
         // 「我就只要本地目录」必须能表达：离线部署与单测都靠这一档。
@@ -2895,6 +3143,7 @@ mod tests {
     #[test]
     fn remote_cache_only_serves_the_url_it_was_written_for() {
         // 换 registry 地址必须立刻生效：缓存按 URL 绑定，不能把 A 的目录当成 B 的。
+        let _guard = remote_state_guard();
         clear_remote_cache();
         cache_write(REMOTE_BASE, Vec::new());
         assert!(cache_read(REMOTE_BASE).is_some(), "写进去的地址应能读到");
@@ -2903,7 +3152,7 @@ mod tests {
         assert!(cache_read(REMOTE_BASE).is_none(), "清掉之后必须读不到");
     }
 
-    // ── 远端目录的候选链：tag 优先、main 兜底、首个成功即停 ──────
+    // ── 远端目录候选链：tag 与 main 并集、60 秒负缓存、失败汇总 ──────
 
     /// 一份最小的远端目录 JSON（一条条目，`archive` 写相对路径）。
     fn remote_index_json(id: &str) -> String {
@@ -2930,8 +3179,23 @@ mod tests {
         )
     }
 
-    /// 跑一遍候选链：`respond` 按候选地址给出字节或错误，返回结果与实际请求顺序。
-    fn run_candidates<F>(candidates: Vec<String>, respond: F) -> (RemoteCandidatesOutcome, Vec<String>)
+    /// 远端缓存 / 负缓存都是**进程级单例**：碰它们的用例必须串行，否则并行的邻居
+    /// 会把「刚刚全部失败」的结论塞给你（外面那份真实缓存也一样）。
+    static REMOTE_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn remote_state_guard() -> std::sync::MutexGuard<'static, ()> {
+        REMOTE_STATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 跑一遍候选扫描：`respond` 按候选地址给出字节或错误，返回结果与实际请求顺序。
+    ///
+    /// 两个全局缓存（URL 缓存 / 负缓存）由用例自己复位：它们是进程级状态，
+    /// 并行跑的用例之间不能互相继承结论。
+    fn run_candidates<F>(
+        candidates: &[(CatalogSource, String)],
+        at_ms: i64,
+        respond: F,
+    ) -> (RemoteLayersOutcome, Vec<String>)
     where
         F: Fn(&str) -> Result<Vec<u8>, String> + 'static,
     {
@@ -2940,14 +3204,16 @@ mod tests {
         let outcome = runtime.block_on({
             let calls = calls.clone();
             async move {
-                fetch_remote_candidates(&candidates, move |target: String| {
-                    let calls = calls.clone();
-                    let result = respond(target.as_str());
-                    async move {
-                        calls.lock().expect("调用记录锁不该中毒").push(target);
-                        result
-                    }
-                })
+                collect_remote_layers(
+                    candidates,
+                    move |target: String| {
+                        let calls = calls.clone();
+                        calls.lock().expect("调用记录锁不该中毒").push(target.clone());
+                        let result = respond(target.as_str());
+                        std::future::ready(result)
+                    },
+                    at_ms,
+                )
                 .await
             }
         });
@@ -2957,30 +3223,40 @@ mod tests {
 
     #[test]
     fn default_candidates_try_the_version_tag_before_main() {
-        // 这是本切片的**产品断言**：默认先试 tag（不可变缓存），main 只兜底。
-        // 顺序反了就等于回到「改了目录手机端看不到」的老问题。
+        // 这是本切片的**产品断言**：默认先试 tag（不可变缓存），main 作为并集的
+        // 第二层。顺序反了就等于回到「改了目录手机端看不到」的老问题。
         let candidates = default_index_candidates();
 
         assert_eq!(candidates.len(), 2, "默认候选链是「tag → main」两条：{candidates:?}");
-        let tag = &candidates[0];
+        let (tag_source, tag) = &candidates[0];
+        assert_eq!(*tag_source, CatalogSource::Tag, "第一条的来源标记是 tag：{tag}");
         assert!(
             tag.contains(&format!("@v{CRATE_VERSION}/")),
             "第一条必须是版本 tag 引用（tag 名 = v{{crate_version}}）：{tag}"
         );
         assert!(!tag.contains("{version}"), "模板占位符必须被替换成 crate 版本：{tag}");
         assert!(tag.ends_with("/platform/plugin-store/index.json"), "候选必须指商店目录：{tag}");
-        assert!(candidates[1].contains("@main/"), "第二条是 main 兜底：{}", candidates[1]);
-        assert_ne!(candidates[0], candidates[1], "两条候选不能是同一个地址，否则兜底没意义");
+        let (branch_source, branch) = &candidates[1];
+        assert_eq!(*branch_source, CatalogSource::Branch, "第二条的来源标记是 branch：{branch}");
+        assert!(branch.contains("@main/"), "第二条是 main 兜底：{branch}");
+        assert_ne!(candidates[0].1, candidates[1].1, "两条候选不能是同一个地址，否则兜底没意义");
         assert!(
-            candidates.iter().all(|url| url.starts_with("https://cdn.jsdelivr.net/gh/")),
+            candidates.iter().all(|(_, url)| url.starts_with("https://cdn.jsdelivr.net/gh/")),
             "默认候选都走 jsDelivr（raw.githubusercontent.com 在目标网络被阻断）：{candidates:?}"
         );
     }
 
     #[test]
-    fn remote_candidates_stop_at_the_first_success_in_order() {
+    fn remote_candidates_fetch_both_tag_and_branch() {
+        // 并集的产品断言：tag 成功**也要**把 main 拉下来。旧实现「首个成功即停」
+        // 就是 P1「新条目在 tag 引用下永远看不到」的成因。
+        let _guard = remote_state_guard();
+        clear_remote_cache();
+        clear_negative_cache();
         let (tag, main) = candidate_urls();
-        let (outcome, calls) = run_candidates(vec![tag.clone(), main.clone()], |url| {
+        let candidates =
+            vec![(CatalogSource::Tag, tag.clone()), (CatalogSource::Branch, main.clone())];
+        let (outcome, calls) = run_candidates(&candidates, 1_000, |url| {
             if url.contains("@v9.9.9/") {
                 Ok::<Vec<u8>, String>(remote_index_json("tag-pack").into_bytes())
             } else {
@@ -2988,23 +3264,27 @@ mod tests {
             }
         });
 
-        assert_eq!(outcome.hit_url.as_deref(), Some(tag.as_str()), "命中的必须是 tag 候选");
-        assert_eq!(outcome.entries.len(), 1);
-        assert_eq!(outcome.entries[0].id, "tag-pack", "条目要来自 tag 那份目录");
-        assert!(outcome.errors.is_empty(), "第一条就成功时不该有失败记录：{:?}", outcome.errors);
-        assert_eq!(
-            calls,
-            vec![tag],
-            "tag 成功后不该再打 main —— 任一个成功就停止，不做多余请求"
-        );
+        assert_eq!(calls, vec![tag, main], "两条候选都要拉：并集不是「首个成功即停」");
+        assert!(outcome.errors.is_empty(), "两条都成功时不该有失败记录：{:?}", outcome.errors);
+        assert_eq!(outcome.layers.len(), 2, "每个成功候选一层");
+        assert_eq!(outcome.layers[0].0, CatalogSource::Tag, "第一层来源是 tag");
+        assert_eq!(outcome.layers[0].1[0].id, "tag-pack");
+        assert_eq!(outcome.layers[1].0, CatalogSource::Branch, "第二层来源是 branch");
+        assert_eq!(outcome.layers[1].1[0].id, "main-pack");
+        assert!(outcome.stale_urls.is_empty(), "本轮全是新拉到的，不该有旧缓存标记");
     }
 
     #[test]
     fn remote_candidates_fall_back_to_main_when_the_tag_is_missing() {
-        // tag 还没打出来（发版前）是最常见的 404：这时必须落到 main，
+        // tag 还没打出来（发版前）是最常见的 404：这时 main 那一层必须还在，
         // 否则商店在发版前是空的。
+        let _guard = remote_state_guard();
+        clear_remote_cache();
+        clear_negative_cache();
         let (tag, main) = candidate_urls();
-        let (outcome, calls) = run_candidates(vec![tag.clone(), main.clone()], |url| {
+        let candidates =
+            vec![(CatalogSource::Tag, tag.clone()), (CatalogSource::Branch, main.clone())];
+        let (outcome, calls) = run_candidates(&candidates, 1_000, |url| {
             if url.contains("@v9.9.9/") {
                 Err::<Vec<u8>, String>("远端返回 HTTP 404".to_string())
             } else {
@@ -3012,16 +3292,16 @@ mod tests {
             }
         });
 
-        assert_eq!(outcome.hit_url.as_deref(), Some(main.as_str()), "tag 404 时命中 main");
-        assert_eq!(outcome.entries.len(), 1);
-        assert_eq!(outcome.entries[0].id, "main-pack", "条目要来自 main 那份目录");
+        assert_eq!(calls, vec![tag, main], "顺序必须是先 tag、后 main");
+        assert_eq!(outcome.layers.len(), 1, "只有 main 那一层拿到了条目");
+        assert_eq!(outcome.layers[0].0, CatalogSource::Branch, "拿到的是 branch 那层");
+        assert_eq!(outcome.layers[0].1[0].id, "main-pack");
         assert_eq!(outcome.errors.len(), 1, "tag 的失败要记下来：{:?}", outcome.errors);
         assert!(
             outcome.errors[0].contains("@v9.9.9/") && outcome.errors[0].contains("404"),
             "失败原因要带候选地址与状态（日志 / remoteError 都靠它）：{:?}",
             outcome.errors
         );
-        assert_eq!(calls, vec![tag, main], "顺序必须是先 tag、后 main");
     }
 
     #[test]
@@ -3029,14 +3309,18 @@ mod tests {
         // 全部候选都挂：远端这一层退化成空 + 带错误，交给 `catalog` 合并成本地 /
         // 内置（那两档由 `remote_off_degrades_to_local_without_reporting_an_error`
         // 与 `catalog_falls_back_to_builtin_when_file_is_missing` 守）。
+        let _guard = remote_state_guard();
+        clear_remote_cache();
+        clear_negative_cache();
         let (tag, main) = candidate_urls();
-        let (outcome, calls) =
-            run_candidates(vec![tag.clone(), main.clone()], |_url| {
-                Err::<Vec<u8>, String>("连接 cdn.jsdelivr.net 超时".to_string())
-            });
+        let candidates =
+            vec![(CatalogSource::Tag, tag.clone()), (CatalogSource::Branch, main.clone())];
+        let (outcome, calls) = run_candidates(&candidates, 1_000, |_url| {
+            Err::<Vec<u8>, String>("连接 cdn.jsdelivr.net 超时".to_string())
+        });
 
-        assert!(outcome.hit_url.is_none(), "全失败时没有命中的候选");
-        assert!(outcome.entries.is_empty(), "失败时不能凭空造出条目");
+        assert!(outcome.layers.is_empty(), "失败时不能凭空造出条目");
+        assert!(outcome.hit_urls.is_empty(), "全失败时没有命中的候选");
         assert_eq!(outcome.errors.len(), 2, "每条候选的失败都要留下：{:?}", outcome.errors);
         assert!(
             outcome.errors[0].contains("@v9.9.9/") && outcome.errors[1].contains("@main/"),
@@ -3044,6 +3328,153 @@ mod tests {
             outcome.errors
         );
         assert_eq!(calls, vec![tag, main], "全失败也要按顺序把每条候选都试完");
+    }
+
+    #[test]
+    fn negative_cache_skips_remote_for_a_minute() {
+        // 弱网体验那条：两条候选各 2.5 秒超时，全失败之后一分钟内不该再打远端
+        // —— 否则每次刷新商店都要干等 5 秒。
+        let _guard = remote_state_guard();
+        clear_remote_cache();
+        clear_negative_cache();
+        let (tag, main) = candidate_urls();
+        let candidates =
+            vec![(CatalogSource::Tag, tag.clone()), (CatalogSource::Branch, main.clone())];
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt = |at_ms: i64,
+                       hits: std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+            let candidates = candidates.clone();
+            let runtime = crate::test_support::runtime();
+            runtime.block_on(async move {
+                collect_remote_layers(
+                    &candidates,
+                    move |_target: String| {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::future::ready(Err::<Vec<u8>, String>(
+                            "连接 cdn.jsdelivr.net 超时".to_string(),
+                        ))
+                    },
+                    at_ms,
+                )
+                .await
+            })
+        };
+
+        let base = 1_000_000i64;
+        let first = attempt(base, hits.clone());
+        assert!(first.layers.is_empty(), "全失败时不能凭空造出条目");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "第一轮两条候选都要试");
+
+        let second = attempt(base + 30_000, hits.clone());
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "负缓存窗口内不该再打远端（30 秒时仍然有效）"
+        );
+        assert!(second.layers.is_empty(), "窗口内重放的仍是「没有条目」");
+        assert_eq!(second.errors.len(), 2, "窗口内要把上一轮的失败原因照搬给界面");
+
+        let third = attempt(base + 61_000, hits.clone());
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "窗口过了（61 秒）必须重试：两条候选各一次"
+        );
+        assert!(third.layers.is_empty());
+    }
+
+    #[test]
+    fn successful_fetch_clears_negative_cache() {
+        let _guard = remote_state_guard();
+        clear_remote_cache();
+        clear_negative_cache();
+        let (tag, main) = candidate_urls();
+        let candidates =
+            vec![(CatalogSource::Tag, tag.clone()), (CatalogSource::Branch, main.clone())];
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = crate::test_support::runtime();
+        let base = 2_000_000i64;
+
+        // ① 先失败一次，把负缓存写进去。
+        let failed = runtime.block_on({
+            let candidates = candidates.clone();
+            let hits = hits.clone();
+            async move {
+                collect_remote_layers(
+                    &candidates,
+                    move |_target: String| {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::future::ready(Err::<Vec<u8>, String>(
+                            "连接 cdn.jsdelivr.net 超时".to_string(),
+                        ))
+                    },
+                    base,
+                )
+                .await
+            }
+        });
+        assert!(failed.layers.is_empty(), "第一次全失败");
+        assert!(negative_read(base + 1_000).is_some(), "全失败要写进负缓存");
+
+        // ② 窗口过了之后成功一次：条目回来，负缓存必须被清掉。
+        let ok = runtime.block_on({
+            let candidates = candidates.clone();
+            let hits = hits.clone();
+            async move {
+                collect_remote_layers(
+                    &candidates,
+                    move |target: String| {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let id = if target.contains("@v9.9.9/") { "tag-pack" } else { "main-pack" };
+                        std::future::ready(Ok::<Vec<u8>, String>(remote_index_json(id).into_bytes()))
+                    },
+                    base + 61_000,
+                )
+                .await
+            }
+        });
+        assert_eq!(ok.layers.len(), 2, "成功后两份目录都该有内容");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "失败一轮 + 成功一轮，各两条候选"
+        );
+        assert!(
+            negative_read(base + 61_000).is_none(),
+            "成功之后负缓存必须消失，否则下一分钟还会继续闭嘴"
+        );
+
+        // ③ 再失败一次：先清掉 URL 缓存（否则「全失败」会走「旧缓存照给」那一档，
+        //    这一轮就不再是空层了）。负缓存已被清掉，所以必须真的重打远端，并从
+        //    这一轮重新开始计时（窗口不会继承上一轮的时间戳）。
+        clear_remote_cache();
+        let again = runtime.block_on({
+            let candidates = candidates.clone();
+            let hits = hits.clone();
+            async move {
+                collect_remote_layers(
+                    &candidates,
+                    move |_target: String| {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::future::ready(Err::<Vec<u8>, String>(
+                            "连接 cdn.jsdelivr.net 超时".to_string(),
+                        ))
+                    },
+                    base + 62_000,
+                )
+                .await
+            }
+        });
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            6,
+            "负缓存清掉之后必须重新打远端（两条候选）"
+        );
+        assert!(again.layers.is_empty(), "重试失败就该是空层");
+        assert!(
+            negative_read(base + 120_000).is_some(),
+            "新一轮的负缓存从这一轮重新计时（62 秒时写的窗口要能覆盖到 120 秒）"
+        );
     }
 
     // ── ⑪ 远端归档地址：只允许 https、私网必须被拒 ────────────────
