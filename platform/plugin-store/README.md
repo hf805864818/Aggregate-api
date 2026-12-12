@@ -382,7 +382,7 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 
 | 文件 | 作用 |
 | --- | --- |
-| `validate.mjs` | 静态校验：字段齐全 / 类型 / id 与版本形态 / `sha256` 与归档一致 / `archive` 不越界 / zip 结构 / `pack.json`、`wasm.json` 字段 / 目录权限覆盖包内能力。`node validate.mjs [目录]`，退出码 0/1 |
+| `validate.mjs` | 静态校验：字段齐全 / 类型 / id 与版本形态 / `sha256` 与归档一致 / `archive` 不越界 / zip 结构 / `pack.json`、`wasm.json` 字段 / 目录权限覆盖包内能力。**按包体形状分流**（§12）：wasm 包走上面这套，`target: task-script` 包改查单文件头部与 `domains` / `notify`，不做能力对账。`node validate.mjs [目录]`，退出码 0/1 |
 | `build-example-packs.mjs` | 确定性重建示例 zip 与 `index.json` 摘要；`--check` 只比对不写盘 |
 | `build-wasm-plugin.py` | **手写 wasm32 字节**并装配 `example-echo-live` 的 zip、目录摘要，以及 `server/assets/plugin-store/packs/` 下的**内置副本**；`--check` 只比对不写盘（不需要 cargo/rustc/wasm 工具链） |
 | `build-builtin-catalog.py` | 重建内置目录 `server/assets/plugin-store/index.json`（条目 + 摘要）；`--check` 只比对 |
@@ -752,6 +752,17 @@ python platform/plugin-store/build-task-plugin.py --id key-expiry-watch   # 写 
 python platform/plugin-store/build-task-plugin.py --all --check            # 校验已打好的包
 python platform/plugin-store/verify-task-plugin.py                         # 结构 / 目录 / sha256 交叉核对
 python platform/plugin-store/build-builtin-catalog.py                      # 重建内置目录
+```
+
+`validate.mjs` **校验器支持两种包形态**：同一份目录里 wasm 包与 `target: task-script`
+包可以混着放，它按包体形状分流（判据与网关同一条，见 `core/task_plugins/store_remote.rs`
+的 `looks_like_task_plugin_zip`），wasm 包仍查 `wasm.json` 与「目录权限 ⊇ 包内能力」，
+任务包则查 `pack.json` + `script.js`、头部声明块、`permissions.domains` / `notify` 与
+三方 id/version 一致，不做那套能力对账：
+
+```bash
+node platform/plugin-store/validate.mjs platform/plugin-store                       # 根级远端目录
+node platform/plugin-store/validate.mjs desktop-tauri/src-tauri/server/assets/plugin-store   # 内置目录
 ```
 
 zip 用固定时间戳与固定成员顺序，因此**同一份源码打出来的字节可复现**，

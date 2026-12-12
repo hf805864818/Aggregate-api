@@ -18,6 +18,33 @@
 //   store.rs   ensure_catalog_covers_pack：目录 permissions 必须是包内 requires
 //              的超集（只允许目录多报）
 //
+// ── 两种包形态：校验器按包体形状分流 ──────────────────────────
+// 商店目录里同时住着两种包，**判据不同**，所以先判类型再校验（与网关同一条判据，
+// 不靠「看起来像」）：
+//
+//   wasm 包         pack.json + wasm.json + plugin.wasm，装上游提供商。上面那套
+//                   能力对账只对它成立，这条路径保持原样。
+//   task-script 包  pack.json + script.js（单文件，头部声明块），装定时任务脚本，
+//                   宿主用内嵌 QuickJS 跑。判据来自 core/task_plugins/：
+//
+//   store_remote.rs::looks_like_task_plugin_zip
+//     条目的唯一判据：有唯一的 pack.json 且 target == "task-script" 或
+//     category == "scheduled_task"；没有 pack.json 时，script.js / plugin.js 的
+//     头部必须带 @agent2api-task-plugin 标记。体积 ≤ 2 MiB、条目 ≤ 128、路径不能
+//     含 .. 也不能以 / 开头 —— 任一条不满足就退回 wasm 校验（安装必失败）。
+//   store_remote.rs::import_zip_bytes_with_meta
+//     按**文件名**找 script.js 或 plugin.js（子目录里也找得到），可选的 pack.json
+//     与 icon.png/webp/svg；其余成员忽略。
+//   types.rs::parse_single_file + validate_and_normalize_plugin
+//     头部声明块（id / name / version / defaultCron / defaultTimezone /
+//     defaultTimeout / permissions.domains / permissions.notify / permissions.captcha
+//     / fields / actions / statusFields）逐项规范化并校验；pack.json 的 id / version
+//     必须与头部一致。
+//
+// task-script 包**不做** wasm 那套对账：没有 wasm.json，没有 protocol / providers /
+// entry["wasm32-unknown-unknown"]，目录条目的 permissions 也不要求是能力名
+// （那一栏是给人读的权限说明）。
+//
 // ── 远端形态的摘要怎么核 ──────────────────────────────────────
 // 远端条目引用的是别人机器上的字节，本脚本不去下载；但只要被校验目录下有
 // `packs/<同名文件>`（仓库里的远端 `index.json` 就是这种布局），就会拿它真算
@@ -28,6 +55,8 @@
 //   node platform/plugin-store/validate.mjs              # 校验 example/（本地形态）
 //   node platform/plugin-store/validate.mjs .            # 校验 platform/plugin-store（远端形态）
 //   node platform/plugin-store/validate.mjs <目录>        # 校验别的目录
+//   node platform/plugin-store/validate.mjs desktop-tauri/src-tauri/server/assets/plugin-store
+//                                                       # 校验内置目录（archive 是 packs/ 相对路径）
 //
 // 退出码：0 = 全部通过（可能有警告），1 = 有错误。
 
@@ -49,6 +78,20 @@ const WASM_ABI = 1; // wasm/manifest.rs::ABI
 const WASM_TARGET = 'wasm32-unknown-unknown';
 const MAX_ORIGINS = 32;
 
+// 定时任务脚本包（task_plugins::store_remote / types）
+const MAX_TASK_PACK_BYTES = 2 * 1024 * 1024; // store_remote.rs::MAX_ZIP_BYTES
+const MAX_TASK_ZIP_ENTRIES = 128; // store_remote.rs::MAX_ZIP_ENTRIES
+const MAX_TASK_PACK_JSON = 128 * 1024; // 检测与导入都按 128 KiB 截断读取
+const MAX_TASK_SCRIPT = 256 * 1024; // types.rs::MAX_SCRIPT_BYTES
+const MAX_TASK_DOMAINS = 32; // types.rs::MAX_DOMAINS
+const MAX_TASK_FIELDS = 64;
+const MAX_TASK_ACTIONS = 16;
+const MAX_TASK_STATUS_FIELDS = 16;
+const MAX_TASK_SNIFF = 16 * 1024; // 头部标记嗅探窗口
+const TASK_SCRIPT_TARGET = 'task-script'; // types.rs::TASK_SCRIPT_TARGET
+const TASK_HEADER_MARKER = '@agent2api-task-plugin'; // types.rs::HEADER_MARKER
+const DEFAULT_TASK_TIMEZONE = 'Asia/Shanghai'; // cron_schedule.rs::DEFAULT_TIMEZONE
+
 // providers::availability —— 未签名包声明这些 id 会被标成「不可用」
 const BUILTIN_CHANNEL_IDS = [
   'workbuddy', 'workbuddy-intl', 'raccoon', 'catpaw', 'autoclaw', 'autoclaw-intl',
@@ -66,7 +109,7 @@ const errors = [];
 const warnings = [];
 const fail = (message) => errors.push(message);
 const warn = (message) => warnings.push(message);
-const short = (digest) => `${digest.slice(0, 12)}…`;
+const short = (digest) => `${digest.slice(0, 8)}…${digest.slice(-4)}`;
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 // ── 严格 JSON 解析 ────────────────────────────────────────────
@@ -392,7 +435,472 @@ function remoteLocalTwin(root, remoteName) {
   return existsSync(candidate) && statSync(candidate).isFile() ? candidate : null;
 }
 
-function checkPack(entry, root, zipBytes, label) {
+// ── 定时任务脚本包（target: task-script）──────────────────────
+//
+// 与网关同序：先按包体形状判类型（looks_like_task_plugin_zip），再解单文件头部
+// （parse_single_file），最后跑规范化校验（validate_and_normalize_plugin）。
+
+const TASK_SLUG = /^[a-z][a-z0-9-]{0,63}$/;
+const TASK_IDENT = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const TASK_RESERVED_KEYS = ['__proto__', 'prototype', 'constructor', 'signal'];
+const TASK_FIELD_TYPES = ['text', 'password', 'textarea', 'number', 'switch', 'select', 'segmented', 'multiselect'];
+const TASK_OPTION_TYPES = ['select', 'segmented', 'multiselect'];
+const TASK_VARIANTS = ['default', 'outline', 'destructive'];
+
+const shortName = (name) => name.replace(/\\/g, '/').split('/').pop() ?? name;
+const charLength = (text) => [...text].length;
+
+/** 目录条目自带的任务包提示（官方目录的形状是 category / platforms[].target）。 */
+function entryLooksLikeTask(entry) {
+  if (entry?.category === 'scheduled_task' || entry?.target === TASK_SCRIPT_TARGET) return true;
+  return Array.isArray(entry?.platforms)
+    && entry.platforms.some((item) => item?.target === TASK_SCRIPT_TARGET);
+}
+
+/**
+ * 包形态判定 —— 逐条镜像 `looks_like_task_plugin_zip`。
+ *
+ * 这条判据决定网关走哪条安装链路，所以不能放宽成「有 script.js 就算」：
+ * 体积超 2 MiB、条目超 128、路径不安全、pack.json / 脚本不止一个，都会让它
+ * 返回 false（网关于是按 wasm 包处理并拒装）。返回 'unknown' 只表示这里读不了
+ * 这个 zip（后续 wasm 分支会报出真正的错误）。
+ */
+function detectPackKind(bytes, label) {
+  if (bytes.length === 0 || bytes.length > MAX_TASK_PACK_BYTES) return 'wasm';
+  let zip;
+  try {
+    zip = readZip(bytes, label);
+  } catch {
+    return 'unknown';
+  }
+  if (zip.entries.length === 0 || zip.entries.length > MAX_TASK_ZIP_ENTRIES) return 'wasm';
+  let packRaw = null;
+  let packCount = 0;
+  let scriptHead = null;
+  let scriptCount = 0;
+  for (const item of zip.entries) {
+    const name = item.name.replace(/\\/g, '/');
+    if (name.endsWith('/')) continue; // 目录条目
+    if (name.includes('..') || name.startsWith('/')) return 'wasm';
+    const short = shortName(name);
+    try {
+      if (short === 'pack.json') {
+        packCount += 1;
+        if (packCount > 1) return 'wasm';
+        packRaw = zip.readEntry(item).subarray(0, MAX_TASK_PACK_JSON).toString('utf8');
+      } else if (short === 'script.js' || short === 'plugin.js') {
+        scriptCount += 1;
+        if (scriptCount > 1) return 'wasm';
+        scriptHead = zip.readEntry(item).subarray(0, MAX_TASK_SNIFF).toString('utf8');
+      }
+    } catch {
+      return 'unknown';
+    }
+  }
+  if (packRaw !== null) {
+    try {
+      const manifest = JSON.parse(packRaw);
+      const isTask = manifest?.target === TASK_SCRIPT_TARGET
+        || manifest?.category === 'scheduled_task';
+      return isTask ? 'task-script' : 'wasm';
+    } catch {
+      return 'wasm';
+    }
+  }
+  return scriptHead !== null && scriptHead.includes(TASK_HEADER_MARKER) ? 'task-script' : 'wasm';
+}
+
+/** 被体积 / 条目上限挡回 wasm 分支时，把真实意图捞出来给一条能改对的错误。 */
+function peekTaskManifest(bytes, label) {
+  let zip;
+  try {
+    zip = readZip(bytes, label);
+  } catch {
+    return null;
+  }
+  const hit = zip.entries.find((item) => !item.name.endsWith('/') && shortName(item.name) === 'pack.json');
+  if (!hit) return null;
+  try {
+    const manifest = JSON.parse(zip.readEntry(hit).subarray(0, MAX_TASK_PACK_JSON).toString('utf8'));
+    const isTask = manifest?.target === TASK_SCRIPT_TARGET
+      || manifest?.category === 'scheduled_task';
+    return isTask ? manifest : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 域名白名单项规范化 —— 镜像 `types.rs::normalize_domain`。 */
+function normalizeDomain(raw) {
+  let text = String(raw).trim().toLowerCase();
+  if (text === '') return { error: '域名不能为空' };
+  if (text === '*') return { domain: '*' };
+  text = text.replace(/^https?:\/\//, '');
+  text = text.split('/')[0].split(':')[0];
+  const wildcard = text.startsWith('*.');
+  const host = wildcard ? text.slice(2) : text;
+  const valid = host !== ''
+    && host.includes('.')
+    && host.length <= 253
+    && host !== 'localhost'
+    && !host.endsWith('.local')
+    && /^[a-z0-9.-]+$/.test(host);
+  return valid ? { domain: text } : { error: `无效域名白名单项：${raw}` };
+}
+
+/** 5 段 Cron 形状检查（`cron_schedule.rs::validate_cron` 的静态镜像；完整语义由 croner 在安装时判）。 */
+function checkCron(raw) {
+  const normalized = raw.trim().split(/\s+/).filter(Boolean).join(' ');
+  const parts = normalized === '' ? [] : normalized.split(' ');
+  if (parts.length !== 5) {
+    return { error: `定时计划必须是 5 段 Cron（分 时 日 月 周），当前 ${parts.length} 段：${JSON.stringify(raw)}` };
+  }
+  for (const part of parts) {
+    if (!/^[0-9A-Za-z*,\/?#LW-]+$/.test(part)) return { error: `Cron 段「${part}」含非法字符` };
+  }
+  return { cron: normalized };
+}
+
+/** IANA 时区检查（`cron_schedule.rs::validate_timezone`；用 ICU 的时区库核对名字）。 */
+function checkTimezone(raw) {
+  const name = raw.trim() === '' ? DEFAULT_TASK_TIMEZONE : raw.trim();
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: name });
+    return { timezone: name };
+  } catch {
+    return { error: `无效时区：${name}` };
+  }
+}
+
+/** 单文件头部解析 —— 镜像 `types.rs::parse_single_file` 的取块方式。 */
+function parseTaskHeader(text, label) {
+  const start = text.indexOf('/*');
+  if (start < 0) {
+    fail(`${label}: 脚本里找不到头部声明块（必须以 /* ${TASK_HEADER_MARKER} 开头）`);
+    return null;
+  }
+  const after = text.slice(start + 2);
+  const end = after.indexOf('*/');
+  if (end < 0) {
+    fail(`${label}: 头部声明块没有闭合（缺 */）`);
+    return null;
+  }
+  const block = after.slice(0, end).trim();
+  if (!block.startsWith(TASK_HEADER_MARKER)) {
+    fail(`${label}: 头部声明块必须以 ${TASK_HEADER_MARKER} 开头（当前开头是「${block.slice(0, 24)}…」）`);
+    return null;
+  }
+  let meta;
+  try {
+    meta = JSON.parse(block.slice(TASK_HEADER_MARKER.length).trim());
+  } catch (problem) {
+    fail(`${label}: 头部声明 JSON 格式有误（${problem.message}）`);
+    return null;
+  }
+  if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) {
+    fail(`${label}: 头部声明必须是 JSON 对象`);
+    return null;
+  }
+  return { meta, body: after.slice(end + 2).replace(/^\s+/, '') };
+}
+
+/**
+ * 校验一个 task-script 包。
+ *
+ * 刻意**不做**这些 wasm 检查：protocol / providers / entry["wasm32-unknown-unknown"]
+ * / wasm.json / 目录 permissions ⊇ requires。定时任务包的能力声明在脚本头部，
+ * 由「定时任务」页逐项展示与开关（见 README §12.4）。
+ */
+function checkTaskPack(entry, zipBytes, label, zip) {
+  const files = zip.entries.filter((item) => !item.name.endsWith('/'));
+
+  for (const item of zip.entries) {
+    const name = item.name.replace(/\\/g, '/');
+    if (name.startsWith('/') || name.includes('..')) {
+      fail(`${label}: zip 条目路径不安全（${item.name}）—— 网关遇到 .. 或以 / 开头会直接拒装`);
+    }
+  }
+  const names = files.map((item) => item.name);
+  if (new Set(names).size !== names.length) fail(`${label}: zip 里有重名条目`);
+
+  const packFiles = files.filter((item) => shortName(item.name) === 'pack.json');
+  if (packFiles.length > 1) {
+    fail(`${label}: 包里有 ${packFiles.length} 个 pack.json —— 网关的包形态判定会放弃，随后按 wasm 包拒装`);
+    return null;
+  }
+  const scriptFiles = files.filter((item) => /^(?:script|plugin)\.js$/.test(shortName(item.name)));
+  if (scriptFiles.length > 1) {
+    fail(`${label}: 包里有 ${scriptFiles.length} 个 script.js / plugin.js —— 网关无法判定入口`);
+    return null;
+  }
+
+  // pack.json 用宽松解析：网关这一支走 serde_json（重复键取最后一个），不用
+  // declaration::parse_object 那套严格解析器，这里跟着放宽，免得拦下网关能装的包。
+  let manifest = null;
+  if (packFiles.length === 1) {
+    if (packFiles[0].size > MAX_TASK_PACK_JSON) {
+      fail(`${label}: pack.json 超过 128 KiB —— 网关按 128 KiB 截断读取，后面会解析失败`);
+    }
+    let raw;
+    try {
+      raw = zip.readEntry(packFiles[0]).subarray(0, MAX_TASK_PACK_JSON).toString('utf8');
+    } catch (problem) {
+      fail(`${label}: pack.json 解不开（${problem.message}）`);
+      return null;
+    }
+    try {
+      manifest = JSON.parse(raw);
+    } catch (problem) {
+      fail(`${label}: pack.json 不是合法 JSON（${problem.message}）`);
+      return null;
+    }
+    if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+      fail(`${label}: pack.json 必须是 JSON 对象`);
+      return null;
+    }
+  }
+
+  const declaredEntry = typeof manifest?.entry === 'string' ? manifest.entry.trim() : '';
+  let scriptFile = scriptFiles[0] ?? null;
+  if (!scriptFile && declaredEntry !== '') {
+    scriptFile = files.find((item) => item.name === declaredEntry) ?? null;
+  }
+  if (!scriptFile) {
+    fail(`${label}: 包里没有 script.js / plugin.js —— 网关按文件名找入口，缺了直接拒装`);
+    return null;
+  }
+  if (declaredEntry !== '' && declaredEntry !== scriptFile.name) {
+    warn(`${label}: pack.json 的 entry（${declaredEntry}）不是网关实际读取的脚本（${scriptFile.name}）—— 网关只认 script.js / plugin.js`);
+  }
+  if (scriptFile.name !== shortName(scriptFile.name)) {
+    warn(`${label}: 入口在子目录里（${scriptFile.name}）—— 网关按文件名仍找得到，但 verify-task-plugin.py 期望它在 zip 根目录`);
+  }
+
+  let scriptBytes;
+  try {
+    scriptBytes = zip.readEntry(scriptFile);
+  } catch (problem) {
+    fail(`${label}: ${scriptFile.name} 解不开（${problem.message}）`);
+    return null;
+  }
+  if (scriptBytes.length > MAX_TASK_SCRIPT + 64 * 1024) {
+    fail(`${label}: ${scriptFile.name} 超过 ${MAX_TASK_SCRIPT / 1024} KiB + 头部余量（${scriptBytes.length} 字节），导入读取会被截断`);
+    return null;
+  }
+  let scriptText;
+  try {
+    scriptText = new TextDecoder('utf-8', { fatal: true }).decode(scriptBytes);
+  } catch {
+    fail(`${label}: ${scriptFile.name} 不是合法 UTF-8（网关 read_to_string 会失败）`);
+    return null;
+  }
+
+  const header = parseTaskHeader(scriptText, label);
+  if (!header) return null;
+  const { meta, body } = header;
+
+  // ── types.rs::validate_and_normalize_plugin ────────────────
+  const rawId = typeof meta.id === 'string' ? meta.id : '';
+  const id = rawId.trim().toLowerCase();
+  if (!TASK_SLUG.test(id)) {
+    fail(`${label}: 脚本头部 id「${rawId}」不合法（小写字母开头，仅含小写字母、数字与短横线，1–64 字符）`);
+  } else if (id !== rawId) {
+    warn(`${label}: 脚本头部 id 会被规范化成「${id}」（网关安装时自动转小写）`);
+  }
+  if (typeof meta.name !== 'string' || meta.name.trim() === '') fail(`${label}: 脚本头部缺 name`);
+  else if (charLength(meta.name.trim()) > 100) warn(`${label}: name 超过 100 字符，会被截断`);
+  if (typeof meta.version === 'string' && charLength(meta.version.trim()) > 40) {
+    fail(`${label}: 脚本头部 version 超过 40 字符`);
+  }
+  const version = typeof meta.version === 'string' && meta.version.trim() !== ''
+    ? meta.version.trim()
+    : '0.1.0';
+  if (typeof meta.description === 'string' && charLength(meta.description) > 2000) {
+    warn(`${label}: description 超过 2000 字符，会被截断`);
+  }
+  if (Buffer.byteLength(body, 'utf8') > MAX_TASK_SCRIPT) {
+    fail(`${label}: 头部声明之外的脚本体超过 ${MAX_TASK_SCRIPT / 1024} KiB 上限`);
+  }
+
+  const cron = checkCron(typeof meta.defaultCron === 'string' ? meta.defaultCron : '0 9 * * *');
+  if (cron.error) fail(`${label}: ${cron.error}`);
+  else if (cron.cron !== meta.defaultCron) warn(`${label}: defaultCron 的白空格会被规范化成「${cron.cron}」`);
+  const timezone = checkTimezone(typeof meta.defaultTimezone === 'string' ? meta.defaultTimezone : DEFAULT_TASK_TIMEZONE);
+  if (timezone.error) fail(`${label}: ${timezone.error}`);
+  if (meta.defaultTimeout !== undefined) {
+    const timeout = meta.defaultTimeout;
+    if (typeof timeout !== 'number' || !Number.isInteger(timeout)) {
+      warn(`${label}: defaultTimeout 不是整数（${JSON.stringify(timeout)}），网关会当作 30`);
+    } else if (timeout < 1 || timeout > 300) {
+      fail(`${label}: defaultTimeout 必须在 1–300 秒之间（当前 ${timeout}）`);
+    }
+  }
+
+  const permissionsRaw = meta.permissions;
+  const permissions = permissionsRaw && typeof permissionsRaw === 'object' && !Array.isArray(permissionsRaw)
+    ? permissionsRaw
+    : {};
+  if (permissionsRaw !== undefined && permissions !== permissionsRaw) {
+    warn(`${label}: permissions 不是对象，网关会忽略整个权限块`);
+  }
+
+  if (permissions.domains !== undefined && !Array.isArray(permissions.domains)) {
+    fail(`${label}: permissions.domains 必须是数组`);
+  }
+  const domainSource = Array.isArray(permissions.domains)
+    ? permissions.domains
+    : (Array.isArray(meta.domains) ? meta.domains : []);
+  if (domainSource.length > MAX_TASK_DOMAINS) {
+    fail(`${label}: permissions.domains 超过 ${MAX_TASK_DOMAINS} 项（当前 ${domainSource.length}）`);
+  }
+  const domains = [];
+  for (const raw of domainSource) {
+    if (typeof raw !== 'string') {
+      fail(`${label}: permissions.domains 里有非字符串项（${JSON.stringify(raw)}）—— 网关会静默丢弃，作者多半写错了`);
+      continue;
+    }
+    const normalized = normalizeDomain(raw);
+    if (normalized.error) fail(`${label}: ${normalized.error}`);
+    else if (!domains.includes(normalized.domain)) domains.push(normalized.domain);
+  }
+
+  const notifyKey = permissions.notify !== undefined ? 'permissions.notify' : (meta.declaresNotify !== undefined ? 'declaresNotify' : '');
+  const notifyValue = permissions.notify !== undefined ? permissions.notify : meta.declaresNotify;
+  if (notifyKey !== '' && typeof notifyValue !== 'boolean') {
+    fail(`${label}: ${notifyKey} 必须是布尔（当前 ${JSON.stringify(notifyValue)}）—— 网关按 false 处理`);
+  }
+  const captchaValue = permissions.captcha !== undefined ? permissions.captcha : meta.declaresCaptcha;
+  if (captchaValue !== undefined && typeof captchaValue !== 'boolean') {
+    warn(`${label}: permissions.captcha 不是布尔，网关按 false 处理`);
+  }
+
+  const fields = Array.isArray(meta.fields) ? meta.fields : [];
+  if (meta.fields !== undefined && !Array.isArray(meta.fields)) fail(`${label}: fields 必须是数组`);
+  if (fields.length > MAX_TASK_FIELDS) fail(`${label}: fields 超过 ${MAX_TASK_FIELDS} 项`);
+  const fieldKeys = new Set();
+  const pendingWhen = [];
+  fields.forEach((field, index) => {
+    const at = `${label}/fields[${index}]`;
+    if (field === null || typeof field !== 'object' || Array.isArray(field)) {
+      fail(`${at}: 不是对象`);
+      return;
+    }
+    const key = typeof field.key === 'string' ? field.key.trim() : '';
+    if (!TASK_IDENT.test(key) || TASK_RESERVED_KEYS.includes(key)) {
+      fail(`${at}: key「${key}」不合法（首字符字母或 _，仅含字母数字与 _ -，长度 1–64，且不能用 ${TASK_RESERVED_KEYS.join(' / ')}）`);
+    } else if (fieldKeys.has(key)) {
+      fail(`${at}: key「${key}」重复`);
+    } else {
+      fieldKeys.add(key);
+    }
+    if (!TASK_FIELD_TYPES.includes(field.type)) {
+      fail(`${at}: type「${field.type}」不在 ${TASK_FIELD_TYPES.join(' / ')} 里`);
+    }
+    if (TASK_OPTION_TYPES.includes(field.type)) {
+      const options = Array.isArray(field.options) ? field.options : [];
+      if (options.length === 0) fail(`${at}: ${field.type} 至少需要一个选项`);
+      const seen = new Set();
+      for (const option of options) {
+        const value = typeof option?.value === 'string' ? option.value.trim() : '';
+        if (value === '') fail(`${at}: 选项 value 不能为空`);
+        else if (seen.has(value)) fail(`${at}: 选项 value「${value}」重复`);
+        else seen.add(value);
+      }
+    }
+    if (field.when !== undefined && field.when !== null) {
+      pendingWhen.push({ at, key: typeof field.when?.key === 'string' ? field.when.key : '' });
+    }
+  });
+  for (const item of pendingWhen) {
+    if (!fieldKeys.has(item.key)) fail(`${item.at}: 联动条件引用了不存在的字段「${item.key}」`);
+  }
+
+  const actions = Array.isArray(meta.actions) ? meta.actions : [];
+  if (meta.actions !== undefined && !Array.isArray(meta.actions)) fail(`${label}: actions 必须是数组`);
+  if (actions.length > MAX_TASK_ACTIONS) fail(`${label}: actions 超过 ${MAX_TASK_ACTIONS} 项`);
+  const actionIds = new Set();
+  actions.forEach((action, index) => {
+    const at = `${label}/actions[${index}]`;
+    if (action === null || typeof action !== 'object' || Array.isArray(action)) {
+      fail(`${at}: 不是对象`);
+      return;
+    }
+    const actionId = typeof action.id === 'string' ? action.id.trim() : '';
+    if (!TASK_IDENT.test(actionId) || TASK_RESERVED_KEYS.includes(actionId)) {
+      fail(`${at}: id「${actionId}」不合法`);
+    } else if (actionIds.has(actionId)) {
+      fail(`${at}: id「${actionId}」重复`);
+    } else {
+      actionIds.add(actionId);
+    }
+    if (action.variant !== undefined && !TASK_VARIANTS.includes(action.variant)) {
+      warn(`${at}: variant「${action.variant}」不认识，网关会改成 outline`);
+    }
+    if (action.placement !== undefined && action.placement !== 'inline' && action.placement !== 'footer') {
+      warn(`${at}: placement「${action.placement}」不认识，网关会改成 footer`);
+    }
+  });
+
+  const statusFields = Array.isArray(meta.statusFields) ? meta.statusFields : [];
+  if (meta.statusFields !== undefined && !Array.isArray(meta.statusFields)) {
+    fail(`${label}: statusFields 必须是数组`);
+  }
+  if (statusFields.length > MAX_TASK_STATUS_FIELDS) {
+    fail(`${label}: statusFields 超过 ${MAX_TASK_STATUS_FIELDS} 项`);
+  }
+  const statusKeys = new Set();
+  statusFields.forEach((field, index) => {
+    const at = `${label}/statusFields[${index}]`;
+    const key = typeof field?.key === 'string' ? field.key.trim() : '';
+    if (!TASK_IDENT.test(key)) fail(`${at}: key「${key}」不合法`);
+    else if (statusKeys.has(key)) fail(`${at}: key「${key}」重复`);
+    else statusKeys.add(key);
+  });
+
+  // ── pack.json ↔ 脚本头部 ↔ 目录条目 ────────────────────────
+  if (manifest) {
+    const manifestId = typeof manifest.id === 'string' ? manifest.id.trim() : '';
+    if (manifestId !== '' && manifestId.toLowerCase() !== id) {
+      fail(`${label}: pack.json 的 id（${manifestId}）与脚本头部（${id}）不一致 —— 解包阶段会直接拒装`);
+    }
+    const manifestVersion = typeof manifest.version === 'string' ? manifest.version.trim() : '';
+    if (manifestVersion !== '' && manifestVersion !== version) {
+      fail(`${label}: pack.json 的 version（${manifestVersion}）与脚本头部（${version}）不一致 —— 解包阶段会直接拒装`);
+    }
+    if (manifest.homepage !== undefined) {
+      const homepage = typeof manifest.homepage === 'string' ? manifest.homepage.trim() : '';
+      if (!homepage.startsWith('https://')) warn(`${label}: pack.json 的 homepage 不是 https:// 开头，网关会丢弃`);
+    }
+    if (manifest.signature !== undefined && manifest.signature !== null) {
+      warn(`${label}: pack.json 自带 signature —— 安装时会强制验签，本脚本不验签（见 README）`);
+    }
+    if (manifest.permissions !== undefined) {
+      const listed = Array.isArray(manifest.permissions) ? manifest.permissions : null;
+      if (!listed || listed.some((item) => typeof item !== 'string')) {
+        fail(`${label}: pack.json 的 permissions 必须是字符串数组（这一栏是给人读的权限说明，不是能力名）`);
+      } else if (listed.length > 0) {
+        console.log(`  · pack.json permissions（人读）：${listed.join('、')}`);
+      }
+    }
+  }
+  if (id !== entry.id) {
+    fail(`${label}: 脚本头部 id（${id}）与目录条目（${entry.id}）不一致`);
+  }
+  if (version !== entry.version) {
+    fail(`${label}: 脚本头部 version（${version}）与目录条目（${entry.version}）不一致`);
+  }
+
+  return {
+    entry: scriptFile.name,
+    domains: domains.length,
+    notify: notifyValue === true,
+    fields: fields.length,
+    actions: actions.length,
+    statusFields: statusFields.length,
+  };
+}
+
+function checkWasmPack(entry, root, zipBytes, label) {
   const zip = readZip(zipBytes, label);
   const names = zip.entries.map((item) => item.name);
   if (new Set(names).size !== names.length) fail(`${label}: zip 里有重名条目`);
@@ -567,9 +1075,17 @@ function main() {
       fail(`${name}: permissions 必须是字符串数组`);
     }
     const declared = (Array.isArray(permissions) ? permissions : []).filter((item) => typeof item === 'string');
-    for (const capability of declared) {
-      if (!CAPABILITY_SHAPE.test(capability)) fail(`${name}: permissions 里的「${capability}」不像能力名`);
-    }
+    // 能力名对账只对 wasm 包成立：task-script 包的 permissions 是给人读的权限说明
+    // （如「发送系统通知」），真实能力声明在脚本头部。所以这一步推迟到包形态判定之后；
+    // 归档读不到（判不出形态）时降级成提醒 —— 那时没有依据判它是 wasm 包。
+    const checkCapabilityNames = (strict) => {
+      for (const capability of declared) {
+        if (CAPABILITY_SHAPE.test(capability)) continue;
+        if (strict) fail(`${name}: permissions 里的「${capability}」不像能力名`);
+        else warn(`${name}: permissions 里的「${capability}」不像能力名（归档读不到，包形态未判定，先按提醒）`);
+      }
+    };
+    const taskHint = entryLooksLikeTask(raw);
 
     const sha = typeof raw.sha256 === 'string' ? raw.sha256.trim() : '';
     if (sha === '') fail(`${name}: 缺 sha256`);
@@ -584,6 +1100,8 @@ function main() {
     const resolvedArchive = resolveArchive(root, archive, name);
     if (!resolvedArchive) {
       console.log('  · 归档不可用，跳过包结构检查');
+      if (taskHint) warn(`${name}: 目录条目像定时任务包（category / target），但归档不可用，未做能力名对账`);
+      else checkCapabilityNames(false);
       return;
     }
     let archivePath = resolvedArchive.localPath;
@@ -593,12 +1111,15 @@ function main() {
       archivePath = remoteLocalTwin(root, resolvedArchive.remoteName);
       if (!archivePath) {
         console.log(`  ✓ archive ${archive}（远端地址；本地无同名包，摘要交由网关下载后校验）`);
+        if (taskHint) warn(`${name}: 目录条目像定时任务包（category / target），但本地无同名包，未做能力名对账`);
+        else checkCapabilityNames(false);
         return;
       }
     }
     if (!existsSync(archivePath) || !statSync(archivePath).isFile()) {
       fail(`${name}: 找不到归档 ${archive}`);
       console.log('  · 归档不存在，跳过包结构检查');
+      if (!taskHint) checkCapabilityNames(false);
       return;
     }
     const bytes = readFileSync(archivePath);
@@ -609,10 +1130,32 @@ function main() {
     }
     console.log(`  ✓ archive ${archive}（${bytes.length} 字节，sha256 ${short(actual)}）`);
 
+    // 按包体形状分流：判据与网关同一套（looks_like_task_plugin_zip），不是靠目录
+    // 字段猜。wasm 包后面那条路径保持原样。
+    const kind = detectPackKind(bytes, name);
     try {
-      const info = checkPack({ id, version, permissions: declared }, root, bytes, name);
-      if (info) console.log(`  ✓ 包结构 ${info.files.join(' + ')}`);
-      console.log(`  ✓ pack.json / wasm.json 字段与权限对账`);
+      if (kind === 'task-script') {
+        if (declared.length > 0) {
+          console.log(`  · 目录 permissions（人读，不做能力对账）：${declared.join('、')}`);
+        }
+        const info = checkTaskPack({ id, version }, bytes, name, readZip(bytes, name));
+        if (info) {
+          console.log(`  ✓ 包结构 task-script：pack.json + ${info.entry}（域名 ${info.domains} 项 / notify ${info.notify} / 输入项 ${info.fields} / 按钮 ${info.actions} / 状态指标 ${info.statusFields}）`);
+          console.log(`  ✓ 脚本头部 / pack.json / 目录条目三方一致，不做 wasm 权限对账`);
+        }
+      } else {
+        const mislabeled = peekTaskManifest(bytes, name);
+        if (mislabeled) {
+          // 声明是定时任务包，却被体积 / 条目上限挡在判定之外 —— 网关会退回 wasm
+          // 校验并拒装，所以这里给一条能直接改对的错误，不报一串 wasm 字段缺失。
+          fail(`${name}: 包声明 target/category 为定时任务包，但体积或条目数超出 2 MiB / ${MAX_TASK_ZIP_ENTRIES} 上限 —— 网关会按 wasm 包处理并拒绝安装`);
+        } else {
+          checkCapabilityNames(true);
+          const info = checkWasmPack({ id, version, permissions: declared }, root, bytes, name);
+          if (info) console.log(`  ✓ 包结构 ${info.files.join(' + ')}`);
+          console.log(`  ✓ pack.json / wasm.json 字段与权限对账`);
+        }
+      }
     } catch (problem) {
       fail(problem.message);
     }
