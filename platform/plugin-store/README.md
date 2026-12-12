@@ -1,14 +1,25 @@
-# 插件商店 · 本地目录源（示例 + 校验 + 安装）
+# 插件商店 · 目录源（远端 + 本地 + 内置）
 
 > 仓库里原本没有任何示例目录，所以装完包、打开「插件 → 商店」永远只有一句
-> 「插件目录是空的」，安装链路也就没法演示、没法验收。这个目录补上三样东西：
+> 「插件目录是空的」，安装链路也就没法演示、没法验收。这个目录补上这些东西：
 >
-> - `example/` —— 一份能通过解析的目录 + 两个最小插件包；
+> - `index.json` —— **远端源**：默认配置就指向本仓库的这份文件，手机端打开商店
+>   即可列出插件（[§11](#11-远端源)）；
+> - `packs/` —— 远端条目引用的归档（`https://` 绝对地址，sha256 可校验）；
+> - `example/` —— 一份「本地目录源」形态的等价示例 + 两个最小插件包；
 > - `validate.mjs` —— 按网关真实判据做静态校验；
 > - `install-example.sh` —— 把示例装进本机商店目录（幂等）。
 
-目录源是**本地文件**，不是远端 feed：网关只读 `{config_dir}/plugin-store/index.json`，
-不会联网。安全模型与限制见 [§5](#5-签名怎么来) 与 [§6](#6-警告本地目录源不是供应链安全边界)。
+网关的目录有**三层**，优先级从高到低：**远端 `index.json` → 本地
+`{config_dir}/plugin-store/index.json` → 内置目录**（编译进二进制）。同 `id`
+以远端为准，每条条目带 `source`（`remote` / `local` / `builtin`）。
+
+- **远端源**：`https://` 上的 `index.json`，默认已配好；手机端（内嵌网关）没有
+  「手工放文件」这条路，它是唯一能让商店真正列出可安装插件的通道。
+- **本地源**：本机文件，不联网。安全模型与限制见 [§5](#5-签名怎么来) 与
+  [§6](#6-警告本地目录源不是供应链安全边界)。
+
+远端源的地址、协议、缓存与降级、自建 registry 步骤见 [§11](#11-远端源)。
 
 ---
 
@@ -18,28 +29,38 @@
 | --- | --- |
 | 商店目录 | `$AGENT2API_PLUGIN_STORE_DIR`，否则 `{config_dir}/plugin-store` |
 | 配置目录 `{config_dir}` | `$AGENT2API_PROXY_HOME` → `$WORKBUDDY_PROXY_HOME`（旧名）→ `~/.agent2api` |
-| 索引文件 | `<商店目录>/index.json` |
-| 归档 | `index.json` 里 `archive` 指向的 zip，**必须落在商店目录内** |
+| 远端目录 | 默认 `https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/index.json`；`$AGENT2API_PLUGIN_STORE_REMOTE` 或 `<商店目录>/remote.json` 覆盖 |
+| 本地索引文件 | `<商店目录>/index.json` |
+| 本地归档 | `index.json` 里 `archive` 指向的 zip，**必须落在商店目录内** |
+| 远端归档 | `archive` 写成绝对 `https://` 地址（只允许 https、禁止私网） |
 | 安装缓存 | 网关自己写 `<商店目录>/archives/<id>/<version>.zip`（回滚用，无需手建） |
 
 判据来源：`desktop-tauri/src-tauri/server/src/server/core/plugin_host/store.rs`
-（`store_dir` / `archive_path`）与 `src/paths.rs`（`config_dir`）。
+（`store_dir` / `archive_ref` / `remote_registry_url`）与 `src/paths.rs`（`config_dir`）。
 
 ```
 {config_dir}/plugin-store/
-├── index.json                     # 唯一的目录索引
-├── packs/                         # 示例归档（archive 指向这里）
+├── index.json                     # 本地目录索引（可选：不放就走远端 / 内置）
+├── remote.json                    # 远端源配置（可选，见 §11）
+├── packs/                         # 本地示例归档（archive 指向这里）
 │   ├── example-hello-0.1.0.zip
 │   └── example-echo-0.2.1.zip
 └── archives/                      # 网关安装时写入的回滚缓存
     └── <id>/<version>.zip
 ```
 
-接口（`catalog` / `detail` 每次请求都重读 `index.json`，所以改完刷新页面就能看到；
+同一份 `index.json` 在本仓库里有两处形态，别混：
+
+| 路径 | 形态 | 谁读它 |
+| --- | --- | --- |
+| `platform/plugin-store/index.json` | **远端**：`archive` 是 `raw.githubusercontent.com` 的绝对 URL | 网关的远端源（默认地址） |
+| `platform/plugin-store/example/index.json` | **本地**：`archive` 是商店目录内的相对路径 | 手工拷进 `{config_dir}/plugin-store/` 的本地源 |
+
+接口（`catalog` / `detail` 每次请求都重读索引，所以改完刷新页面就能看到；
 重启网关是保守做法，不是必须的 —— 安装脚本按惯例提示「重启网关后可见」）：
 
 ```
-GET  /api/plugin-store/catalog
+GET  /api/plugin-store/catalog        # → { items, remoteUrl?, remoteError? }
 GET  /api/plugin-store/{id}
 POST /api/plugin-store/{id}/install
 POST /api/plugin-store/{id}/update
@@ -366,3 +387,178 @@ release 包不允许 `run-as`。要么用 `adb backup`/厂商文件管理器拿�
 - 列表里出现自己的条目 → 点进详情确认 `permissions` 与 `sha256` 对得上 → 安装；
 - 装不上时先看服务端日志（tag `PluginStore`）：路径解析、`sha256`、权限对账各自有独立报错；
 - 手机端目录与桌面端是**两份独立文件**，改完桌面端不会同步到手机，反之亦然。
+
+> 手机端其实**不需要**手工放文件：默认配置就走远端源（[§11](#11-远端源)），
+> 打开商店即可列出插件。上面这套 `run-as` 流程只在「离线 / 内网 / 想用私有目录」
+> 时才需要。
+
+---
+
+## 11. 远端源
+
+只有本地目录源时，手机端**永远看不到插件**：`{config_dir}` 落在 App 沙箱里，
+用户不会预先放一份 `index.json`，商店页只能拿到空列表 —— 功能等于没做完。
+远端源补的就是这一环，而且是**默认开启**的：装好 App、打开商店，就能列出、
+下载、校验、安装。
+
+### 11.1 地址怎么配
+
+优先级从高到低（`store.rs::remote_registry_url`）：
+
+| 顺序 | 来源 | 写法 |
+| --- | --- | --- |
+| 1 | 环境变量 `AGENT2API_PLUGIN_STORE_REMOTE` | 绝对 `https://` 地址；`off` / `none` / `disabled` / `false` / `0` / 空串 = **整体关闭** |
+| 2 | `<商店目录>/remote.json` | `{"url": "https://…"}`，或整份文件就是一个 JSON 字符串；同样支持 `"off"` |
+| 3 | 默认值 | `https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/index.json` |
+
+- **设了环境变量就完全接管**：写成 `off` 时不会再去读 `remote.json`，方便临时
+  关掉远端源而不必改文件。
+- 默认值指本仓库 `main` 上的商店目录 —— 它是**商店自己的目录**，与主程序版本
+  解耦：新增一个插件不需要用户升级网关。想钉死版本就把地址指到自己的 tag。
+- 这里刻意**没有用 `kv` 存配置**：`kv` 的固定键必须登记进
+  `db::schema::RESERVED_KV_KEYS`，否则 `config::sql::write_conn` 的「删掉新配置里
+  没有的键」会在用户保存一次 API Key 之后把 registry 地址静默删掉。登记那张
+  清单是发版级改动，所以配置落在商店目录自己的小文件里。
+
+离线 / 内网部署直接关掉远端源：
+
+```bash
+export AGENT2API_PLUGIN_STORE_REMOTE=off   # 商店只剩本地目录 + 内置目录
+```
+
+自建 registry：
+
+```bash
+export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/index.json
+```
+
+### 11.2 协议
+
+远端 `index.json` 与本地那份**字段完全一致**（见 [§2](#2-indexjson-字段逐字段)），
+`plugins` 数组里每条仍然是 `id` / `version` / `archive` / `sha256` 必填。两处差别：
+
+1. **`archive` 可以是绝对 `https://` 地址**，也可以写相对路径 —— 相对写法按
+   `index.json` 自己的地址补全（`packs/x.zip` → `https://…/plugin-store/packs/x.zip`）。
+   补不成 `https` 的条目**直接跳过**（`file://`、`http://` 一律不认），不会进列表。
+2. 远端条目在响应里带 `source: "remote"`（本地 `local`、内置 `builtin`），
+   手机端据此画来源角标。
+
+```json
+{
+  "plugins": [
+    {
+      "id": "example-hello",
+      "name": "示例 · Hello",
+      "version": "0.1.0",
+      "summary": "一句话简介",
+      "readme": "# Markdown 说明",
+      "archive": "https://raw.githubusercontent.com/<owner>/<repo>/main/platform/plugin-store/packs/example-hello-0.1.0.zip",
+      "sha256": "6e06d24bb624dde7709d2a2e5439c62747a2cad7829bd82700cdf6f37ed4191d",
+      "permissions": []
+    }
+  ]
+}
+```
+
+### 11.3 归档下载的边界
+
+远端归档与本机归档走**同一套校验**，只多一层下载：
+
+| 约束 | 值 / 判据 |
+| --- | --- |
+| 协议 | 只允许 `https://`（明文 `http` 会让中间人换掉字节） |
+| 地址 | 禁止 `localhost` / 私网 / 回环 / 保留 IP / 链路本地（`169.254.169.254` 这种云元数据）/ 带账号密码 / 带锚点 —— 判据是 `third_party/net.rs::validate_public_https_url` |
+| 跳转 | 最多 5 跳，**每次跳转都重新校验**，不能借 302 落到私网 |
+| 体积 | 24 MiB（`packages::MAX_PACK_BYTES`），`Content-Length` 与流式累计双重限长 |
+| 超时 | 目录 5s；归档 60s（连接阶段最多 25s） |
+| 摘要 | **下载后强制比对目录登记的 `sha256`**，不一致就拒绝，磁盘上一个字节都不写 |
+| 落点 | 校验通过后写 `<商店目录>/archives/<id>/<version>.zip` —— 回滚因此不必再联网 |
+
+下载走的是第三方插件那套出网层（`core::plugin_host::third_party::net`），
+所以系统代理 / 网关自己的代理配置同样生效。
+
+### 11.4 sha256 与签名
+
+- `sha256` 是**必需的**，本地与远端两条路都要过；它是「远端改了字节」的唯一锚点。
+- `signature`（可选）语义不变：非空就要求包内 `pack.json` 验签通过，详见
+  [§5](#5-签名怎么来)。示例条目故意留空 —— 它们演示链路，不演示发布流程。
+- 注意 `sha256` 只防「归档被换但索引没换」。远端索引与归档一起被换，它拦不住；
+  对外分发仍然要走签名 + 官方构建链路。
+
+### 11.5 缓存与降级
+
+| 项 | 行为 |
+| --- | --- |
+| 缓存 | 成功拉到的目录在内存里缓存 **10 分钟**（`REMOTE_CACHE_TTL_MS`），刷新页面不会重复打远端 |
+| 缓存粒度 | 按 URL 绑定：换 registry 地址立刻失效 |
+| 拉取失败 | **不会让商店报错**：先退回上次成功的缓存（附一行「正在使用缓存」），没有缓存就只用本地 / 内置目录 |
+| 失败提示 | 响应里多一个 `remoteError` 字段，手机端在列表上方显示一行；条目照常可浏览可安装 |
+| 超时 | 5s（`REMOTE_TIMEOUT_MS`），不拖住商店页 |
+| 体积 / 条数 | 目录 ≤ 512 KiB、条目 ≤ 200 条，超出的部分忽略并记日志 |
+| 内置目录 | 只在「本地没有 `index.json` **且** 远端一条都没拿到」时兜底 |
+
+响应形态（`GET /api/plugin-store/catalog`）：
+
+```json
+{
+  "items": [ { "id": "example-hello", "source": "remote", "…": "…" } ],
+  "remoteUrl": "https://raw.githubusercontent.com/…/index.json",
+  "remoteError": "连接 raw.githubusercontent.com 超时（正在使用上次成功拉取的目录缓存）"
+}
+```
+
+`remoteUrl` / `remoteError` 都是**可选**字段，只在有意义时出现。
+
+### 11.6 自建 registry 的最小步骤
+
+1. **准备目录**：任意静态 HTTP(S) 服务即可（GitHub raw、对象存储、Nginx、CDN）。
+   目录结构就是 §1 那张图，去掉 `archives/`（那是网关自己写的）：
+
+   ```
+   <registry>/
+   ├── index.json
+   └── packs/
+       ├── my-plugin-1.0.0.zip
+       └── …
+   ```
+
+2. **算摘要**：
+
+   ```bash
+   sha256sum packs/my-plugin-1.0.0.zip | awk '{print $1}'
+   ```
+
+3. **写条目**：`archive` 建议直接写绝对 `https://` 地址（相对写法也行，按
+   `index.json` 的地址补全）。`permissions` 必须**覆盖**包内 `wasm.json` 的
+   `requires`，少报会被拒装。
+
+4. **指向它**：
+
+   ```bash
+   export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/index.json
+   ```
+
+   或在 `<商店目录>/remote.json` 写 `{"url": "https://registry.example.com/plugin-store/index.json"}`。
+   手机端改不了环境变量，用 `remote.json`（路径见 [§10.2](#102-商店目录在哪app-沙箱内)）。
+
+5. **自检**（本目录的工具对远端形态同样适用）：
+
+   ```bash
+   node platform/plugin-store/validate.mjs platform/plugin-store   # 远端形态：archive 是绝对 URL
+   ```
+
+   然后把网关日志的 tag 调到 `PluginStore`，刷新商店页确认条目出现、`source` 是
+   `remote`、点安装能走完下载 → 校验 → 解包 → 激活。
+
+6. **发布新版本**：只改 `index.json` 里的 `version` / `archive` / `sha256` 三处，
+   等缓存过期（≤10 分钟）或重启网关即可看到。
+
+### 11.7 本仓库的远端目录
+
+`platform/plugin-store/index.json`（**根级**，与 `example/index.json` 不是一个东西）
+就是默认远端源指向的文件，条目指向 `platform/plugin-store/packs/*.zip` 的 raw 地址。
+
+**这两个包只验证链路，不是功能插件**：`plugin.wasm` 是 8 字节空模块，安装会在
+激活阶段的 INIT 握手处失败并回滚（详见 [§7](#7-已知限制示例包能做什么不能做什么)）。
+「点安装 → 下载 → sha256 校验 → 解包 → 权限对账 → 报告明确的失败原因」这条链是通的；
+要装完真能跑，得用插件 SDK 编出真模块替换 `plugin.wasm`。

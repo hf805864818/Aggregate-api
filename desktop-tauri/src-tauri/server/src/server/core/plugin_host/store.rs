@@ -1,4 +1,4 @@
-//! 插件商店（**本地目录**来源）：目录索引、归档校验、安装 / 更新 / 回滚。
+//! 插件商店（**本地目录 + 远端源**）：目录索引、归档校验、安装 / 更新 / 回滚。
 //!
 //! ── 这一层不另写安装实现 ──────────────────────────────────────
 //! 写盘与登记的唯一实现仍是 [`super::packages`]（解包 → 验签 → 版本目录 →
@@ -45,6 +45,32 @@
 //! 说明写在 `summary` / `readme` 里。**文件存在但 `plugins` 为空不回落** ——
 //! 那是用户的明确配置，不能被示例覆盖。
 //!
+//! ── 远端源：三层目录与降级 ──────────────────────────────────
+//! 只有本地目录时，手机端永远看不到任何插件（`{config_dir}` 落在应用沙箱里，
+//! 用户不会预先放一份 `index.json`），商店等于没做完。所以 [`catalog`] 现在
+//! 合并**三层**，优先级从高到低：
+//!
+//!   1. **远端**（[`DEFAULT_REMOTE_INDEX`]，可用 [`REMOTE_INDEX_ENV`] 或
+//!      `{store_dir}/remote.json` 覆盖）：`https://` 上的 `index.json`；
+//!   2. **本地**：`{store_dir}/index.json`；
+//!   3. **内置**：仅当**本地文件不存在**且**远端一条都没拿到**时兜底。
+//!
+//! 同 `id` 以远端为准（远端是发布者的权威副本，本地那份可能是旧的手工副本），
+//! 每条条目都带 `source`（`remote` / `local` / `builtin`）供界面画来源角标。
+//!
+//! 远端**永远不能让商店报错**：拉取失败（离线、超时、404、DNS 解析到私网）时
+//! 退回上一次成功的缓存；没有缓存就只用本地 / 内置，并把原因放进响应里的
+//! `remoteError` 让界面提示一行。成功结果缓存 [`REMOTE_CACHE_TTL_MS`]，
+//! 避免每次刷新都打远端。
+//!
+//! ── 远端归档 ────────────────────────────────────────────────
+//! `archive` 除了「商店目录内的相对路径」，还接受**绝对 `https://` 地址**
+//! （远端目录里的相对写法会按 `index.json` 所在目录补全成绝对地址）。下载走
+//! [`super::third_party::net::fetch_public_bytes`]，因此天然继承那一层的边界：
+//! 只允许 HTTPS、禁止本机 / 私网 / 保留地址、每次跳转都重新校验、按
+//! `Content-Length` 与流式累计双重限长。下载到的字节**仍然强制比对目录登记的
+//! sha256**，通过后写进 `archives/`（回滚点因此不必再联网）。
+//!
 //! ── 目录索引的损坏口径 ──────────────────────────────────────
 //! 缺字段的条目**跳过并记日志**，不影响同目录里其它条目（照
 //! `PackRegistry::load` 的既有取向：配置坏了不该让整页不可用）；`index.json`
@@ -55,6 +81,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
@@ -65,6 +92,41 @@ use super::install::PackSummary;
 
 /// 目录索引的文件名（相对商店目录）。
 const INDEX_FILE: &str = "index.json";
+/// 商店目录内的远端源配置文件（可选）。
+///
+/// ── 为什么是文件而不是 `kv` ─────────────────────────────────
+/// `kv` 的固定键必须登记进 `db::schema::RESERVED_KV_KEYS`，否则
+/// `config::sql::write_conn` 的「删掉新配置里没有的键」会把这一行顺手删掉
+/// （见该函数「删除的边界」那段）—— 用户的 registry 地址会在某次保存 API Key
+/// 之后静默消失。登记那个清单要动 `db/schema.rs`，不属于本切片的改动面，
+/// 所以配置落在商店目录自己的小文件里：与 `index.json` 同处一地，删掉它
+/// 就等于「回到默认远端源」，语义清楚且不牵连配置写入。
+const REMOTE_CONFIG_FILE: &str = "remote.json";
+/// 覆盖远端目录地址的环境变量（空串或 `off` 表示整体关闭远端源）。
+const REMOTE_INDEX_ENV: &str = "AGENT2API_PLUGIN_STORE_REMOTE";
+/// 默认远端目录：本仓库 `main` 分支上的商店目录。
+///
+/// 指 `main` 而不是某个版本 tag，是因为它是**商店自己的目录**，理应独立于
+/// 主程序版本滚动：新增一个插件不该要求用户升级网关。真正要钉住版本的用户
+/// 用 [`REMOTE_INDEX_ENV`] / `remote.json` 指到自己的 tag 或自建 registry。
+const DEFAULT_REMOTE_INDEX: &str =
+    "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/index.json";
+/// 远端目录拉取的超时（毫秒）。商店页在等这一发，5 秒已经够宽。
+const REMOTE_TIMEOUT_MS: u64 = 5_000;
+/// 远端归档下载的超时（毫秒）：24 MiB 上限配慢链路，给足时间。
+const REMOTE_ARCHIVE_TIMEOUT_MS: u64 = 60_000;
+/// 远端目录的体积上限：目录是纯 JSON，512 KiB 足够几百条条目。
+const MAX_REMOTE_INDEX_BYTES: usize = 512 * 1024;
+/// 远端目录一次最多采信多少条条目：防一份超大目录把界面与权限补读打爆。
+const MAX_REMOTE_ENTRIES: usize = 200;
+/// 远端目录的内存缓存有效期（毫秒）。
+///
+/// ── 为什么需要缓存 ──────────────────────────────────────────
+/// 商店页每次刷新、每个条目的权限补读都会走一遍 `catalog()`；不缓存的话，
+/// 一屏列表就能打出几十次远端请求，GitHub raw 那边会先限流。10 分钟是
+/// 「发布新插件后最多等这么久」与「别把远端当本地文件读」之间的折中。
+const REMOTE_CACHE_TTL_MS: i64 = 10 * 60 * 1_000;
+
 /// 内置目录：`{store_dir}/index.json` **不存在**时回落到这一份。
 ///
 /// ── 为什么需要内置目录 ─────────────────────────────────────
@@ -142,21 +204,49 @@ fn archives_dir(id: &str) -> PathBuf {
     store_dir().join(ARCHIVES_DIR).join(id)
 }
 
-/// 把目录里的 `archive` 字段解析成**商店目录内**的绝对路径。
+/// 归档地址解析后的两种形态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveRef {
+    /// 商店目录内的文件（相对写法按商店目录解析，绝对写法也必须落在里面）。
+    Local(PathBuf),
+    /// 绝对 `https://` 地址（远端目录的常态）。
+    Remote(String),
+}
+
+/// 把目录里的 `archive` 字段解析成「本地文件」或「远端地址」。
 ///
-/// ── 为什么必须挡越界 ────────────────────────────────────────
+/// ── 为什么本地必须挡越界 ────────────────────────────────────
 /// `index.json` 是本机文件，但它同样可能在同步盘/共享目录里被换掉。放行任意
 /// 绝对路径等于「商店可以把机器上任何 zip 当成插件装进来」，而安装动作会
 /// 起子进程 —— 这个边界不该由一条字符串决定。所以只接受商店目录内的路径
 /// （相对写法按商店目录解析，绝对写法也必须落在里面）。
-fn archive_path(archive: &str) -> Result<PathBuf, StoreError> {
+///
+/// ── 远端为什么只认 https 且要过公网校验 ─────────────────────
+/// 归档会被解包、落盘、随后由宿主进程加载，等于「远端一改字节，本机就跑新代码」。
+/// 真实性的锚是目录登记里的 `sha256`（下载后强制比对），但**明文 http 会让
+/// 中间人在下载时就换掉字节**，所以只允许 `https`；`file://` / 内网地址 /
+/// 回环地址同样拒绝 —— 它们把一个「远端」请求降级成本机读取，绕过同一条信任链。
+/// 具体判据交给 [`super::third_party::net::validate_public_https_url`]（它已经
+/// 覆盖 localhost / 私网 / 保留 IP / 带账号密码 / 带锚点），避免两处各写一份。
+fn archive_ref(archive: &str) -> Result<ArchiveRef, StoreError> {
     if archive.trim().is_empty() {
         return Err(StoreError::invalid("目录条目的 archive 为空"));
+    }
+    if archive.trim_start().starts_with("//") {
+        // 协议相对地址（`//host/x.zip`）没法保证是 https，直接拒。
+        return Err(StoreError::invalid(format!(
+            "归档地址不能使用协议相对写法（{archive}）：请写成完整的 https:// 地址"
+        )));
+    }
+    if has_url_scheme(archive.trim()) {
+        let parsed = super::third_party::net::validate_public_https_url(archive)
+            .map_err(|error| StoreError::invalid(format!("远端归档地址不可用（{archive}）：{error}")))?;
+        return Ok(ArchiveRef::Remote(parsed.to_string()));
     }
     let raw = Path::new(archive);
     if raw.components().any(|part| matches!(part, Component::ParentDir)) {
         return Err(StoreError::invalid(format!(
-            "归档路径不能包含 ..（{archive}）：插件商店只认商店目录内的归档"
+            "归档路径不能包含 ..（{archive}）：插件商店只认商店目录内的归档或 https:// 地址"
         )));
     }
     let root = absolutely(store_dir());
@@ -164,11 +254,11 @@ fn archive_path(archive: &str) -> Result<PathBuf, StoreError> {
     let candidate = absolutely(candidate);
     if !candidate.starts_with(&root) {
         return Err(StoreError::invalid(format!(
-            "归档路径不在插件商店目录内（{archive}）：请把归档放在 {} 下",
+            "归档路径不在插件商店目录内（{archive}）：请把归档放在 {} 下，或改用 https:// 地址",
             root.display()
         )));
     }
-    Ok(candidate)
+    Ok(ArchiveRef::Local(candidate))
 }
 
 /// `std::path::absolute` 的薄封装：失败时退回原路径（后续 `starts_with` 自会拒绝）。
@@ -178,6 +268,27 @@ fn absolutely(path: PathBuf) -> PathBuf {
 
 // ─── 目录索引 ───────────────────────────────────────────────
 
+/// 一条条目「从哪一层目录来的」。
+///
+/// 三层的存在理由见模块头；界面需要它画来源角标，排障时需要它回答「这个
+/// 插件到底是从远端还是本地那份 `index.json` 读出来的」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatalogSource {
+    Remote,
+    Local,
+    Builtin,
+}
+
+impl CatalogSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
 /// 目录里的一个条目（已通过字段校验）。
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogEntry {
@@ -186,13 +297,19 @@ pub(crate) struct CatalogEntry {
     pub version: String,
     pub summary: String,
     pub readme: String,
-    /// 相对（或落在商店目录内的绝对）归档路径，未经 `archive_path` 解析。
+    /// 归档地址：商店目录内的相对（或落在商店目录内的绝对）路径，
+    /// **或**绝对 `https://` 地址。未经 [`archive_ref`] 解析。
+    ///
+    /// 远端目录里的相对写法在解析时就已经补成绝对地址（相对于 `index.json`
+    /// 所在目录），所以拿到这一层的 `archive` 基本可以直接展示。
     pub archive: String,
     /// 期望的归档 sha256（小写 64 位十六进制）。
     pub sha256: String,
     /// 条目自带的签名声明：有值就要求归档里的 `pack.json` 验签通过。
     pub signature: Option<String>,
     pub permissions: Vec<String>,
+    /// 这条条目来自哪一层目录。
+    pub source: CatalogSource,
 }
 
 fn text_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
@@ -203,15 +320,54 @@ fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// `archive` 是不是一个**带 scheme 的地址**（`https://…`、`ftp://…`）。
+///
+/// 不能交给 `url::Url::parse` 判：Windows 盘符（`C:/packs/a.zip`）会被它认成
+/// `c:` 这个 scheme，于是「本地路径」被误判成远端地址。这里只认字面量
+/// `scheme://`，盘符与相对路径都落回本地分支。
+fn has_url_scheme(value: &str) -> bool {
+    let Some(position) = value.find("://") else { return false };
+    let scheme = &value[..position];
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+/// 远端目录里的 `archive` → 绝对 `https` 地址。
+///
+/// 远端目录是「发布者写在仓库里的文件」，它没法知道别人会从哪个镜像地址读它，
+/// 所以相对写法必须以 `index.json` 自己的地址为基准补全（`packs/x.zip` →
+/// `https://…/plugin-store/packs/x.zip`）。已经是绝对地址的原样保留。
+///
+/// 补不成 `https` 就返回 `None`（调用方跳过这条条目）：`file://` / `http://`
+/// 在远端目录里出现只可能是写错或被篡改，让它进到列表里等于给用户一个
+/// 点了就失败、或者点了就降级成本机读取的条目。
+fn resolve_archive_against(base: &url::Url, archive: &str) -> Option<String> {
+    let trimmed = archive.trim();
+    let resolved = if has_url_scheme(trimmed) {
+        url::Url::parse(trimmed).ok()?
+    } else {
+        base.join(trimmed).ok()?
+    };
+    (resolved.scheme() == "https").then(|| resolved.to_string())
+}
+
 /// 一条目录条目 → 结构；缺必需字段返回 `None`（调用方跳过，不 panic）。
 ///
 /// 必需字段：`id` / `version` / `archive` / `sha256`。其余（name / summary /
 /// readme / signature / permissions）缺失时取安全默认值。
-fn entry_from_value(value: &Value) -> Option<CatalogEntry> {
+///
+/// `base` 给定时（只在远端目录这一层）把相对的 `archive` 补成绝对地址；
+/// 补不出来的条目**跳过**（远端给了个拿不到的地址，比装的时候才失败更好）。
+fn entry_from_value(
+    value: &Value,
+    source: CatalogSource,
+    base: Option<&url::Url>,
+) -> Option<CatalogEntry> {
     let object = value.as_object()?;
     let id = text_field(object, "id")?;
     let version = text_field(object, "version")?;
-    let archive = text_field(object, "archive")?;
+    let raw_archive = text_field(object, "archive")?;
     let sha256 = text_field(object, "sha256")?.to_ascii_lowercase();
     if !is_sha256_hex(&sha256) {
         logging::log(
@@ -230,6 +386,19 @@ fn entry_from_value(value: &Value) -> Option<CatalogEntry> {
         logging::log("PluginStore", &format!("目录条目 id「{id}」不合法（只允许小写字母/数字/连字符），已跳过"));
         return None;
     }
+    let archive = match base {
+        Some(base) => match resolve_archive_against(base, &raw_archive) {
+            Some(archive) => archive,
+            None => {
+                logging::log(
+                    "PluginStore",
+                    &format!("目录条目「{id}」的 archive（{raw_archive}）无法相对远端目录补成 https 地址，已跳过"),
+                );
+                return None;
+            }
+        },
+        None => raw_archive,
+    };
     let permissions = object
         .get("permissions")
         .and_then(Value::as_array)
@@ -245,6 +414,7 @@ fn entry_from_value(value: &Value) -> Option<CatalogEntry> {
         version,
         archive,
         sha256,
+        source,
     })
 }
 
@@ -256,9 +426,14 @@ static BUILTIN_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// 解析一份目录 JSON 文本。损坏 / 缺 `plugins` 一律按空目录处理（只记日志）。
 ///
-/// `origin` 只用于日志：文件路径与「内置目录」在这里的区分对调用方没意义，
-/// 但排障时要知道读的是哪一份。
-fn parse_catalog(text: &str, origin: &str) -> Vec<CatalogEntry> {
+/// `origin` 只用于日志：文件路径与「远端目录」「内置目录」在这里的区分对调用方
+/// 没意义，但排障时要知道读的是哪一份。`base` 只在远端那一层给。
+fn parse_catalog(
+    text: &str,
+    origin: &str,
+    source: CatalogSource,
+    base: Option<&url::Url>,
+) -> Vec<CatalogEntry> {
     let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
@@ -274,7 +449,7 @@ fn parse_catalog(text: &str, origin: &str) -> Vec<CatalogEntry> {
     let mut out = Vec::new();
     let mut skipped = 0usize;
     for item in items {
-        match entry_from_value(item) {
+        match entry_from_value(item, source, base) {
             Some(entry) if seen.insert(entry.id.clone()) => out.push(entry),
             Some(entry) => {
                 skipped += 1;
@@ -284,56 +459,360 @@ fn parse_catalog(text: &str, origin: &str) -> Vec<CatalogEntry> {
         }
     }
     if skipped > 0 {
-        logging::log("PluginStore", &format!("目录里有 {skipped} 条条目缺字段或不合法，已跳过"));
+        logging::log("PluginStore", &format!("{origin}里有 {skipped} 条条目缺字段或不合法，已跳过"));
     }
     out
 }
 
-/// 内置目录的条目（`{store_dir}/index.json` 不存在时用）。
+/// 内置目录的条目（本地文件不存在、远端也没拿到东西时才用）。
 ///
 /// 内置 JSON 解析失败只可能是编译产物坏了（单测 `builtin_entries_parse_like_a_real_catalog`
 /// 守这条），但这里仍按「空目录 + 日志」处理 —— 目录解析的老口径。
 fn builtin_catalog() -> Vec<CatalogEntry> {
-    parse_catalog(BUILTIN_CATALOG_JSON, "内置目录")
+    parse_catalog(BUILTIN_CATALOG_JSON, "内置目录", CatalogSource::Builtin, None)
 }
 
-/// 读整个目录。
+// ─── 远端目录源 ─────────────────────────────────────────────
+
+/// 配置值里表示「整体关闭远端源」的字面量。
+const REMOTE_OFF_VALUES: &[&str] = &["", "off", "none", "disabled", "false", "0"];
+
+/// 把一处配置值解释成「启用 / 关闭」。
 ///
-/// 三态（**顺序就是优先级**）：
-///   1. `index.json` 不存在 → **内置目录**（手机端第一次打开商店靠这一档）；
-///   2. 文件存在但为空目录（`plugins: []`）→ 如实返回空列表，**不**回落内置；
-///   3. 文件损坏 / 缺 `plugins` / 读失败 → 空目录 + 日志（既有口径，不变）。
+/// 空串与 `off` 这类取值都要能表达「我就只要本地目录」：离线部署、内网环境、
+/// 以及**单测**都需要这一档。返回 `None` = 关闭。
+fn parse_remote_setting(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    if REMOTE_OFF_VALUES.contains(&lowered.as_str()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// 默认远端目录地址。
 ///
-/// 第 2 条是必须的：用户明确写了「没有插件」时，塞一份示例条目进去等于改写他的
-/// 配置；内置目录只在**没有配置**时兜底。
-pub(crate) fn catalog() -> Vec<CatalogEntry> {
+/// ── 单测里恒为 `None` ───────────────────────────────────────
+/// 默认值会让每一条目录用例都去打一次公网：CI 无外网时用例随机失败，有外网时
+/// 又把测试变成网络探测。远端行为由 [`fetch_remote_at`]（纯函数，注入 fetcher）
+/// 与 [`merge_layers`]（纯函数）覆盖，不需要真实网络。
+fn default_remote_index() -> Option<&'static str> {
+    if cfg!(test) {
+        None
+    } else {
+        Some(DEFAULT_REMOTE_INDEX)
+    }
+}
+
+/// `{store_dir}/remote.json` 里的远端地址。
+///
+/// 三层返回值的区别很重要（少了中间那层，用户写 `"off"` 会被默认值顶掉）：
+///   · `None` —— **没有配置**（文件不存在 / 读不懂 / 没有 `url` 字段）→ 用默认值；
+///   · `Some(None)` —— **显式关闭**（`"off"` 之类）→ 远端源整体关掉；
+///   · `Some(Some(url))` —— 指定地址。
+///
+/// 两种写法都认：`{"url": "https://…"}` 与整份文件就是一个 JSON 字符串。
+/// 文件坏了只记一次日志并按「没有配置」处理 —— 一个手改坏的小文件不该让商店报错。
+fn configured_remote_file() -> Option<Option<String>> {
+    let path = store_dir().join(REMOTE_CONFIG_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            logging::log("PluginStore", &format!("读不到远端源配置（{}）：{error}", path.display()));
+            return None;
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            logging::log(
+                "PluginStore",
+                &format!("远端源配置（{}）不是合法 JSON，按未配置处理：{error}", path.display()),
+            );
+            return None;
+        }
+    };
+    let raw = parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.as_str())?;
+    Some(parse_remote_setting(raw))
+}
+
+/// 最终生效的远端目录地址：**环境变量 > `remote.json` > 默认值**。
+///
+/// 环境变量排第一是为了「临时换个镜像试试」不必动文件；它与 `remote.json` 的
+/// 差别是「设了就完全接管」—— 环境变量写成 `off` 时不会再去读文件，否则运维
+/// 想临时关掉远端源还得先把配置文件删了。`None` 表示远端源关闭。
+fn remote_registry_url() -> Option<String> {
+    if let Ok(value) = std::env::var(REMOTE_INDEX_ENV) {
+        return parse_remote_setting(&value);
+    }
+    match configured_remote_file() {
+        Some(setting) => setting,
+        None => default_remote_index().map(str::to_string),
+    }
+}
+
+/// 一次远端拉取的结果（**不碰缓存**，便于单测直接喂 fetcher）。
+#[derive(Clone, Debug, Default)]
+struct RemoteFetch {
+    entries: Vec<CatalogEntry>,
+    error: Option<String>,
+}
+
+/// 最近一次成功的远端快照。
+#[derive(Clone, Debug)]
+struct RemoteCacheEntry {
+    url: String,
+    entries: Vec<CatalogEntry>,
+    fetched_at_ms: i64,
+}
+
+/// 远端目录的内存缓存。
+///
+/// 只用一把 `std::sync::Mutex` 而不是 `tokio::sync::Mutex`：临界区里没有
+/// `await`（取值 / 放值都是克隆与赋值），用异步锁反而会把「持有锁」和
+/// 「等网络」搅在一起。锁中毒（持锁线程 panic）当作「没有缓存」——缓存是
+/// 加速项，不是事实来源，丢掉它只是多打一次远端。
+static REMOTE_CACHE: Mutex<Option<RemoteCacheEntry>> = Mutex::new(None);
+
+fn cache_read(url: &str) -> Option<RemoteCacheEntry> {
+    match REMOTE_CACHE.lock() {
+        Ok(guard) => guard.as_ref().filter(|entry| entry.url == url).cloned(),
+        Err(_) => None,
+    }
+}
+
+fn cache_write(url: &str, entries: Vec<CatalogEntry>) {
+    if let Ok(mut guard) = REMOTE_CACHE.lock() {
+        *guard = Some(RemoteCacheEntry {
+            url: url.to_string(),
+            entries,
+            fetched_at_ms: logging::now_ms(),
+        });
+    }
+}
+
+/// 清掉远端缓存（换 registry 地址 / 单测之间隔离时用）。
+///
+/// 生产路径上没有调用点：地址变了由 [`cache_read`] 的 URL 绑定自然失效。留着
+/// 它是给排障与单测用的显式复位口，所以 release 档允许它「没人调」。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn clear_remote_cache() {
+    if let Ok(mut guard) = REMOTE_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+fn cache_fresh(entry: &RemoteCacheEntry, now_ms: i64) -> bool {
+    // 时钟回拨（`now` 比 `fetched_at` 小）时按过期处理：宁可多拉一次，也不要在
+    // 回拨后的整段时间里一直用旧目录。
+    if now_ms < entry.fetched_at_ms {
+        return false;
+    }
+    now_ms - entry.fetched_at_ms < REMOTE_CACHE_TTL_MS
+}
+
+/// 拉一次远端目录并解析。`fetch` 是注入点：生产传
+/// [`super::third_party::net::fetch_public_bytes`]，单测传假 fetcher。
+///
+/// 这个函数只负责「拿字节 → 解析 → 归类错误」，**不读写缓存**；降级策略在
+/// [`remote_layer`] 里，这样两件事都能单独测。
+async fn fetch_remote_at<F, Fut>(url: &str, fetch: F) -> RemoteFetch
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let bytes = match fetch(url.to_string()).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return RemoteFetch { entries: Vec::new(), error: Some(error) };
+        }
+    };
+    if bytes.is_empty() {
+        return RemoteFetch {
+            entries: Vec::new(),
+            error: Some("远端目录是空响应".to_string()),
+        };
+    }
+    if bytes.len() > MAX_REMOTE_INDEX_BYTES {
+        return RemoteFetch {
+            entries: Vec::new(),
+            error: Some(format!(
+                "远端目录超过 {} KiB 上限（{} 字节）",
+                MAX_REMOTE_INDEX_BYTES / 1024,
+                bytes.len()
+            )),
+        };
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return RemoteFetch {
+                entries: Vec::new(),
+                error: Some("远端目录不是合法的 UTF-8 文本".to_string()),
+            };
+        }
+    };
+    let base = url::Url::parse(url).ok();
+    let mut entries = parse_catalog(text, &format!("远端目录（{url}）"), CatalogSource::Remote, base.as_ref());
+    if entries.len() > MAX_REMOTE_ENTRIES {
+        logging::log(
+            "PluginStore",
+            &format!(
+                "远端目录有 {} 条条目，超过 {} 条上限，多出的已忽略",
+                entries.len(),
+                MAX_REMOTE_ENTRIES
+            ),
+        );
+        entries.truncate(MAX_REMOTE_ENTRIES);
+    }
+    RemoteFetch { entries, error: None }
+}
+
+/// 远端那一层的条目 + 失败原因。
+///
+/// 降级顺序（模块头那条「远端永远不能让商店报错」的落实）：
+///   · 缓存新鲜 → 直接用，不发请求；
+///   · 拉取成功 → 写缓存；
+///   · 拉取失败但**有旧缓存** → 用旧条目 + 带上错误（界面提示「目录可能不是最新的」）；
+///   · 拉取失败且无缓存 → 空条目 + 带上错误（商店退化成「本地 + 内置」）。
+async fn remote_layer() -> (Vec<CatalogEntry>, Option<String>, Option<String>) {
+    let Some(url) = remote_registry_url() else {
+        return (Vec::new(), None, None);
+    };
+    let cached = cache_read(&url);
+    if let Some(hit) = cached.as_ref().filter(|hit| cache_fresh(*hit, logging::now_ms())) {
+        return (hit.entries.clone(), None, Some(url));
+    }
+    let outcome = fetch_remote_at(&url, |target| async move {
+        super::third_party::net::fetch_public_bytes(
+            &target,
+            "application/json",
+            MAX_REMOTE_INDEX_BYTES,
+            REMOTE_TIMEOUT_MS,
+        )
+        .await
+        // 目录只要字节：`content_type` 是给第三方插件图标那类调用方用的，
+        // 这里判断的是 JSON 正文本身，不看头。
+        .map(|(bytes, _content_type)| bytes)
+    })
+    .await;
+    match outcome.error {
+        None => {
+            cache_write(&url, outcome.entries.clone());
+            (outcome.entries, None, Some(url))
+        }
+        Some(error) => {
+            logging::log("PluginStore", &format!("远端目录拉取失败（{url}）：{error}"));
+            match cached {
+                Some(stale) => {
+                    // 带上「用了旧缓存」这件事：否则用户看到的是「远端源不可用」
+                    // 却在列表里看到远端的插件，两句自相矛盾。
+                    let notice = format!("{error}（正在使用上次成功拉取的目录缓存）");
+                    (stale.entries, Some(notice), Some(url))
+                }
+                None => (Vec::new(), Some(error), Some(url)),
+            }
+        }
+    }
+}
+
+/// 合并三层目录：同 `id` 保留**先出现**的那条（参数顺序即优先级）。
+///
+/// 顺序由 [`catalog`] 决定（远端 → 本地 → 内置）；这里不做「哪层更权威」的
+/// 判断，只负责去重，因此可以直接对着单测跑。
+fn merge_layers(layers: &[(CatalogSource, Vec<CatalogEntry>)]) -> Vec<CatalogEntry> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<CatalogEntry> = Vec::new();
+    for (source, entries) in layers {
+        for entry in entries {
+            if seen.insert(entry.id.clone()) {
+                let mut entry = entry.clone();
+                // `source` 以「这条实际来自哪一层」为准：远端条目即使和本地同名，
+                // 留下的也是远端那条（含它的 archive / sha256）。
+                entry.source = *source;
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+/// 本地目录这一层。`None` = 索引文件**不存在**（与「存在但为空」区分）。
+///
+/// 读失败（权限、坏链接）按空目录处理：既有口径，不回落内置 —— 一个读不了的
+/// 文件不能当成「没配置」。
+fn local_layer() -> Option<Vec<CatalogEntry>> {
     let path = index_path();
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            logging::log("PluginStore", &format!("读不到目录索引（{}）：{error}", path.display()));
+            return Some(Vec::new());
+        }
+    };
+    Some(parse_catalog(
+        &text,
+        &format!("目录索引（{}）", path.display()),
+        CatalogSource::Local,
+        None,
+    ))
+}
+
+/// 合并后的目录快照。
+pub(crate) struct CatalogSnapshot {
+    pub entries: Vec<CatalogEntry>,
+    /// 远端这一跳的失败原因（成功时为 `None`）。
+    pub remote_error: Option<String>,
+    /// 当前生效的远端地址（远端源整体关闭时为 `None`）。
+    pub remote_url: Option<String>,
+}
+
+/// 读整个目录：**远端 → 本地 → 内置**，同 `id` 以远端为准。
+///
+/// 三层各自的缺席口径见 [`remote_layer`] / [`local_layer`] / [`builtin_catalog`]：
+///   · 本地 `index.json` 不存在 → 用内置兜底（手机端第一次打开商店靠这一档）；
+///   · 本地文件存在但 `plugins: []` → 用户的明确配置，**不**塞内置条目；
+///   · 本地文件读不懂 → 空目录 + 日志（既有口径，不变）；
+///   · 远端拉不到 → 旧缓存 / 本地 / 内置，并把原因带在 `remote_error` 里。
+///
+/// 内置只在「本地没文件 **且** 远端一条都没拿到」时出现：远端已经给出真目录时，
+/// 再混进两条装不上的示例条目只会让人以为商店里有一半是坏的。
+pub(crate) async fn catalog() -> CatalogSnapshot {
+    let (remote_entries, remote_error, remote_url) = remote_layer().await;
+    let local = local_layer();
+    let builtin = match (&local, remote_entries.is_empty()) {
+        (None, true) => {
             if !BUILTIN_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
                 logging::log(
                     "PluginStore",
                     &format!(
-                        "目录索引不存在（{}），回落到内置目录：只展示示例条目，装包需放进 {}/packs/",
-                        path.display(),
+                        "本地目录索引不存在（{}）且远端没有可用目录，回落到内置目录：只展示示例条目，装包需放进 {}/packs/ 或用远端源",
+                        index_path().display(),
                         store_dir().display()
                     ),
                 );
             }
-            return builtin_catalog();
+            builtin_catalog()
         }
-        Err(error) => {
-            logging::log("PluginStore", &format!("读不到目录索引（{}）：{error}", path.display()));
-            return Vec::new();
-        }
+        _ => Vec::new(),
     };
-    parse_catalog(&text, &format!("目录索引（{}）", path.display()))
+    let local_entries = local.unwrap_or_default();
+    let entries = merge_layers(&[
+        (CatalogSource::Remote, remote_entries),
+        (CatalogSource::Local, local_entries),
+        (CatalogSource::Builtin, builtin),
+    ]);
+    CatalogSnapshot { entries, remote_error, remote_url }
 }
 
 /// 按 id 找一条。找不到即 404（**目录里没有**这个包）。
-pub(crate) fn find(id: &str) -> Option<CatalogEntry> {
-    catalog().into_iter().find(|entry| entry.id == id)
+pub(crate) async fn find(id: &str) -> Option<CatalogEntry> {
+    catalog().await.entries.into_iter().find(|entry| entry.id == id)
 }
 
 // ─── 已装状态（以磁盘为准）──────────────────────────────────
@@ -423,8 +902,9 @@ fn item_json(entry: &CatalogEntry, packs: &[PackSummary]) -> Value {
         "installedVersion": status.version,
         "updateAvailable": has_update,
         "verified": status.verified,
-        // 本切片只有 local 目录来源；将来加远端源时这里会出现其它取值。
-        "source": "local",
+        // 条目来自哪一层目录：`remote` / `local` / `builtin`（见 `CatalogSource`）。
+        // 界面据此画来源角标，排障时也能一眼看出「这条是远端来的还是本机的」。
+        "source": entry.source.as_str(),
         // 已安装时来自包内清单，未安装时退目录条目；`permissionsUnverified` 见
         // [`installed_permissions`] 的说明。
         "permissions": permissions,
@@ -432,16 +912,29 @@ fn item_json(entry: &CatalogEntry, packs: &[PackSummary]) -> Value {
     })
 }
 
-/// `GET /api/plugin-store/catalog` 的 data：`{ items: [...] }`。
-pub(crate) fn catalog_json() -> Value {
+/// `GET /api/plugin-store/catalog` 的 data：`{ items: [...] }`（可带远端提示）。
+///
+/// `remoteError` / `remoteUrl` 只在有意义时出现：
+///   · `remoteError` —— 远端这一跳失败（离线 / 超时 / 404 / 地址被拒）。界面把它
+///     显示成一行提示，**不是**错误态：目录本身照样可用（本地 + 内置 + 旧缓存）。
+///   · `remoteUrl` —— 当前生效的远端地址，排障时用来回答「到底在拉哪个目录」。
+pub(crate) async fn catalog_json() -> Value {
     let packs = super::list_packs();
-    let items: Vec<Value> = catalog().iter().map(|entry| item_json(entry, &packs)).collect();
-    json!({ "items": items })
+    let snapshot = catalog().await;
+    let items: Vec<Value> = snapshot.entries.iter().map(|entry| item_json(entry, &packs)).collect();
+    let mut body = json!({ "items": items });
+    if let Some(url) = snapshot.remote_url {
+        body["remoteUrl"] = json!(url);
+    }
+    if let Some(error) = snapshot.remote_error {
+        body["remoteError"] = json!(error);
+    }
+    body
 }
 
 /// `GET /api/plugin-store/{id}` 的 data。目录里没有 → 404。
-pub(crate) fn detail_json(id: &str) -> Result<Value, StoreError> {
-    let entry = find(id).ok_or_else(|| {
+pub(crate) async fn detail_json(id: &str) -> Result<Value, StoreError> {
+    let entry = find(id).await.ok_or_else(|| {
         StoreError::not_found(format!("插件商店里没有这个插件：{id}"))
     })?;
     let packs = super::list_packs();
@@ -458,6 +951,8 @@ pub(crate) fn detail_json(id: &str) -> Result<Value, StoreError> {
         "installedVersion": status.version,
         "updateAvailable": has_update,
         "verified": status.verified,
+        // 与目录接口同口径：详情也带来源，界面在详情页不必回查列表。
+        "source": entry.source.as_str(),
         // 权限以包内清单为准（S3-04）：目录条目可以低报，界面角标不能跟着低报。
         "permissions": permissions,
         "permissionsUnverified": unverified,
@@ -592,17 +1087,55 @@ fn read_archive_file(path: &Path) -> Result<Vec<u8>, StoreError> {
     })
 }
 
-fn read_archive(entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
-    let path = archive_path(&entry.archive)?;
-    let bytes = read_archive_file(&path)?;
-    let actual = super::install::sha256_hex(&bytes);
+/// 比对归档字节与目录登记的 `sha256`（本地与远端两条路共用）。
+fn verify_archive_digest(entry: &CatalogEntry, bytes: &[u8]) -> Result<(), StoreError> {
+    let actual = super::install::sha256_hex(bytes);
     if actual != entry.sha256 {
         return Err(StoreError::invalid(format!(
             "归档 sha256 与目录登记不一致：目录登记 {}，实际 {}。已拒绝安装，磁盘上没有写入任何文件。",
             entry.sha256, actual
         )));
     }
-    Ok(bytes)
+    Ok(())
+}
+
+/// 取归档字节：本地直接读，远端下载 + 校验 + 落盘到 `archives/`。
+///
+/// ── 远端下载为什么在这里落盘 ────────────────────────────────
+/// 装成功之后 `archives/{id}/{version}.zip` 就是回滚的唯一来源（见 [`cache_archive`]）。
+/// 远端归档如果不落，回滚时就得再联网 —— 而「远端此刻不可达」恰恰是最需要
+/// 回滚的场景之一。所以下载并**校验通过之后**立刻写进缓存，后续流程与本机
+/// 归档完全一致。
+///
+/// ── 校验顺序 ────────────────────────────────────────────────
+/// 先验后写：校验不过的字节一个字节都不落盘（与本地那条路的「校验失败连解包
+/// 都不做」同一取向）。
+async fn read_archive(entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
+    match archive_ref(&entry.archive)? {
+        ArchiveRef::Local(path) => {
+            let bytes = read_archive_file(&path)?;
+            verify_archive_digest(entry, &bytes)?;
+            Ok(bytes)
+        }
+        ArchiveRef::Remote(url) => {
+            let (bytes, _) = super::third_party::net::fetch_public_bytes(
+                &url,
+                "application/octet-stream",
+                super::packages::MAX_PACK_BYTES,
+                REMOTE_ARCHIVE_TIMEOUT_MS,
+            )
+            .await
+            .map_err(|error| {
+                StoreError::invalid(format!(
+                    "下载远端归档失败（{}）：{error}。已拒绝安装，磁盘上没有写入任何文件。",
+                    entry.archive
+                ))
+            })?;
+            verify_archive_digest(entry, &bytes)?;
+            cache_archive(&entry.id, &entry.version, &bytes);
+            Ok(bytes)
+        }
+    }
 }
 
 /// 把**已验过摘要**的归档复制一份到缓存目录，供回滚使用。失败只记日志。
@@ -626,15 +1159,16 @@ fn cache_archive(id: &str, version: &str, bytes: &[u8]) {
 /// 取回滚用的归档字节：先看缓存，再看目录里有没有同版本的条目。
 ///
 /// 缓存与目录两条路都走 [`read_archive_file`] 的上限检查：回滚归档和安装归档
-/// 一样是外部可写的文件，不能在 `fs::read` 里先吃满内存。
-fn rollback_archive(id: &str, version: &str) -> Option<Vec<u8>> {
+/// 一样是外部可写的文件，不能在 `fs::read` 里先吃满内存。目录那条路可能落到
+/// 远端归档（见 [`read_archive`]），所以这个函数是异步的。
+async fn rollback_archive(id: &str, version: &str) -> Option<Vec<u8>> {
     let cached = archives_dir(id).join(format!("{version}.zip"));
     if let Ok(bytes) = read_archive_file(&cached) {
         return Some(bytes);
     }
-    let entry = find(id)?;
+    let entry = find(id).await?;
     if entry.version == version {
-        return read_archive(&entry).ok();
+        return read_archive(&entry).await.ok();
     }
     None
 }
@@ -763,7 +1297,7 @@ async fn install_entry(
     db: Option<&Db>,
     mode: ApplyMode,
 ) -> Result<String, StoreError> {
-    let bytes = read_archive(entry)?;
+    let bytes = read_archive(entry).await?;
     // `read_archive` 内部已经算过一次 sha256（用来比对目录登记值），这里再算
     // 一次留给安装记录：一次安装只多一次内存哈希，换来回滚时**不必**依赖目录
     // 条目 —— 目录升级 / 下架之后，记录里的这份摘要就是唯一的基准。
@@ -793,7 +1327,9 @@ async fn install_entry(
             previous_version: previous,
             installed_at: logging::now_ms(),
             verified: signed,
-            source: "local".to_string(),
+            // 记下这一版从哪一层目录装的（`remote` / `local` / `builtin`）：
+            // 排障时要能回答「同一版本为什么两台的来源不一样」。
+            source: entry.source.as_str().to_string(),
             archive_sha256: rollback_digest,
         },
     );
@@ -810,7 +1346,7 @@ pub(crate) async fn install(
     db: Option<&Db>,
     mode: ApplyMode,
 ) -> Result<String, StoreError> {
-    let entry = find(id).ok_or_else(|| StoreError::not_found(format!("插件商店里没有这个插件：{id}")))?;
+    let entry = find(id).await.ok_or_else(|| StoreError::not_found(format!("插件商店里没有这个插件：{id}")))?;
     if let Some(version) = requested_version.map(str::trim).filter(|v| !v.is_empty()) {
         if version != entry.version {
             return Err(StoreError::conflict(format!(
@@ -832,7 +1368,7 @@ pub(crate) async fn install(
 
 /// `POST /api/plugin-store/{id}/update`：只接受**严格更新**的版本。
 pub(crate) async fn update(id: &str, db: Option<&Db>, mode: ApplyMode) -> Result<String, StoreError> {
-    let entry = find(id).ok_or_else(|| StoreError::not_found(format!("插件商店里没有这个插件：{id}")))?;
+    let entry = find(id).await.ok_or_else(|| StoreError::not_found(format!("插件商店里没有这个插件：{id}")))?;
     let status = installed_status(id);
     if !status.installed {
         return Err(StoreError::conflict(format!(
@@ -874,7 +1410,7 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
             saved.version
         )));
     }
-    let bytes = rollback_archive(id, &target).ok_or_else(|| {
+    let bytes = rollback_archive(id, &target).await.ok_or_else(|| {
         StoreError::conflict(format!(
             "回滚点归档不可用（{id} {target}）：缓存已被清理，请重新安装该版本。"
         ))
@@ -890,7 +1426,7 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
     //   3. 两者都没有：没有可核对的外部期望值，只能要求归档带有效签名
     //      （校验不过就 409，不静默放行未签名包）。
     let actual = super::install::sha256_hex(&bytes);
-    let entry = find(id);
+    let entry = find(id).await;
     let target_entry = entry.as_ref().filter(|entry| entry.version == target);
     let recorded = saved.archive_sha256.trim();
     let baseline = if !recorded.is_empty() {
@@ -959,7 +1495,13 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
             previous_version: String::new(),
             installed_at: logging::now_ms(),
             verified: signed,
-            source: "local".to_string(),
+            // 回滚装回的那一版从哪一层目录来：目录里已不再登记它时只能写 `local`
+            // （记录只供排障展示，回滚判据不看这一列）。
+            source: entry
+                .as_ref()
+                .map(|entry| entry.source.as_str())
+                .unwrap_or("local")
+                .to_string(),
             archive_sha256: actual,
         },
     );
@@ -968,7 +1510,7 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
 
 /// `DELETE /api/plugin-store/{id}`：卸载并清掉记录与归档缓存。
 pub(crate) async fn remove(id: &str, db: Option<&Db>) -> Result<(), StoreError> {
-    let in_catalog = find(id).is_some();
+    let in_catalog = find(id).await.is_some();
     // 卸载判据是**注册表**，不是 `installed`（后者还要求入口文件存在）。否则
     // 入口文件被外部删掉时，`installed == false` 会让卸载变成「返回 200 但
     // 注册表原样留着」的静默空操作（S3-06）。
@@ -1486,8 +2028,11 @@ mod tests {
             sha256: "0".repeat(64),
             signature: None,
             permissions: Vec::new(),
+            source: CatalogSource::Local,
         };
-        let error = read_archive(&entry).expect_err("超过上限的归档必须在读入前被拒");
+        let error = crate::test_support::runtime()
+            .block_on(async { read_archive(&entry).await })
+            .expect_err("超过上限的归档必须在读入前被拒");
         assert_eq!(error.status, 400, "超限属于校验失败: {}", error.message);
         assert!(error.message.contains("上限"), "错误要说明大小上限: {}", error.message);
         let _ = std::fs::remove_file(&path);
@@ -1507,9 +2052,10 @@ mod tests {
     #[test]
     fn unknown_id_is_not_found() {
         let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-missing");
-        let detail = detail_json("no-such-plugin");
+        let runtime = crate::test_support::runtime();
+        let detail = runtime.block_on(async { detail_json("no-such-plugin").await });
         assert_eq!(detail.expect_err("目录里没有必须 404").status, 404);
-        let outcome = crate::test_support::runtime().block_on(async {
+        let outcome = runtime.block_on(async {
             install("no-such-plugin", None, Some(&db), ApplyMode::RegistryOnly).await
         });
         assert_eq!(outcome.expect_err("目录里没有必须 404").status, 404);
@@ -1546,14 +2092,23 @@ mod tests {
         });
         std::fs::write(index_path(), serde_json::to_string(&index).unwrap()).expect("写索引");
 
-        let entries = catalog();
+        let runtime = crate::test_support::runtime();
+        let entries = runtime.block_on(async { catalog().await }).entries;
         assert_eq!(entries.len(), 1, "只应留下一条合法条目");
         assert_eq!(entries[0].id, "fine");
-        assert!(find("broken-missing").is_none(), "缺字段的条目不能被当成存在");
-        assert!(detail_json("broken-missing").is_err(), "缺字段条目的详情要 404 而不是 panic");
+        assert_eq!(entries[0].source, CatalogSource::Local, "本地文件读出来的条目要标 local");
+        assert!(
+            runtime.block_on(async { find("broken-missing").await }).is_none(),
+            "缺字段的条目不能被当成存在"
+        );
+        assert!(
+            runtime.block_on(async { detail_json("broken-missing").await }).is_err(),
+            "缺字段条目的详情要 404 而不是 panic"
+        );
         // 目录响应照样能出（空 items 也是合法响应）
-        let body = catalog_json();
+        let body = runtime.block_on(async { catalog_json().await });
         assert!(body["items"].is_array());
+        assert!(body.get("remoteError").is_none(), "远端源关闭时不该出现 remoteError");
     }
 
     #[test]
@@ -1562,10 +2117,17 @@ mod tests {
         std::fs::create_dir_all(&root).expect("建商店目录");
         // 「索引不存在」走内置目录，见 catalog_falls_back_to_builtin_when_file_is_missing；
         // 这条只守「文件在但读不懂」的老口径：坏配置退化成空商店，不是 500。
+        let runtime = crate::test_support::runtime();
         std::fs::write(index_path(), "{ this is not json").expect("写坏索引");
-        assert!(catalog().is_empty(), "坏索引 = 空目录（不是 panic / 500）");
+        assert!(
+            runtime.block_on(async { catalog().await }).entries.is_empty(),
+            "坏索引 = 空目录（不是 panic / 500）"
+        );
         std::fs::write(index_path(), "{\"plugins\": 42}").expect("写错形状");
-        assert!(catalog().is_empty(), "plugins 不是数组 = 空目录");
+        assert!(
+            runtime.block_on(async { catalog().await }).entries.is_empty(),
+            "plugins 不是数组 = 空目录"
+        );
     }
 
     #[test]
@@ -1580,8 +2142,11 @@ mod tests {
             sha256: "0".repeat(64),
             signature: None,
             permissions: Vec::new(),
+            source: CatalogSource::Local,
         };
-        let error = read_archive(&entry).expect_err("越界归档必须被拒");
+        let error = crate::test_support::runtime()
+            .block_on(async { read_archive(&entry).await })
+            .expect_err("越界归档必须被拒");
         assert_eq!(error.status, 400);
         assert!(error.message.contains(".."), "错误要指出越界: {}", error.message);
     }
@@ -1646,7 +2211,10 @@ mod tests {
         let id = "store-perm-detail-catalog";
         seed_permissions_store(id, "1.0.0", &["http.v1"], &["http.v1", "settings.v1"]);
 
-        let detail = detail_json(id).expect("目录里有条目，详情应可读");
+        let runtime = crate::test_support::runtime();
+        let detail = runtime
+            .block_on(async { detail_json(id).await })
+            .expect("目录里有条目，详情应可读");
 
         assert_eq!(detail["installed"], json!(false));
         assert_eq!(
@@ -1655,6 +2223,7 @@ mod tests {
             "没装时包内清单还不存在，只能转述目录条目"
         );
         assert_eq!(detail["permissionsUnverified"], json!(false), "没装不算核对失败");
+        assert_eq!(detail["source"], json!("local"), "本地目录条目在详情里也要标来源");
     }
 
     #[test]
@@ -1664,11 +2233,14 @@ mod tests {
         seed_permissions_store(id, "1.0.0", &["http.v1"], &["http.v1", "settings.v1"]);
         let (db, _guard) =
             crate::server::db::test_temp::TempDb::open("plugin-store-perm-detail-pack");
-        crate::test_support::runtime()
+        let runtime = crate::test_support::runtime();
+        runtime
             .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
             .expect("多报应允许安装");
 
-        let detail = detail_json(id).expect("装完之后详情应可读");
+        let detail = runtime
+            .block_on(async { detail_json(id).await })
+            .expect("装完之后详情应可读");
 
         assert_eq!(detail["installed"], json!(true));
         assert_eq!(
@@ -1684,14 +2256,17 @@ mod tests {
         let id = "store-perm-broken";
         seed_permissions_store(id, "1.0.0", &["http.v1"], &["http.v1"]);
         let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-perm-broken");
-        crate::test_support::runtime()
+        let runtime = crate::test_support::runtime();
+        runtime
             .block_on(async { install(id, Some("1.0.0"), Some(&db), ApplyMode::RegistryOnly).await })
             .expect("首装应成功");
         // 装完之后把包内清单改成非法 JSON：模拟「装了但读不出来」。
         std::fs::write(plugin_dir(id).join("1.0.0").join("wasm.json"), "{ not json")
             .expect("破坏包内清单");
 
-        let detail = detail_json(id).expect("详情本身仍应可读");
+        let detail = runtime
+            .block_on(async { detail_json(id).await })
+            .expect("详情本身仍应可读");
 
         assert_eq!(detail["permissions"], json!([]), "读不到时给空数组");
         assert_eq!(
@@ -1710,7 +2285,8 @@ mod tests {
         // 前一条用例可能留下索引；这里要的是「文件不存在」这一档。
         let _ = std::fs::remove_file(index_path());
 
-        let entries = catalog();
+        let runtime = crate::test_support::runtime();
+        let entries = runtime.block_on(async { catalog().await }).entries;
 
         assert!(!entries.is_empty(), "缺 index.json 时应回落到内置目录，而不是空列表");
         assert!(
@@ -1722,8 +2298,16 @@ mod tests {
             entries.iter().any(|entry| entry.id == "example-echo"),
             "内置目录要有 example-echo"
         );
+        // 回落出来的条目必须标 builtin：界面据此画「内置」角标，用户才知道没装来源。
+        assert!(
+            entries.iter().all(|entry| entry.source == CatalogSource::Builtin),
+            "回落档的条目来源必须是 builtin"
+        );
         // 详情也走同一份目录：否则列表点得进去、详情却 404。
-        assert!(detail_json("example-hello").is_ok(), "内置条目的详情应可读");
+        assert!(
+            runtime.block_on(async { detail_json("example-hello").await }).is_ok(),
+            "内置条目的详情应可读"
+        );
     }
 
     #[test]
@@ -1732,7 +2316,7 @@ mod tests {
         std::fs::create_dir_all(&root).expect("建商店目录");
         std::fs::write(index_path(), "{\"plugins\": []}").expect("写空目录");
 
-        let entries = catalog();
+        let entries = crate::test_support::runtime().block_on(async { catalog().await }).entries;
 
         assert!(
             entries.is_empty(),
@@ -1754,7 +2338,10 @@ mod tests {
             assert!(entry.archive.starts_with("packs/"), "内置归档放在 packs/ 下：{}", entry.archive);
             // 内置目录**不伪造可安装的包**：归档必须落在商店目录内、且此刻不存在，
             // 这样「安装」会明确失败，用户会去读 readme 里「把包放到 packs/」那段。
-            let archive = archive_path(&entry.archive).expect("内置 archive 必须是商店目录内的路径");
+            let archive = match archive_ref(&entry.archive).expect("内置 archive 必须是可解析的地址") {
+                ArchiveRef::Local(path) => path,
+                ArchiveRef::Remote(url) => panic!("内置目录的 archive 不该是远端地址：{url}"),
+            };
             assert!(
                 !archive.exists(),
                 "内置目录不能声称归档已存在（会让人以为点一下就能装）：{}",
@@ -1771,5 +2358,287 @@ mod tests {
                 entry.readme
             );
         }
+    }
+
+    // ── ⑩ 远端目录源：解析 / 合并 / 降级 / 地址边界 ──────────────
+
+    /// 远端目录的基准地址（测试里当成「发布者仓库里的 index.json」）。
+    const REMOTE_BASE: &str =
+        "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/index.json";
+
+    fn remote_base_url() -> url::Url {
+        url::Url::parse(REMOTE_BASE).expect("基准地址应是合法 URL")
+    }
+
+    #[test]
+    fn remote_catalog_resolves_relative_archive_against_the_index_url() {
+        // 发布者写的是相对路径：必须以 index.json 自己所在目录为基准补全，
+        // 否则「远端目录能列出、点安装却 404」。
+        let text = json!({
+            "plugins": [{
+                "id": "remote-relative",
+                "name": "远端相对归档",
+                "version": "1.0.0",
+                "summary": "远端条目",
+                "archive": "packs/remote-relative-1.0.0.zip",
+                "sha256": "a".repeat(64),
+            }]
+        })
+        .to_string();
+
+        let entries = parse_catalog(&text, "远端测试目录", CatalogSource::Remote, Some(&remote_base_url()));
+
+        assert_eq!(entries.len(), 1, "一条合法条目应被解析出来");
+        assert_eq!(entries[0].source, CatalogSource::Remote, "来源必须是 remote");
+        assert_eq!(
+            entries[0].archive,
+            "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/packs/remote-relative-1.0.0.zip",
+            "相对 archive 要按 index.json 所在目录补成绝对地址"
+        );
+        // 解析出来的地址必须能被归档解析器接受（远端那一支）。
+        // `StoreError` 没实现 `PartialEq`，所以这里用 `matches!` 而不是 `assert_eq!`。
+        assert!(
+            matches!(archive_ref(&entries[0].archive), Ok(ArchiveRef::Remote(_))),
+            "补全后的 archive 必须是可接受的 https 地址：{}",
+            entries[0].archive
+        );
+    }
+
+    #[test]
+    fn remote_catalog_keeps_absolute_archive_as_is() {
+        let absolute = "https://cdn.example.com/packs/remote-absolute-1.0.0.zip";
+        let text = json!({
+            "plugins": [{
+                "id": "remote-absolute",
+                "name": "远端绝对归档",
+                "version": "1.0.0",
+                "archive": absolute,
+                "sha256": "b".repeat(64),
+            }]
+        })
+        .to_string();
+
+        let entries = parse_catalog(&text, "远端测试目录", CatalogSource::Remote, Some(&remote_base_url()));
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].archive, absolute, "已经是绝对地址的 archive 必须原样保留");
+    }
+
+    #[test]
+    fn remote_catalog_skips_archive_that_cannot_be_resolved() {
+        // `file://` 补不出 https 地址：这条条目必须被跳过（而不是装的时候才失败）。
+        let text = json!({
+            "plugins": [{
+                "id": "remote-file-scheme",
+                "version": "1.0.0",
+                "archive": "file:///etc/passwd",
+                "sha256": "c".repeat(64),
+            }]
+        })
+        .to_string();
+
+        let entries = parse_catalog(&text, "远端测试目录", CatalogSource::Remote, Some(&remote_base_url()));
+
+        assert!(entries.is_empty(), "非 https 的相对/绝对写法都补不出来，条目应被跳过");
+    }
+
+    #[test]
+    fn remote_fetch_failure_degrades_without_erroring_the_catalog() {
+        let runtime = crate::test_support::runtime();
+
+        // ① 拉取直接失败 → 条目为空 + 带错误，**不 panic、不 Err**。
+        let failed = runtime.block_on(async {
+            fetch_remote_at(REMOTE_BASE, |_url| async {
+                Err::<Vec<u8>, String>("连接 raw.githubusercontent.com 超时".to_string())
+            })
+            .await
+        });
+        assert!(failed.entries.is_empty(), "失败时不能凭空造出条目");
+        assert!(
+            failed.error.as_deref().is_some_and(|error| error.contains("超时")),
+            "失败原因要原样带出来：{:?}",
+            failed.error
+        );
+
+        // ② 远端 404 / 非 JSON → 同样是「空条目 + 错误」，而不是把商店打崩。
+        let not_json = runtime.block_on(async {
+            fetch_remote_at(REMOTE_BASE, |_url| async { Ok::<Vec<u8>, String>(b"<html>404</html>".to_vec()) })
+                .await
+        });
+        assert!(not_json.entries.is_empty());
+        assert!(not_json.error.is_none(), "坏 JSON 走目录解析的老口径：空目录而不是错误");
+
+        // ③ 超限响应：直接拒，避免一份超大目录把界面打爆。
+        let too_big = runtime.block_on(async {
+            fetch_remote_at(REMOTE_BASE, |_url| async {
+                Ok::<Vec<u8>, String>(vec![b'a'; MAX_REMOTE_INDEX_BYTES + 1])
+            })
+            .await
+        });
+        assert!(too_big.entries.is_empty());
+        assert!(
+            too_big.error.as_deref().is_some_and(|error| error.contains("上限")),
+            "超限要说明上限：{:?}",
+            too_big.error
+        );
+    }
+
+    #[test]
+    fn remote_off_degrades_to_local_without_reporting_an_error() {
+        // 远端整体的关闭态（单测默认，也是 `AGENT2API_PLUGIN_STORE_REMOTE=off` 的形态）：
+        // remote 层为空、无错误、无地址，合并后退化成「本地 → 内置」的老行为。
+        //
+        // 这条刻意**不写** `{store_dir}/index.json`：单测共用同一个商店目录，
+        // 再插一条改索引的用例只会给并行执行添一份互相踩的机会。目录合并本身由
+        // `merge_keeps_remote_first_and_dedupes_by_id` 覆盖。
+        let runtime = crate::test_support::runtime();
+        let (remote_entries, remote_error, remote_url) =
+            runtime.block_on(async { remote_layer().await });
+
+        assert!(remote_entries.is_empty(), "远端关闭时这一层是空的");
+        assert!(remote_error.is_none(), "远端关闭是配置事实，不是失败，不该报错");
+        assert!(remote_url.is_none(), "远端关闭时不给出地址");
+
+        let local = CatalogEntry {
+            id: "local-only".to_string(),
+            name: "本地条目".to_string(),
+            version: "1.0.0".to_string(),
+            summary: String::new(),
+            readme: String::new(),
+            archive: "archives/local-only.zip".to_string(),
+            sha256: "d".repeat(64),
+            signature: None,
+            permissions: Vec::new(),
+            source: CatalogSource::Local,
+        };
+        let merged = merge_layers(&[
+            (CatalogSource::Remote, remote_entries),
+            (CatalogSource::Local, vec![local]),
+        ]);
+
+        assert_eq!(merged.len(), 1, "远端不可用时本地条目仍要留在列表里");
+        assert_eq!(merged[0].id, "local-only");
+        assert_eq!(merged[0].source, CatalogSource::Local, "来源要如实标成本地");
+    }
+
+    #[test]
+    fn merge_keeps_remote_first_and_dedupes_by_id() {
+        let entry = |id: &str, version: &str, source: CatalogSource| CatalogEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: version.to_string(),
+            summary: String::new(),
+            readme: String::new(),
+            archive: format!("packs/{id}.zip"),
+            sha256: "e".repeat(64),
+            signature: None,
+            permissions: Vec::new(),
+            source,
+        };
+
+        let merged = merge_layers(&[
+            (CatalogSource::Remote, vec![entry("shared", "2.0.0", CatalogSource::Remote), entry("remote-only", "1.0.0", CatalogSource::Remote)]),
+            (CatalogSource::Local, vec![entry("shared", "1.0.0", CatalogSource::Local), entry("local-only", "1.0.0", CatalogSource::Local)]),
+            (CatalogSource::Builtin, vec![entry("local-only", "0.9.0", CatalogSource::Builtin), entry("builtin-only", "1.0.0", CatalogSource::Builtin)]),
+        ]);
+
+        let ids: Vec<&str> = merged.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["shared", "remote-only", "local-only", "builtin-only"], "同 id 只留一条，顺序按层优先");
+        let shared = merged.iter().find(|entry| entry.id == "shared").expect("shared 应在结果里");
+        assert_eq!(shared.version, "2.0.0", "同 id 以远端为准（远端版本更高也更权威）");
+        assert_eq!(shared.source, CatalogSource::Remote);
+        let local = merged.iter().find(|entry| entry.id == "local-only").expect("local-only 应在结果里");
+        assert_eq!(local.version, "1.0.0", "本地压过内置");
+        assert_eq!(local.source, CatalogSource::Local);
+    }
+
+    #[test]
+    fn remote_settings_accept_off_and_reject_empty() {
+        // 「我就只要本地目录」必须能表达：离线部署与单测都靠这一档。
+        for off in ["", "  ", "off", "OFF", "none", "disabled", "false", "0"] {
+            assert_eq!(parse_remote_setting(off), None, "「{off}」应表示关闭远端源");
+        }
+        assert_eq!(
+            parse_remote_setting("  https://registry.example.com/index.json  "),
+            Some("https://registry.example.com/index.json".to_string()),
+            "地址前后空白应被裁掉"
+        );
+    }
+
+    #[test]
+    fn remote_cache_expires_after_ttl() {
+        let entry = RemoteCacheEntry {
+            url: REMOTE_BASE.to_string(),
+            entries: Vec::new(),
+            fetched_at_ms: 1_000,
+        };
+        assert!(cache_fresh(&entry, 1_000), "刚拉到就算新鲜");
+        assert!(cache_fresh(&entry, 1_000 + REMOTE_CACHE_TTL_MS - 1), "TTL 内仍新鲜");
+        assert!(!cache_fresh(&entry, 1_000 + REMOTE_CACHE_TTL_MS), "到点即过期");
+        assert!(!cache_fresh(&entry, 0), "时钟回拨按过期处理，不住在旧目录上");
+    }
+
+    #[test]
+    fn remote_cache_only_serves_the_url_it_was_written_for() {
+        // 换 registry 地址必须立刻生效：缓存按 URL 绑定，不能把 A 的目录当成 B 的。
+        clear_remote_cache();
+        cache_write(REMOTE_BASE, Vec::new());
+        assert!(cache_read(REMOTE_BASE).is_some(), "写进去的地址应能读到");
+        assert!(cache_read("https://other.example.com/index.json").is_none(), "别的地址不该命中缓存");
+        clear_remote_cache();
+        assert!(cache_read(REMOTE_BASE).is_none(), "清掉之后必须读不到");
+    }
+
+    // ── ⑪ 远端归档地址：只允许 https、私网必须被拒 ────────────────
+
+    #[test]
+    fn absolute_https_archive_is_accepted() {
+        let url = "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/packs/example-hello-0.1.0.zip";
+        match archive_ref(url).expect("公网 https 归档应被接受") {
+            ArchiveRef::Remote(parsed) => assert_eq!(parsed, url),
+            ArchiveRef::Local(path) => panic!("https 地址不该被当成本地路径：{}", path.display()),
+        }
+    }
+
+    #[test]
+    fn non_https_archive_schemes_are_rejected() {
+        for rejected in [
+            "http://example.com/packs/a.zip",       // 明文 http：下载可被中间人换字节
+            "ftp://example.com/packs/a.zip",        // 非 https
+            "file:///etc/passwd",                   // 本地文件：把远端请求降级成本机读取
+            "//example.com/packs/a.zip",            // 协议相对：约束不到 https
+        ] {
+            let error = archive_ref(rejected).expect_err("非 https 的归档地址必须被拒");
+            assert_eq!(error.status, 400, "地址不合法属于 400：{}", error.message);
+        }
+    }
+
+    #[test]
+    fn private_and_reserved_archive_hosts_are_rejected() {
+        for rejected in [
+            "https://127.0.0.1/packs/a.zip",
+            "https://localhost/packs/a.zip",
+            "https://10.0.0.5/packs/a.zip",
+            "https://192.168.1.10/packs/a.zip",
+            "https://169.254.169.254/latest/meta-data/a.zip",
+            "https://[::1]/packs/a.zip",
+            "https://user:pass@example.com/packs/a.zip",
+        ] {
+            let error = archive_ref(rejected).expect_err("本机 / 私网 / 带凭据的地址必须被拒");
+            assert_eq!(error.status, 400, "地址不合法属于 400：{rejected} / {}", error.message);
+        }
+        // 公网 https 仍要放行 —— 上面那一串拒绝不能宽到把正常地址也挡了。
+        assert!(archive_ref("https://registry.example.com/packs/a.zip").is_ok());
+    }
+
+    #[test]
+    fn local_archive_paths_keep_the_old_boundary() {
+        // 相对路径仍按商店目录解析，且仍必须落在里面。
+        match archive_ref("packs/example.zip").expect("商店目录内的相对路径应被接受") {
+            ArchiveRef::Local(path) => assert!(path.ends_with("packs/example.zip") || path.ends_with("packs\\example.zip")),
+            ArchiveRef::Remote(url) => panic!("相对路径不该被当成远端地址：{url}"),
+        }
+        assert!(archive_ref("").is_err(), "空 archive 必须被拒");
+        assert!(archive_ref("../outside.zip").is_err(), "带 .. 的路径必须被拒");
     }
 }

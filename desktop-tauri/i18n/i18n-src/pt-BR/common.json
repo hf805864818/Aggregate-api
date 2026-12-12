@@ -688,6 +688,8 @@
   "插件发布后会显示在这里。": "Os plugins publicados aparecerão aqui.",
   "插件只声明了短信登录，但没有下发可用的动态表单；此界面不会猜测短信接口": "O plugin declarou apenas login por SMS, mas não forneceu um formulário dinâmico utilizável. Esta interface não tentará adivinhar endpoints de SMS.",
   "插件商店": "Loja de Plugins",
+  "远端源": "Remoto",
+  "远端源不可用：{error}": "Fonte remota indisponível: {error}",
   "插件商店无法接受这次请求，请刷新后重试": "A loja de plugins recusou esta solicitação; atualize e tente novamente",
   "插件安装未完成": "A instalação do plugin não foi concluída",
   "插件安装进度": "Progresso de instalação do plugin",

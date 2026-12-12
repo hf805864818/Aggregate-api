@@ -3,15 +3,22 @@
 //! ```text
 //! GET    /api/plugin-store/catalog        → { items: [{ id, name, version, summary, installed,
 //!                                                installedVersion, updateAvailable, verified, source,
-//!                                                permissions, permissionsUnverified }] }
+//!                                                permissions, permissionsUnverified }],
+//!                                            remoteUrl?, remoteError? }
 //! GET    /api/plugin-store/{id}           → { id, name, version, summary, readme, installed,
-//!                                                installedVersion, updateAvailable, verified,
+//!                                                installedVersion, updateAvailable, verified, source,
 //!                                                permissions, permissionsUnverified }
 //! POST   /api/plugin-store/{id}/install   body { version? } → { ok, installedVersion }
 //! POST   /api/plugin-store/{id}/update    → { ok, installedVersion }
 //! POST   /api/plugin-store/{id}/rollback  → { ok, installedVersion }
 //! DELETE /api/plugin-store/{id}           → { ok }
 //! ```
+//!
+//! ── 目录从哪来（远端 + 本地 + 内置）────────────────────────
+//! `catalog` 合并三层目录，条目带 `source`（`remote` / `local` / `builtin`）。
+//! 远端那一跳失败时**不是错误响应**：仍是 200，条目退到本地 / 内置 / 上次成功的
+//! 缓存，失败原因放在 `remoteError` 里供界面提示一行。协议与配置见
+//! `platform/plugin-store/README.md` 的「远端源」一节。
 //!
 //! ── 外壳 ────────────────────────────────────────────────────
 //! 六条都挂在 `protected`（`http::router` 的 `require_api_key` 之后），响应走
@@ -141,13 +148,17 @@ fn failure(error: StoreError) -> Response {
 // ─── 处理器 ─────────────────────────────────────────────────
 
 /// GET /api/plugin-store/catalog
+///
+/// 远端目录源让这一跳变成异步（详见 `core::plugin_host::store` 的模块头）：
+/// 打开商店时先合并远端 → 本地 → 内置三层，远端失败只会带一行 `remoteError`，
+/// **不会**把这一发变成 5xx。
 pub async fn catalog(State(_state): State<ServerState>) -> Response {
-    ok_json(store::catalog_json())
+    ok_json(store::catalog_json().await)
 }
 
 /// GET /api/plugin-store/{id}
 pub async fn detail(State(_state): State<ServerState>, Path(id): Path<String>) -> Response {
-    match store::detail_json(&id) {
+    match store::detail_json(&id).await {
         Ok(data) => ok_json(data),
         Err(error) => failure(error),
     }

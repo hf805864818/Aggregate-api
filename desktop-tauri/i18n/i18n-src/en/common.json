@@ -688,6 +688,8 @@
   "插件发布后会显示在这里。": "Plugins will appear here once published.",
   "插件只声明了短信登录，但没有下发可用的动态表单；此界面不会猜测短信接口": "The plugin only declared SMS sign-in but did not provide a usable dynamic form. This interface will not guess SMS endpoints.",
   "插件商店": "Plugin Store",
+  "远端源": "Remote",
+  "远端源不可用：{error}": "Remote source unavailable: {error}",
   "插件商店无法接受这次请求，请刷新后重试": "The plugin store rejected this request; refresh and try again",
   "插件安装未完成": "Plugin installation did not complete",
   "插件安装进度": "Plugin installation progress",
