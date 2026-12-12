@@ -44,7 +44,8 @@
 ├── remote.json                    # 远端源配置（可选，见 §11）
 ├── packs/                         # 本地示例归档（archive 指向这里）
 │   ├── example-hello-0.1.0.zip
-│   └── example-echo-0.2.1.zip
+│   ├── example-echo-0.2.1.zip
+│   └── example-echo-live-0.1.0.zip   # 真模块，装完能激活（见 §7.1）
 └── archives/                      # 网关安装时写入的回滚缓存
     └── <id>/<version>.zip
 ```
@@ -263,6 +264,47 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 
 这也是为什么两个示例都**不签名**：它演示的是目录格式，不是发布流程。
 
+### 7.1 `example-echo-live`：装上就能**激活**的那一个
+
+上面那个缺口（装得上、激活必失败）现在有一条反例：根级目录里的第三条
+`example-echo-live`，包里的 `plugin.wasm` 是**真模块**，不是空模块。
+
+**它是谁**：一个 provider，id `echo-live`，label `Echo Live`，
+`capabilities.chat = false` —— 也就是「不声称自己能对话」。
+
+**它做什么**（全部行为就这三条，没有隐藏分支）：
+
+| 宿主调用 | 回什么 |
+| --- | --- |
+| `init`（握手） | `{"result":[{"id":"echo-live","label":"Echo Live","capabilities":{"chat":false}}]}` |
+| `ping`（存活探测） | `{"result":null}` |
+| 其他任何方法 | `{"error":{"message":"echo-live 是链路验证插件：…","code":"unsupported"}}` |
+
+也就是说：**它能被装上、能被实例化、能完成 INIT 握手、能被宿主调用并回一条合法回包**；
+它**不**转发对话、不联网、不读账号。`requires: []`、`origins: []`、零 import ——
+它连宿主的 `agent2api.call` / `agent2api.read` 都没导入，所以不可能越权做别的。
+
+**为什么这么小**：宿主对模块的全部要求就是四条导出 ——
+`memory`、`a2a_abi_version() -> i32`（必须等于 ABI `1`）、`a2a_alloc(i32) -> i32`、
+`a2a_call(i32,i32) -> i64`（返回 `(len<<32)|ptr`，指向一段 JSON）。逐字对应
+`plugin_host/wasm/runtime.rs` 里 `execute()` 的 `get_typed_func` / `get_memory`。
+四条导出凑齐时，一个 type/function/memory/export/code/data 六段模块五百来字节就够：
+
+- 没有工具链也要能出字节 → 手写比引一套 `wasm32-unknown-unknown` 构建链更可控；
+- 模块越小，**失败面越少**：不 import、不分配堆、不解析 JSON（只读信封前缀
+  `{"method":"` 之后的 4 字节），因此不会因为「SDK 版本 / 分配器 / serde 行为」漂移；
+- 它要证明的是**链路**（下载 → 校验 → 解包 → 权限对账 → 实例化 → INIT 握手 → 激活），
+  不是「插件生态」。
+
+字节由 `build-wasm-plugin.py` 生成（确定性的：同样输入永远同样的 sha256，
+`--check` 只比对不写盘）；`verify-wasm-plugin.mjs` 用 Node 原生 `WebAssembly`
+按宿主同样的顺序跑一遍 `abi_version → alloc → 写入信封 → call → 解指针`，
+本机没有 Rust 工具链时也能验证「模块真的能跑」。
+
+> 这条的**服务端硬证据**是 `store.rs::real_wasm_pack_installs_and_passes_host_init_handshake`：
+> 它把仓库里这一份 zip 走真实 `install()`，再按 bootstrap 的装配方式起宿主，
+> 断言 `Host::ensure()` 成功、`ping` 回 `null`、`chat` 回可读错误。
+
 ---
 
 ## 8. 工具
@@ -271,6 +313,8 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 | --- | --- |
 | `validate.mjs` | 静态校验：字段齐全 / 类型 / id 与版本形态 / `sha256` 与归档一致 / `archive` 不越界 / zip 结构 / `pack.json`、`wasm.json` 字段 / 目录权限覆盖包内能力。`node validate.mjs [目录]`，退出码 0/1 |
 | `build-example-packs.mjs` | 确定性重建示例 zip 与 `index.json` 摘要；`--check` 只比对不写盘 |
+| `build-wasm-plugin.py` | **手写 wasm32 字节**并装配 `example-echo-live` 的 zip 与目录摘要；`--check` 只比对不写盘（不需要 cargo/rustc/wasm 工具链） |
+| `verify-wasm-plugin.mjs` | 用 Node 原生 `WebAssembly` 按宿主的调用顺序跑一遍握手（需要 `node`，不需要 Rust） |
 | `install-example.sh` | 装进本机商店目录；`--dry-run` / `--force` / `--uninstall`；重复执行幂等；检测到 `node` 时自动跑 `validate.mjs` |
 
 `validate.mjs` 的判据是照着 Rust 侧一条条抄的（文件头注释里列了对应模块），但它只是
@@ -288,7 +332,7 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 | 报「签名校验未通过」 | `index.json` 写了 `signature` 但包里没签或签的不是这把钥匙（§5）；本地自建包留空即可 |
 | 报「目录里的权限声明少于包内实际能力」 | `wasm.json` 的 `requires` 有某项没写进目录 `permissions` |
 | 报「插件包要求协议版本 N，而当前网关是 M」 | `pack.json.protocol` 与网关版本不匹配 |
-| 安装到一半失败并回滚 | 激活阶段（启动宿主 / 实例化 wasm）失败；示例包的空模块必然命中，见 §7 |
+| 安装到一半失败并回滚 | 激活阶段（启动宿主 / 实例化 wasm）失败；`example-hello` / `example-echo` 的空模块必然命中（见 §7）。`example-echo-live` 是真模块，若它也在这一步失败，说明是宿主/ABI 侧的问题而不是包的问题 —— 先跑 `verify-wasm-plugin.mjs` 排除模块，再看网关日志的 `Wasm …` 文案 |
 
 ---
 
@@ -558,7 +602,13 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 `platform/plugin-store/index.json`（**根级**，与 `example/index.json` 不是一个东西）
 就是默认远端源指向的文件，条目指向 `platform/plugin-store/packs/*.zip` 的 raw 地址。
 
-**这两个包只验证链路，不是功能插件**：`plugin.wasm` 是 8 字节空模块，安装会在
-激活阶段的 INIT 握手处失败并回滚（详见 [§7](#7-已知限制示例包能做什么不能做什么)）。
-「点安装 → 下载 → sha256 校验 → 解包 → 权限对账 → 报告明确的失败原因」这条链是通的；
-要装完真能跑，得用插件 SDK 编出真模块替换 `plugin.wasm`。
+三条条目分两类：
+
+- `example-hello` / `example-echo`：`plugin.wasm` 是 8 字节空模块，安装会在激活阶段的
+  INIT 握手处失败并回滚（详见 [§7](#7-已知限制示例包能做什么不能做什么)）。
+  「点安装 → 下载 → sha256 校验 → 解包 → 权限对账 → 报告明确的失败原因」这条链是通的。
+- `example-echo-live`：真模块，**装完能激活**（详见 [§7.1](#71-example-echo-live装上就能激活的那一个)）。
+  它仍然不是功能插件（`chat: false`，只应 `init` 与 `ping`），但「装上 → 实例化 →
+  INIT 握手 → 宿主调用拿回合法回包」这一段有端到端证据。
+
+要装完真能跑业务，得用插件 SDK 编出真模块替换 `plugin.wasm`。

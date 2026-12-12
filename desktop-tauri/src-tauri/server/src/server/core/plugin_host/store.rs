@@ -2641,4 +2641,115 @@ mod tests {
         assert!(archive_ref("").is_err(), "空 archive 必须被拒");
         assert!(archive_ref("../outside.zip").is_err(), "带 .. 的路径必须被拒");
     }
+
+    // ── ⑫ 真 Wasm 包：装进去之后，宿主 INIT 握手必须真的通过 ──────────────
+    //
+    // ── 这条用例补的是哪个缺口 ───────────────────────────────────
+    // 上面的用例只验证「目录解析 / 摘要比对 / 权限对账 / 解包落盘」。它们用的
+    // `plugin.wasm` 是 8 字节空模块，所以**装得上、激活必定失败** —— 也就是说
+    // 整条商店链路从来没被证明能产出一个「可激活」的插件。
+    //
+    // 这一条换成仓库里**真正会被发出去的那一份归档**：
+    // `platform/plugin-store/packs/example-echo-live-0.1.0.zip`
+    // （`platform/plugin-store/build-wasm-plugin.py` 手写的合法 wasm32 模块，
+    // 导出 `memory` / `a2a_abi_version` / `a2a_alloc` / `a2a_call`）。
+    // 走的是同一个 `install()`，然后用 bootstrap 的同一种装配方式起宿主，
+    // 断言 `Host::ensure()` 成功 —— 那是「激活成功」在服务端的唯一判据
+    // （`wasm/host.rs` 的 `start_wasm`：INIT 回包必须能反序列化成一家的
+    // `ProviderInfo`，且身份与安装清单一致）。
+    //
+    // 空模块会在这条路径上以「Wasm 导出接口版本不一致」或「Wasm 内存导出缺失」
+    // 失败，所以这条用例对「是不是真模块」是有区分力的。
+
+    /// 仓库里真实发布的示例归档（不是测试里现造的字节）。
+    const LIVE_WASM_PACK: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../platform/plugin-store/packs/example-echo-live-0.1.0.zip"
+    ));
+
+    #[test]
+    fn real_wasm_pack_installs_and_passes_host_init_handshake() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::{Host, HostOptions};
+        use super::super::tests::TestCallbacks;
+
+        // ① 商店目录：登记真摘要，归档就是仓库里那一份字节
+        let root = store_dir();
+        std::fs::create_dir_all(root.join(ARCHIVES_DIR)).expect("建商店目录");
+        let relative = format!("{ARCHIVES_DIR}/example-echo-live-0.1.0.zip");
+        std::fs::write(root.join(&relative), LIVE_WASM_PACK).expect("写归档");
+        let index = json!({ "plugins": [{
+            "id": "example-echo-live",
+            "name": "示例 · Echo Live（真模块）",
+            "version": "0.1.0",
+            "summary": "真 Wasm 模块示例：装进商店后必须能通过 INIT 握手",
+            "readme": "# 真模块示例",
+            "archive": relative,
+            "sha256": sha256(LIVE_WASM_PACK),
+            "permissions": [],
+        }] });
+        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
+
+        let (db, _db_guard) = crate::server::db::test_temp::TempDb::open("plugin-store-live-wasm");
+
+        crate::test_support::runtime().block_on(async {
+            // ② 走商店的安装路径（RegistryOnly = 清单校验 + 解包 + 落盘 + 写注册表，
+            //    不触发真实激活的账号库/切换编排 —— 激活握手由 ③ 直接验）
+            install("example-echo-live", None, Some(&db), ApplyMode::RegistryOnly)
+                .await
+                .expect("真 Wasm 包必须能被商店装上");
+
+            // ③ 按 bootstrap 的装配方式起宿主：版本目录是 plugins/<id>/<version>
+            let dir = super::super::install::plugins_dir()
+                .join("example-echo-live")
+                .join("0.1.0");
+            assert!(dir.join("plugin.wasm").exists(), "解包后入口必须落在版本目录里：{}", dir.display());
+            assert!(
+                std::fs::metadata(dir.join("plugin.wasm")).expect("入口必须可读").len() > 8,
+                "这一份 entry 是真模块，不是 8 字节空模块"
+            );
+
+            let manifest = super::super::install::read_manifest(&dir).expect("读 pack.json");
+            let wasm = super::super::wasm::manifest::read(&dir, &manifest)
+                .expect("wasm.json 必须可解析")
+                .expect("声明了 wasm32 入口就必须拿到 Wasm 选项");
+
+            let options = HostOptions {
+                wasm: Some(wasm),
+                init_timeout: Duration::from_secs(30),
+                ..HostOptions::new(dir.join("plugin.wasm"))
+            };
+            let host = Arc::new(Host::new(options, Arc::new(TestCallbacks)));
+
+            // ④ INIT 握手：这一步成功 = 安装的插件真的「激活」了
+            let providers = host.ensure().await.expect("真 Wasm 包必须通过 INIT 握手");
+            assert_eq!(providers.len(), 1, "本包只声明一家 provider");
+            assert_eq!(providers[0].id.as_str(), "echo-live", "握手回来的身份必须与安装清单一致");
+            assert!(!providers[0].capabilities.chat, "本包不声明对话能力（诚实申报，不假称可对话）");
+
+            // ⑤ 宿主真调用它：`ping` 按协议立刻回 null
+            let pong = host
+                .call_wasm("ping", json!({}), Duration::from_secs(10))
+                .await
+                .expect("已就绪的插件必须能应答 ping");
+            assert!(pong.is_null(), "ping 应回 null，实际 {pong}");
+
+            // ⑥ 没实现的方法回一条可读的协议错误，而不是假的成功 ——
+            //    这条同时证明 a2a_call 真的读了入参：不同方法名拿到不同回包。
+            let unsupported = host
+                .call_wasm("chat", json!({ "model": "echo" }), Duration::from_secs(10))
+                .await
+                .expect_err("本包没有实现 chat，必须报错而不是返回成功");
+            assert!(
+                unsupported.message.contains("echo-live"),
+                "错误要说清是插件没实现：{}",
+                unsupported.message
+            );
+        });
+
+        // 收尾：不留插件目录，避免影响同目录里的其他用例
+        let _ = super::super::install::uninstall("example-echo-live");
+    }
 }
