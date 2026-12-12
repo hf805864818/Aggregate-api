@@ -795,9 +795,8 @@ pub(crate) async fn catalog() -> CatalogSnapshot {
                 logging::log(
                     "PluginStore",
                     &format!(
-                        "本地目录索引不存在（{}）且远端没有可用目录，回落到内置目录：只展示示例条目，装包需放进 {}/packs/ 或用远端源",
-                        index_path().display(),
-                        store_dir().display()
+                        "本地目录索引不存在（{}）且远端没有可用目录，回落到内置目录：条目归档使用编进程序的内置副本（仍按目录 sha256 校验），不需要联网或手工放包",
+                        index_path().display()
                     ),
                 );
             }
@@ -1092,15 +1091,50 @@ fn read_archive_file(path: &Path) -> Result<Vec<u8>, StoreError> {
 }
 
 /// 比对归档字节与目录登记的 `sha256`（本地与远端两条路共用）。
+///
+/// 不一致时写一行日志：这一条会同时出现在「远端拿到的字节不对」「商店目录里
+/// 那份文件被换过」「内置副本与目录不同步」三种情形的现场，光看返回给界面的
+/// 400 分不清是哪一种。
 fn verify_archive_digest(entry: &CatalogEntry, bytes: &[u8]) -> Result<(), StoreError> {
     let actual = super::install::sha256_hex(bytes);
     if actual != entry.sha256 {
+        logging::log(
+            "PluginStore",
+            &format!(
+                "归档摘要不一致，已拒绝安装（{} {}）：目录登记 {}，实际 {}",
+                entry.id, entry.version, entry.sha256, actual
+            ),
+        );
         return Err(StoreError::invalid(format!(
             "归档 sha256 与目录登记不一致：目录登记 {}，实际 {}。已拒绝安装，磁盘上没有写入任何文件。",
             entry.sha256, actual
         )));
     }
     Ok(())
+}
+
+/// 按归档文件名取**内置副本**（编进二进制的那一份，见 [`super::bundled`]）。
+///
+/// 只解决「拿不到」，不解决「信任谁」：字节交回调用方后照旧过
+/// [`verify_archive_digest`]，摘要不符一律拒绝。
+fn bundled_archive(entry: &CatalogEntry) -> Option<Vec<u8>> {
+    // 远端写法 `https://…/packs/x.zip` 与本地写法 `packs/x.zip` 的最后一段同名字，
+    // 所以按文件名查表，两种形态共用一张表。
+    let name = entry
+        .archive
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let bytes = super::bundled::archive(name)?;
+    logging::log(
+        "PluginStore",
+        &format!(
+            "归档改用内置副本（{} {} / {name}）：远端或商店目录不可用，仍按目录 sha256 校验",
+            entry.id, entry.version
+        ),
+    );
+    Some(bytes.to_vec())
 }
 
 /// 取归档字节：本地直接读，远端下载 + 校验 + 落盘到 `archives/`。
@@ -1114,27 +1148,46 @@ fn verify_archive_digest(entry: &CatalogEntry, bytes: &[u8]) -> Result<(), Store
 /// ── 校验顺序 ────────────────────────────────────────────────
 /// 先验后写：校验不过的字节一个字节都不落盘（与本地那条路的「校验失败连解包
 /// 都不做」同一取向）。
+///
+/// ── 三级顺序：远端 → 内置副本 → 报错 ────────────────────────
+/// 目标网络里 `raw.githubusercontent.com` 被 RST，CDN 对 `packs/*.zip` 又会
+/// 301 跳回 raw —— 归档这一跳是「列表能看、包下不下来」。手机端尤其没有
+/// 「把 zip 拷进沙箱」这条顺手路，所以下载失败（或商店目录里没有这个文件）时
+/// 退到编进二进制的同一份字节，**仍然按目录 sha256 校验**。
+///
+/// 只有两处不兜底，因为那已经不属于「拿不到」：
+///   · 远端**下载成功**但摘要不符 —— 字节被换过，必须拒（不能悄悄换成内置的，
+///     否则「有人改过远端」这件事会被掩盖）；
+///   · 内置副本摘要不符 —— 目录与二进制不同步，同样必须拒。
 async fn read_archive(entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
     match archive_ref(&entry.archive)? {
         ArchiveRef::Local(path) => {
-            let bytes = read_archive_file(&path)?;
+            let bytes = match read_archive_file(&path) {
+                Ok(bytes) => bytes,
+                // 商店目录里没有这个文件（新装的应用 / 手机沙箱）：退内置副本
+                Err(missing) => bundled_archive(entry).ok_or(missing)?,
+            };
             verify_archive_digest(entry, &bytes)?;
             Ok(bytes)
         }
         ArchiveRef::Remote(url) => {
-            let (bytes, _) = super::third_party::net::fetch_public_bytes(
+            let downloaded = super::third_party::net::fetch_public_bytes(
                 &url,
                 "application/octet-stream",
                 super::packages::MAX_PACK_BYTES,
                 REMOTE_ARCHIVE_TIMEOUT_MS,
             )
-            .await
-            .map_err(|error| {
-                StoreError::invalid(format!(
-                    "下载远端归档失败（{}）：{error}。已拒绝安装，磁盘上没有写入任何文件。",
-                    entry.archive
-                ))
-            })?;
+            .await;
+            let bytes = match downloaded {
+                Ok((bytes, _)) => bytes,
+                // 连不上 / 被 RST / 超时：退内置副本（下载成功但摘要不符不会走到这里）
+                Err(reason) => bundled_archive(entry).ok_or_else(|| {
+                    StoreError::invalid(format!(
+                        "下载远端归档失败（{}）：{reason}。已拒绝安装，磁盘上没有写入任何文件。",
+                        entry.archive
+                    ))
+                })?,
+            };
             verify_archive_digest(entry, &bytes)?;
             cache_archive(&entry.id, &entry.version, &bytes);
             Ok(bytes)
@@ -2333,33 +2386,45 @@ mod tests {
     fn builtin_entries_parse_like_a_real_catalog() {
         let entries = builtin_catalog();
 
-        assert_eq!(entries.len(), 2, "内置目录保持与 example/index.json 同形的两条示例");
+        assert_eq!(
+            entries.len(),
+            3,
+            "内置目录：两条链路验证示例 + 一条真模块示例（example-echo-live）"
+        );
         let mut ids = BTreeSet::new();
         for entry in &entries {
             assert!(ids.insert(entry.id.clone()), "内置目录 id 不能重复：{}", entry.id);
             assert_eq!(entry.id, entry.id.to_ascii_lowercase(), "id 必须是小写");
             assert!(is_sha256_hex(&entry.sha256), "sha256 必须是 64 位十六进制：{}", entry.sha256);
             assert!(entry.archive.starts_with("packs/"), "内置归档放在 packs/ 下：{}", entry.archive);
-            // 内置目录**不伪造可安装的包**：归档必须落在商店目录内、且此刻不存在，
-            // 这样「安装」会明确失败，用户会去读 readme 里「把包放到 packs/」那段。
+            // 归档落在商店目录内、且此刻**不在磁盘上** —— 内置目录不再靠「先把 zip
+            // 拷进 `{store_dir}/packs/`」，而是靠编进二进制的内置副本
+            // （`plugin_host/bundled.rs`）。所以这里要同时钉住两件事：
+            //   ① 不能假装文件已经在磁盘上；
+            //   ② 这一条必须真有内置副本，否则手机沙箱里点安装就是必失败。
             let archive = match archive_ref(&entry.archive).expect("内置 archive 必须是可解析的地址") {
                 ArchiveRef::Local(path) => path,
                 ArchiveRef::Remote(url) => panic!("内置目录的 archive 不该是远端地址：{url}"),
             };
             assert!(
                 !archive.exists(),
-                "内置目录不能声称归档已存在（会让人以为点一下就能装）：{}",
+                "内置目录不能声称归档已在磁盘上：{}",
                 archive.display()
+            );
+            let file_name = entry
+                .archive
+                .rsplit(|ch| ch == '/' || ch == '\\')
+                .next()
+                .unwrap_or_default();
+            assert!(
+                super::super::bundled::archive(file_name).is_some(),
+                "内置目录的每一条都必须有内置副本，否则不联网时装不上：{}",
+                entry.archive
             );
             assert!(
                 entry.summary.contains("示例条目"),
                 "summary 要写明这是示例条目：{}",
                 entry.summary
-            );
-            assert!(
-                entry.readme.contains("packs/"),
-                "readme 要写清把包放到 packs/ 才能装：{}",
-                entry.readme
             );
         }
     }
@@ -2644,5 +2709,193 @@ mod tests {
         }
         assert!(archive_ref("").is_err(), "空 archive 必须被拒");
         assert!(archive_ref("../outside.zip").is_err(), "带 .. 的路径必须被拒");
+    }
+
+    // ── ⑫ 真 Wasm 包：装进去之后，宿主 INIT 握手必须真的通过 ──────────────
+    //
+    // ── 这条用例补的是哪个缺口 ───────────────────────────────────
+    // 上面的用例只验证「目录解析 / 摘要比对 / 权限对账 / 解包落盘」。它们用的
+    // `plugin.wasm` 是 8 字节空模块，所以**装得上、激活必定失败** —— 也就是说
+    // 整条商店链路从来没被证明能产出一个「可激活」的插件。
+    //
+    // 这一条换成仓库里**真正会被发出去的那一份归档**：
+    // `platform/plugin-store/packs/example-echo-live-0.1.0.zip`
+    // （`platform/plugin-store/build-wasm-plugin.py` 手写的合法 wasm32 模块，
+    // 导出 `memory` / `a2a_abi_version` / `a2a_alloc` / `a2a_call`）。
+    // 走的是同一个 `install()`，然后用 bootstrap 的同一种装配方式起宿主，
+    // 断言 `Host::ensure()` 成功 —— 那是「激活成功」在服务端的唯一判据
+    // （`wasm/host.rs` 的 `start_wasm`：INIT 回包必须能反序列化成一家的
+    // `ProviderInfo`，且身份与安装清单一致）。
+    //
+    // 空模块会在这条路径上以「Wasm 导出接口版本不一致」或「Wasm 内存导出缺失」
+    // 失败，所以这条用例对「是不是真模块」是有区分力的。
+
+    /// 仓库里真实发布的示例归档（不是测试里现造的字节）。
+    const LIVE_WASM_PACK: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../platform/plugin-store/packs/example-echo-live-0.1.0.zip"
+    ));
+
+    #[test]
+    fn real_wasm_pack_installs_and_passes_host_init_handshake() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::{Host, HostOptions};
+        use super::super::tests::TestCallbacks;
+
+        // ① 商店目录：登记真摘要，归档就是仓库里那一份字节
+        let root = store_dir();
+        std::fs::create_dir_all(root.join(ARCHIVES_DIR)).expect("建商店目录");
+        let relative = format!("{ARCHIVES_DIR}/example-echo-live-0.1.0.zip");
+        std::fs::write(root.join(&relative), LIVE_WASM_PACK).expect("写归档");
+        let index = json!({ "plugins": [{
+            "id": "example-echo-live",
+            "name": "示例 · Echo Live（真模块）",
+            "version": "0.1.0",
+            "summary": "真 Wasm 模块示例：装进商店后必须能通过 INIT 握手",
+            "readme": "# 真模块示例",
+            "archive": relative,
+            "sha256": sha256(LIVE_WASM_PACK),
+            "permissions": [],
+        }] });
+        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
+
+        let (db, _db_guard) = crate::server::db::test_temp::TempDb::open("plugin-store-live-wasm");
+
+        crate::test_support::runtime().block_on(async {
+            // ② 走商店的安装路径（RegistryOnly = 清单校验 + 解包 + 落盘 + 写注册表，
+            //    不触发真实激活的账号库/切换编排 —— 激活握手由 ③ 直接验）
+            install("example-echo-live", None, Some(&db), ApplyMode::RegistryOnly)
+                .await
+                .expect("真 Wasm 包必须能被商店装上");
+
+            // ③ 按 bootstrap 的装配方式起宿主：版本目录是 plugins/<id>/<version>
+            let dir = super::super::install::plugins_dir()
+                .join("example-echo-live")
+                .join("0.1.0");
+            assert!(dir.join("plugin.wasm").exists(), "解包后入口必须落在版本目录里：{}", dir.display());
+            assert!(
+                std::fs::metadata(dir.join("plugin.wasm")).expect("入口必须可读").len() > 8,
+                "这一份 entry 是真模块，不是 8 字节空模块"
+            );
+
+            let manifest = super::super::install::read_manifest(&dir).expect("读 pack.json");
+            let wasm = super::super::wasm::manifest::read(&dir, &manifest)
+                .expect("wasm.json 必须可解析")
+                .expect("声明了 wasm32 入口就必须拿到 Wasm 选项");
+
+            let options = HostOptions {
+                wasm: Some(wasm),
+                init_timeout: Duration::from_secs(30),
+                ..HostOptions::new(dir.join("plugin.wasm"))
+            };
+            let host = Arc::new(Host::new(options, Arc::new(TestCallbacks)));
+
+            // ④ INIT 握手：这一步成功 = 安装的插件真的「激活」了
+            let providers = host.ensure().await.expect("真 Wasm 包必须通过 INIT 握手");
+            assert_eq!(providers.len(), 1, "本包只声明一家 provider");
+            assert_eq!(providers[0].id.as_str(), "echo-live", "握手回来的身份必须与安装清单一致");
+            assert!(!providers[0].capabilities.chat, "本包不声明对话能力（诚实申报，不假称可对话）");
+
+            // ⑤ 宿主真调用它：`ping` 按协议立刻回 null。
+            //    注意 `params.provider`：除 INIT 之外，宿主会核对
+            //    `params["provider"] == options.provider`（runtime.rs
+            //    「调用不属于当前插件提供商」那道门），所以普通调用都要带 provider。
+            let pong = host
+                .call_wasm("ping", json!({ "provider": "echo-live" }), Duration::from_secs(10))
+                .await
+                .expect("已就绪的插件必须能应答 ping");
+            assert!(pong.is_null(), "ping 应回 null，实际 {pong}");
+
+            // ⑥ 没实现的方法回一条可读的协议错误，而不是假的成功 ——
+            //    这条同时证明 a2a_call 真的读了入参：不同方法名拿到不同回包。
+            let unsupported = host
+                .call_wasm("chat", json!({ "provider": "echo-live", "model": "echo" }), Duration::from_secs(10))
+                .await
+                .expect_err("本包没有实现 chat，必须报错而不是返回成功");
+            assert!(
+                unsupported.message.contains("echo-live"),
+                "错误要说清是插件没实现：{}",
+                unsupported.message
+            );
+        });
+
+        // 收尾：不留插件目录，避免影响同目录里的其他用例
+        let _ = super::super::install::uninstall("example-echo-live");
+    }
+
+    // ── ⑬ 内置兜底：远端拿不到归档时，用编进二进制的那一份 ────────────────
+    //
+    // 目标网络里 `raw.githubusercontent.com` 被 RST（`curl: (56)`），CDN 对
+    // `packs/*.zip` 又会 301 跳回 raw —— 归档这一跳就是「列表能看、包下不下来」。
+    // 手机端还没有「把 zip 拷进沙箱」这条顺手路。
+    //
+    // 这三条锁住 `read_archive` 的三级顺序（远端 → 内置 → 报错）与一条底线：
+    // 内置只解决「拿不到」，不解决「信任谁」—— 字节回来仍然要过目录 sha256。
+    //
+    // 都直接打 `read_archive`：不写归档文件、不碰注册表，所以与同目录其他用例
+    // 没有共享状态。
+
+    /// 造一条目录条目（没有落盘副作用）。
+    fn catalog_entry(archive: &str, digest: &str) -> CatalogEntry {
+        CatalogEntry {
+            id: "example-echo-live".to_string(),
+            name: "示例 · Echo Live（真模块）".to_string(),
+            version: "0.1.0".to_string(),
+            summary: "内置兜底用例".to_string(),
+            readme: "# 测试".to_string(),
+            archive: archive.to_string(),
+            sha256: digest.to_string(),
+            signature: None,
+            permissions: Vec::new(),
+            source: CatalogSource::Builtin,
+        }
+    }
+
+    fn bundled_bytes() -> &'static [u8] {
+        super::super::bundled::archive("example-echo-live-0.1.0.zip")
+            .expect("内置表里必须有 example-echo-live-0.1.0.zip")
+    }
+
+    #[test]
+    fn bundled_archive_is_used_when_download_fails() {
+        // `.invalid` 是 RFC 2606 保留的、保证解析不到的顶级域：这条必定失败，
+        // 且不依赖当前机器能不能连外网。
+        let entry = catalog_entry(
+            "https://download.invalid/packs/example-echo-live-0.1.0.zip",
+            &sha256(bundled_bytes()),
+        );
+        let bytes = crate::test_support::runtime()
+            .block_on(async { read_archive(&entry).await })
+            .expect("远端下载失败时应当退到内置副本");
+        assert_eq!(bytes, bundled_bytes(), "拿到的必须是内置那一份字节");
+        assert_eq!(sha256(&bytes), entry.sha256, "内置副本仍要按目录 sha256 校验通过");
+    }
+
+    #[test]
+    fn bundled_archive_is_used_when_the_store_copy_is_missing() {
+        // 手机沙箱的常态：`{store_dir}/packs/` 里根本没有这个文件。
+        let entry = catalog_entry("packs/example-echo-live-0.1.0.zip", &sha256(bundled_bytes()));
+        let bytes = crate::test_support::runtime()
+            .block_on(async { read_archive(&entry).await })
+            .expect("商店目录缺文件时应当退到内置副本");
+        assert_eq!(bytes, bundled_bytes());
+        assert_eq!(sha256(&bytes), entry.sha256);
+    }
+
+    #[test]
+    fn bundled_archive_with_wrong_digest_is_rejected() {
+        // 目录与二进制不同步：内置副本取得到，但摘要对不上 —— 必须拒。
+        let entry = catalog_entry("packs/example-echo-live-0.1.0.zip", &"0".repeat(64));
+        let error = crate::test_support::runtime()
+            .block_on(async { read_archive(&entry).await })
+            .expect_err("内置副本与目录 sha256 不一致必须被拒");
+        assert_eq!(error.status, 400, "摘要不一致属于 400");
+        assert!(
+            error.message.contains("sha256"),
+            "错误要指明是摘要不一致：{}",
+            error.message
+        );
     }
 }

@@ -21,6 +21,16 @@
       "permissions": [
         "clock.v1"
       ]
+    },
+    {
+      "id": "example-echo-live",
+      "name": "示例 · Echo Live（真模块）",
+      "version": "0.1.0",
+      "summary": "真 Wasm 模块示例：手写的 wasm32 二进制，装进商店后能通过宿主 INIT 握手并激活（不再回滚）。它只实现 init 与 ping，用来证明「下载→校验→解包→激活」对真模块成立。",
+      "readme": "# 示例 · Echo Live（真模块）\n\n与 `example-hello` / `example-echo` 不同，这个包里的 `plugin.wasm` **不是空模块**：\n它是三百多字节的合法 wasm32 模块，导出 `memory` / `a2a_abi_version` / `a2a_alloc` / `a2a_call`，能被宿主实例化并完成 INIT 握手。\n\n## 发生了什么\n\n1. 商店从目录读出条目，下载归档，比对 `sha256`；\n2. 解包落盘到 `plugins/example-echo-live/0.1.0/`，做权限对账；\n3. 宿主加载 `plugin.wasm`，调 `a2a_abi_version()` 拿到 `1`，`a2a_alloc` 拿到缓冲区，把 `{\"method\":\"init\",...}` 写进去，再调 `a2a_call`；\n4. 插件回 `{\"result\":[{\"id\":\"echo-live\",...}]}`，身份与安装清单一致 —— **激活成功**。\n\n## 它做什么、不做什么\n\n- `init`：回一个 provider（`echo-live`），`capabilities.chat = false`；\n- `ping`：回 `null`；\n- 其他方法：回一条明确的协议错误，**不假装成功**。\n\n也就是说：它证明的是安装与激活链路，不是对话转发。它不联网、不读账号、不 import 任何宿主函数（`requires: []`、`origins: []`）。\n\n- 包内文件：`pack.json`、`wasm.json`、`plugin.wasm`\n- 能力声明：无\n- 签名：无（未签名包，界面标「未验证」）\n\n字节由 `platform/plugin-store/build-wasm-plugin.py` 生成，`--check` 可复验。",
+      "archive": "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/packs/example-echo-live-0.1.0.zip",
+      "sha256": "2c3183e011f457b107598e731b8889e8c8051d273e59d1347fc649dc3501b064",
+      "permissions": []
     }
   ]
 }

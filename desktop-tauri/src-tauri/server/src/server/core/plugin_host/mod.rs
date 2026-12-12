@@ -30,6 +30,7 @@
 pub(crate) mod account_egress;
 mod activity;
 mod bootstrap;
+mod bundled;
 mod callbacks;
 pub mod catalog;
 mod compatibility;
