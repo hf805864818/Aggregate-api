@@ -1359,5 +1359,17 @@
   "（未指定）": "(not specified)",
   "（请下载与该平台对应的插件包）": "(download the pack built for this platform)",
   "（进行中）": "(In Progress)",
-  "（默认问候）": "(default greeting)"
+  "（默认问候）": "(default greeting)",
+  "启停「{name}」失败：{reason}": "Failed to enable/disable \"{name}\": {reason}",
+  "启停中…": "Applying…",
+  "已停用 {name}": "Disabled {name}",
+  "读取提供商插件目录…": "Loading provider plugins…",
+  "提供商插件目录还是空的": "The provider plugin catalog is still empty",
+  "官方 / 社区 / 自定义源里都还没有可安装的提供商插件": "No installable provider plugins in the official, community or custom sources yet",
+  "插件已启用": "Plugin enabled",
+  "未发布": "Not published",
+  "停用插件": "Disable plugin",
+  "启用插件": "Enable plugin",
+  "这个插件在目录里没有版本，暂时无法安装": "This plugin has no published version in the catalog yet, so it cannot be installed",
+  "发布说明": "Release notes"
 }

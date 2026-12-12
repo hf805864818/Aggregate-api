@@ -1174,3 +1174,34 @@
   -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
   mask-image: linear-gradient(to bottom, #000 55%, transparent);
 }
+
+/* ─── 插件商店：来源切换 + 提供商插件图标 ───────────────────────
+ * 来源切换用的是 `SegmentedControl`（`fc-segmented`），这里只补它和列表之间的间距。
+ * 提供商插件的图标来自服务端 `icons=url`（`/plugins/pack-icons/{sha256}.{ext}`），
+ * 尺寸与圆角跟 `.fc-plugin-row-name` 的 14.5px 字重对齐，保证行首不跳。
+ */
+.fc-plugin-source-switch {
+  padding: 4px 0 10px;
+}
+
+.fc-plugin-icon {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: var(--fc-r-sm);
+  object-fit: cover;
+  background: var(--fc-block);
+}
+
+.fc-plugin-icon.is-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fc-text-tertiary);
+}
+
+.fc-plugin-icon.is-large {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--fc-r-md);
+}
