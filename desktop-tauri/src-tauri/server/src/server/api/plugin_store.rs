@@ -3,22 +3,35 @@
 //! ```text
 //! GET    /api/plugin-store/catalog        → { items: [{ id, name, version, summary, installed,
 //!                                                installedVersion, updateAvailable, verified, source,
-//!                                                permissions, permissionsUnverified }],
-//!                                            remoteUrl?, remoteError? }
+//!                                                permissions, permissionsUnverified, canRollback }],
+//!                                            remoteUrl?, remoteError?, remotePartial?, localError? }
 //! GET    /api/plugin-store/{id}           → { id, name, version, summary, readme, installed,
 //!                                                installedVersion, updateAvailable, verified, source,
-//!                                                permissions, permissionsUnverified }
+//!                                                permissions, permissionsUnverified, canRollback }
 //! POST   /api/plugin-store/{id}/install   body { version? } → { ok, installedVersion }
 //! POST   /api/plugin-store/{id}/update    → { ok, installedVersion }
 //! POST   /api/plugin-store/{id}/rollback  → { ok, installedVersion }
 //! DELETE /api/plugin-store/{id}           → { ok }
 //! ```
 //!
-//! ── 目录从哪来（远端 + 本地 + 内置）────────────────────────
-//! `catalog` 合并三层目录，条目带 `source`（`remote` / `local` / `builtin`）。
-//! 远端那一跳失败时**不是错误响应**：仍是 200，条目退到本地 / 内置 / 上次成功的
-//! 缓存，失败原因放在 `remoteError` 里供界面提示一行。协议与配置见
+//! ── 目录从哪来（tag + main + 本地 + 内置）─────────────────────
+//! `catalog` 合并四层目录，条目带 `source`（`tag` / `branch` / `remote` / `local` /
+//! `builtin`；默认生产配置下就是「版本 tag 目录 ∪ `main` 分支目录」这两层远端，
+//! 再叠本机 `index.json` 与内置兜底）。远端那一跳失败时**不是错误响应**：仍是
+//! 200，条目退到本地 / 内置 / 上次成功的缓存，失败原因放在 `remoteError` 里供界面
+//! 提示一行；只有**一个候选都没成功**时界面才说「远端源不可用」，部分候选失败
+//! 走 `remotePartial: true`（那轮列出的条目正是远端来的）。协议与配置见
 //! `platform/plugin-store/README.md` 的「远端源」一节。
+//!
+//! ── `canRollback`（回滚点）────────────────────────────────────
+//! 判据只有一个：`plugin_store_installs` 里这一行的 `previous_version` 非空。没有
+//! 回滚点时回滚接口回 409，界面据此把按钮置灰，而不是让用户点一次白跑一回。
+//! 两个读接口同口径：列表一次 `SELECT` 取全表、详情只读那一行。
+//!
+//! ── `localError`（本地目录坏在哪）──────────────────────────────
+//! 本机 `{store_dir}/index.json` **不存在**时是「没配置」（回落内置目录，不带
+//! `localError`）；文件在但读不到 / 不是合法 JSON / 缺 `plugins` 数组时带
+//! `localError` 说明原因。两者文案必须分开：前者让用户放文件，后者让用户修内容。
 //!
 //! ── 外壳 ────────────────────────────────────────────────────
 //! 六条都挂在 `protected`（`http::router` 的 `require_api_key` 之后），响应走
@@ -153,15 +166,15 @@ fn failure(error: StoreError) -> Response {
 /// GET /api/plugin-store/catalog
 ///
 /// 远端目录源让这一跳变成异步（详见 `core::plugin_host::store` 的模块头）：
-/// 打开商店时先合并远端 → 本地 → 内置三层，远端失败只会带一行 `remoteError`，
-/// **不会**把这一发变成 5xx。
-pub async fn catalog(State(_state): State<ServerState>) -> Response {
-    ok_json(store::catalog_json().await)
+/// 打开商店时先合并 tag → main → 本地 → 内置四层，远端失败只会带一行
+/// `remoteError`，**不会**把这一发变成 5xx。`db` 用来取回滚点（`canRollback`）。
+pub async fn catalog(State(state): State<ServerState>) -> Response {
+    ok_json(store::catalog_json(state.db()).await)
 }
 
 /// GET /api/plugin-store/{id}
-pub async fn detail(State(_state): State<ServerState>, Path(id): Path<String>) -> Response {
-    match store::detail_json(&id).await {
+pub async fn detail(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match store::detail_json(&id, state.db()).await {
         Ok(data) => ok_json(data),
         Err(error) => failure(error),
     }
