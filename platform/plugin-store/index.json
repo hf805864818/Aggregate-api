@@ -1,0 +1,26 @@
+{
+  "plugins": [
+    {
+      "id": "example-hello",
+      "name": "示例 · Hello",
+      "version": "0.1.0",
+      "summary": "链路验证用示例条目：从远端下载归档、校验 sha256、解包落盘全流程走一遍；包里的 plugin.wasm 是空模块，不提供任何真实功能。",
+      "readme": "# 示例 · Hello\n\n这是插件商店**远端源**的链路验证包，不是功能插件。\n\n它证明的是整条远端安装链路：\n\n1. 目录从远端 `index.json` 读出来（条目带 `source: remote`）；\n2. `archive` 是绝对 `https://` 地址，服务端下载到 `plugin-store/archives/`；\n3. 下载后强制比对 `sha256`，不一致就拒绝、一个字节都不落盘；\n4. 通过后解包、做权限对账、写入 `plugins/example-hello/0.1.0/`；\n5. 起宿主进程加载这个包 —— **这一步会失败**，见下。\n\n## 为什么装不上\n\n`plugin.wasm` 是 8 字节的空 Wasm 模块（`\\0asm\\x01\\0\\0\\0`），\n没有导出 `memory` / `a2a_abi_version` / `a2a_alloc` / `a2a_call`。\n宿主启动时会做一次 INIT 握手，空模块必然报错，安装事务随即回滚，\n商店页显示失败原因。\n\n也就是说：**下载、校验、解包、权限对账这几段是通的，激活这段明确失败并\n回滚** —— 这正是本示例要验证的东西。真插件要用插件 SDK 编出\n`wasm32-unknown-unknown` 模块替换 `plugin.wasm`。\n\n- 包内文件：`pack.json`、`wasm.json`、`plugin.wasm`\n- 能力声明：无（`requires: []`，`origins: []`）\n- 签名：无（未签名包，界面标「未验证」）\n\n协议与自建 registry 的写法见同目录 `README.md` 的「远端源」一节。",
+      "archive": "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/packs/example-hello-0.1.0.zip",
+      "sha256": "6e06d24bb624dde7709d2a2e5439c62747a2cad7829bd82700cdf6f37ed4191d",
+      "permissions": []
+    },
+    {
+      "id": "example-echo",
+      "name": "示例 · Echo",
+      "version": "0.2.1",
+      "summary": "链路验证用示例条目：在 Hello 的基础上多声明一项宿主能力（clock.v1），用来验证「目录权限必须覆盖包内能力」；与 Hello 一样装不上（空 Wasm 模块，激活失败回滚）。",
+      "readme": "# 示例 · Echo\n\n第二个链路验证包：`wasm.json` 里声明了 `clock.v1`，因此目录条目的\n`permissions` 必须包含它 —— 商店只允许「目录多报」，不允许「包内有能力\n但目录没写」。少报会在解包之后、落盘之前被拒绝。\n\n和 `example-hello` 一样，**它不是功能插件**：`plugin.wasm` 是空 Wasm 模块，\n激活阶段的 INIT 握手会失败，安装事务回滚。这一条验证的是「权限对账 +\n远端下载 + sha256 校验」三者串起来的路径。\n\n- 包内文件：`pack.json`、`wasm.json`、`plugin.wasm`\n- 能力声明：`clock.v1`（`origins: []`，不联网）\n- 签名：无",
+      "archive": "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/packs/example-echo-0.2.1.zip",
+      "sha256": "131e0d37e878498df6cf40dbbd79f7334a8c71c75a28770b67a3463ded7d8151",
+      "permissions": [
+        "clock.v1"
+      ]
+    }
+  ]
+}

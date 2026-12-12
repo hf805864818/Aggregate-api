@@ -5,13 +5,20 @@ import { serverIdentity } from './servers'
 /**
  * S3 插件商店 —— 手机端数据层。
  *
- * ── 服务端契约（`feat/s3-store` 实现）────────────────────────────
- *   GET    /api/plugin-store/catalog        → { items: [...] }
- *   GET    /api/plugin-store/{id}           → 详情（含 readme / permissions）
+ * ── 服务端契约（`feat/s3-store` 起，`feat/store-remote` 加了远端源）──────
+ *   GET    /api/plugin-store/catalog        → { items: [...], remoteUrl?, remoteError? }
+ *   GET    /api/plugin-store/{id}           → 详情（含 readme / permissions / source）
  *   POST   /api/plugin-store/{id}/install   { version? } → { ok, installedVersion }
  *   POST   /api/plugin-store/{id}/update             → { ok, installedVersion }
  *   POST   /api/plugin-store/{id}/rollback           → { ok, installedVersion }
  *   DELETE /api/plugin-store/{id}                    → { ok }
+ *
+ * ── `source` 与 `remoteError` ──────────────────────────────────
+ * 目录条目带 `source`（`remote` / `local` / `builtin`），界面画来源角标；
+ * `remoteError` 是**可选的**一行提示，只在远端源这一跳失败时出现 —— 出现它
+ * 不代表商店不可用（服务端已退回本地 / 内置 / 上次成功的缓存）。
+ * 条目默认**只来自远端**：手机端没有「手工放 index.json」这条路径，远端源
+ * 是它唯一能真正列出可安装插件的通道。
  *
  * ── 为什么这里逐字段归一化 ──────────────────────────────────────
  * 商店后端还在并行开发，字段缺席、类型漂移（`installed` 给 0/1、`version` 给数字）都会
@@ -53,8 +60,27 @@ export type PluginStoreItem = {
   installedVersion: string | null
   updateAvailable: boolean
   verified: boolean
+  /** 条目来自哪一层目录：`remote` / `local` / `builtin`（服务端 `CatalogSource`）。 */
   source: string
   permissions: PluginPermission[]
+}
+
+/**
+ * 目录接口的完整响应（条目 + 远端源状态）。
+ *
+ * ── 为什么 `remoteError` 和条目分开 ──────────────────────────
+ * 远端源拉不到时服务端**仍是 200**：条目退到本地 / 内置 / 上次成功的缓存，
+ * 失败原因单独放在 `remoteError`。这两种信息必须分开走两条路：
+ *   · `items` 决定画什么；
+ *   · `remoteError` 决定在列表上方补一行「远端源不可用」的提示。
+ * 合成一个错误态会把「离线时商店照常可用」变成「离线时商店打不开」。
+ */
+export type PluginCatalogSnapshot = {
+  items: PluginStoreItem[]
+  /** 远端这一跳的失败原因（已翻译好的中文原句，来自服务端）。空串 = 没失败。 */
+  remoteError: string
+  /** 当前生效的远端目录地址（远端源关闭时为空串）。 */
+  remoteUrl: string
 }
 
 /** 详情 = 条目 + README。README 是 Markdown 原文，手机端按纯文本折叠展示。 */
@@ -421,6 +447,17 @@ export function normalizeStoreDetail(raw: unknown): PluginStoreDetail | null {
 
 /** 目录响应 → 条目数组。多包一层 `{data:{items}}` 也认。 */
 export function normalizeCatalog(raw: unknown): PluginStoreItem[] {
+  return normalizeCatalogSnapshot(raw).items
+}
+
+/**
+ * 目录响应 → `{ items, remoteError, remoteUrl }`。
+ *
+ * 内部的 `items` 解析与 [`normalizeCatalog`] 完全同一条路，区别只在于把远端源
+ * 状态一并带出来。`remoteError` / `remoteUrl` 缺失、类型不对都按空串处理：
+ * 它们是可选提示，不是渲染必需品，缺了不该让整张列表判成非法。
+ */
+export function normalizeCatalogSnapshot(raw: unknown): PluginCatalogSnapshot {
   const container = isObject(raw) && !Array.isArray(raw.items) && isObject(raw.data) ? raw.data : raw
   const list = Array.isArray(container)
     ? container
@@ -432,7 +469,12 @@ export function normalizeCatalog(raw: unknown): PluginStoreItem[] {
     const item = normalizeStoreItem(entry)
     if (item) out.push(item)
   }
-  return out
+  const envelope = isObject(container) ? container : {}
+  return {
+    items: out,
+    remoteError: text(envelope.remoteError),
+    remoteUrl: text(envelope.remoteUrl),
+  }
 }
 
 function normalizeAction(raw: unknown, fallbackVersion: string | null): PluginStoreActionResult {
@@ -464,9 +506,24 @@ function itemPath(id: string, suffix = ''): string {
 
 /** 读目录。空数组是合法结果（没有任何可用插件），不是错误。 */
 export async function fetchPluginCatalog(signal?: AbortSignal): Promise<PluginStoreItem[]> {
+  return (await fetchPluginCatalogSnapshot(signal)).items
+}
+
+/**
+ * 读目录（含远端源状态）。
+ *
+ * 商店页用这一发：条目与「远端源是否可用」是两条信息，合成一条会把
+ * 「远端挂了但本地还有目录」画成整页错误。
+ *
+ * 目录接口自己的 404 仍然按 `catalog-missing` 归族（网关版本没有这个接口），
+ * 与「某个插件不存在」区分开 —— 这条历史行为保持不变。
+ */
+export async function fetchPluginCatalogSnapshot(
+  signal?: AbortSignal,
+): Promise<PluginCatalogSnapshot> {
   try {
     const payload = await apiCall<unknown>(CATALOG_PATH, { signal })
-    return normalizeCatalog(payload)
+    return normalizeCatalogSnapshot(payload)
   } catch (error) {
     // 目录接口自己的 404 = 网关没有这个接口（旧版本），**不是**「某个插件下架」。
     // 打上 type 标记让它归到 catalog-missing，否则界面会显示「插件不存在或已下架，

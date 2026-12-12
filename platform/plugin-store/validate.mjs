@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// 插件商店本地目录源校验器。
+// 插件商店目录源校验器（本地形态与远端形态都认）。
 //
 // 它检查的是**网关真正会检查的东西**（判据来自
 // desktop-tauri/src-tauri/server/src/server/core/plugin_host/）：
 //
 //   store.rs   目录条目：id / version / archive / sha256 必填，id 只允许小写字母
-//              数字连字符，sha256 必须 64 位小写十六进制，archive 必须落在商店
-//              目录内且不含 ..
+//              数字连字符，sha256 必须 64 位小写十六进制
+//   store.rs   archive_ref：archive 有两种合法形态 —— ① 商店目录内的相对路径
+//              （不含 ..、必须落在商店目录内）；② 绝对 https:// 地址（禁止本机 /
+//              私网 / 保留地址、禁止账号密码与锚点、≤1024 字符）
 //   store.rs   read_archive：归档 sha256 必须等于登记值，归档 ≤ 24 MiB
 //   install.rs validate_manifest：protocol 等于网关协议版本、providers 非空、
 //              entry 必须是相对路径且不越界
@@ -16,8 +18,15 @@
 //   store.rs   ensure_catalog_covers_pack：目录 permissions 必须是包内 requires
 //              的超集（只允许目录多报）
 //
+// ── 远端形态的摘要怎么核 ──────────────────────────────────────
+// 远端条目引用的是别人机器上的字节，本脚本不去下载；但只要被校验目录下有
+// `packs/<同名文件>`（仓库里的远端 `index.json` 就是这种布局），就会拿它真算
+// 一遍 sha256 并跑包结构检查。找不到同名文件时只做地址检查并给出提示 ——
+// 真正的下载、跳转重校验与摘要比对仍由网关在安装时做。
+//
 // 用法：
-//   node platform/plugin-store/validate.mjs              # 校验 example/
+//   node platform/plugin-store/validate.mjs              # 校验 example/（本地形态）
+//   node platform/plugin-store/validate.mjs .            # 校验 platform/plugin-store（远端形态）
 //   node platform/plugin-store/validate.mjs <目录>        # 校验别的目录
 //
 // 退出码：0 = 全部通过（可能有警告），1 = 有错误。
@@ -265,13 +274,35 @@ const PACK_ID = /^[a-z0-9-]+$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const CAPABILITY_SHAPE = /^[a-z0-9]+(?:[.-][a-z0-9]+)*\.v\d+$/;
 
+/**
+ * 归档地址 → 「本地文件」或「远端 URL」两种形态。
+ *
+ * ── 为什么两种都要认 ────────────────────────────────────────
+ * 网关的 `archive` 有两个合法形态（`store.rs::archive_ref`）：商店目录内的相对
+ * 路径，或绝对 `https://` 地址。远端目录（`platform/plugin-store/index.json`）
+ * 用的是后者，所以校验器必须两种都能读，否则它对远端形态就只能说「不支持」。
+ *
+ * 远端这一支在这里做的是**静态镜像检查**：协议必须是 https、主机不能是本机 /
+ * 私网 / 保留地址。真正的下载、跳转重校验、体积限制与摘要比对由网关在安装时
+ * 做（`third_party/net.rs` + `read_archive`），这里只是尽量把明显写错的挡在发布前。
+ *
+ * 返回值：`{ localPath }` 或 `{ remoteUrl }`；不可用时返回 `null`（已记 fail）。
+ */
 function resolveArchive(root, archive, label) {
   if (archive.trim() === '') {
     fail(`${label}: archive 为空`);
     return null;
   }
+  const trimmed = archive.trim();
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
+    return checkRemoteArchive(trimmed, label);
+  }
+  if (trimmed.startsWith('//')) {
+    fail(`${label}: archive 不能用协议相对写法（${archive}），请写完整的 https:// 地址`);
+    return null;
+  }
   if (isAbsolute(archive) || /^[A-Za-z]:/.test(archive)) {
-    fail(`${label}: archive 必须是相对商店目录的路径（当前 ${archive}）`);
+    fail(`${label}: archive 必须是相对商店目录的路径或绝对 https:// 地址（当前 ${archive}）`);
     return null;
   }
   if (archive.split(/[\\/]/).includes('..')) {
@@ -288,7 +319,77 @@ function resolveArchive(root, archive, label) {
   if (archive.includes('\\')) {
     warn(`${label}: archive 里出现反斜杠（${archive}），在 POSIX 上会被当成文件名的一部分`);
   }
-  return absolute;
+  return { localPath: absolute };
+}
+
+/** 本机 / 私网 / 保留主机名与 IP 的静态黑名单（镜像 `net.rs::is_forbidden_ip`）。 */
+function isForbiddenRemoteHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === '' || host === 'localhost' || host.endsWith('.localhost')) return true;
+  for (const suffix of ['.local', '.internal', '.lan', '.home.arpa']) {
+    if (host.endsWith(suffix)) return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 0 || a >= 240) return true;
+    if (a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // 链路本地（含云元数据 169.254.169.254）
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    return false;
+  }
+  if (host === '::1' || host === '::') return true;
+  if (/^f[cd][0-9a-f]{2}:/.test(host)) return true; // ULA fc00::/7
+  if (/^fe[89ab][0-9a-f]:/.test(host)) return true; // link-local fe80::/10
+  return false;
+}
+
+function checkRemoteArchive(url, label) {
+  let parsed
+  try {
+    parsed = new URL(url)
+  } catch {
+    fail(`${label}: archive 不是合法 URL（${url}）`);
+    return null;
+  }
+  if (parsed.protocol !== 'https:') {
+    fail(`${label}: 远端 archive 只允许 https（当前 ${parsed.protocol}//…）`);
+    return null;
+  }
+  if (parsed.username || parsed.password) {
+    fail(`${label}: 远端 archive 不能带账号密码（${url}）`);
+    return null;
+  }
+  if (parsed.hash) {
+    fail(`${label}: 远端 archive 不能带锚点（${url}）`);
+    return null;
+  }
+  if (url.length > 1024) {
+    fail(`${label}: 远端 archive 超过 1024 字符`);
+    return null;
+  }
+  if (isForbiddenRemoteHost(parsed.hostname)) {
+    fail(`${label}: 远端 archive 指向本机 / 私网 / 保留地址（${parsed.hostname}）`);
+    return null;
+  }
+  return { remoteUrl: url, remoteName: decodeURIComponent(parsed.pathname.split('/').pop() || '') };
+}
+
+/**
+ * 远端归档的本地对照物：同目录 `packs/<文件名>`。
+ *
+ * 仓库里的远端 `index.json` 与它引用的 zip 放在一起，所以发布前能在本地把
+ * sha256 真算一遍 —— 只看 URL 格式是对的、摘要却是旧的，正是最容易犯的错。
+ * 本地没有同名文件时（比如指向别人的 CDN）跳过摘要比对并给出警告，不判失败：
+ * 网关下载后仍会强制比对，这里只是发布前的便利检查。
+ */
+function remoteLocalTwin(root, remoteName) {
+  if (!remoteName || remoteName.includes('/') || remoteName.includes('\\')) return null;
+  const candidate = join(root, 'packs', remoteName);
+  return existsSync(candidate) && statSync(candidate).isFile() ? candidate : null;
 }
 
 function checkPack(entry, root, zipBytes, label) {
@@ -480,10 +581,20 @@ function main() {
     // 归档这一步失败不短路：sha256 格式与包结构仍要各自报出，否则一次只暴露
     // 一个问题，改完再跑又冒出下一个。
     const archive = typeof raw.archive === 'string' ? raw.archive : '';
-    const archivePath = resolveArchive(root, archive, name);
-    if (!archivePath) {
+    const resolvedArchive = resolveArchive(root, archive, name);
+    if (!resolvedArchive) {
       console.log('  · 归档不可用，跳过包结构检查');
       return;
+    }
+    let archivePath = resolvedArchive.localPath;
+    if (!archivePath) {
+      // 远端形态：同目录 packs/ 里有同名文件就本地核对摘要与包结构（发布前最有价值
+      // 的那一步）；没有就只做地址检查，并明确说「摘要留给网关下载后验」。
+      archivePath = remoteLocalTwin(root, resolvedArchive.remoteName);
+      if (!archivePath) {
+        console.log(`  ✓ archive ${archive}（远端地址；本地无同名包，摘要交由网关下载后校验）`);
+        return;
+      }
     }
     if (!existsSync(archivePath) || !statSync(archivePath).isFile()) {
       fail(`${name}: 找不到归档 ${archive}`);

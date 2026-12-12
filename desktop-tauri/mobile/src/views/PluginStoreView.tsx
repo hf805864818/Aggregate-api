@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { t } from '../core/i18n'
 import {
   describePluginStoreError,
-  fetchPluginCatalog,
+  fetchPluginCatalogSnapshot,
   fetchPluginDetail,
   hasPanelSession,
   installPlugin,
@@ -88,9 +88,11 @@ function busyLabel(kind: ActionKind): string {
 /** `source` 是服务端给的枚举串，已知值翻成文案，未知值原样显示。 */
 function sourceLabel(source: string): string {
   if (!source) return ''
+  // 远端 / 本地 / 内置是服务端 `CatalogSource` 的三个取值（见 `plugin_host/store.rs`）。
+  if (source === 'remote') return t('远端源')
   if (source === 'builtin') return t('内置')
   if (source === 'local') return t('本地')
-  if (source === 'registry' || source === 'remote' || source === 'store') return t('插件源')
+  if (source === 'registry' || source === 'store') return t('插件源')
   return source
 }
 
@@ -101,6 +103,14 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   const [items, setItems] = useState<PluginStoreItem[]>([])
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState<PluginStoreFailure | null>(null)
+  /**
+   * 远端源这一跳的失败原因（服务端 `remoteError`）。
+   *
+   * 与 `listError` 是两件事：远端挂了不等于商店挂了 —— 服务端会退回本地 /
+   * 内置 / 上次成功的缓存，条目照样有。所以这里只画**一行**提示，不占据整个
+   * 列表区，也不提供「重试」（刷新按钮本来就在，且远端有 10 分钟缓存）。
+   */
+  const [remoteError, setRemoteError] = useState('')
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [detail, setDetail] = useState<PluginStoreDetail | null>(null)
@@ -163,11 +173,15 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     setLoading(true)
     setListError(null)
     try {
-      const next = await fetchPluginCatalog(signal)
+      const snapshot = await fetchPluginCatalogSnapshot(signal)
       if (signal?.aborted) return
-      setItems(next)
+      setItems(snapshot.items)
+      setRemoteError(snapshot.remoteError)
     } catch (error) {
       if (isAbort(error)) return
+      // 整个目录接口失败（网关不通 / 版本没有商店接口）时不再谈远端那一跳：
+      // 两行错误叠在一起只会让人以为有两个问题。
+      setRemoteError('')
       setListError(describePluginStoreError(error))
     } finally {
       if (!signal?.aborted) setLoading(false)
@@ -363,6 +377,22 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
 
   /* ─── 渲染：列表 ─────────────────────────────────────── */
 
+  /**
+   * 远端源的一行提示。
+   *
+   * 只在「远端这一跳失败、但目录还有内容」时出现 —— 远端不可用不是致命错误：
+   * 服务端已经退回本地目录 / 内置目录 / 上次成功的缓存。用中性提示条而不是
+   * 红色错误块，因为它不阻断任何操作；`remoteError` 的原文（含超时 / 404 /
+   * 地址被拒等具体原因）原样展示，翻译不了的细节交给用户自己看。
+   */
+  const renderRemoteNotice = () =>
+    remoteError ? (
+      <div className='fc-plugin-note' style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <GlyphIcon name='alert' size={14} />
+        <span>{t('远端源不可用：{error}', { error: remoteError })}</span>
+      </div>
+    ) : null
+
   const renderList = () => {
     if (listError) {
       return (
@@ -396,27 +426,34 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
      *     不会显示「插件不存在或已下架」）。
      * 空态文案不再说「网关还没有公布任何可安装的插件」：手机端读的是网关容器里的
      * 目录文件，用户要做的动作是「把文件放进去」，而不是等网关公布。
+     * 远端源上线后手机端默认就有目录（服务端默认指本仓库的商店目录），所以这一段
+     * 只在**远端与本地都空**时出现。
      */
     if (items.length === 0) {
       return (
-        <EmptyBlock
-          icon='cube'
-          title={t('商店目录还是空的')}
-          description={t('把插件包与 index.json 放到网关的 plugin-store 目录')}
-          action={
-            <button
-              type='button'
-              className='fc-btn is-tonal is-sm is-pill'
-              onClick={() => void loadCatalog()}
-            >
-              {t('刷新')}
-            </button>
-          }
-        />
+        <>
+          {renderRemoteNotice()}
+          <EmptyBlock
+            icon='cube'
+            title={t('商店目录还是空的')}
+            description={t('把插件包与 index.json 放到网关的 plugin-store 目录')}
+            action={
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={() => void loadCatalog()}
+              >
+                {t('刷新')}
+              </button>
+            }
+          />
+        </>
       )
     }
     return (
-      <ListGroup>
+      <>
+        {renderRemoteNotice()}
+        <ListGroup>
         {items.map(item => {
           const pending = busy && busy.id === item.id ? busy.kind : null
           return (
@@ -468,7 +505,8 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
             </button>
           )
         })}
-      </ListGroup>
+        </ListGroup>
+      </>
     )
   }
 
