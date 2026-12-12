@@ -31,6 +31,18 @@
       "archive": "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/packs/example-echo-live-0.1.0.zip",
       "sha256": "2c3183e011f457b107598e731b8889e8c8051d273e59d1347fc649dc3501b064",
       "permissions": []
+    },
+    {
+      "id": "key-expiry-watch",
+      "name": "凭据到期巡检",
+      "version": "1.0.0",
+      "summary": "能真干活的定时任务插件：登记 API Key / 令牌的到期日，按 cron 巡检，临期发系统通知并给出到期表。不联网、不需要上游账号、不需要 wasm 工具链。",
+      "readme": "# 凭据到期巡检\n\n第一个**真正能干活的插件**：`target: task-script` 的定时任务插件，装完在「定时任务」页新建任务，它就在内嵌 QuickJS 沙箱里按 cron 跑。\n\n## 它做什么\n\n- 按钮「登记 / 更新」：写入一条凭据的名称、到期日、提前提醒天数；\n- 按钮「删除登记」：按名称删除；\n- 定时 / 手动「运行」：汇总 → 算剩余天数 → 到期表 → 临期发系统通知，并把「登记条数 / 最近到期 / 剩余天数」写回任务卡片。\n\n## 为什么不联网\n\n`permissions.domains` 是空数组：任何 `ctx.http` 都会被宿主按白名单拒绝。巡检是纯日期计算，跑不出结果只可能是日期写错。\n\n## 权限\n\n只声明 `notify`（临期提醒）。用户可以在任务页关掉；关掉后巡检照常跑，只是不发通知。密钥值不落库，只留末 4 位；任务存储按任务隔离、加密落库。\n\n源码：`platform/plugin-store/plugins/key-expiry-watch/`，打包：`python platform/plugin-store/build-task-plugin.py --id key-expiry-watch`。",
+      "archive": "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/packs/key-expiry-watch-1.0.0.zip",
+      "sha256": "05f345b780dce628396b8758fb64e4da34c819ca7bb5e58c543ca9d178f15b05",
+      "permissions": [
+        "发送系统通知"
+      ]
     }
   ]
 }

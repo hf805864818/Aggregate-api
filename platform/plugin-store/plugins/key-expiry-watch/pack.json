@@ -1,0 +1,12 @@
+{
+  "id": "key-expiry-watch",
+  "name": "凭据到期巡检",
+  "version": "1.0.0",
+  "category": "scheduled_task",
+  "target": "task-script",
+  "entry": "script.js",
+  "description": "登记 API Key / 令牌的到期日，按计划巡检并在临近到期时提醒。纯本地计算：不联网、不需要任何上游账号。",
+  "homepage": "https://github.com/hf805864818/Aggregate-api/tree/main/platform/plugin-store/plugins/key-expiry-watch",
+  "permissions": ["发送系统通知"],
+  "files": ["script.js", "README.md", "icon.svg"]
+}

@@ -838,7 +838,31 @@ fn status_of(packs: &[PackSummary], id: &str) -> InstalledStatus {
 }
 
 fn installed_status(id: &str) -> InstalledStatus {
-    status_of(&super::list_packs(), id)
+    let status = status_of(&super::list_packs(), id);
+    if status.installed {
+        return status;
+    }
+    // 定时任务脚本包（`target: task-script`）不在 `plugins/` 注册表里，它装在
+    // `task_plugins` 表。不查这一下，商店会把已经装好的脚本插件一直显示成
+    // 「未安装」，用户只能反复点安装。
+    match task_plugin(id) {
+        Some(plugin) => InstalledStatus {
+            installed: true,
+            version: plugin.version,
+            verified: plugin.signed,
+        },
+        None => status,
+    }
+}
+
+/// 按 id 读一条**定时任务脚本**插件（装在 `task_plugins` 表里的那种）。
+///
+/// 库不可用时返回 `None`：调用方都是「能不能多认出一个已装包」的判定，
+/// 读不到就是认不出，不该把整个商店列表变成错误页。
+fn task_plugin(id: &str) -> Option<crate::server::core::task_plugins::types::TaskPlugin> {
+    crate::server::core::task_plugins::store::get_plugin(id)
+        .ok()
+        .flatten()
 }
 
 fn update_available(catalog_version: &str, installed_version: &str) -> bool {
@@ -884,6 +908,13 @@ fn installed_permissions(id: &str, version: &str) -> ResolvedPermissions {
 /// 会拿到的能力。已装却仍按目录显示，等于让角标继续替目录背书（S3-04）。
 fn permissions_for(entry: &CatalogEntry, status: &InstalledStatus) -> ResolvedPermissions {
     if status.installed {
+        // 定时任务脚本包没有 `wasm.json`：它的能力声明在脚本头部（`permissions.domains`
+        // / `notify` / `captcha`），由「定时任务」页逐项展示与开关。这里读不到那张清单
+        // 不是「核对失败」，而是「这类包本来就没有这张清单」—— 按目录声明显示即可，
+        // 别把角标画成未知。
+        if task_plugin(&entry.id).is_some() {
+            return (entry.permissions.clone(), false);
+        }
         installed_permissions(&entry.id, &status.version)
     } else {
         (entry.permissions.clone(), false)
@@ -1367,6 +1398,20 @@ async fn install_entry(
     } else {
         previous_archive_digest(db, &entry.id, &previous).unwrap_or_default()
     };
+    // ── 定时任务脚本包（`target: task-script`）走另一条落盘路径 ──────────
+    // 这类包里没有 `plugin.wasm` / `wasm.json`：`packages::prepare` 会在
+    // `validate_manifest` → `support::require_wasm` 那一跳直接拒。可它确实是商店里
+    // 卖的「插件」——产物是一条存进 `task_plugins` 表的脚本，用户在「定时任务」页
+    // 配 cron 真跑。所以先按包体形状分流（唯一事实来源是 `pack.json` 的
+    // `target` / `category`，退而求其次是脚本头部的 `@agent2api-task-plugin` 标记），
+    // 再交给 `task_plugins::store_remote` 解包与验签。
+    //
+    // 分流点放在这里而不是 `prepare_bytes` 里面：`packages` 只认「wasm 提供商包」
+    // 这一种形态，把第二种形态塞进去会让那层的校验语义变模糊；`install_entry`
+    // 是唯一同时握着「目录条目 + 已验过 sha256 的归档字节」的地方。
+    if crate::server::core::task_plugins::store_remote::looks_like_task_plugin_zip(&bytes) {
+        return install_task_entry(entry, previous, rollback_digest, db, &bytes);
+    }
     let require_signed = entry.signature.is_some();
     let prepared = prepare_bytes(&entry.id, &entry.version, &bytes, require_signed)?;
     // 目录低报能力：在缓存与落盘之前拒（S3-04）。这里失败时 `plugins/` 与
@@ -1386,6 +1431,75 @@ async fn install_entry(
             verified: signed,
             // 记下这一版从哪一层目录装的（`remote` / `local` / `builtin`）：
             // 排障时要能回答「同一版本为什么两台的来源不一样」。
+            source: entry.source.as_str().to_string(),
+            archive_sha256: rollback_digest,
+        },
+    );
+    Ok(entry.version.clone())
+}
+
+/// 装一个「定时任务脚本」包（`target: task-script`）。
+///
+/// ── 它和 wasm 包的四处不同 ──────────────────────────────────
+/// 1. **校验器不同**：没有 `wasm.json`，能力声明在脚本头部的 `permissions`
+///    （`domains` / `notify` / `captcha`），由 `parse_single_file` +
+///    `validate_and_normalize_plugin` 校验；`wasm.json` 那一套在这里不适用。
+/// 2. **落盘位置不同**：不写 `plugins/<id>/<version>/`，而是 upsert 进
+///    `task_plugins` 表（`task_plugins::store`），所以**没有 schema 变更**，
+///    也没有「版本目录」这回事 —— 表里一行就是当前版本。
+/// 3. **生命周期不同**：没有 `operations::install_prepared`（不启宿主进程）。
+///    安装完成即生效，「定时任务」页下一次读 `/api/task-plugins` 就能看到。
+/// 4. **权限对账的判据不同**：不做 `ensure_catalog_covers_pack`（那是拿目录
+///    `permissions` 比 `wasm.json` 的 `requires`，这里两边都没有这个集合）。
+///    脚本自己声明的域名白名单与通知开关就是事实来源，用户在「定时任务」页
+///    逐项开关，商店只按目录声明展示。
+///
+/// 归档仍要进 `archives/{id}/{version}.zip`：回滚（`rollback` → `install_entry`）
+/// 靠它拿上一版的字节，和 wasm 包共用同一套缓存与记录。
+fn install_task_entry(
+    entry: &CatalogEntry,
+    previous: String,
+    rollback_digest: String,
+    db: Option<&Db>,
+    bytes: &[u8],
+) -> Result<String, StoreError> {
+    let prepared = crate::server::core::task_plugins::store_remote::prepare_zip_bytes(
+        bytes,
+        // 目录条目是断言：包里的 id / version 与目录不一致就拒（用户在界面上
+        // 点的是这一条，装上的必须是同一件东西）。
+        Some(&entry.id),
+        Some(&entry.version),
+    )
+    .map_err(|error| {
+        StoreError::invalid(format!(
+            "定时任务插件包校验未通过：{error}。已拒绝安装，磁盘上没有写入任何文件。"
+        ))
+    })?;
+
+    // 目录声明了签名就要求包内有可验证的签名 —— 与 wasm 路径同一判据。
+    if entry.signature.is_some() && !prepared.signed() {
+        return Err(StoreError::invalid(format!(
+            "目录为「{}」声明了签名，但包内没有可验证的签名（签名覆盖 \
+             id / version / sha256(script.js)）。已拒绝安装，磁盘上没有写入任何文件。",
+            entry.id
+        )));
+    }
+
+    let signed = prepared.signed();
+    // 先缓存再落盘：落盘成功之后这份归档就是回滚的唯一来源（与 wasm 路径同序）。
+    cache_archive(&entry.id, &entry.version, bytes);
+    let installed = prepared.install().map_err(|error| {
+        StoreError::invalid(format!("定时任务插件安装失败：{error}"))
+    })?;
+
+    save_record(
+        db,
+        &InstallRecord {
+            id: entry.id.clone(),
+            version: installed.version,
+            previous_version: previous,
+            installed_at: logging::now_ms(),
+            verified: signed,
             source: entry.source.as_str().to_string(),
             archive_sha256: rollback_digest,
         },
@@ -1573,7 +1687,10 @@ pub(crate) async fn remove(id: &str, db: Option<&Db>) -> Result<(), StoreError> 
     // 注册表原样留着」的静默空操作（S3-06）。
     let packs = super::list_packs();
     let pack = packs.iter().find(|pack| pack.id == id);
-    if !in_catalog && pack.is_none() {
+    // 定时任务脚本包装在 `task_plugins` 表里，注册表里当然没有它：不认这一条，
+    // 商店里就永远卸不掉（点卸载会得到「商店里没有这个插件」）。
+    let task_installed = task_plugin(id).is_some();
+    if !in_catalog && pack.is_none() && !task_installed {
         return Err(StoreError::not_found(format!("插件商店里没有这个插件：{id}")));
     }
     // 先把判据拷出来，避免把 `&PackSummary` 带过下面的 await。
@@ -1594,6 +1711,13 @@ pub(crate) async fn remove(id: &str, db: Option<&Db>) -> Result<(), StoreError> 
         super::operations::change(id.to_string(), super::operations::PackChange::Uninstall)
             .await
             .map_err(gateway_error)?;
+    }
+    if task_installed {
+        // 与 `DELETE /api/task-plugins/{id}` 同一动作：删 `task_plugins` 表里那一行。
+        // 已经存在的任务实例由「定时任务」页自己处理（删插件后任务会显示插件缺失），
+        // 这里不越权去动 `task_jobs`。
+        crate::server::core::task_plugins::store::delete_plugin(id)
+            .map_err(StoreError::invalid)?;
     }
     delete_record(db, id);
     let cache = archives_dir(id);
@@ -2897,5 +3021,222 @@ mod tests {
             "错误要指明是摘要不一致：{}",
             error.message
         );
+    }
+
+    // ── 定时任务脚本包（`target: task-script`）───────────────────
+    //
+    // 这一组是「插件真的能用」的硬证据：商店目录里的一条定时任务插件包，
+    // 走的是与 wasm 包同一条安装入口（`install` → `install_entry` → 分流），
+    // 装完真的进 `task_plugins` 表，然后被 QuickJS 沙箱**真跑一次**并产出预期结果。
+
+    /// 仓库里真实发布的定时任务插件包（不是测试里现造的字节）。
+    const TASK_SCRIPT_PACK: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../platform/plugin-store/packs/key-expiry-watch-1.0.0.zip"
+    ));
+
+    /// 种一份只登记了这条定时任务插件的商店目录（相对 archive + 真摘要）。
+    fn seed_task_store() {
+        let root = store_dir();
+        std::fs::create_dir_all(root.join(ARCHIVES_DIR)).expect("建商店目录");
+        let relative = format!("{ARCHIVES_DIR}/key-expiry-watch-1.0.0.zip");
+        std::fs::write(root.join(&relative), TASK_SCRIPT_PACK).expect("写归档");
+        let index = json!({ "plugins": [{
+            "id": "key-expiry-watch",
+            "name": "凭据到期巡检",
+            "version": "1.0.0",
+            "summary": "登记凭据到期日，按计划巡检并在临期时提醒",
+            "readme": "# 凭据到期巡检",
+            "archive": relative,
+            "sha256": sha256(TASK_SCRIPT_PACK),
+            "permissions": ["发送系统通知"],
+        }] });
+        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
+    }
+
+    #[test]
+    fn task_script_pack_installs_from_the_store_and_really_runs() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        use tokio::sync::Notify;
+
+        use crate::server::core::task_plugins::sandbox::{self, SandboxInput};
+        use crate::server::core::task_plugins::store as task_store;
+
+        // 远端目录会让这条用例变成「看 CI 能不能连 jsDelivr」：显式关掉，
+        // 目录只剩本机这一层（顺带把同进程里别的商店用例也变成纯本地的）。
+        std::env::set_var(REMOTE_INDEX_ENV, "off");
+        seed_task_store();
+
+        let (db, _db_guard) = crate::server::db::test_temp::TempDb::open("plugin-store-task-script");
+        // 「定时任务」子系统读的是同一份库：生产里由 bootstrap 装配，测试里显式装上。
+        task_store::install(Some(db.clone()));
+        let runtime = crate::test_support::runtime();
+
+        // ① 走商店安装路径：目录 → 归档摘要 → 解包 → 验包 → 落进 `task_plugins` 表
+        let version = runtime
+            .block_on(async { install("key-expiry-watch", None, Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("定时任务脚本包必须能被商店装上");
+        assert_eq!(version, "1.0.0");
+
+        // ② 真的进了 `task_plugins` 表（「定时任务」页读的就是这张表）
+        let plugin = task_store::get_plugin("key-expiry-watch")
+            .expect("读定时任务插件表")
+            .expect("装完必须能在表里查到");
+        assert_eq!(plugin.name, "凭据到期巡检");
+        assert_eq!(plugin.version, "1.0.0");
+        assert_eq!(plugin.fields.len(), 6, "六个表单输入项要跟着包一起解析出来");
+        assert_eq!(plugin.actions.len(), 2);
+        assert_eq!(plugin.status_fields.len(), 3);
+        assert_eq!(plugin.default_cron, "0 9 * * *");
+        assert_eq!(plugin.default_timeout, 20);
+        assert!(plugin.domains.is_empty(), "这个插件不联网，不该声明任何域名");
+        assert!(plugin.declares_notify, "临期提醒要靠系统通知");
+        assert!(
+            plugin.fields.iter().any(|field| field.secret),
+            "密钥值那一项必须是 secret：明文不该进任务存储"
+        );
+        assert!(plugin.script_body.contains("onSchedule"), "脚本正文必须被解出来");
+
+        // ③ 商店侧认得出「已安装」，否则界面会一直显示未安装、用户只能反复点
+        let status = installed_status("key-expiry-watch");
+        assert!(status.installed, "装完必须显示已安装");
+        assert_eq!(status.version, "1.0.0");
+        assert!(!status.verified, "这是未签名包，verified 应为 false");
+
+        // ④ 加载并真跑：先登记一条（固定基准日，输出才可断言）
+        let mut register = BTreeMap::new();
+        register.insert("itemName".to_string(), json!("OpenAI 主账号"));
+        register.insert("expiresOn".to_string(), json!("2026-12-31"));
+        register.insert("warnDays".to_string(), json!(7));
+        register.insert("secretValue".to_string(), json!("sk-abcdef1234"));
+        register.insert("note".to_string(), json!("张三"));
+        register.insert("asOf".to_string(), json!("2026-12-12"));
+
+        let remember = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: plugin.clone(),
+                job_id: "job-task-script".into(),
+                job_name: "凭据到期巡检".into(),
+                trigger: "action".into(),
+                action_id: Some("remember".into()),
+                form_values: register.clone(),
+                initial_storage: BTreeMap::new(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                preview_mode: false,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(remember.success, "「登记 / 更新」必须跑通：{:?}", remember.error);
+        assert_eq!(
+            remember.message.as_deref(),
+            Some("已登记「OpenAI 主账号」，到期 2026-12-31（剩 19 天）"),
+            "登记结果要带上算好的剩余天数"
+        );
+        assert!(remember.storage_dirty, "登记要落进任务存储");
+        assert_eq!(
+            remember.patch_form.as_ref().and_then(|map| map.get("itemName")),
+            Some(&json!("")),
+            "登记完要把名称输入框清掉，方便接着录下一条"
+        );
+        let entries = remember.new_storage.get("entries").expect("登记表要落库").clone();
+        assert!(entries.contains("\"last4\":\"1234\""), "只留末四位：{entries}");
+        assert!(!entries.contains("sk-abcdef1234"), "明文密钥绝不能落库：{entries}");
+
+        // ⑤ 临期巡检：真的算出剩余天数、发通知、回写状态
+        let mut inspect = BTreeMap::new();
+        inspect.insert("asOf".to_string(), json!("2026-12-28"));
+        let outcome = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: plugin.clone(),
+                job_id: "job-task-script".into(),
+                job_name: "凭据到期巡检".into(),
+                trigger: "manual".into(),
+                action_id: None,
+                form_values: inspect.clone(),
+                initial_storage: remember.new_storage.clone(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                // 试跑模式：宿主把通知记进日志而不真的投递，断言才不依赖 CI 有没有通知渠道
+                preview_mode: true,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(outcome.success, "巡检必须跑通：{:?}", outcome.error);
+        assert_eq!(outcome.level.as_deref(), Some("warning"), "剩 3 天、提前 7 天提醒，必须报 warning");
+        let message = outcome.message.clone().unwrap_or_default();
+        assert!(message.contains("基准日 2026-12-28"), "报告要写清基准日：{message}");
+        assert!(message.contains("OpenAI 主账号"), "报告要列出登记条目：{message}");
+        assert!(message.contains("剩 3 天"), "2026-12-31 距 2026-12-28 是 3 天：{message}");
+        assert!(message.contains("即将到期"), "状态列要标出临期：{message}");
+
+        let status_patch = outcome.status_patch.clone().unwrap_or_default();
+        assert_eq!(status_patch.get("count").map(String::as_str), Some("1"), "状态：登记条数");
+        assert_eq!(status_patch.get("left").map(String::as_str), Some("3"), "状态：剩余天数");
+        assert!(
+            status_patch.get("nearest").map(String::as_str).unwrap_or_default().contains("2026-12-31"),
+            "状态：最近到期要带日期：{status_patch:?}"
+        );
+        assert!(outcome.output.contains("巡检 2026-12-28"), "运行记录要有可读日志：{}", outcome.output);
+        assert!(
+            outcome.output.contains("试跑模拟系统通知"),
+            "临期必须真的走到通知这一步：{}",
+            outcome.output
+        );
+        let last_check = outcome
+            .new_storage
+            .get("lastCheck")
+            .expect("巡检要回写 lastCheck")
+            .clone();
+        assert!(last_check.contains("\"notified\":true"), "回写的巡检结果要记下发过通知：{last_check}");
+
+        // ⑥ 用户关掉通知权限：巡检照常成功，只是不发通知
+        let mut quiet = plugin.clone();
+        quiet.notify_allowed = false;
+        let quiet_run = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: quiet,
+                job_id: "job-task-script".into(),
+                job_name: "凭据到期巡检".into(),
+                trigger: "manual".into(),
+                action_id: None,
+                form_values: inspect.clone(),
+                initial_storage: remember.new_storage.clone(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                preview_mode: false,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(quiet_run.success, "通知被关掉不能让整次巡检失败：{:?}", quiet_run.error);
+        assert_eq!(
+            quiet_run.level.as_deref(),
+            Some("warning"),
+            "「临期」这个事实不因为没发通知就消失"
+        );
+        assert!(
+            quiet_run.output.contains("跳过发送"),
+            "宿主应当记下跳过发送：{}",
+            quiet_run.output
+        );
+
+        // ⑦ 卸载：商店删得掉（装得上却卸不掉同样是「不能用」）
+        runtime
+            .block_on(async { remove("key-expiry-watch", Some(&db)).await })
+            .expect("商店必须能卸载定时任务插件");
+        assert!(
+            task_store::get_plugin("key-expiry-watch").expect("读定时任务插件表").is_none(),
+            "卸载后 `task_plugins` 里不该还有这一行"
+        );
+        assert!(!installed_status("key-expiry-watch").installed, "卸载后要显示未安装");
     }
 }
