@@ -1,0 +1,12 @@
+{
+  "id": "channel-check",
+  "name": "渠道配置体检",
+  "version": "1.0.0",
+  "category": "scheduled_task",
+  "target": "task-script",
+  "entry": "script.js",
+  "description": "把渠道清单贴进来，逐条体检：必填项缺没缺、Key 是不是空的/占位符/没贴全、地址格式对不对、有没有重复。输出问题清单与待办，不联网、不探测远端。",
+  "homepage": "https://github.com/hf805864818/Aggregate-api/tree/main/platform/plugin-store/plugins/channel-check",
+  "permissions": ["发送系统通知"],
+  "files": ["script.js", "README.md", "icon.svg"]
+}

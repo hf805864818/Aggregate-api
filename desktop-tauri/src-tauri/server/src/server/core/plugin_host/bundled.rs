@@ -50,6 +50,25 @@ const PACKS: &[(&str, &[u8])] = &[
         "key-expiry-watch-1.0.0.zip",
         include_bytes!("../../../../assets/plugin-store/packs/key-expiry-watch-1.0.0.zip"),
     ),
+    // 3.6.8 补的四条纯本地定时任务插件（文本工具箱 / 用量日报 / 渠道配置体检 / 定时提醒）。
+    // 它们的 `permissions.domains` 都是空数组 —— 断网、没账号、没有桌面端也跑得起来，
+    // 但「装得上」这一跳仍然需要内置副本：手机端没有「把 zip 拷进商店目录」这条路。
+    (
+        "text-tools-1.0.0.zip",
+        include_bytes!("../../../../assets/plugin-store/packs/text-tools-1.0.0.zip"),
+    ),
+    (
+        "usage-digest-1.0.0.zip",
+        include_bytes!("../../../../assets/plugin-store/packs/usage-digest-1.0.0.zip"),
+    ),
+    (
+        "channel-check-1.0.0.zip",
+        include_bytes!("../../../../assets/plugin-store/packs/channel-check-1.0.0.zip"),
+    ),
+    (
+        "reminder-ping-1.0.0.zip",
+        include_bytes!("../../../../assets/plugin-store/packs/reminder-ping-1.0.0.zip"),
+    ),
 ];
 
 /// 按归档文件名取内置副本。没有命中返回 `None`（调用方保持原有报错）。
