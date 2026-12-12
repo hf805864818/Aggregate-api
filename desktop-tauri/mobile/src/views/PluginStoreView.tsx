@@ -377,7 +377,16 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       // 而真实原因（例如包没导出 `a2a_abi_version`）只写在下面那行详情里。
       const failure = describePluginStoreActionError(error, kind, item.name || item.id)
       setActionError(failure)
-      store.toast(failure.message, 'danger')
+      /**
+       * 同一句话只说一遍。
+       *
+       * 失败时详情里会在动作按钮正下方画一块红色错误（含服务端原文与「去登录」
+       * 按钮），再弹一条顶部红条就是真机上看到的「同一句话出现两次」——
+       * `已安装 usage-digest 的 1.0.0 版本；…` 上面一条、下面一条。
+       * 红块是持久的、信息更全，详情打开时以它为准；只有详情没打开（动作没有
+       * 落点可画）时才退回头条提示。`ProviderPluginsSection` 用同一条判断。
+       */
+      if (selectedId !== item.id) store.toast(failure.message, 'danger')
     } finally {
       setBusy(null)
     }

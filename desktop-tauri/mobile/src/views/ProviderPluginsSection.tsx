@@ -211,7 +211,10 @@ export function ProviderPluginsSection({
       // 只显示通用 4xx 文案会把人引到「刷新重试」上，而真实原因在后面那行详情里。
       const failure = describeProviderActionError(error, kind, item.name || item.id)
       setActionError(failure)
-      store.toast(failure.message, 'danger')
+      // 同一句话只说一遍：上面那块红色错误就在动作按钮下面、还带着服务端原文与
+      // 「去登录」，再弹一条顶部红条就是同一句话出现两次（`PluginStoreView`
+      // 的定时任务插件走同一个判断）。
+      if (selectedId !== item.id) store.toast(failure.message, 'danger')
     } finally {
       setBusy(null)
     }

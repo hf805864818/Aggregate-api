@@ -25,6 +25,11 @@
 //! 理由：用户在文件系统里删掉一个包目录之后，界面不能继续显示「已安装」。
 //! 表里那行只在回滚时被读，装完/回滚完/卸载完才写。
 //!
+//! 唯一的例外是**定时任务脚本包**（`target: task-script`）：它不落 `plugins/`，
+//! 而是 upsert 进 `task_plugins` 表，所以注册表里查不到时必须回退查那张表
+//! （见 [`status_of`]）。列表与详情必须是**同一段代码**判定，否则会出现
+//! 「列表说可安装、点安装却回 409 已安装」——两个接口各查各的就会这样。
+//!
 //! ── 回滚为什么需要归档缓存 ──────────────────────────────────
 //! `packages` 提交成功后会删掉 `.previous-*` 备份目录（只保留多版本目录本身），
 //! 而不带 zip 的版本目录**没有签名可复原**（见 `provenance` 模块头「冷启动不能
@@ -113,6 +118,7 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
+use crate::server::core::task_plugins::types::TaskPlugin;
 use crate::server::db::Db;
 use crate::server::logging;
 
@@ -1089,40 +1095,77 @@ struct InstalledStatus {
     verified: bool,
 }
 
-fn status_of(packs: &[PackSummary], id: &str) -> InstalledStatus {
-    match packs.iter().find(|pack| pack.id == id) {
-        Some(pack) if pack.entry_present => InstalledStatus {
+/// `task_plugins` 表里的一批定时任务脚本包（本轮取一次的快照）。
+///
+/// ── 为什么要有这个快照 ───────────────────────────────────────
+/// 目录接口是**逐条构造**的：每个条目都要回答一次「它是不是装进了 `task_plugins`」。
+/// 逐条 `get_plugin(id)` 等于 N 个条目打 N 次库，而手机端每次下拉刷新都会走一遍
+/// 目录接口。`task_plugins::store::list_plugins()` 一次就能取回全表，所以目录 /
+/// 详情各取**一份**快照、之后在内存里按 id 查；只有本来就只认一个 id 的调用
+/// （安装 / 更新 / 回滚）才用 [`TaskPlugins::one`] 只读那一行，不必拉全表与
+/// 全部脚本正文。
+struct TaskPlugins(Vec<TaskPlugin>);
+
+impl TaskPlugins {
+    /// 全表快照：目录 / 详情接口用（一次查询，开销与目录条目数无关）。
+    ///
+    /// 库不可用时快照为空：与逐条 `get_plugin` 读失败的结果一致（「认不出来」），
+    /// 不能因为库没挂上就把整个商店列表变成错误页。
+    fn snapshot() -> Self {
+        Self(crate::server::core::task_plugins::store::list_plugins().unwrap_or_default())
+    }
+
+    /// 单个 id：安装 / 更新 / 回滚用（只读那一行）。
+    fn one(id: &str) -> Self {
+        Self(task_plugin(id).into_iter().collect())
+    }
+
+    fn get(&self, id: &str) -> Option<&TaskPlugin> {
+        // 装了的定时任务包通常个位数，线性找比建索引更省。
+        self.0.iter().find(|plugin| plugin.id == id)
+    }
+}
+
+/// 一个目录条目「装没装」的**唯一**判定：wasm 注册表优先，注册表里没有就回退
+/// `task_plugins` 表。
+///
+/// ── 为什么只能有一条路径 ────────────────────────────────────
+/// 定时任务脚本包（`target: task-script`）装在 `task_plugins` 表，`plugins/`
+/// 注册表里根本没有它。列表与详情各查各的，就会出现「列表画『可安装』、点安装
+/// 却撞 409『已安装』」—— 所以两处必须是同一段代码。
+fn status_of(packs: &[PackSummary], tasks: &TaskPlugins, id: &str) -> InstalledStatus {
+    let from_packs = packs
+        .iter()
+        .find(|pack| pack.id == id)
+        .filter(|pack| pack.entry_present);
+    if let Some(pack) = from_packs {
+        return InstalledStatus {
             installed: true,
             version: pack.version.clone(),
             verified: pack.signed,
+        };
+    }
+    // 回退：定时任务脚本包不在 `plugins/` 注册表里，不查这一下就会把已经装好的
+    // 脚本包一直显示成「未安装」，用户只能反复点安装。
+    match tasks.get(id) {
+        Some(plugin) => InstalledStatus {
+            installed: true,
+            version: plugin.version.clone(),
+            verified: plugin.signed,
         },
-        _ => InstalledStatus { installed: false, version: String::new(), verified: false },
+        None => InstalledStatus { installed: false, version: String::new(), verified: false },
     }
 }
 
 fn installed_status(id: &str) -> InstalledStatus {
-    let status = status_of(&super::list_packs(), id);
-    if status.installed {
-        return status;
-    }
-    // 定时任务脚本包（`target: task-script`）不在 `plugins/` 注册表里，它装在
-    // `task_plugins` 表。不查这一下，商店会把已经装好的脚本插件一直显示成
-    // 「未安装」，用户只能反复点安装。
-    match task_plugin(id) {
-        Some(plugin) => InstalledStatus {
-            installed: true,
-            version: plugin.version,
-            verified: plugin.signed,
-        },
-        None => status,
-    }
+    status_of(&super::list_packs(), &TaskPlugins::one(id), id)
 }
 
 /// 按 id 读一条**定时任务脚本**插件（装在 `task_plugins` 表里的那种）。
 ///
 /// 库不可用时返回 `None`：调用方都是「能不能多认出一个已装包」的判定，
 /// 读不到就是认不出，不该把整个商店列表变成错误页。
-fn task_plugin(id: &str) -> Option<crate::server::core::task_plugins::types::TaskPlugin> {
+fn task_plugin(id: &str) -> Option<TaskPlugin> {
     crate::server::core::task_plugins::store::get_plugin(id)
         .ok()
         .flatten()
@@ -1169,13 +1212,17 @@ fn installed_permissions(id: &str, version: &str) -> ResolvedPermissions {
 ///
 /// 目录条目是声明（本机文件，可被替换），包内 `wasm.json` 才是这台机器上真正
 /// 会拿到的能力。已装却仍按目录显示，等于让角标继续替目录背书（S3-04）。
-fn permissions_for(entry: &CatalogEntry, status: &InstalledStatus) -> ResolvedPermissions {
+fn permissions_for(
+    entry: &CatalogEntry,
+    status: &InstalledStatus,
+    tasks: &TaskPlugins,
+) -> ResolvedPermissions {
     if status.installed {
         // 定时任务脚本包没有 `wasm.json`：它的能力声明在脚本头部（`permissions.domains`
         // / `notify` / `captcha`），由「定时任务」页逐项展示与开关。这里读不到那张清单
         // 不是「核对失败」，而是「这类包本来就没有这张清单」—— 按目录声明显示即可，
         // 别把角标画成未知。
-        if task_plugin(&entry.id).is_some() {
+        if tasks.get(&entry.id).is_some() {
             return (entry.permissions.clone(), false);
         }
         installed_permissions(&entry.id, &status.version)
@@ -1184,10 +1231,14 @@ fn permissions_for(entry: &CatalogEntry, status: &InstalledStatus) -> ResolvedPe
     }
 }
 
-fn item_json(entry: &CatalogEntry, packs: &[PackSummary]) -> Value {
-    let status = status_of(packs, &entry.id);
+/// 目录列表里的一条条目（`catalog_json` 逐条调它）。
+///
+/// `packs` / `tasks` 都是本轮**取一次**的快照：目录里几十条也只查一次注册表、
+/// 一次 `task_plugins`，开销不随条目数增长。
+fn item_json(entry: &CatalogEntry, packs: &[PackSummary], tasks: &TaskPlugins) -> Value {
+    let status = status_of(packs, tasks, &entry.id);
     let has_update = status.installed && update_available(&entry.version, &status.version);
-    let (permissions, unverified) = permissions_for(entry, &status);
+    let (permissions, unverified) = permissions_for(entry, &status, tasks);
     json!({
         "id": entry.id,
         "name": entry.name,
@@ -1217,8 +1268,14 @@ fn item_json(entry: &CatalogEntry, packs: &[PackSummary]) -> Value {
 ///   · `remoteUrl` —— 当前生效的远端地址，排障时用来回答「到底在拉哪个目录」。
 pub(crate) async fn catalog_json() -> Value {
     let packs = super::list_packs();
+    // 已装判定要的两份快照都只取一次：wasm 注册表 + `task_plugins` 全表。
+    let tasks = TaskPlugins::snapshot();
     let snapshot = catalog().await;
-    let items: Vec<Value> = snapshot.entries.iter().map(|entry| item_json(entry, &packs)).collect();
+    let items: Vec<Value> = snapshot
+        .entries
+        .iter()
+        .map(|entry| item_json(entry, &packs, &tasks))
+        .collect();
     let mut body = json!({ "items": items });
     if let Some(url) = snapshot.remote_url {
         body["remoteUrl"] = json!(url);
@@ -1235,10 +1292,20 @@ pub(crate) async fn detail_json(id: &str) -> Result<Value, StoreError> {
         StoreError::not_found(format!("插件商店里没有这个插件：{id}"))
     })?;
     let packs = super::list_packs();
-    let status = status_of(&packs, &entry.id);
+    let tasks = TaskPlugins::snapshot();
+    Ok(detail_body(&entry, &packs, &tasks))
+}
+
+/// 详情 payload 的正文：目录条目 + 注册表快照 + `task_plugins` 快照 → JSON。
+///
+/// 与 [`item_json`] 走同一个 [`status_of`] / [`permissions_for`]：列表与详情的
+/// `installed` / `installedVersion` / 权限字段因此不可能再分叉（真机 bug：同一个
+/// 包装好之后，列表画「可安装」、详情报「已安装 1.0.0」）。
+fn detail_body(entry: &CatalogEntry, packs: &[PackSummary], tasks: &TaskPlugins) -> Value {
+    let status = status_of(packs, tasks, &entry.id);
     let has_update = status.installed && update_available(&entry.version, &status.version);
-    let (permissions, unverified) = permissions_for(&entry, &status);
-    Ok(json!({
+    let (permissions, unverified) = permissions_for(entry, &status, tasks);
+    json!({
         "id": entry.id,
         "name": entry.name,
         "version": entry.version,
@@ -1253,7 +1320,7 @@ pub(crate) async fn detail_json(id: &str) -> Result<Value, StoreError> {
         // 权限以包内清单为准（S3-04）：目录条目可以低报，界面角标不能跟着低报。
         "permissions": permissions,
         "permissionsUnverified": unverified,
-    }))
+    })
 }
 
 // ─── 安装记录（`plugin_store_installs`）─────────────────────
@@ -3863,7 +3930,8 @@ mod tests {
         assert!(!status.verified, "这是未签名包，verified 应为 false");
 
         // ③b 权限角标：定时任务包没有 `wasm.json`，不该被标成「未核对」
-        let (shown_permissions, unverified) = permissions_for(&entry, &status);
+        let (shown_permissions, unverified) =
+            permissions_for(&entry, &status, &TaskPlugins::snapshot());
         assert_eq!(shown_permissions, entry.permissions, "已装时按包自己声明的显示");
         assert!(
             !unverified,
@@ -4333,6 +4401,157 @@ mod tests {
         assert!(
             task_store::get_plugin("usage-digest").expect("读定时任务插件表").is_none(),
             "卸载后 `task_plugins` 里不该还有这一行"
+        );
+    }
+
+    // ── ⑨ 列表与详情必须同口径（真机：装了「用量日报」，列表还画「可安装」）
+    //
+    // ── 为什么直接调 `item_json` / `detail_body` 而不是 `catalog_json` ──────
+    // 这两个函数就是两个接口的 payload 正文（`catalog_json` 逐条 map `item_json`，
+    // `detail_json` 只多一步 `find`）。而 `find` 读的是**全进程共用**的
+    // `{store_dir}/index.json`，同一个测试进程里还有一批用例在重写它 —— 在这里
+    // 绕一趟目录文件，只会把「列表口径」这个断言绑到别的用例的写盘时序上。
+
+    /// 列表条目 / 详情 payload 的「已装」三元组。
+    fn installed_triplet(body: &Value) -> (bool, String, bool) {
+        (
+            body["installed"].as_bool().expect("installed 必须是布尔"),
+            body["installedVersion"]
+                .as_str()
+                .expect("installedVersion 必须是字符串")
+                .to_string(),
+            body["verified"].as_bool().expect("verified 必须是布尔"),
+        )
+    }
+
+    #[test]
+    fn catalog_list_marks_an_installed_task_script_pack() {
+        std::env::set_var(REMOTE_INDEX_ENV, "off");
+        let _serial = task_script_lock();
+        let db = task_script_db();
+        let entry = seed_task_pack_bytes("usage-digest", "用量日报", "1.0.0", USAGE_DIGEST_PACK);
+
+        let runtime = crate::test_support::runtime();
+        runtime
+            .block_on(async {
+                install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await
+            })
+            .expect("用量日报必须能被商店装上");
+
+        // 真机现象：详情说「已安装 1.0.0」，列表那条却画「可安装」。
+        // 列表条目的构造就是 `item_json`，这里拿目录条目 + 真实的注册表 /
+        // 真实的 `task_plugins` 表把这条 JSON 造出来断言。
+        let packs = super::super::list_packs();
+        let item = item_json(&entry, &packs, &TaskPlugins::snapshot());
+        assert_eq!(item["id"], json!("usage-digest"));
+        assert_eq!(
+            item["installed"],
+            json!(true),
+            "定时脚本包装好之后列表条目必须显示已安装：{item}"
+        );
+        assert_eq!(item["installedVersion"], json!("1.0.0"), "列表要报出已装版本：{item}");
+        assert_eq!(
+            item["updateAvailable"],
+            json!(false),
+            "目录版本与已装版本相同，没有更新：{item}"
+        );
+        // 权限角标：这类包没有 `wasm.json`，按目录声明显示，且不算「核对失败」
+        assert_eq!(
+            item["permissions"],
+            json!(entry.permissions),
+            "定时脚本包的权限按目录声明显示：{item}"
+        );
+        assert_eq!(
+            item["permissionsUnverified"],
+            json!(false),
+            "没有 wasm 清单不等于核对失败：{item}"
+        );
+
+        runtime
+            .block_on(async { remove("usage-digest", Some(&db)).await })
+            .expect("收尾：商店必须能卸载定时脚本包");
+    }
+
+    #[test]
+    fn catalog_list_and_detail_agree_on_installed_state() {
+        std::env::set_var(REMOTE_INDEX_ENV, "off");
+        let _serial = task_script_lock();
+        let db = task_script_db();
+        let entry =
+            seed_task_pack_bytes("key-expiry-watch", "凭据到期巡检", "1.0.0", TASK_SCRIPT_PACK);
+
+        let runtime = crate::test_support::runtime();
+        runtime
+            .block_on(async {
+                install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await
+            })
+            .expect("凭据到期巡检必须能被商店装上");
+
+        let packs = super::super::list_packs();
+        let tasks = TaskPlugins::snapshot();
+        let list = item_json(&entry, &packs, &tasks);
+        let detail = detail_body(&entry, &packs, &tasks);
+        assert_eq!(
+            installed_triplet(&list),
+            installed_triplet(&detail),
+            "同一个 id，列表与详情的已装状态必须一致：list={list} detail={detail}"
+        );
+        assert_eq!(
+            installed_triplet(&detail),
+            (true, "1.0.0".to_string(), false),
+            "详情要报出已装 1.0.0：{detail}"
+        );
+        // 两个接口对「有没有更新」「权限能不能核对」也必须同口径
+        assert_eq!(list["updateAvailable"], detail["updateAvailable"], "更新判定要一致");
+        assert_eq!(list["permissions"], detail["permissions"], "权限列表要一致");
+        assert_eq!(
+            list["permissionsUnverified"], detail["permissionsUnverified"],
+            "权限是否核对出来的结论要一致"
+        );
+
+        runtime
+            .block_on(async { remove("key-expiry-watch", Some(&db)).await })
+            .expect("收尾：商店必须能卸载定时脚本包");
+    }
+
+    #[test]
+    fn catalog_list_drops_the_badge_after_uninstalling_a_task_script_pack() {
+        std::env::set_var(REMOTE_INDEX_ENV, "off");
+        let _serial = task_script_lock();
+        let db = task_script_db();
+        let entry = seed_task_pack_bytes("usage-digest", "用量日报", "1.0.0", USAGE_DIGEST_PACK);
+
+        let runtime = crate::test_support::runtime();
+        runtime
+            .block_on(async {
+                install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await
+            })
+            .expect("用量日报必须能被商店装上");
+
+        let before = item_json(&entry, &super::super::list_packs(), &TaskPlugins::snapshot());
+        assert_eq!(
+            installed_triplet(&before),
+            (true, "1.0.0".to_string(), false),
+            "装完先确认列表在装上：{before}"
+        );
+
+        runtime
+            .block_on(async { remove("usage-digest", Some(&db)).await })
+            .expect("商店必须能卸载定时脚本包");
+
+        let packs = super::super::list_packs();
+        let after = item_json(&entry, &packs, &TaskPlugins::snapshot());
+        assert_eq!(
+            installed_triplet(&after),
+            (false, String::new(), false),
+            "卸载后列表必须回到未安装：{after}"
+        );
+        // 详情同口径：卸载后也不能还挂着「已安装 1.0.0」
+        let detail = detail_body(&entry, &packs, &TaskPlugins::snapshot());
+        assert_eq!(
+            installed_triplet(&detail),
+            installed_triplet(&after),
+            "卸载后列表与详情都要说未安装：list={after} detail={detail}"
         );
     }
 }
