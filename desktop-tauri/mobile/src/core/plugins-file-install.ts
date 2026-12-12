@@ -1,0 +1,374 @@
+import { apiCall } from './client'
+import { t } from './i18n'
+import { describePluginStoreError, type PluginStoreFailure } from './plugin-store'
+import { waitForProviderOperation, type ProviderOperation } from './provider-plugins'
+
+/**
+ * 从本地文件安装插件（手机端）—— 数据层。
+ *
+ * ── 为什么要这条路径 ────────────────────────────────────────────
+ * 桌面端插件页有「本地上传」：选一个 zip，网关校验清单、落地、激活。手机端此前
+ * 只能装源里已发布的东西 —— 自己做的包、别人发来的包、商店里下架的包，一律装不了。
+ * 本模块把这条路径接上，走系统文件选择器（`<input type="file">`，iOS WKWebView
+ * 与 Android WebView 都支持），不引入任何新的原生插件。
+ *
+ * ── 服务端契约（`api/plugins.rs::install` / `api/task_plugins.rs::import_plugin`）──
+ *   POST /api/plugins/install?background=true        正文 { packB64 }
+ *        → 提供商 wasm 包：{ operation }（后台装，进度看 /api/plugins/progress）
+ *        → 定时任务包：    { kind: 'task_script',     taskPlugin }
+ *        → 用量采集包：    { kind: 'local_collector', collectorPack }
+ *   正文也接受裸 zip 字节（`PK` 开头）与 `{ fileB64 }`，但手机端统一发 `packB64`
+ *   JSON：`apiCall` 只发 JSON，多一条自定义 fetch 就得多抄一份鉴权与 401/403 处理。
+ *
+ *   POST /api/task-plugins/import                    正文 { rawScript }
+ *        → 单文件任务脚本（`.js`）→ { plugin }
+ *   这是**唯一**能吃裸 `.js` 的接口：`/api/plugins/install` 只认 zip，裸脚本会在
+ *   `prepare_pack` 那一步报「不是 zip」。所以按扩展名分流，不按内容猜。
+ *
+ * ── 「前端不做类型判断」怎么落实 ────────────────────────────────
+ * zip 进来以后**不判**它是 wasm 提供商包、定时任务包还是采集包 —— 服务端
+ * `install` 依次试三种解析器（`looks_like_collector_zip` → `looks_like_task_plugin_zip`
+ * → `prepare_pack`），谁认就按谁装，响应里的 `kind` 才是权威答案。前端只认扩展名
+ * （`.js` 走单脚本接口，其余一律当 zip 发），因为那是「这条路走得通吗」的问题，
+ * 不是「这个包是什么」的问题。
+ *
+ * ── 五个阶段 ────────────────────────────────────────────────────
+ * `read`（读文件）→ `encode`（转 base64）→ `upload`（发请求）→ `verify`（服务端校验
+ * 清单，400 在这里）→ `activate`（后台任务真正落地 + 启用）。失败必须说清停在哪一步：
+ * 「安装失败」三个字对用户没有用，他要改的是文件、还是网络、还是这个包本身。
+ */
+
+/* ─── 类型 ─────────────────────────────────────────────── */
+
+/** 安装推进到哪一步（界面据此画「正在…」）。 */
+export type PluginFileStage = 'read' | 'encode' | 'upload' | 'verify' | 'activate'
+
+export type PluginFileKind = 'provider' | 'task_plugin' | 'collector' | 'unknown'
+
+export type PluginFileInstallResult = {
+  kind: PluginFileKind
+  /** 插件自己的名字（服务端清单里的 `name`；缺省退回文件名）。 */
+  name: string
+  /** 后台任务 id（只有 wasm 提供商包会给）；其它形态为空串。 */
+  operationId: string
+  /** 后台任务结束时服务端给的最后快照（没有任务时为 null）。 */
+  operation: ProviderOperation | null
+}
+
+export type PluginFileFailure = {
+  /** 失败发生在哪一步。 */
+  stage: PluginFileStage
+  failure: PluginStoreFailure
+}
+
+export type PluginFileHooks = {
+  onStage?: (stage: PluginFileStage) => void
+  signal?: AbortSignal
+}
+
+/* ─── 基础件 ───────────────────────────────────────────── */
+
+type RawObject = Record<string, unknown>
+
+function isObject(value: unknown): value is RawObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function text(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return ''
+}
+
+function isAbort(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError'
+}
+
+/**
+ * 二进制 → base64。
+ *
+ * 不用 `FileReader.readAsDataURL`：那条路要先在 JS 里留一整份 data URL 字符串
+ * （比原文件大 1/3），40 MB 的包在手机上是几百兆的瞬时内存。这里按 32 KiB 分块
+ * 走 `String.fromCharCode`，只多一份同尺寸的 binary 字符串。
+ * （`String.fromCharCode.apply` 一次传太多参数会爆栈，分块是必须的。）
+ */
+function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000
+  let binary = ''
+  for (let offset = 0; offset < bytes.length; offset += CHUNK) {
+    const slice = bytes.subarray(offset, Math.min(offset + CHUNK, bytes.length))
+    binary += String.fromCharCode.apply(null, Array.from(slice))
+  }
+  return btoa(binary)
+}
+
+/** `.js` 走单脚本接口（裸脚本不是 zip）；其余按 zip 发，由服务端认形态。 */
+function looksLikeScript(fileName: string): boolean {
+  return /\.js$/i.test(fileName.trim())
+}
+
+/* ─── 上限 ─────────────────────────────────────────────── */
+
+/**
+ * 服务端上限（`MAX_PACK_BYTES`，默认 96 MiB）。
+ *
+ * 不写死：`GET /api/plugins/progress` 的响应里带着 `maxPackBytes`，那才是这台
+ * 网关的真实口径（不同版本会改）。读不到就退回 96 MiB —— 宁可早一点给出
+ * 「这个包太大」的提示，也不要让用户传完 128 MiB 的 base64 才被 400 打回来。
+ */
+const FALLBACK_MAX_PACK_BYTES = 96 * 1024 * 1024
+let cachedMaxPackBytes = 0
+
+async function resolveMaxPackBytes(signal?: AbortSignal): Promise<number> {
+  if (cachedMaxPackBytes > 0) return cachedMaxPackBytes
+  try {
+    const payload = await apiCall<unknown>('/api/plugins/progress', { signal, quiet: true })
+    const value = isObject(payload) ? Number(payload.maxPackBytes) : 0
+    if (Number.isFinite(value) && value > 0) {
+      cachedMaxPackBytes = value
+      return value
+    }
+  } catch {
+    // 读不到就用兜底值：这条请求只为把上限读准，失败不该挡住安装本身。
+  }
+  return FALLBACK_MAX_PACK_BYTES
+}
+
+/* ─── 错误文案 ─────────────────────────────────────────── */
+
+const REASON_LIMIT = 96
+
+function reasonOf(detail: string): string {
+  const line = detail.split(/[\r\n]+/).map(part => part.trim()).find(Boolean) ?? ''
+  return line.length > REASON_LIMIT ? `${line.slice(0, REASON_LIMIT)}…` : line
+}
+
+/** 阶段 → 标题文案键（字面量：i18n 扫描器只认字面量首参）。 */
+function stageFailureText(stage: PluginFileStage, reason: string): { messageKey: string; message: string } {
+  switch (stage) {
+    case 'read':
+      return {
+        messageKey: '读取文件失败：{reason}',
+        message: t('读取文件失败：{reason}', { reason }),
+      }
+    case 'encode':
+      return {
+        messageKey: '读取文件失败：{reason}',
+        message: t('读取文件失败：{reason}', { reason }),
+      }
+    case 'verify':
+      return {
+        messageKey: '插件包校验未通过：{reason}',
+        message: t('插件包校验未通过：{reason}', { reason }),
+      }
+    case 'activate':
+      return {
+        messageKey: '插件激活失败：{reason}',
+        message: t('插件激活失败：{reason}', { reason }),
+      }
+    default:
+      return {
+        messageKey: '上传插件包失败：{reason}',
+        message: t('上传插件包失败：{reason}', { reason }),
+      }
+  }
+}
+
+/**
+ * 一次文件安装失败 → 「停在哪一步 + 为什么」。
+ *
+ * 鉴权 / 能力令牌 / 403 / 网络四族原样返回：它们的下一步是「换 Key / 去登录 /
+ * 重启网关 / 查服务器地址」，套一句「上传插件包失败」只会把这条线索盖掉。
+ * 其余（服务端 400：清单缺字段、ABI 不符、包不是 zip）才补阶段前缀。
+ */
+export function describePluginFileError(error: unknown, stage: PluginFileStage): PluginFileFailure {
+  const failure = describePluginStoreError(error)
+  if (
+    failure.kind === 'auth' ||
+    failure.kind === 'capability' ||
+    failure.kind === 'forbidden' ||
+    failure.kind === 'not-found' ||
+    failure.kind === 'network' ||
+    !failure.detail
+  ) {
+    return { stage, failure }
+  }
+  const patched = stageFailureText(stage, reasonOf(failure.detail))
+  return {
+    stage,
+    failure: {
+      ...failure,
+      kind: 'action-failed',
+      messageKey: patched.messageKey,
+      message: patched.message,
+    },
+  }
+}
+
+/* ─── 安装 ─────────────────────────────────────────────── */
+
+type ParsedResponse = { kind: PluginFileKind; name: string; operationId: string }
+
+function readInstallResponse(payload: unknown, fallbackName: string): ParsedResponse {
+  const container = isObject(payload) ? payload : {}
+  const operation = isObject(container.operation) ? container.operation : null
+  if (operation) {
+    return {
+      kind: 'provider',
+      name: text(container.name) || fallbackName,
+      operationId: text(operation.id),
+    }
+  }
+  const kind = text(container.kind)
+  if (kind === 'task_script') {
+    const pack = isObject(container.taskPlugin) ? container.taskPlugin : {}
+    return { kind: 'task_plugin', name: text(pack.name) || fallbackName, operationId: '' }
+  }
+  if (kind === 'local_collector') {
+    const pack = isObject(container.collectorPack) ? container.collectorPack : {}
+    return { kind: 'collector', name: text(pack.name) || fallbackName, operationId: '' }
+  }
+  // 非后台安装（`background` 没生效的老网关）会直接回安装结果，没有 `operation`：
+  // 这里不猜它是哪一类，只把「装完了」这件事交回界面，刷新列表自然看得见。
+  return { kind: 'unknown', name: fallbackName, operationId: '' }
+}
+
+/**
+ * 从本地文件安装一个插件包。
+ *
+ * 抛出的错误请交给 `describePluginFileError(error, stage)` —— 本函数在抛之前
+ * 已经把 `stage` 记进错误对象（`error.stage`），但调用方拿到的是同一个 error，
+ * 所以更稳的做法是：调用方自己跟踪 `onStage` 的最后一次回调值。
+ */
+export async function installPluginFromFile(
+  file: File,
+  hooks: PluginFileHooks = {},
+): Promise<PluginFileInstallResult> {
+  const stage = (next: PluginFileStage) => hooks.onStage?.(next)
+  const signal = hooks.signal
+
+  /* ① 读文件 */
+  stage('read')
+  let bytes: Uint8Array
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer())
+  } catch (error) {
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'read' })
+  }
+  if (bytes.length === 0) {
+    throw Object.assign(new Error(t('这个文件是空的')), { stage: 'read' })
+  }
+
+  /* ② 编码 / 上传（`.js` 走单脚本接口，原文直发） */
+  if (looksLikeScript(file.name)) {
+    stage('encode')
+    let script = ''
+    try {
+      script = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+    } catch (error) {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'encode' })
+    }
+    stage('upload')
+    let scriptPayload: unknown
+    try {
+      scriptPayload = await apiCall<unknown>('/api/task-plugins/import', {
+        method: 'POST',
+        body: { rawScript: script },
+        signal,
+      })
+    } catch (error) {
+      if (isAbort(error)) throw error
+      // 单脚本没有「上传后异步安装」这一段：请求回来就是结果，400 全是脚本本身的
+      // 问题（缺 `@agent2api-task-plugin` 头、版本号不合法），所以归到 `verify`。
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'verify' })
+    }
+    const container = isObject(scriptPayload) ? scriptPayload : {}
+    const plugin = isObject(container.plugin) ? container.plugin : {}
+    return {
+      kind: 'task_plugin',
+      name: text(plugin.name) || file.name,
+      operationId: '',
+      operation: null,
+    }
+  }
+
+  const maxBytes = await resolveMaxPackBytes(signal)
+  if (bytes.length > maxBytes) {
+    throw Object.assign(new Error(t('插件包超过网关上限（{size}）', { size: formatMiB(maxBytes) })), {
+      stage: 'read',
+    })
+  }
+
+  stage('encode')
+  let packB64 = ''
+  try {
+    packB64 = bytesToBase64(bytes)
+  } catch (error) {
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'encode' })
+  }
+
+  /* ③ 上传：服务端先校验（400 都落在这里） */
+  stage('upload')
+  let payload: unknown
+  try {
+    payload = await apiCall<unknown>('/api/plugins/install?background=true', {
+      method: 'POST',
+      body: { packB64 },
+      signal,
+    })
+  } catch (error) {
+    if (isAbort(error)) throw error
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'verify' })
+  }
+
+  const parsed = readInstallResponse(payload, file.name)
+
+  /* ④ 后台任务：等它结束（下载 / 落地 / 激活都在后面跑） */
+  if (!parsed.operationId) {
+    return { ...parsed, operation: null }
+  }
+  stage('activate')
+  let operation: ProviderOperation | null = null
+  try {
+    operation = await waitForProviderOperation(parsed.operationId, signal)
+  } catch (error) {
+    if (isAbort(error)) throw error
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { stage: 'activate' })
+  }
+  if (operation?.error) {
+    const failure = new Error(operation.error)
+    throw Object.assign(failure, { stage: 'activate' })
+  }
+  return {
+    kind: parsed.kind,
+    name: parsed.name,
+    operationId: parsed.operationId,
+    operation,
+  }
+}
+
+/** 上限文案里的尺寸（MiB，不带小数尾巴）。 */
+function formatMiB(bytes: number): string {
+  const mib = Math.round(bytes / (1024 * 1024))
+  return `${mib} MiB`
+}
+
+/**
+ * 文件安装成功后的一句话总结。
+ *
+ * 三种包落在三个地方：提供商包进「提供商插件」这一栏（本页），定时任务包进
+ * 「定时任务插件」那一栏（同一页的另一个页签），采集包没有手机端入口。
+ * 不说清楚的话，用户会在当前列表里找一个明明装成功了的插件。
+ */
+export function describeFileInstallResult(result: PluginFileInstallResult): string {
+  switch (result.kind) {
+    case 'provider':
+      return t('已从文件安装 {name}', { name: result.name })
+    case 'task_plugin':
+      return t('已安装定时任务插件 {name}（在「定时任务插件」页签）', { name: result.name })
+    case 'collector':
+      return t('已安装用量采集插件 {name}（手机端没有它的入口）', { name: result.name })
+    default:
+      return t('已安装 {name}', { name: result.name })
+  }
+}

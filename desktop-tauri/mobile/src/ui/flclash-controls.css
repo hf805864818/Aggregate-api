@@ -1205,3 +1205,112 @@
   height: 38px;
   border-radius: var(--fc-r-md);
 }
+
+/* ─── 插件商店 → 提供商插件：入口行（插件源 / 从文件安装）─────
+ * 两个入口都放在列表顶部的一行里，而不是塞进顶栏：顶栏右侧已经有一个「刷新」，
+ * 再挤两个图标按钮会让「刷新目录」这个最常用的动作变成猜谜。这一行只用 tonal
+ * 按钮，和列表里的动作按钮同一套观感。
+ */
+.fc-plugin-entry-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 2px 0 6px;
+}
+
+.fc-plugin-entry-row .fc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ─── 插件商店 → 插件源（自定义源管理）─────────────────────────
+ * 这一层盖在商店之上：商店本身是 z-index 60 的整屏覆盖层，源管理要在它**上面**
+ * （关掉它回到商店，不是回到桌面），所以给 70。
+ */
+.fc-plugin-sources-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: var(--fc-page);
+  display: flex;
+  flex-direction: column;
+}
+
+.fc-plugin-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fc-plugin-source-card {
+  background: var(--fc-card);
+  border-radius: var(--fc-r-xl);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fc-plugin-source-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* 启停开关推到行尾：它是最容易被误触的那个控件，离标题远一点。 */
+.fc-plugin-source-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* 地址是用户自己填的那一串：等宽 + 可断行（长 URL 不能撑破卡片）。 */
+.fc-plugin-source-url {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--fc-text-tertiary);
+  word-break: break-all;
+}
+
+.fc-plugin-source-reason {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--fc-r-md);
+  background: var(--fc-warning-soft);
+  color: var(--fc-warning);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.fc-plugin-source-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.fc-plugin-source-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fc-text-secondary);
+}
+
+.fc-plugin-source-form-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.fc-plugin-source-form-foot .fc-btn {
+  margin-left: auto;
+}
