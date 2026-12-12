@@ -6,7 +6,7 @@
       "version": "0.1.0",
       "summary": "真 Wasm 模块示例：手写的 wasm32 二进制，装进商店后能通过宿主 INIT 握手并激活（不再回滚）。它只实现 init 与 ping，用来证明「下载→校验→解包→激活」对真模块成立。",
       "readme": "# 示例 · Echo Live（真模块）\n\n与 `example-hello` / `example-echo` 不同，这个包里的 `plugin.wasm` **不是空模块**：\n它是三百多字节的合法 wasm32 模块，导出 `memory` / `a2a_abi_version` / `a2a_alloc` / `a2a_call`，能被宿主实例化并完成 INIT 握手。\n\n## 发生了什么\n\n1. 商店从目录读出条目，下载归档，比对 `sha256`；\n2. 解包落盘到 `plugins/example-echo-live/0.1.0/`，做权限对账；\n3. 宿主加载 `plugin.wasm`，调 `a2a_abi_version()` 拿到 `1`，`a2a_alloc` 拿到缓冲区，把 `{\"method\":\"init\",...}` 写进去，再调 `a2a_call`；\n4. 插件回 `{\"result\":[{\"id\":\"echo-live\",...}]}`，身份与安装清单一致 —— **激活成功**。\n\n## 它做什么、不做什么\n\n- `init`：回一个 provider（`echo-live`），`capabilities.chat = false`；\n- `ping`：回 `null`；\n- 其他方法：回一条明确的协议错误，**不假装成功**。\n\n也就是说：它证明的是安装与激活链路，不是对话转发。它不联网、不读账号、不 import 任何宿主函数（`requires: []`、`origins: []`）。\n\n- 包内文件：`pack.json`、`wasm.json`、`plugin.wasm`\n- 能力声明：无\n- 签名：无（未签名包，界面标「未验证」）\n\n字节由 `platform/plugin-store/build-wasm-plugin.py` 生成，`--check` 可复验。",
-      "archive": "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/packs/example-echo-live-0.1.0.zip",
+      "archive": "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v3.6.7-oem.1/platform/plugin-store/packs/example-echo-live-0.1.0.zip",
       "sha256": "2c3183e011f457b107598e731b8889e8c8051d273e59d1347fc649dc3501b064",
       "permissions": []
     },
@@ -16,7 +16,7 @@
       "version": "1.0.0",
       "summary": "能真干活的定时任务插件：登记 API Key / 令牌的到期日，按 cron 巡检，临期发系统通知并给出到期表。不联网、不需要上游账号、不需要 wasm 工具链。",
       "readme": "# 凭据到期巡检\n\n第一个**真正能干活的插件**：`target: task-script` 的定时任务插件，装完在「定时任务」页新建任务，它就在内嵌 QuickJS 沙箱里按 cron 跑。\n\n## 它做什么\n\n- 按钮「登记 / 更新」：写入一条凭据的名称、到期日、提前提醒天数；\n- 按钮「删除登记」：按名称删除；\n- 定时 / 手动「运行」：汇总 → 算剩余天数 → 到期表 → 临期发系统通知，并把「登记条数 / 最近到期 / 剩余天数」写回任务卡片。\n\n## 为什么不联网\n\n`permissions.domains` 是空数组：任何 `ctx.http` 都会被宿主按白名单拒绝。巡检是纯日期计算，跑不出结果只可能是日期写错。\n\n## 权限\n\n只声明 `notify`（临期提醒）。用户可以在任务页关掉；关掉后巡检照常跑，只是不发通知。密钥值不落库，只留末 4 位；任务存储按任务隔离、加密落库。\n\n源码：`platform/plugin-store/plugins/key-expiry-watch/`，打包：`python platform/plugin-store/build-task-plugin.py --id key-expiry-watch`。",
-      "archive": "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/packs/key-expiry-watch-1.0.0.zip",
+      "archive": "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v3.6.7-oem.1/platform/plugin-store/packs/key-expiry-watch-1.0.0.zip",
       "sha256": "05f345b780dce628396b8758fb64e4da34c819ca7bb5e58c543ca9d178f15b05",
       "permissions": [
         "发送系统通知"
