@@ -3,16 +3,19 @@ import {
   clearTaskJobRuns,
   createTaskJob,
   deleteTaskJob,
+  duplicateTaskJob,
   fetchTaskJobRuns,
   fetchTaskJobs,
   fetchTaskPlugins,
   patchTaskJob,
+  previewTaskCron,
   runTaskJobNow,
   stopTaskJob,
   triggerTaskJobAction,
   updateTaskJob,
   updateTaskPluginCaptchaPermission,
   updateTaskPluginNotifyPermission,
+  type CronPreviewResult,
 } from '../core/api-task-plugins'
 import { locale, t } from '../core/i18n'
 import { serverIdentity } from '../core/servers'
@@ -130,6 +133,11 @@ export function ScheduledView() {
   const [runsLoading, setRunsLoading] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
 
+  // Cron 预览（桌面端「定时任务」页那个校验预览的手机版）
+  const [cronPreview, setCronPreview] = useState<CronPreviewResult | null>(null)
+  const [cronPreviewing, setCronPreviewing] = useState(false)
+  const [duplicatingId, setDuplicatingId] = useState('')
+
   // 选择器
   const [pickerKind, setPickerKind] = useState<'plugin' | 'cron' | 'timezone' | 'proxy' | null>(null)
 
@@ -198,6 +206,7 @@ export function ScheduledView() {
     setActionOutcome(null)
     setConfirmDelete(false)
     setSheetTab('form')
+    setCronPreview(null)
     setDraft(makeDraftFromJob(job, pluginMap.get(job.pluginId)))
     void loadRuns(job.id)
   }
@@ -211,6 +220,7 @@ export function ScheduledView() {
     setConfirmDelete(false)
     setSheetTab('form')
     setRuns([])
+    setCronPreview(null)
     setDraft(makeDraftFromPlugin(enabledPlugins[0]))
   }
 
@@ -331,6 +341,62 @@ export function ScheduledView() {
       store.toast(err instanceof Error ? err.message : t('删除失败'), 'danger')
     } finally {
       setSaving(false)
+    }
+  }
+
+  /**
+   * 预览定时规则（`POST /api/task-jobs/cron-preview`）。
+   *
+   * 与 `validate-cron` 的差别就在失败形态：这条恒回 200 并带
+   * `{valid:false, error}`，所以非法表达式走的是正常渲染路径，不需要 catch。
+   * 真正会抛的只有网络 / 鉴权问题，那时把 message 原样当原因显示。
+   *
+   * 条数上限在服务端：`api::task_jobs::cron_preview` 固定
+   * `preview_next_runs(expr, tz, 3)`，因此 `nextRuns` 最多 3 条 ——
+   * 界面按返回长度渲染，标题里的数字也用它，不写死 5。
+   */
+  const handlePreviewCron = async () => {
+    if (!draft || cronPreviewing) return
+    const expression = draft.cronExpression.trim()
+    if (!expression) {
+      setCronPreview({ valid: false, error: t('请先填写定时规则') })
+      return
+    }
+    setCronPreviewing(true)
+    try {
+      const res = await previewTaskCron(expression, draft.timezone)
+      setCronPreview(res)
+    } catch (err) {
+      setCronPreview({
+        valid: false,
+        error: err instanceof Error ? err.message : t('预览失败'),
+      })
+    } finally {
+      setCronPreviewing(false)
+    }
+  }
+
+  /**
+   * 复制任务（`POST /api/task-jobs/{id}/duplicate`）。
+   * 服务端返回新建出来的那一条，这里刷新列表并直接打开它 ——
+   * 「复制完落到新任务上」比「复制完还停在旧列表」少一步。
+   */
+  const handleDuplicate = async (job: TaskJob) => {
+    if (duplicatingId) return
+    setDuplicatingId(job.id)
+    try {
+      const res = await duplicateTaskJob(job.id)
+      await loadData()
+      if (res.job) {
+        openJob(res.job)
+        store.toast(t('已复制为「{name}」', { name: res.job.name }), 'success')
+      } else {
+        store.toast(t('已复制定时任务'), 'success')
+      }
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('复制失败'), 'danger')
+    } finally {
+      setDuplicatingId('')
     }
   }
 
@@ -505,17 +571,30 @@ export function ScheduledView() {
                       </span>
                     ) : null}
                   </div>
-                  <button
-                    type='button'
-                    className={`fc-btn is-sm is-pill ${running ? 'is-danger' : 'is-primary'}`}
-                    disabled={busy || (!running && !pluginAvailable)}
-                    onClick={e => {
-                      e.stopPropagation()
-                      void handleRunOrStop(job)
-                    }}
-                  >
-                    {running ? t('停止') : t('立即运行')}
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type='button'
+                      className='fc-btn is-sm is-pill'
+                      disabled={busy || duplicatingId === job.id}
+                      onClick={e => {
+                        e.stopPropagation()
+                        void handleDuplicate(job)
+                      }}
+                    >
+                      {duplicatingId === job.id ? t('复制中…') : t('复制')}
+                    </button>
+                    <button
+                      type='button'
+                      className={`fc-btn is-sm is-pill ${running ? 'is-danger' : 'is-primary'}`}
+                      disabled={busy || (!running && !pluginAvailable)}
+                      onClick={e => {
+                        e.stopPropagation()
+                        void handleRunOrStop(job)
+                      }}
+                    >
+                      {running ? t('停止') : t('立即运行')}
+                    </button>
+                  </div>
                 </div>
               </RecordCard>
             )
@@ -639,23 +718,61 @@ export function ScheduledView() {
                   />
                 </div>
                 <div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8 }}>
                     <span style={{ fontSize: 12.5, fontWeight: 600 }}>{t('定时规则（Cron）')}</span>
-                    <button
-                      type='button'
-                      className='fc-btn is-sm'
-                      onClick={() => setPickerKind('cron')}
-                    >
-                      {t('快捷预设')}
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <button
+                        type='button'
+                        className='fc-btn is-sm'
+                        disabled={cronPreviewing}
+                        onClick={() => void handlePreviewCron()}
+                      >
+                        {cronPreviewing ? t('预览中…') : t('预览')}
+                      </button>
+                      <button
+                        type='button'
+                        className='fc-btn is-sm'
+                        onClick={() => setPickerKind('cron')}
+                      >
+                        {t('快捷预设')}
+                      </button>
+                    </div>
                   </div>
                   <input
                     className='fc-input'
                     style={{ fontFamily: 'monospace' }}
                     value={draft.cronExpression}
                     placeholder='0 9 * * *'
-                    onChange={e => setDraft(prev => prev ? { ...prev, cronExpression: e.target.value } : prev)}
+                    onChange={e => {
+                      const next = e.target.value
+                      setCronPreview(null)
+                      setDraft(prev => prev ? { ...prev, cronExpression: next } : prev)
+                    }}
                   />
+                  {cronPreview ? (
+                    cronPreview.valid ? (
+                      <div
+                        className='fc-inner-block'
+                        style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}
+                      >
+                        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text)' }}>
+                          {t('接下来 {count} 次运行', { count: cronPreview.nextRuns?.length || 0 })}
+                        </span>
+                        {(cronPreview.nextRuns || []).map(run => (
+                          <span
+                            key={run}
+                            style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontFamily: 'monospace' }}
+                          >
+                            {formatTimeShort(run)}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div style={{ marginTop: 8, fontSize: 12, color: 'var(--fc-danger)' }}>
+                        {cronPreview.error || t('定时规则无效')}
+                      </div>
+                    )
+                  ) : null}
                 </div>
                 <div>
                   <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>{t('时区')}</div>
@@ -854,6 +971,7 @@ export function ScheduledView() {
         value={draft?.cronExpression || ''}
         options={TASK_CRON_PRESETS.map(p => ({ value: p.cron, label: t(p.label), subtitle: p.cron }))}
         onSelect={next => {
+          setCronPreview(null)
           setDraft(prev => prev ? { ...prev, cronExpression: next } : prev)
           setPickerKind(null)
         }}
@@ -865,6 +983,8 @@ export function ScheduledView() {
         value={draft?.timezone || 'Asia/Shanghai'}
         options={TASK_TIMEZONES.map(tz => ({ value: tz, label: tz }))}
         onSelect={next => {
+          // 预览算的是「该时区下的下一次执行」，换时区旧结果立刻作废
+          setCronPreview(null)
           setDraft(prev => prev ? { ...prev, timezone: next } : prev)
           setPickerKind(null)
         }}

@@ -468,5 +468,13 @@
   "高级选项（{n} 项）": "Opções avançadas ({n})",
   "默认定时计划": "Agendamento padrão",
   "默认时区": "Fuso horário padrão",
-  "默认超时（秒）": "Tempo limite padrão (s)"
+  "默认超时（秒）": "Tempo limite padrão (s)",
+  "预览": "Pré-visualizar",
+  "接下来 {count} 次运行": "Próximas {count} execuções",
+  "请先填写定时规则": "Informe um agendamento primeiro",
+  "预览失败": "Falha na pré-visualização",
+  "定时规则无效": "Agendamento inválido",
+  "复制中…": "Duplicando…",
+  "已复制定时任务": "Tarefa agendada duplicada",
+  "已复制为「{name}」": "Duplicado como “{name}”"
 }

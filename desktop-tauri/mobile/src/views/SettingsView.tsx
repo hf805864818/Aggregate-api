@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react'
 import { compactRequestsDb, fetchStorageInfo, type StorageSummary } from '../core/api'
+import {
+  fetchPluginCapacity,
+  fetchPluginSettings,
+  fetchUpdateProxy,
+  savePluginSettings,
+  type PluginCapacitySnapshot,
+  type PluginSettings,
+  type UpdateProxyState,
+} from '../core/api-plugin-settings'
 import { logout } from '../core/auth'
 import { probe, readPanelAuth } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
@@ -51,6 +60,26 @@ const UNITS_OPTIONS: ReadonlyArray<{ id: UnitsPreference; label: string }> = [
   { id: 'en', label: 'k / M / B' },
 ]
 
+/**
+ * 更新通道的三档。后端存的是两个独立布尔（`stable` / `beta`），
+ * 但「两个都关」会被 `plugin_host::settings::configure` 拒绝
+ * （「至少需要关注正式版或 beta 版中的一个通道」），所以界面上只给三档，
+ * 不暴露「都不选」这个非法态。
+ */
+type ChannelChoice = 'stable' | 'beta' | 'both'
+
+function channelChoiceOf(settings: PluginSettings | null): ChannelChoice {
+  if (!settings) return 'stable'
+  if (settings.stable && settings.beta) return 'both'
+  return settings.beta ? 'beta' : 'stable'
+}
+
+function channelPatchOf(choice: ChannelChoice): { stable: boolean; beta: boolean } {
+  if (choice === 'both') return { stable: true, beta: true }
+  if (choice === 'beta') return { stable: false, beta: true }
+  return { stable: true, beta: false }
+}
+
 export function SettingsView() {
   const {
     server,
@@ -82,6 +111,13 @@ export function SettingsView() {
   const [compacting, setCompacting] = useState(false)
   const [probing, setProbing] = useState(false)
   const [gatewayVer, setGatewayVer] = useState<string>('')
+
+  // 插件设置：三个接口各管一段（详见 core/api-plugin-settings.ts 的模块头）
+  const [pluginSettings, setPluginSettings] = useState<PluginSettings | null>(null)
+  const [pluginCapacity, setPluginCapacity] = useState<PluginCapacitySnapshot | null>(null)
+  const [updateProxy, setUpdateProxy] = useState<UpdateProxyState | null>(null)
+  const [pluginError, setPluginError] = useState('')
+  const [pluginSaving, setPluginSaving] = useState(false)
 
   const [updatePhase, setUpdatePhase] = useState<
     'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'downloaded'
@@ -129,6 +165,59 @@ export function SettingsView() {
       .catch(() => {})
     return () => controller.abort()
   }, [revision, server?.base])
+
+  /**
+   * 插件设置 / 运行容量 / 更新出网线路：三条只读来源并行取。
+   *
+   * 用 `allSettled` 而不是 `all`：这三者鉴权面不同，拿只读 Key 时
+   * `/api/plugins/settings` 的读路径能过，但某些网关会连带把容量接口挡掉。
+   * 任一失败只让对应的行显示「—」，整节仍然成立，错误单独一行提示。
+   */
+  useEffect(() => {
+    const controller = new AbortController()
+    const id = serverIdentity()
+    if (!server?.base) return
+    setPluginError('')
+    void Promise.allSettled([
+      fetchPluginSettings(controller.signal),
+      fetchPluginCapacity(controller.signal),
+      fetchUpdateProxy(controller.signal),
+    ]).then(([settingsRes, capacityRes, proxyRes]) => {
+      if (serverIdentity() !== id) return
+      if (settingsRes.status === 'fulfilled') {
+        setPluginSettings(settingsRes.value)
+      } else {
+        setPluginError(
+          settingsRes.reason instanceof Error
+            ? settingsRes.reason.message
+            : t('读取插件设置失败'),
+        )
+      }
+      if (capacityRes.status === 'fulfilled') setPluginCapacity(capacityRes.value)
+      if (proxyRes.status === 'fulfilled') setUpdateProxy(proxyRes.value)
+    })
+    return () => controller.abort()
+  }, [revision, server?.base])
+
+  /** 写插件设置：只允许管理员会话，服务端 `write_denied` 是同一道闸。 */
+  const applyPluginSettings = async (
+    patch: { autoUpdate: boolean } | { stable: boolean; beta: boolean },
+    successText: string,
+  ) => {
+    // 没读到当前值就写，等于拿「界面上显示的默认档」覆盖真实配置
+    // （通道那两个布尔是 patch 语义，不是「保持不变」），所以先等首屏读完。
+    if (!adminSession || pluginSaving || !pluginSettings) return
+    setPluginSaving(true)
+    try {
+      const saved = await savePluginSettings(patch)
+      setPluginSettings(saved)
+      store.toast(successText, 'success')
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
+    } finally {
+      setPluginSaving(false)
+    }
+  }
 
   const handleCompactDb = async () => {
     if (compacting) return
@@ -246,6 +335,27 @@ export function SettingsView() {
   ]
   const currentLocaleLabel = localeList.find(o => o.value === currentLocale)?.label || t('跟随系统')
   const chineseActive = isChineseUnits()
+
+  /* ─── 插件设置：派生显示值 ─────────────────────────────── */
+
+  const channelChoice = channelChoiceOf(pluginSettings)
+  const channelOptions: ReadonlyArray<{ id: ChannelChoice; label: string }> = [
+    { id: 'stable', label: t('正式版') },
+    { id: 'beta', label: t('Beta 版') },
+    { id: 'both', label: t('正式版 + Beta 版') },
+  ]
+  const channelLabel = channelOptions.find(o => o.id === channelChoice)?.label || '—'
+  const checkPlanLabel = pluginSettings
+    ? pluginSettings.autoCheck
+      ? t('每 {n} 分钟', { n: pluginSettings.interval })
+      : t('已关闭自动检查')
+    : '—'
+  const capacityLimit = pluginCapacity?.effective?.conversations
+  const capacityLabel =
+    typeof capacityLimit === 'number' ? t('对话并发 {n}', { n: capacityLimit }) : '—'
+  const egressLabel = updateProxy?.proxy?.label || t('直连')
+  const channelFollowsApp = pluginSettings?.channelMode === 'follow'
+  const checkFollowsApp = pluginSettings?.checkMode === 'follow'
   const navSummary = navTabs.map(id => t(getTabMeta(id).label)).join(' · ')
 
   return (
@@ -356,6 +466,117 @@ export function SettingsView() {
       <KeepAliveSection />
 
       <PluginStoreSection />
+
+      {/*
+        插件设置：手机端只留「看一眼 + 改两个开关」。
+        桌面端那 7 个面板里，Bun 运行环境、运行容量调参、出网代理编辑三项
+        在手机上既没有对应对象（本机进程 / 端口 / Clash 监听器都不在这里），
+        误改的代价也高，所以只读展示并标注「需在桌面端修改」。
+      */}
+      <SectionHeader
+        title={t('插件')}
+        trailing={
+          pluginSaving ? (
+            <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>{t('保存中…')}</span>
+          ) : null
+        }
+      />
+
+      <CommonCard>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span className='fc-list-icon-well'>
+              <GlyphIcon name='repeat' size={18} />
+            </span>
+            <span style={{ fontSize: 14.5, fontWeight: 600 }}>{t('更新通道')}</span>
+          </div>
+          {channelFollowsApp ? <TonalChip tone='neutral'>{t('跟随软件')}</TonalChip> : null}
+        </div>
+
+        {adminSession ? (
+          <SegmentedControl
+            inCard
+            options={channelOptions}
+            value={channelChoice}
+            onChange={next =>
+              void applyPluginSettings(channelPatchOf(next), t('插件设置已保存'))
+            }
+          />
+        ) : (
+          <div style={{ fontSize: 13, color: 'var(--fc-text-secondary)' }}>{channelLabel}</div>
+        )}
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            paddingTop: 4,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span className='fc-list-icon-well'>
+              <GlyphIcon name='refresh' size={18} />
+            </span>
+            <span style={{ fontSize: 14.5, fontWeight: 600 }}>{t('自动更新')}</span>
+          </div>
+          {adminSession ? (
+            <CommonSwitch
+              checked={Boolean(pluginSettings?.autoUpdate)}
+              disabled={pluginSaving || !pluginSettings}
+              onChange={next =>
+                void applyPluginSettings({ autoUpdate: next }, t('插件设置已保存'))
+              }
+            />
+          ) : (
+            <TonalChip tone={pluginSettings?.autoUpdate ? 'success' : 'neutral'}>
+              {pluginSettings?.autoUpdate ? t('已开启') : t('已关闭')}
+            </TonalChip>
+          )}
+        </div>
+        {adminSession ? null : (
+          <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+            {t('需管理员会话')}
+          </div>
+        )}
+      </CommonCard>
+
+      {/*
+        只读三行：手机上既没有对应对象（本机进程 / Clash 监听器 / 定时器都在网关那侧），
+        误改代价也高，所以只展示当前值并标注要回桌面端改。
+      */}
+      <ListGroup>
+        <ListItem
+          icon='clock'
+          title={t('检查计划')}
+          subtitle={`${checkPlanLabel} · ${t('需在桌面端修改')}`}
+          trailing={
+            checkFollowsApp ? <TonalChip tone='neutral'>{t('跟随软件')}</TonalChip> : null
+          }
+        />
+        <ListItem
+          icon='activity'
+          title={t('运行容量上限')}
+          subtitle={`${capacityLabel} · ${t('需在桌面端修改')}`}
+        />
+        <ListItem
+          icon='globe'
+          title={t('当前出网代理')}
+          subtitle={`${egressLabel} · ${t('需在桌面端修改')}`}
+        />
+      </ListGroup>
+
+      {pluginError ? (
+        <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{pluginError}</div>
+      ) : null}
 
       <SectionHeader title='监控与转发' />
       <ListGroup>
