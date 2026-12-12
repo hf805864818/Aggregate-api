@@ -672,3 +672,98 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
   INIT 握手 → 宿主调用拿回合法回包」这一段有端到端证据。
 
 要装完真能跑业务，得用插件 SDK 编出真模块替换 `plugin.wasm`。
+
+## 12. 定时任务插件（`target: task-script`）
+
+商店目录里有**第二种包形态**。它装的不是 wasm 提供商，而是「定时任务」页里能配 cron
+真跑的脚本插件：宿主用内嵌 QuickJS 执行它（`core/task_plugins/sandbox.rs`）。
+
+### 12.1 什么时候用它
+
+| 想做的事 | 用哪种包 |
+|---|---|
+| 新增一个上游提供商 / 改请求转发 | wasm 提供商包（`target: wasm32-unknown-unknown`） |
+| 定时跑一件事：巡检、签到、报表、提醒 | **`target: task-script`** |
+
+任务脚本不需要 Rust 工具链：写一个 `script.js`，宿主解包后存进 `task_plugins` 表，
+用户配好 cron 就能跑。
+
+### 12.2 包内格式
+
+```
+pack.json     # 清单：{"id","name","version","category":"scheduled_task","target":"task-script","entry":"script.js", …}
+script.js     # 单文件插件：头部声明块 + onAction / onSchedule
+README.md     # 可选；给读源码的人看（商店详情页的 readme 由 index.json 提供）
+icon.svg      # 可选；icon.png / icon.webp 也行，导入时转成 data URL 存库
+```
+
+`script.js` 必须是**头部声明块 + 脚本**的单文件形式：
+
+```js
+/* @agent2api-task-plugin
+{
+  "id": "my-task-plugin",
+  "name": "我的定时插件",
+  "version": "1.0.0",
+  "defaultCron": "0 9 * * *",
+  "defaultTimezone": "Asia/Shanghai",
+  "defaultTimeout": 20,
+  "permissions": { "domains": [], "notify": false, "captcha": false },
+  "fields": [ { "key": "token", "label": "令牌", "type": "password" } ],
+  "actions": [ { "id": "refresh", "label": "刷新", "variant": "default", "placement": "footer" } ],
+  "statusFields": [ { "key": "state", "label": "状态" } ]
+}
+*/
+
+export async function onAction(action, ctx) { /* 用户点按钮 */ }
+export async function onSchedule(ctx) { /* 定时 / 手动运行 */ }
+```
+
+`permissions.domains` 是**网络白名单**：留空数组就等于「这个插件不联网」，
+沙箱里任何 `ctx.http` 调用都会被宿主拒绝。宿主还提供 `ctx.storage`（按任务隔离、
+加密落库、256 KB / 256 键）、`ctx.notify.send`（受用户开关控制）、`ctx.crypto`、
+`ctx.captcha`、`ctx.log`。返回值只认 `message` / `level` / `status` / `patchForm` /
+`qrText` / `imageDataUrl`。
+
+`pack.json` 的 `id` / `version` 必须与脚本头部一致 —— 宿主解包时会比，不一致直接拒装。
+`pack.json` 里的 `signature` 可选：有值就要求 ed25519 签名（覆盖
+`task-script-v1` / id / version / `sha256(script.js)` 四段），官方商店安装走这条；
+本机导入的未签名包不要求签名。
+
+### 12.3 打包与校验
+
+```bash
+python platform/plugin-store/build-task-plugin.py --id key-expiry-watch   # 写 packs/<id>-<version>.zip
+python platform/plugin-store/build-task-plugin.py --all --check            # 校验已打好的包
+python platform/plugin-store/verify-task-plugin.py                         # 结构 / 目录 / sha256 交叉核对
+python platform/plugin-store/build-builtin-catalog.py                      # 重建内置目录
+```
+
+zip 用固定时间戳与固定成员顺序，因此**同一份源码打出来的字节可复现**，
+`index.json` 里登记的 `sha256` 才能跨机器一致。
+
+### 12.4 安装链路
+
+同一条商店安装入口，在 `store::install_entry` 里按包体形状分流：
+
+```
+目录条目 → read_archive（下载 / 内置兜底 + sha256）
+        → looks_like_task_plugin_zip 吗？
+             ├─ 是 → prepare_zip_bytes（解包 + 校验 + 签名）→ upsert 进 task_plugins 表
+             └─ 否 → packages::prepare（wasm 清单校验）→ 解包落盘 → 激活宿主
+```
+
+分流之后：商店里显示「已安装」，`/api/task-plugins` 立刻能读到它，「定时任务」页
+可以新建任务；卸载走 `DELETE /api/plugin-store/{id}`，删的是 `task_plugins` 表里
+那一行（与 `DELETE /api/task-plugins/{id}` 同一动作）。
+
+定时任务包**不做** `ensure_catalog_covers_pack` 那套权限对账：它没有 `wasm.json`，
+能力声明在脚本头部，由「定时任务」页逐项展示与开关。
+
+### 12.5 现有条目
+
+`key-expiry-watch`（凭据到期巡检）是第一个真正干活的插件：不联网、不需要上游账号，
+登记凭据到期日 → 按 cron 巡检 → 临期发系统通知。源码在
+`platform/plugin-store/plugins/key-expiry-watch/`，端到端证据是
+`core/plugin_host/store.rs` 里的 `task_script_pack_installs_from_the_store_and_really_runs`
+（安装 → 落表 → 沙箱真跑一次 → 卸载）。

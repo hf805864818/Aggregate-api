@@ -42,6 +42,14 @@ const PACKS: &[(&str, &[u8])] = &[
         "example-echo-live-0.1.0.zip",
         include_bytes!("../../../../assets/plugin-store/packs/example-echo-live-0.1.0.zip"),
     ),
+    // 定时任务脚本包（`target: task-script`）：装的不是 wasm 提供商，而是「定时任务」
+    // 页里能配 cron 真跑的脚本插件（见 `store::install_task_entry`）。
+    // 它在 `index.json` 里是一条普通条目，所以归档这一跳同样需要内置副本 ——
+    // 手机端没有「把 zip 拷进沙箱」这条路。
+    (
+        "key-expiry-watch-1.0.0.zip",
+        include_bytes!("../../../../assets/plugin-store/packs/key-expiry-watch-1.0.0.zip"),
+    ),
 ];
 
 /// 按归档文件名取内置副本。没有命中返回 `None`（调用方保持原有报错）。
