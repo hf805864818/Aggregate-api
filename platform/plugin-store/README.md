@@ -29,14 +29,14 @@
 | --- | --- |
 | 商店目录 | `$AGENT2API_PLUGIN_STORE_DIR`，否则 `{config_dir}/plugin-store` |
 | 配置目录 `{config_dir}` | `$AGENT2API_PROXY_HOME` → `$WORKBUDDY_PROXY_HOME`（旧名）→ `~/.agent2api` |
-| 远端目录 | 默认 `https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/index.json`；`$AGENT2API_PLUGIN_STORE_REMOTE` 或 `<商店目录>/remote.json` 覆盖 |
+| 远端目录 | 默认是一张**候选链**（jsDelivr：版本 tag → `main` 兜底，见 [§11.8](#118-jsdelivr-的两种引用语义发版才有新目录)）；`$AGENT2API_PLUGIN_STORE_REMOTE` 或 `<商店目录>/remote.json` 覆盖成**单个**地址 |
 | 本地索引文件 | `<商店目录>/index.json` |
 | 本地归档 | `index.json` 里 `archive` 指向的 zip，**必须落在商店目录内** |
 | 远端归档 | `archive` 写成绝对 `https://` 地址（只允许 https、禁止私网） |
 | 安装缓存 | 网关自己写 `<商店目录>/archives/<id>/<version>.zip`（回滚用，无需手建） |
 
 判据来源：`desktop-tauri/src-tauri/server/src/server/core/plugin_host/store.rs`
-（`store_dir` / `archive_ref` / `remote_registry_url`）与 `src/paths.rs`（`config_dir`）。
+（`store_dir` / `archive_ref` / `remote_registry_candidates`）与 `src/paths.rs`（`config_dir`）。
 
 ```
 {config_dir}/plugin-store/
@@ -59,7 +59,7 @@
 
 | 路径 | 形态 | 谁读它 |
 | --- | --- | --- |
-| `platform/plugin-store/index.json` | **远端**：`archive` 是 `raw.githubusercontent.com` 的绝对 URL | 网关的远端源（默认地址） |
+| `platform/plugin-store/index.json` | **远端**：`archive` 是 `raw.githubusercontent.com` 的绝对 URL | 网关的远端源（默认候选链的 tag / `main` 两条都读它） |
 | `platform/plugin-store/example/index.json` | **本地**：`archive` 是商店目录内的相对路径 | 手工拷进 `{config_dir}/plugin-store/` 的本地源 |
 
 接口（`catalog` / `detail` 每次请求都重读索引，所以改完刷新页面就能看到；
@@ -520,18 +520,22 @@ release 包不允许 `run-as`。要么用 `adb backup`/厂商文件管理器拿�
 
 ### 11.1 地址怎么配
 
-优先级从高到低（`store.rs::remote_registry_url`）：
+优先级从高到低（`store.rs::remote_registry_candidates`）：
 
 | 顺序 | 来源 | 写法 |
 | --- | --- | --- |
 | 1 | 环境变量 `AGENT2API_PLUGIN_STORE_REMOTE` | 绝对 `https://` 地址；`off` / `none` / `disabled` / `false` / `0` / 空串 = **整体关闭** |
 | 2 | `<商店目录>/remote.json` | `{"url": "https://…"}`，或整份文件就是一个 JSON 字符串；同样支持 `"off"` |
-| 3 | 默认值 | `https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/index.json` |
+| 3 | 默认值（**候选链**：按顺序试，第一个成功就停） | ① jsDelivr **tag** 引用：`https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v{crate_version}/platform/plugin-store/index.json`<br>② jsDelivr **分支**兜底：`https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/index.json` |
 
 - **设了环境变量就完全接管**：写成 `off` 时不会再去读 `remote.json`，方便临时
-  关掉远端源而不必改文件。
-- 默认值指本仓库 `main` 上的商店目录 —— 它是**商店自己的目录**，与主程序版本
-  解耦：新增一个插件不需要用户升级网关。想钉死版本就把地址指到自己的 tag。
+  关掉远端源而不必改文件；指到具体地址时**只试那一个**，不会再拿默认候选兜底
+  （自建源的运维要能确定「拉的是哪一份」）。
+- 默认候选链的第一条是**版本 tag**，`{crate_version}` 取编译期的
+  `env!("CARGO_PKG_VERSION")`（例如 `3.6.7-oem.1` → tag `v3.6.7-oem.1`）。
+  为什么 tag 在前、`main` 只兜底：jsDelivr 对**分支引用**的缓存很久不失效，
+  改了目录手机端可能看不到（见 [§11.8](#118-jsdelivr-的两种引用语义发版才有新目录)）。
+  候选链只用于默认值这一档：显式配置的地址不会被默认值顶掉。
 - 这里刻意**没有用 `kv` 存配置**：`kv` 的固定键必须登记进
   `db::schema::RESERVED_KV_KEYS`，否则 `config::sql::write_conn` 的「删掉新配置里
   没有的键」会在用户保存一次 API Key 之后把 registry 地址静默删掉。登记那张
@@ -607,7 +611,11 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 | 项 | 行为 |
 | --- | --- |
 | 缓存 | 成功拉到的目录在内存里缓存 **10 分钟**（`REMOTE_CACHE_TTL_MS`），刷新页面不会重复打远端 |
-| 缓存粒度 | 按 URL 绑定：换 registry 地址立刻失效 |
+| 缓存粒度 | 按 URL 绑定：换 registry 地址立刻失效；候选链里每条各占一份，**tag 命中过就不会被 `main` 顶掉** |
+| 候选链 | 默认两条（tag → `main`），按顺序试、**第一个成功就停**；命中的是哪条会写进日志（tag `PluginStore`） |
+| 命中地址 | `remoteUrl` 回的是**实际命中**的那条 —— tag 404 时能看到它变成了 `@main` |
+| 全部失败 | 每个候选的原因按尝试顺序拼成一行（`地址 → 原因；地址 → 原因`）送进 `remoteError`；超时最坏 2×5s |
+| 发版 | tag 引用**不可变**：目录更新必须打新 tag 才会出现在 CDN 上，见 §11.8 |
 | 拉取失败 | **不会让商店报错**：先退回上次成功的缓存（附一行「正在使用缓存」），没有缓存就只用本地 / 内置目录 |
 | 失败提示 | 响应里多一个 `remoteError` 字段，手机端在列表上方显示一行；条目照常可浏览可安装 |
 | 超时 | 5s（`REMOTE_TIMEOUT_MS`），不拖住商店页 |
@@ -619,10 +627,13 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 ```json
 {
   "items": [ { "id": "example-hello", "source": "remote", "…": "…" } ],
-  "remoteUrl": "https://raw.githubusercontent.com/…/index.json",
-  "remoteError": "连接 raw.githubusercontent.com 超时（正在使用上次成功拉取的目录缓存）"
+  "remoteUrl": "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v3.6.7-oem.1/platform/plugin-store/index.json",
+  "remoteError": "…@v3.6.7-oem.1/… → 远端返回 HTTP 404；…@main/… → 连接 cdn.jsdelivr.net 超时（正在使用上次成功拉取的目录缓存）"
 }
 ```
+
+`remoteUrl` 是**实际命中**的候选（上面这条就是「tag 还没有 → 落到 `main`」的形态），
+`remoteError` 里按尝试顺序列出每个候选的失败原因。
 
 `remoteUrl` / `remoteError` 都是**可选**字段，只在有意义时出现。
 
@@ -667,8 +678,10 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
    然后把网关日志的 tag 调到 `PluginStore`，刷新商店页确认条目出现、`source` 是
    `remote`、点安装能走完下载 → 校验 → 解包 → 激活。
 
-6. **发布新版本**：只改 `index.json` 里的 `version` / `archive` / `sha256` 三处，
-   等缓存过期（≤10 分钟）或重启网关即可看到。
+6. **发布新版本**：只改 `index.json` 里的 `version` / `archive` / `sha256` 三处。
+   自己搭的静态源 / 对象存储（**不经过 jsDelivr**）改完即生效，等缓存过期
+   （≤10 分钟）或重启网关即可看到；走 jsDelivr 的 tag 引用必须打新 tag，
+   见 [§11.8](#118-jsdelivr-的两种引用语义发版才有新目录)。
 
 ### 11.7 本仓库的远端目录
 
@@ -686,7 +699,61 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 `example-hello` / `example-echo` 已从这份目录撤下（见 §7）：空 wasm 的包点安装必然在
 激活阶段失败并回滚，留在默认目录里就是两个坑。zip 与说明仍保留，供链路复验。
 
+**撤下了却还出现在手机端**，是旧版默认地址的 jsDelivr **分支缓存**（`@main` 的那份
+旧内容）。默认候选链现在先读版本 tag（不可变缓存），打 tag 之后这种「撤下了还
+在列表里」会随一次发版彻底消失 —— 见 [§11.8](#118-jsdelivr-的两种引用语义发版才有新目录)。
+
 要装完真能跑业务，得用插件 SDK 编出真模块替换 `plugin.wasm`。
+
+### 11.8 jsDelivr 的两种引用语义：发版才有新目录
+
+默认源走 jsDelivr 的 GitHub 镜像（`cdn.jsdelivr.net/gh/<owner>/<repo>@<ref>/<path>`），
+因为目标网络对 `raw.githubusercontent.com` 有 RST 阻断（§7.2 有实测表）。
+但 `<ref>` 写**分支**还是写 **tag**，缓存语义完全不同：
+
+| 引用形式 | 例 | 缓存行为 | 后果 |
+| --- | --- | --- | --- |
+| 分支引用 | `@main` | CDN 缓存**很久不失效**（实测：目录改过、也合进 main 了，仍返回旧内容） | 手机端看到旧目录：列着已撤下 / 注定装不上的条目，点安装必然失败 |
+| tag 引用 | `@v3.6.7-oem.1` | **不可变**：同一 tag 的内容永远不变 | 读到的一定是那次发版的目录，不会「改了不生效」，也不会读到一半被换掉 |
+
+**为什么默认用 tag**：商店目录是「用户点安装」的唯一依据。分支缓存最坏的失败
+形态是「网关一切正常、日志没有报错，用户点旧条目却装不上」。tag 把目录钉死在
+一次发版上，内容与版本一一对应，出问题可复现、可回滚（把地址指到上一个 tag）。
+
+**代价（必须知道）**：**目录更新要伴随发版**。只改 `index.json` 不打 tag，CDN 上
+不会出现新内容 —— 此时候选链会回落到 `@main`，于是你可能又看到旧目录。这不是
+bug，是 tag 语义的另一面。
+
+发版流程（本仓库默认源）：
+
+```bash
+# 1. 改目录 / 加包，本地自检
+node platform/plugin-store/validate.mjs platform/plugin-store
+# 2. 合进 main
+# 3. 打 tag：名字必须等于 v{crate_version}（crate 版本见
+#    desktop-tauri/src-tauri/server/Cargo.toml），否则候选链第一条 404
+git tag v3.6.7-oem.1 && git push origin v3.6.7-oem.1
+# 4. 确认 CDN 已经有这份（刚打完 tag 可能 404 几秒到几分钟）
+curl -sI https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v3.6.7-oem.1/platform/plugin-store/index.json
+```
+
+**自建源就把地址指到自己的 CDN**，不要再依赖 jsDelivr 的缓存语义：
+
+```bash
+export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/index.json
+# 手机端改不了环境变量，用 <商店目录>/remote.json 写 {"url": "…"}（见 §10.2）
+```
+
+自建源上是**你自己的缓存策略**：想「改完立刻生效」就把 `index.json` 的
+`Cache-Control` 设成 `no-cache` 或短 TTL（如 `max-age=60`）；想「按版本钉住」就把
+目录放到 `/v<version>/index.json` 这类不可变路径上。网关侧只缓存 10 分钟（§11.5），
+不会替你的 CDN 决定。
+
+**关于请求头**：网关**不发** `Cache-Control: no-cache`。出网层
+（`third_party::net::fetch_public_bytes`）固定了自己的 UA / Accept /
+Accept-Encoding，不接受自定义请求头；要发它就得在 `store.rs` 里重写
+「DNS 绑定 + 每跳重新校验」那套边界，不值得（而且 jsDelivr 也不保证遵守）。
+真正的 cache-busting 由 tag 引用承担：**不可变内容不需要请求头来破缓存**。
 
 ## 12. 定时任务插件（`target: task-script`）
 
