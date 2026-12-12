@@ -75,6 +75,7 @@ pub struct Runtime {
 ///
 /// 这里只把能确定的三类单列出来：缺导出 / ABI 不符 / 回包不是预期结构。
 /// 其余仍按 Trap 与资源归族。**「失败即回滚」的语义不变**，变的只是文案与 `code`。
+#[derive(Debug)]
 enum Failure {
     /// 已分类：`code` 与 `message` 直接交给用户。
     Classified { code: &'static str, message: String },
@@ -695,7 +696,8 @@ impl Runtime {
         store.data().capture(store.get_fuel().ok(), None);
         let pointer = allocate.call_async(&mut *store, bytes.len() as i32).await?;
         if pointer < 0 { return Err(wasmtime::Error::msg("Wasm 分配地址无效").into()); }
-        memory.write(&mut *store, pointer as usize, &bytes)?;
+        // 内存写入错误不是 wasmtime::Error，显式转一次再进失败分类。
+        memory.write(&mut *store, pointer as usize, &bytes).map_err(wasmtime::Error::from)?;
         drop(bytes);
         store.data().diagnostics.phase("executing");
         store.data().capture(store.get_fuel().ok(), None);
