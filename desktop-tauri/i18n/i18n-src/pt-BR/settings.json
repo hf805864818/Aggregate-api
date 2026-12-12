@@ -1448,7 +1448,6 @@
   "网关": "Gateway",
   "网关 API Key": "Chave de API do gateway",
   "网关 Key 数量": "Quantidade de chaves do gateway",
-  "网关只绑 127.0.0.1:3065，且不会自动启动。": "O gateway escuta somente em 127.0.0.1:3065 e nunca inicia sozinho.",
   "网关地址": "Endereço do gateway",
   "网关尚未就绪": "O gateway ainda não está pronto",
   "网关所在机器上的 UTF-8 文本路径": "Caminho de um arquivo de texto UTF-8 na máquina do gateway",
@@ -1892,5 +1891,9 @@
   "；网页管理面板已一并开放（浏览器打开同一地址）": "; o painel de administração web também está aberto (acesse pelo mesmo endereço no navegador)",
   "模型测试需要管理员 Key": "O teste de modelo exige uma chave de administrador",
   "到「网关 Key」页新建一把 Key 并把角色选为「管理员」，或把现有 Key 的角色改成「管理员」后再测。": "Crie uma chave na página Gateway Key e defina a função como Administrador, ou altere uma chave existente para a função Administrador e teste novamente.",
-  "去换 Key": "Trocar chave"
+  "去换 Key": "Trocar chave",
+  "本机网关没起来": "O gateway local não iniciou",
+  "App 启动时自动启动": "Iniciar automaticamente ao abrir o app",
+  "打开 App 时自动把本机网关拉起来，避免冷启动后连不上。": "Inicia o gateway local ao abrir o app, para que uma inicialização a frio não fique sem conexão.",
+  "网关只绑 127.0.0.1:3065，不监听局域网。": "O gateway escuta apenas 127.0.0.1:3065 e não fica exposto na rede local."
 }

@@ -49,6 +49,42 @@ export const LOCAL_GATEWAY_BASE = `http://127.0.0.1:${LOCAL_GATEWAY_PORT}`
  * 起不来就整段失败并说清原因，不硬往下推。
  */
 export const PROFILE_BOOT_TIMEOUT_MS = 10000
+/**
+ * 「App 启动时自动启动」偏好的存储键，默认**开**。
+ *
+ * 冷启动后网关进程不会自己回来（iOS 侧只有 KeepAlive 看门狗，它负责在后台
+ * 保活 / 被系统杀掉后重启心跳，不负责重启网关进程），所以「杀 App 再打开」
+ * 曾经等于「127.0.0.1:3065 上没人监听」：界面只会说「无法连接网关」，用户
+ * 会以为是登录不上或插件打不开。自动拉起是这件事的默认解。
+ *
+ * 但这毕竟是一个常驻进程 + 端口监听，得留一个关掉的口子：关掉之后行为回到
+ * 「只有点『启动』才起」。存储值是 `'1'` / `'0'`；**没有这条记录时按开处理**，
+ * 老用户升级上来就是新行为，不需要额外迁移。
+ */
+export const LOCAL_GATEWAY_AUTOSTART_KEY = 'agent2api.localGateway.autoStart'
+
+/** 读偏好：没有记录 / 存储不可用都按「开」。 */
+export function readLocalGatewayAutoStart(): boolean {
+  try {
+    return localStorage.getItem(LOCAL_GATEWAY_AUTOSTART_KEY) !== '0'
+  } catch {
+    return true
+  }
+}
+
+/** 写偏好。存储不可用时只影响下次启动，不阻塞当前这一下。 */
+export function writeLocalGatewayAutoStart(enabled: boolean): void {
+  try {
+    localStorage.setItem(LOCAL_GATEWAY_AUTOSTART_KEY, enabled ? '1' : '0')
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 这个地址是不是本机网关（`http://127.0.0.1:3065`）—— 自动拉起的判据之一。 */
+export function isLocalGatewayBase(base: string): boolean {
+  return (base || '').trim().replace(/\/+$/, '') === LOCAL_GATEWAY_BASE
+}
 /** available=false 时给用户看的那句话；也是提前失败的错误文案。 */
 export const LOCAL_GATEWAY_UNSUPPORTED = '本机网关尚未编入此安装包'
 
