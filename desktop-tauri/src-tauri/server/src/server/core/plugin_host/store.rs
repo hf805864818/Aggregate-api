@@ -2512,8 +2512,8 @@ mod tests {
 
         assert_eq!(
             entries.len(),
-            3,
-            "内置目录：两条链路验证示例 + 一条真模块示例（example-echo-live）"
+            4,
+            "内置目录：三条 wasm 链路验证示例 + 一条真能干活的定时任务插件（key-expiry-watch）"
         );
         let mut ids = BTreeSet::new();
         for entry in &entries {
@@ -2545,11 +2545,22 @@ mod tests {
                 "内置目录的每一条都必须有内置副本，否则不联网时装不上：{}",
                 entry.archive
             );
-            assert!(
-                entry.summary.contains("示例条目"),
-                "summary 要写明这是示例条目：{}",
-                entry.summary
-            );
+            // 三条 `example-*` 是链路验证包，summary 都写明了「示例条目」；
+            // `key-expiry-watch` 是第一个真能干活的条目，不套「示例」的措辞 ——
+            // 反而要钉住它是「定时任务插件」，否则用户在商店里分不出这两类。
+            if entry.id.starts_with("example-") {
+                assert!(
+                    entry.summary.contains("示例条目"),
+                    "示例包的 summary 要写明这是示例条目：{}",
+                    entry.summary
+                );
+            } else {
+                assert!(
+                    entry.summary.contains("定时任务插件"),
+                    "非示例条目要写清自己是哪一类（定时任务插件）：{}",
+                    entry.summary
+                );
+            }
         }
     }
 
@@ -3035,23 +3046,36 @@ mod tests {
         "/../../../platform/plugin-store/packs/key-expiry-watch-1.0.0.zip"
     ));
 
-    /// 种一份只登记了这条定时任务插件的商店目录（相对 archive + 真摘要）。
-    fn seed_task_store() {
-        let root = store_dir();
-        std::fs::create_dir_all(root.join(ARCHIVES_DIR)).expect("建商店目录");
-        let relative = format!("{ARCHIVES_DIR}/key-expiry-watch-1.0.0.zip");
-        std::fs::write(root.join(&relative), TASK_SCRIPT_PACK).expect("写归档");
-        let index = json!({ "plugins": [{
-            "id": "key-expiry-watch",
-            "name": "凭据到期巡检",
-            "version": "1.0.0",
-            "summary": "登记凭据到期日，按计划巡检并在临期时提醒",
-            "readme": "# 凭据到期巡检",
-            "archive": relative,
-            "sha256": sha256(TASK_SCRIPT_PACK),
-            "permissions": ["发送系统通知"],
-        }] });
-        std::fs::write(index_path(), serde_json::to_string_pretty(&index).unwrap()).expect("写索引");
+    /// 一条指向仓库里那份真包的目录条目。
+    ///
+    /// ── 为什么自己造条目、不走 `find(id)` ──────────────────────
+    /// `find` 会先读 `{store_dir}/index.json`，而那个文件是**全进程共用**的一份：
+    /// 这个文件里十几个商店用例都在写它。用例默认并行跑，谁先写谁生效 ——
+    /// 这条「安装 → 真跑」的用例不该因为邻居写了另一条索引而 404。
+    /// 所以这里把目录条目直接造出来（`install` 拿到的就是这种结构），
+    /// 只把归档放在 `archives/<id>/` 自己的子目录里 —— 那一段是按 id 分目录的。
+    fn task_pack_entry() -> CatalogEntry {
+        CatalogEntry {
+            id: "key-expiry-watch".to_string(),
+            name: "凭据到期巡检".to_string(),
+            version: "1.0.0".to_string(),
+            summary: "登记凭据到期日，按计划巡检并在临期时提醒".to_string(),
+            readme: "# 凭据到期巡检".to_string(),
+            archive: format!("{}/key-expiry-watch/1.0.0.zip", ARCHIVES_DIR),
+            sha256: sha256(TASK_SCRIPT_PACK),
+            signature: None,
+            permissions: vec!["发送系统通知".to_string()],
+            source: CatalogSource::Local,
+        }
+    }
+
+    /// 把真包放进商店目录，返回指向它的条目。
+    fn seed_task_pack() -> CatalogEntry {
+        let entry = task_pack_entry();
+        let path = store_dir().join(&entry.archive);
+        std::fs::create_dir_all(path.parent().expect("归档要有父目录")).expect("建归档目录");
+        std::fs::write(&path, TASK_SCRIPT_PACK).expect("写归档");
+        entry
     }
 
     #[test]
@@ -3065,19 +3089,19 @@ mod tests {
         use crate::server::core::task_plugins::sandbox::{self, SandboxInput};
         use crate::server::core::task_plugins::store as task_store;
 
-        // 远端目录会让这条用例变成「看 CI 能不能连 jsDelivr」：显式关掉，
-        // 目录只剩本机这一层（顺带把同进程里别的商店用例也变成纯本地的）。
+        // 远端目录会让这条用例变成「看 CI 能不能连 jsDelivr」：显式关掉。
+        // 卸载那一步会走 `find(id)` → `catalog()`，关掉之后它只读本机那一层。
         std::env::set_var(REMOTE_INDEX_ENV, "off");
-        seed_task_store();
+        let entry = seed_task_pack();
 
         let (db, _db_guard) = crate::server::db::test_temp::TempDb::open("plugin-store-task-script");
         // 「定时任务」子系统读的是同一份库：生产里由 bootstrap 装配，测试里显式装上。
         task_store::install(Some(db.clone()));
         let runtime = crate::test_support::runtime();
 
-        // ① 走商店安装路径：目录 → 归档摘要 → 解包 → 验包 → 落进 `task_plugins` 表
+        // ① 走商店安装路径：目录条目 → 归档摘要 → 解包 → 验包 → 落进 `task_plugins` 表
         let version = runtime
-            .block_on(async { install("key-expiry-watch", None, Some(&db), ApplyMode::RegistryOnly).await })
+            .block_on(async { install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await })
             .expect("定时任务脚本包必须能被商店装上");
         assert_eq!(version, "1.0.0");
 
@@ -3105,6 +3129,14 @@ mod tests {
         assert!(status.installed, "装完必须显示已安装");
         assert_eq!(status.version, "1.0.0");
         assert!(!status.verified, "这是未签名包，verified 应为 false");
+
+        // ③b 权限角标：定时任务包没有 `wasm.json`，不该被标成「未核对」
+        let (shown_permissions, unverified) = permissions_for(&entry, &status);
+        assert_eq!(shown_permissions, entry.permissions, "已装时按包自己声明的显示");
+        assert!(
+            !unverified,
+            "这类包本来就没有 wasm 清单，读不到不等于核对失败"
+        );
 
         // ④ 加载并真跑：先登记一条（固定基准日，输出才可断言）
         let mut register = BTreeMap::new();
