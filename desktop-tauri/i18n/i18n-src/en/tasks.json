@@ -467,5 +467,13 @@
   "高级选项（{n} 项）": "Advanced options ({n})",
   "默认定时计划": "Default schedule",
   "默认时区": "Default timezone",
-  "默认超时（秒）": "Default timeout (s)"
+  "默认超时（秒）": "Default timeout (s)",
+  "预览": "Preview",
+  "接下来 {count} 次运行": "Next {count} runs",
+  "请先填写定时规则": "Enter a schedule first",
+  "预览失败": "Preview failed",
+  "定时规则无效": "Invalid schedule",
+  "复制中…": "Duplicating…",
+  "已复制定时任务": "Scheduled task duplicated",
+  "已复制为「{name}」": "Duplicated as “{name}”"
 }

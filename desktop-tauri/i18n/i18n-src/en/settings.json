@@ -1893,5 +1893,14 @@
   "本机网关没起来": "The local gateway did not start",
   "App 启动时自动启动": "Start automatically on launch",
   "打开 App 时自动把本机网关拉起来，避免冷启动后连不上。": "Starts the local gateway when the app opens, so a cold start does not end up with nothing listening on the gateway port.",
-  "网关只绑 127.0.0.1:3065，不监听局域网。": "The gateway binds only 127.0.0.1:3065 and never listens on the LAN."
+  "网关只绑 127.0.0.1:3065，不监听局域网。": "The gateway binds only 127.0.0.1:3065 and never listens on the LAN.",
+  "自动更新": "Auto-update",
+  "运行容量上限": "Runtime capacity limit",
+  "当前出网代理": "Current outbound proxy",
+  "需在桌面端修改": "Change on desktop",
+  "需管理员会话": "Requires admin session",
+  "读取插件设置失败": "Failed to load plugin settings",
+  "对话并发 {n}": "{n} concurrent chats",
+  "正式版 + Beta 版": "Stable + Beta",
+  "Beta 版": "Beta"
 }
