@@ -302,6 +302,7 @@
   "即将就绪": "Almost ready",
   "卸载": "Uninstall",
   "卸载「{name}」失败：{reason}": "Failed to uninstall \"{name}\": {reason}",
+  "回滚「{name}」失败：{reason}": "Failed to roll back \"{name}\": {reason}",
   "卸载中…": "Uninstalling…",
   "卸载插件": "Uninstall plugin",
   "卸载插件包": "Uninstall plugin pack",

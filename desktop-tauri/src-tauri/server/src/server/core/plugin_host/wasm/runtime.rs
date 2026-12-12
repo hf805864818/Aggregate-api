@@ -65,6 +65,85 @@ pub struct Runtime {
     pre: InstancePre<State>,
 }
 
+/// 宿主自己说得清的失败。
+///
+/// ── 为什么不再折成一句话 ────────────────────────────────────
+/// 以前所有非 Trap 的 wasmtime 错误都落到 `errors::interrupted` 的兜底文案
+/// （「Wasm 插件超过资源限制或返回了无效消息」）。于是「包里根本没导出
+/// `a2a_abi_version`」这种一眼能说清的事，在商店里显示成含糊的资源问题 ——
+/// 用户去换网络、重装、报 bug，都修不好。
+///
+/// 这里只把能确定的三类单列出来：缺导出 / ABI 不符 / 回包不是预期结构。
+/// 其余仍按 Trap 与资源归族。**「失败即回滚」的语义不变**，变的只是文案与 `code`。
+#[derive(Debug)]
+enum Failure {
+    /// 已分类：`code` 与 `message` 直接交给用户。
+    Classified { code: &'static str, message: String },
+    /// 其余 wasmtime 错误（Trap / 资源 / 协议）：沿用原来的归族。
+    Wasm(wasmtime::Error),
+}
+
+impl Failure {
+    fn classified(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Classified { code, message: message.into() }
+    }
+
+    fn trap(&self) -> Option<&wasmtime::Trap> {
+        match self {
+            Self::Wasm(error) => error.downcast_ref::<wasmtime::Trap>(),
+            Self::Classified { .. } => None,
+        }
+    }
+
+    fn into_wire(self) -> proto::WireError {
+        match self {
+            Self::Classified { code, message } => proto::WireError::with_code(message, code),
+            Self::Wasm(error) => super::errors::interrupted(&error),
+        }
+    }
+}
+
+impl From<wasmtime::Error> for Failure {
+    fn from(error: wasmtime::Error) -> Self {
+        Self::Wasm(error)
+    }
+}
+
+/// 导出符号存在吗？缺了就说清缺的是哪一个。
+fn require_export<S: 'static>(store: &mut Store<S>, instance: &Instance, name: &str) -> Result<(), Failure> {
+    if instance.get_func(&mut *store, name).is_none() {
+        return Err(Failure::classified(
+            "plugin_missing_export",
+            format!("插件缺少导出符号 `{name}`，可能是占位包或 ABI 版本不符"),
+        ));
+    }
+    Ok(())
+}
+
+/// 取带签名的导出函数：先确认符号在，再确认签名对得上。
+macro_rules! export_func {
+    ($store:expr, $instance:expr, $name:literal, $params:ty => $results:ty) => {{
+        require_export(&mut *$store, &$instance, $name)?;
+        $instance
+            .get_typed_func::<$params, $results>(&mut *$store, $name)
+            .map_err(|error| Failure::classified(
+                "plugin_missing_export",
+                format!("插件导出符号 `{}` 的签名与 ABI {} 不符：{error}", $name, super::manifest::ABI),
+            ))?
+    }};
+}
+
+/// ABI 版本必须精确等于宿主常量；不符时把两边的版本都写出来。
+fn ensure_abi(version: i32) -> Result<(), Failure> {
+    if version != super::manifest::ABI as i32 {
+        return Err(Failure::classified(
+            "plugin_abi_mismatch",
+            format!("插件 ABI 版本 {version}，宿主支持 {}", super::manifest::ABI),
+        ));
+    }
+    Ok(())
+}
+
 /// 普通领取仍是原验证码所有者；签到另外携带不可从JSON恢复的取消事实。
 /// 单个入口槽避免给短信、托管登录和对话入口继续追加参数。
 enum ClaimContext {
@@ -500,7 +579,7 @@ impl Runtime {
                 input_bytes: bytes.len(), input_oversize: None, reply: Vec::new(), reply_memory: capacity::MemoryBudget::new() }));
             store.limiter(|state| &mut state.limits);
             store.fuel_async_yield_interval(Some(super::fuel::YIELD_INTERVAL)).map_err(|_| super::error("Wasm 调度配置失败"))?;
-            let result = self.execute(&mut store, bytes).await;
+            let result = self.execute(&mut store, bytes, method).await;
             if let Some(InputOversize { size, limit, legacy }) = store.data().input_oversize {
                 // 消息在进入实例前就放不下：明确告诉调用方尺寸，而不是折成笼统的资源错误。
                 let message = if legacy {
@@ -516,7 +595,7 @@ impl Runtime {
                 return Err(proto::WireError::with_code(message, "plugin_request_too_large"));
             }
             let reason = if store.data().limits.exhausted { store.data().limits.reason }
-                else { result.as_ref().err().and_then(|error| match error.downcast_ref::<wasmtime::Trap>() {
+                else { result.as_ref().err().and_then(|error| match error.trap() {
                     Some(wasmtime::Trap::OutOfFuel) => Some(store.data().budget.exhausted()),
                     Some(wasmtime::Trap::StackOverflow) => Some("stack"),
                     Some(_) => Some("trap"),
@@ -558,7 +637,8 @@ impl Runtime {
                     };
                     Err(proto::WireError::with_code(message, code))
                 }
-                Err(error) => Err(super::errors::interrupted(&error)),
+                // 已分类的失败带着自己的 code 与文案；其余仍走 Trap / 资源归族。
+                Err(error) => Err(error.into_wire()),
             }
         };
         let result = tokio::select! {
@@ -575,37 +655,49 @@ impl Runtime {
         result
     }
 
-    async fn execute(&self, store: &mut Store<State>, bytes: Vec<u8>) -> wasmtime::Result<Value> {
+    async fn execute(&self, store: &mut Store<State>, bytes: Vec<u8>, method: &str) -> Result<Value, Failure> {
         // 第一道闸按主程序上限拦下明显超限的消息；插件自己的上限要等实例化后由 SDK 上报。
         if bytes.len() > super::MAX_MESSAGE {
             store.data_mut().input_oversize = Some(InputOversize { size: bytes.len(), limit: super::MAX_MESSAGE, legacy: false });
-            return Err(wasmtime::Error::msg("Wasm 输入消息过大"));
+            return Err(wasmtime::Error::msg("Wasm 输入消息过大").into());
         }
         let fuel = store.data_mut().budget.input(bytes.len());
         store.set_fuel(fuel)?;
         store.data().diagnostics.phase("instantiating");
         store.data().capture(store.get_fuel().ok(), None);
-        let instance = self.pre.instantiate_async(&mut *store).await?;
-        let abi = instance.get_typed_func::<(), i32>(&mut *store, "a2a_abi_version")?;
-        if abi.call_async(&mut *store, ()).await? != super::manifest::ABI as i32 {
-            return Err(wasmtime::Error::msg("Wasm 导出接口版本不一致"));
-        }
+        let instance = match self.pre.instantiate_async(&mut *store).await {
+            Ok(instance) => instance,
+            // 资源类 Trap 仍按原来那套说；链接 / 段错误这类实例化失败要说明「模块起不来」。
+            Err(error) => {
+                let trapped = error.downcast_ref::<wasmtime::Trap>().is_some();
+                return Err(if trapped {
+                    Failure::Wasm(error)
+                } else {
+                    Failure::classified("plugin_instantiate_failed", format!("插件模块无法实例化：{error}"))
+                });
+            }
+        };
+        let abi = export_func!(store, instance, "a2a_abi_version", () => i32);
+        ensure_abi(abi.call_async(&mut *store, ()).await?)?;
         let reported = plugin_message_limit(store, &instance).await?;
         let limit = reported.unwrap_or(super::LEGACY_MAX_MESSAGE);
         store.data_mut().context.message_limit = limit;
         if bytes.len() > limit {
             // 旧插件写不进这么大的输入；在分配前拦下，提示更新插件。
             store.data_mut().input_oversize = Some(InputOversize { size: bytes.len(), limit, legacy: reported.is_none() });
-            return Err(wasmtime::Error::msg("Wasm 输入消息超过插件上报的上限"));
+            return Err(wasmtime::Error::msg("Wasm 输入消息超过插件上报的上限").into());
         }
-        let allocate = instance.get_typed_func::<i32, i32>(&mut *store, "a2a_alloc")?;
-        let call = instance.get_typed_func::<(i32, i32), i64>(&mut *store, "a2a_call")?;
-        let memory = instance.get_memory(&mut *store, "memory").ok_or_else(|| wasmtime::Error::msg("Wasm 内存导出缺失"))?;
+        let allocate = export_func!(store, instance, "a2a_alloc", i32 => i32);
+        let call = export_func!(store, instance, "a2a_call", (i32, i32) => i64);
+        let memory = instance.get_memory(&mut *store, "memory").ok_or_else(|| {
+            Failure::classified("plugin_missing_export", "插件缺少导出符号 `memory`，可能是占位包或 ABI 版本不符")
+        })?;
         store.data().diagnostics.phase("allocating");
         store.data().capture(store.get_fuel().ok(), None);
         let pointer = allocate.call_async(&mut *store, bytes.len() as i32).await?;
-        if pointer < 0 { return Err(wasmtime::Error::msg("Wasm 分配地址无效")); }
-        memory.write(&mut *store, pointer as usize, &bytes)?;
+        if pointer < 0 { return Err(wasmtime::Error::msg("Wasm 分配地址无效").into()); }
+        // 内存写入错误不是 wasmtime::Error，显式转一次再进失败分类。
+        memory.write(&mut *store, pointer as usize, &bytes).map_err(wasmtime::Error::from)?;
         drop(bytes);
         store.data().diagnostics.phase("executing");
         store.data().capture(store.get_fuel().ok(), None);
@@ -615,19 +707,25 @@ impl Runtime {
         let pointer = (packed & 0xffff_ffff) as usize;
         let length = (packed >> 32) as usize;
         if store.data().context.sink.is_none() { store.data_mut().context.progress.output(length); }
-        if length > store.data().context.message_limit() { return Err(wasmtime::Error::msg("Wasm 输出消息过大")); }
+        if length > store.data().context.message_limit() { return Err(wasmtime::Error::msg("Wasm 输出消息过大").into()); }
         let data = memory.data(&*store).get(pointer..pointer.checked_add(length).ok_or_else(|| wasmtime::Error::msg("Wasm 输出越界"))?)
             .ok_or_else(|| wasmtime::Error::msg("Wasm 输出越界"))?;
-        serde_json::from_slice(data).map_err(Into::into)
+        // 回包解不出来时要说清是「回包不是 JSON」，而不是笼统的资源限制。
+        serde_json::from_slice(data).map_err(|error| Failure::classified(
+            "plugin_invalid_reply",
+            format!("插件 {method} 的回包不是合法 JSON：{error}"),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::sanitize_params;
+    use super::{ensure_abi, require_export, Failure};
     use agent2api_provider_protocol as proto;
     use serde_json::json;
     use sha2::{Digest, Sha256};
+    use wasmtime::{Engine, Instance, Module, Store};
 
     fn expected_digest(salt: &[u8], pairs: &[(&str, &str)]) -> String {
         let mut hasher = Sha256::new();
@@ -711,5 +809,83 @@ mod tests {
         sanitize_params("workbuddy", proto::methods::gateway::CONVERSATION, true, &mut empty_auth);
         assert!(empty_auth.get("workbuddyCaller").is_none());
         assert_eq!(empty_auth["headers"].as_object().unwrap().len(), 1);
+    }
+
+    // ── 失败分类：缺导出 / ABI 不符 / 回包结构 ──────────────────────
+    //
+    // 真机症状：商店里点「安装 示例 · Hello」→ 顶部红条只说
+    // 「Wasm 插件超过资源限制或返回了无效消息」。真正的原因是这个包的
+    // `plugin.wasm` 是 8 字节空模块，连 `a2a_abi_version` 都没导出。
+    // 下面三条用例钉住的是「宿主把话说清」这件事本身。
+
+    /// 8 字节空模块 —— 与商店里那两个链路验证包的 `plugin.wasm` 同形。
+    const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0";
+
+    /// 只导出 `a2a_abi_version() -> i32 = 2` 的最小合法 wasm32 模块。
+    const ABI_V2_MODULE: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // \0asm + version 1
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type: () -> i32
+        0x03, 0x02, 0x01, 0x00, // func 0 用 type 0
+        0x07, 0x13, 0x01, 0x0f, // export 段：1 条，名字 15 字节
+        b'a', b'2', b'a', b'_', b'a', b'b', b'i', b'_', b'v', b'e', b'r', b's', b'i', b'o', b'n',
+        0x00, 0x00, // 导出的是 func 0
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x02, 0x0b, // i32.const 2; end
+    ];
+
+    #[test]
+    fn empty_module_reports_the_missing_export_by_name() {
+        let engine = Engine::default();
+        let module = Module::new(&engine, EMPTY_MODULE).expect("空模块应能编译");
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[]).expect("空模块应能实例化");
+
+        let error = require_export(&mut store, &instance, "a2a_abi_version")
+            .expect_err("空模块不该有 ABI 导出");
+
+        match error {
+            Failure::Classified { code, message } => {
+                assert_eq!(code, "plugin_missing_export");
+                assert!(message.contains("`a2a_abi_version`"), "文案要点名缺的符号：{message}");
+                assert!(message.contains("占位包"), "要说清可能是占位包：{message}");
+            }
+            Failure::Wasm(_) => panic!("缺导出必须被分类，不能落回笼统的资源限制"),
+        }
+    }
+
+    #[test]
+    fn abi_mismatch_names_both_versions() {
+        let engine = Engine::default();
+        let module = Module::new(&engine, ABI_V2_MODULE).expect("手写模块应能编译");
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[]).expect("无 import 的模块应能实例化");
+
+        require_export(&mut store, &instance, "a2a_abi_version").expect("这个模块确实导出了 ABI 版本");
+        let abi = instance
+            .get_typed_func::<(), i32>(&mut store, "a2a_abi_version")
+            .expect("签名应与 ABI 一致");
+        let version = abi.call(&mut store, ()).expect("调用应成功");
+        assert_eq!(version, 2, "这个模块回的是 2");
+
+        match ensure_abi(version).expect_err("ABI 2 与宿主 1 不符") {
+            Failure::Classified { code, message } => {
+                assert_eq!(code, "plugin_abi_mismatch");
+                assert!(message.contains("插件 ABI 版本 2"), "要说清插件版本：{message}");
+                assert!(message.contains("宿主支持 1"), "要说清宿主支持的版本：{message}");
+            }
+            Failure::Wasm(_) => panic!("ABI 不符必须被分类"),
+        }
+        // 宿主自己的 ABI 必须过 —— 上面那条拒绝不能宽到把正常版本也挡了。
+        ensure_abi(super::super::manifest::ABI as i32).expect("宿主声明的 ABI 必须通过");
+    }
+
+    #[test]
+    fn classified_failure_keeps_its_own_code() {
+        let wire = Failure::classified("plugin_abi_mismatch", "插件 ABI 版本 2，宿主支持 1").into_wire();
+        assert_eq!(wire.code.as_deref(), Some("plugin_abi_mismatch"), "code 要跟着分类走");
+        assert_eq!(wire.message, "插件 ABI 版本 2，宿主支持 1");
+        assert!(
+            Failure::classified("plugin_missing_export", "x").trap().is_none(),
+            "分类过的失败不该被当成 Trap 再去解释一遍"
+        );
     }
 }
