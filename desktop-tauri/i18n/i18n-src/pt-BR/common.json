@@ -1359,5 +1359,17 @@
   "（未指定）": "(não especificado)",
   "（请下载与该平台对应的插件包）": "(baixe o pacote desta plataforma)",
   "（进行中）": "(Em andamento)",
-  "（默认问候）": "(saudação padrão)"
+  "（默认问候）": "(saudação padrão)",
+  "启停「{name}」失败：{reason}": "Falha ao ativar/desativar \"{name}\": {reason}",
+  "启停中…": "Aplicando…",
+  "已停用 {name}": "{name} desativada",
+  "读取提供商插件目录…": "Carregando plugins de provedor…",
+  "提供商插件目录还是空的": "O catálogo de plugins de provedor ainda está vazio",
+  "官方 / 社区 / 自定义源里都还没有可安装的提供商插件": "Ainda não há plugins de provedor instaláveis nas fontes oficial, da comunidade ou personalizadas",
+  "插件已启用": "Plugin ativado",
+  "未发布": "Não publicado",
+  "停用插件": "Desativar plugin",
+  "启用插件": "Ativar plugin",
+  "这个插件在目录里没有版本，暂时无法安装": "Este plugin ainda não tem versão publicada no catálogo, então não pode ser instalado",
+  "发布说明": "Notas da versão"
 }

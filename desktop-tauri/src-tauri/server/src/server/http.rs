@@ -1772,12 +1772,23 @@ fn attach_cors(headers: &mut axum::http::HeaderMap) {
 /// `role=user` 的 Key 在管理面上的**全部**例外。
 ///
 /// 只有两类：模型端点本身（由 `model_access::is_model_endpoint` 定义），以及
-/// 两条只读入口 —— `/api/profiles` 读、`/api/plugin-store/*` 读。其余管理面
+/// 三条只读入口 —— `/api/profiles` 读、`/api/plugin-store/*` 读、`/api/plugins*` 读
+/// （提供商插件目录 / 已装清单 / 更新检查 / 操作进度）。其余管理面
 /// （keys / config / accounts / logs / routing / update …）一律 403。
 ///
 /// 为什么按方法而不是按路径细分：新增的写接口只要挂在 `/api/*` 上就自动被
 /// 拒绝，不会出现「新加的写接口忘了加校验」；只读例外也必须是 GET/HEAD/OPTIONS，
 /// 同一路径的 POST/PATCH/DELETE 仍然落到 403。
+///
+/// `/api/plugins` 这一条是手机端「插件商店 → 提供商插件」那一栏的入口
+/// （桌面端插件页读的是同一批接口）：`GET /api/plugins?scope=store|installed&icons=url`
+/// 列目录与已装清单、`GET /api/plugins/update` 查更新、`GET /api/plugins/progress`
+/// 轮询安装进度。手机端存的是裸 Key，`role=user` 的 Key 也必须能把这些列出来 ——
+/// 否则商店页在手机上一个条目都看不到（本轮之前的实际表现）。
+///
+/// 写（安装 / 更新 / 启停 / 卸载 / 改脚本运行时）全是 POST，`read` 为 false 在这
+/// 里就落到 403；`api::plugins` 的写处理器另有一层 `write_gate`（与
+/// `api::plugin_store::write_gate` 同口径），两层各自独立成立。
 fn user_key_may_access(method: &Method, path: &str) -> bool {
     if api::model_access::is_model_endpoint(path) {
         return true;
@@ -1785,15 +1796,20 @@ fn user_key_may_access(method: &Method, path: &str) -> bool {
     let read = matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS);
     read && (path == "/api/profiles"
         || path == "/api/profiles/"
-        || path.starts_with("/api/plugin-store/"))
+        || path.starts_with("/api/plugin-store/")
+        // 只认 `/api/plugins` 与带斜杠的下一段：`/api/pluginsfoo` 这种近邻路径
+        // 不能被前缀吞进来。
+        || path == "/api/plugins"
+        || path.starts_with("/api/plugins/"))
 }
 
 /// 模型调用必须携带有效网关 Key，管理员会话不能代替模型鉴权。
 /// 管理接口另认可管理员会话或 `role=admin` 的网关 Key。
 ///
 /// ── 角色闸门（schema v50）─────────────────────────────────────
-/// 一把 `role=user` 的 Key 只能调模型端点，外加两条只读管理面：
-/// `/api/profiles`（读）与 `/api/plugin-store/*`（只读）。其余 `/api/*`
+/// 一把 `role=user` 的 Key 只能调模型端点，外加三条只读管理面：
+/// `/api/profiles`（读）、`/api/plugin-store/*`（只读）与 `/api/plugins*`（只读，
+/// 手机端插件商店的提供商插件栏）。其余 `/api/*`
 /// 一律 403 —— 尤其是 `/api/keys`、`/api/config`、`/api/accounts`，它们
 /// 没有各自的二次闸门，必须在这里拦住。判据是**显式角色**，不再是历史上
 /// 的「没设限制 = 管理员」（后者让默认 Key 直接拿到管理面，见 S-40）。
@@ -2790,5 +2806,76 @@ mod body_limit_tests {
                 });
             },
         );
+    }
+}
+
+
+/// `role=user` 的 Key 在管理面上的例外集合 —— 手机端插件商店读的那几条。
+///
+/// 两个用例成对存在，缺任何一个都会让「只读放行」与「写仍拒绝」的边界失去保护：
+///   · `user_key_can_read_the_provider_catalog` —— 目录 / 已装 / 进度 / 查更新能读；
+///   · `user_key_cannot_install_provider_plugins` —— 安装 / 更新 / 启停 / 卸载仍 403。
+///
+/// 判据是纯函数 `user_key_may_access(method, path)`，不读环境、不碰全局状态，
+/// 所以这两个用例不需要起网关，直接把方法与路径喂进去即可。
+#[cfg(test)]
+mod user_key_read_tests {
+    use super::*;
+
+    /// 手机端「插件商店 → 提供商插件」拉目录的那几发，`role=user` 必须能读。
+    ///
+    /// 路径取自 `http::router` 里实际注册的 `/api/plugins*` GET 路由：
+    /// `list`（`?scope=store|installed&icons=url`）、`update`（查更新）、
+    /// `progress`（轮询安装进度）、`release`、`startup`。
+    #[test]
+    fn user_key_can_read_the_provider_catalog() {
+        for method in [Method::GET, Method::HEAD] {
+            for path in [
+                "/api/plugins",
+                "/api/plugins/",
+                "/api/plugins/progress",
+                "/api/plugins/update",
+                "/api/plugins/release",
+                "/api/plugins/startup",
+            ] {
+                assert!(
+                    user_key_may_access(&method, path),
+                    "role=user 的 Key 应能读 {path}（{method}）—— 否则手机端插件商店列不出目录"
+                );
+            }
+        }
+        // 只读豁免仍必须是「读」：同一批路径的 OPTIONS 预检照旧放行（CORS 需要）。
+        assert!(user_key_may_access(&Method::OPTIONS, "/api/plugins"));
+        // 前缀只认带斜杠的下一段，近邻路径不能被吞进来。
+        assert!(!user_key_may_access(&Method::GET, "/api/pluginsfoo"));
+        // 相邻但未纳入的管理面保持拒绝。
+        assert!(!user_key_may_access(&Method::GET, "/api/plugin-store"));
+        assert!(!user_key_may_access(&Method::GET, "/api/keys"));
+    }
+
+    /// 写一律不因这条豁免而放行：安装 / 更新 / 启停 / 卸载都是 POST，必须落到 403。
+    ///
+    /// 里层 `api::plugins` 的 `write_gate` 会再判一次，这里只钉住中间件这一层 ——
+    /// 两层任一处松掉都会让 `role=user` 的 Key 装上宿主代码执行的包。
+    #[test]
+    fn user_key_cannot_install_provider_plugins() {
+        for path in [
+            "/api/plugins/install-from-release",
+            "/api/plugins/install",
+            "/api/plugins/update",
+            "/api/plugins/enable",
+            "/api/plugins/uninstall",
+            "/api/plugins/reload",
+            "/api/plugins/provider",
+            "/api/plugins/scripts/install",
+            "/api/plugins/settings",
+        ] {
+            for method in [Method::POST, Method::PATCH, Method::DELETE] {
+                assert!(
+                    !user_key_may_access(&method, path),
+                    "role=user 的 Key 不能写 {path}（{method}）"
+                );
+            }
+        }
     }
 }

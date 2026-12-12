@@ -1,6 +1,7 @@
 //! 插件管理接口。在线安装启动后台任务；状态读取不触发外网请求。
 
 use axum::body::Bytes;
+use axum::http::HeaderMap;
 use axum::response::Response;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -20,6 +21,23 @@ pub async fn startup() -> Response {
 
 pub use super::plugins_list::ListQuery;
 
+/// 写闸门：与 `api::plugin_store::write_gate` 同一条判据（面板会话 / 本机壳会话 /
+/// `role=admin` 的 Key 才可写）。
+///
+/// ── 为什么这里还要判一次 ────────────────────────────────────
+/// `/api/plugins` 的 **GET** 已在 `http.rs::user_key_may_access` 里放行给
+/// `role=user` 的 Key（手机端插件商店要列提供商插件目录）。写全走 POST，中间件
+/// 那一层本来就会拒 —— 但那是「路径 + 方法」的间接保证：以后把某条写路由改成
+/// GET、或给某个前缀加放宽规则，都会让中间件直接放行。插件安装 = 宿主代码执行，
+/// 这一层不能只靠别人的推断，所以在处理器入口按凭据再判一次。
+///
+/// 判据、403 文案与 `plugin_store.rs` 共用一份（`Role` / `may_write` /
+/// `denied_message`），手机端把两类插件画在同一页时不会出现「一类能装、一类装不了」
+/// 的口径漂移。
+fn write_denied(headers: &HeaderMap) -> Option<Response> {
+    super::plugin_store::write_gate(headers).err()
+}
+
 pub async fn list(
     axum::extract::State(state): axum::extract::State<crate::server::ServerState>,
     axum::extract::Query(query): axum::extract::Query<ListQuery>,
@@ -33,7 +51,8 @@ pub async fn list(
     }
 }
 
-pub async fn install_script(body: Bytes) -> Response {
+pub async fn install_script(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -51,8 +70,10 @@ pub async fn install_script(body: Bytes) -> Response {
 
 pub async fn script_prompts(
     axum::extract::State(state): axum::extract::State<crate::server::ServerState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -70,7 +91,8 @@ pub async fn script_prompts(
     }
 }
 
-pub async fn script_settings(body: Bytes) -> Response {
+pub async fn script_settings(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -85,7 +107,8 @@ pub async fn script_runtime() -> Response {
     ok_json(plugin_host::script::runtime_snapshot())
 }
 
-pub async fn test_script_runtime(body: Bytes) -> Response {
+pub async fn test_script_runtime(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -96,7 +119,8 @@ pub async fn test_script_runtime(body: Bytes) -> Response {
     }
 }
 
-pub async fn save_script_runtime(body: Bytes) -> Response {
+pub async fn save_script_runtime(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -107,7 +131,8 @@ pub async fn save_script_runtime(body: Bytes) -> Response {
     }
 }
 
-pub async fn change_script(body: Bytes) -> Response {
+pub async fn change_script(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -140,7 +165,8 @@ pub async fn change_script(body: Bytes) -> Response {
 /// 脚本插件的「检查更新」：立刻去问一遍上游（分发索引 / npm / GitHub），
 /// 返回刷新后的结果。与本体插件的 `GET /api/plugins/update` 同一分工 ——
 /// 界面点一次，后台算一轮，页面自己轮询。
-pub async fn refresh_script_catalog() -> Response {
+pub async fn refresh_script_catalog(headers: HeaderMap) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     crate::server::core::maintenance::tasks::launch_magpie_for_refresh();
     ok_json(plugin_host::script::catalog_status())
 }
@@ -153,7 +179,8 @@ pub async fn settings() -> Response {
     ok_json(json!(plugin_host::settings::current()))
 }
 
-pub async fn save_settings(body: Bytes) -> Response {
+pub async fn save_settings(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -187,8 +214,10 @@ pub struct InstallQuery {
 pub async fn install(
     axum::extract::State(state): axum::extract::State<crate::server::ServerState>,
     axum::extract::Query(query): axum::extract::Query<InstallQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let bytes = match pack_bytes(&body) {
         Ok(bytes) => bytes,
         Err(error) => return management_error(400, error),
@@ -306,7 +335,8 @@ async fn change_pack(id: &str, change: plugin_host::operations::PackChange) -> R
     }
 }
 
-pub async fn reload(body: Bytes) -> Response {
+pub async fn reload(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -316,7 +346,8 @@ pub async fn reload(body: Bytes) -> Response {
     change_pack(id, plugin_host::operations::PackChange::Reload).await
 }
 
-pub async fn uninstall(body: Bytes) -> Response {
+pub async fn uninstall(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -328,7 +359,8 @@ pub async fn uninstall(body: Bytes) -> Response {
     change_pack(id, plugin_host::operations::PackChange::Uninstall).await
 }
 
-pub async fn set_enabled(body: Bytes) -> Response {
+pub async fn set_enabled(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -343,7 +375,8 @@ pub async fn set_enabled(body: Bytes) -> Response {
     change_pack(id, plugin_host::operations::PackChange::Enabled(enabled)).await
 }
 
-pub async fn set_provider(body: Bytes) -> Response {
+pub async fn set_provider(headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return management_error(400, error.message),
@@ -386,15 +419,16 @@ pub async fn check_update() -> Response {
     ok_json(result)
 }
 
-pub async fn run_update(body: Bytes) -> Response {
-    start_operation(body, "update").await
+pub async fn run_update(headers: HeaderMap, body: Bytes) -> Response {
+    start_operation(headers, body, "update").await
 }
 
-pub async fn install_from_release(body: Bytes) -> Response {
-    start_operation(body, "install").await
+pub async fn install_from_release(headers: HeaderMap, body: Bytes) -> Response {
+    start_operation(headers, body, "install").await
 }
 
-async fn start_operation(body: Bytes, action: &str) -> Response {
+async fn start_operation(headers: HeaderMap, body: Bytes, action: &str) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
     let payload = if body.is_empty() {
         json!({})
     } else {

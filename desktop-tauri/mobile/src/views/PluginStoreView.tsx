@@ -25,13 +25,25 @@ import {
   EmptyBlock,
   ListGroup,
   ListItem,
+  SegmentedControl,
   TonalChip,
   TonalIconButton,
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { ProviderPluginsSection, type ProviderWriteProps } from './ProviderPluginsSection'
 
 /**
  * S3 插件商店 —— 手机端界面（列表 + 详情）。
+ *
+ * ── 两个来源，同一页 ────────────────────────────────────────────
+ * 商店有**两个互不相干的目录**，手机端原来只有后者：
+ *   · **提供商插件**（`/api/plugins?scope=…`，桌面「插件页 → 提供商插件」那一栏）——
+ *     官方 / 社区 / 自定义源的 Agent、网页插件，装完就是网关里的模型提供商；
+ *   · **定时任务插件**（`/api/plugin-store/*`，S3 起就在手机上的这一栏）——
+ *     跑在沙箱里的任务脚本，与提供商插件是两套协议、两套接口。
+ * 顶部用 `SegmentedControl` 切来源，默认落在提供商插件（本轮新增的那一栏，
+ * 也是用户从桌面过来最想找的东西）。两个来源各自维护自己的列表与详情状态，
+ * 切来源等于换一屏，互不干扰。
  *
  * ── 为什么整屏覆盖而不是 BottomSheet ────────────────────────────
  * 商店是「目录 → 详情」两级，详情里还有 README 与权限清单；塞进底部抽屉会让
@@ -72,6 +84,13 @@ const PERMISSION_PROBE_CONCURRENCY = 3
 /** 写操作的类型与数据层同一份定义（少一处会漂的枚举）。 */
 type ActionKind = PluginStoreAction
 
+/**
+ * 商店的两个来源。
+ *   · `provider` —— 提供商插件（`/api/plugins*`，桌面「插件页 → 提供商插件」）；
+ *   · `tasks`    —— 定时任务插件（`/api/plugin-store/*`，手机端原有那一栏）。
+ */
+type PluginSource = 'provider' | 'tasks'
+
 type BusyState = { id: string; kind: ActionKind } | null
 
 function isAbort(error: unknown): boolean {
@@ -109,6 +128,17 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   const [items, setItems] = useState<PluginStoreItem[]>([])
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState<PluginStoreFailure | null>(null)
+  /**
+   * 当前来源。默认落在**提供商插件**：这一栏是本轮新补的，也是用户从桌面端过来
+   * 最先找的东西；定时任务插件商店仍在同一个分段控件里，一点就切回去。
+   */
+  const [source, setSource] = useState<PluginSource>('provider')
+  /** 提供商插件栏里打开的详情（null = 列表态）。它只用来画标题与决定返回键行为。 */
+  const [providerDetailName, setProviderDetailName] = useState<string | null>(null)
+  /** 顶部刷新按钮 → 提供商插件栏重拉目录（计数器变一次拉一次）。 */
+  const [providerReload, setProviderReload] = useState(0)
+  /** 返回键 → 提供商插件栏清掉选中项回到列表（计数器变一次清一次）。 */
+  const [providerReset, setProviderReset] = useState(0)
   /**
    * 远端源这一跳的失败原因（服务端 `remoteError`）。
    *
@@ -367,8 +397,11 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   /**
    * 写操作按钮的公共属性：锁定（判定为不可写）时保持禁用观感、但仍可点击 ——
    * 点击不是执行动作，而是把人送到登录页；探测未返回时点击无动作（见 `probing`）。
+   *
+   * 返回形状与 `ProviderPluginsSection` 的 `ProviderWriteProps` 同一份，
+   * 两类插件（提供商 / 定时任务）共用这条口径，不各写一套。
    */
-  const writeProps = (action: () => void) => {
+  const writeProps = (action: () => void): ProviderWriteProps => {
     if (!locked) return { onClick: action }
     return {
       onClick: probing ? () => {} : goLogin,
@@ -790,26 +823,95 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     )
   }
 
-  const title = selectedItem || detail ? (detail?.name || selectedItem?.name || t('插件商店')) : t('插件商店')
+  /* ─── 来源切换 ───────────────────────────────────────── */
+
+  const sourceOptions = [
+    { id: 'provider' as const, label: t('提供商插件') },
+    { id: 'tasks' as const, label: t('定时任务插件') },
+  ]
+
+  /** 列表态 = 当前来源没有打开详情。分段控件只在列表态出现（详情页留给内容）。 */
+  const atListLevel = source === 'provider' ? !providerDetailName : !selectedId
+
+  const changeSource = (next: PluginSource) => {
+    if (next === source) return
+    setSource(next)
+    if (next === 'provider') {
+      // 切回提供商插件时回到列表：别停在上一轮打开的那个插件上。
+      setProviderDetailName(null)
+      setProviderReset(token => token + 1)
+    } else {
+      setSelectedId(null)
+    }
+  }
+
+  /**
+   * 返回键：两层含义 —— 详情里返回列表，列表里关闭商店。
+   * 两个来源各自的「选中项」状态不同（提供商插件在子组件里、定时任务在这里），
+   * 所以这里按来源分派，而不是把两套状态合并成一个 id。
+   */
+  const goBack = () => {
+    if (source === 'provider') {
+      if (providerDetailName) {
+        setProviderDetailName(null)
+        setProviderReset(token => token + 1)
+        return
+      }
+      onClose()
+      return
+    }
+    if (selectedId) setSelectedId(null)
+    else onClose()
+  }
+
+  /** 顶部刷新：提供商插件栏重拉目录，定时任务商店重拉自己的目录。 */
+  const refreshCurrent = () => {
+    if (source === 'provider') setProviderReload(token => token + 1)
+    else void loadCatalog()
+  }
+
+  const title =
+    source === 'provider'
+      ? providerDetailName || t('插件商店')
+      : selectedItem || detail
+        ? detail?.name || selectedItem?.name || t('插件商店')
+        : t('插件商店')
 
   const scaffold = (
     <div className='fc-plugin-store-overlay'>
       <CommonScaffold
         title={title}
-        onBack={selectedId ? () => setSelectedId(null) : onClose}
+        onBack={goBack}
         actions={
-          selectedId ? null : (
+          atListLevel ? (
             <TonalIconButton
               icon='refresh'
-              label={loading ? t('读取中') : t('刷新')}
-              disabled={loading}
-              onClick={() => void loadCatalog()}
+              label={loading && source === 'tasks' ? t('读取中') : t('刷新')}
+              disabled={source === 'tasks' && loading}
+              onClick={refreshCurrent}
             />
-          )
+          ) : null
         }
       >
         {renderSessionNotice()}
-        {selectedId ? renderDetail() : renderList()}
+        {atListLevel ? (
+          <div className='fc-plugin-source-switch'>
+            <SegmentedControl options={sourceOptions} value={source} onChange={changeSource} />
+          </div>
+        ) : null}
+        {source === 'provider' ? (
+          <ProviderPluginsSection
+            reloadToken={providerReload}
+            resetToken={providerReset}
+            writeProps={writeProps}
+            onGoLogin={goLogin}
+            onDetailName={setProviderDetailName}
+          />
+        ) : selectedId ? (
+          renderDetail()
+        ) : (
+          renderList()
+        )}
       </CommonScaffold>
     </div>
   )

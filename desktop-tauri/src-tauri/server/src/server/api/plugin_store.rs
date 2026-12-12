@@ -130,7 +130,10 @@ fn denied(role: Role) -> Response {
 }
 
 /// 写入口的统一闸门：过了返回 200 的角色，没过返回 403 响应。
-fn write_gate(headers: &HeaderMap) -> Result<Role, Response> {
+///
+/// `pub(crate)`：`api::plugins`（提供商插件 `/api/plugins/*`）的写处理器复用同一条
+/// 判据 —— 手机端插件商店把两类插件放在同一页，写权限口径必须一致，各写一份迟早会漂。
+pub(crate) fn write_gate(headers: &HeaderMap) -> Result<Role, Response> {
     let role = resolve(headers);
     if may_write(role) {
         Ok(role)

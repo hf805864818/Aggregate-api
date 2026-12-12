@@ -107,7 +107,10 @@ const DOMAIN_RULES = [
   // 单开一个域会让 i18n-src 多出五份几乎空的 JSON —— 归 common，与它实际
   // 的规模相称。菜单名「提供商插件」在 sidebar-layout.js 里，归 settings 域
   // （侧边栏布局那条规则已经收了它）。
-  { domain: 'common', files: ['runtime-capacity.ts', 'runtime-capacity-panel.tsx', 'plugin-artwork-appearance.ts', 'plugin-artwork.tsx', 'plugin-permission-reads.ts', 'plugin-task-settings.tsx', 'plugin-tasks.tsx', 'plugin-task-types.ts', 'plugin-helpers.tsx', 'plugin-managed-task-permissions.tsx', 'plugin-startup.ts', 'plugin-startup-view.tsx', 'plugin-hidden.ts', 'plugins.ts', 'PluginsPage.tsx', 'PluginCards.tsx', 'PluginSettingsSheet.tsx', 'PluginPackSettingsSheet.tsx'], prefixes: ['plugins-'] },
+  { domain: 'common', files: ['runtime-capacity.ts', 'runtime-capacity-panel.tsx', 'plugin-artwork-appearance.ts', 'plugin-artwork.tsx', 'plugin-permission-reads.ts', 'plugin-task-settings.tsx', 'plugin-tasks.tsx', 'plugin-task-types.ts', 'plugin-helpers.tsx', 'plugin-managed-task-permissions.tsx', 'plugin-startup.ts', 'plugin-startup-view.tsx', 'plugin-hidden.ts', 'plugins.ts', 'PluginsPage.tsx', 'PluginCards.tsx', 'PluginSettingsSheet.tsx', 'PluginPackSettingsSheet.tsx',
+    // 手机端插件商店（两个来源：定时任务插件 / 提供商插件）—— 文案与桌面插件页同类，
+    // 登记进来就不会再报「未登记文件」的 warning，键也继续落 common。
+    'plugin-store.ts', 'PluginStoreView.tsx', 'provider-plugins.ts', 'ProviderPluginsSection.tsx'], prefixes: ['plugins-'] },
 ]
 
 /* ─── 文件枚举 ─────────────────────────────── */

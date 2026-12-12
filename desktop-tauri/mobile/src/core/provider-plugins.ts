@@ -1,0 +1,640 @@
+import { apiCall } from './client'
+import { t } from './i18n'
+import {
+  describePluginStoreError,
+  normalizePermissions,
+  type PluginPermission,
+  type PluginStoreFailure,
+} from './plugin-store'
+
+/**
+ * 提供商插件（Agent / 网页插件）—— 手机端数据层。
+ *
+ * ── 桌面端的那一栏，手机端原来一个都没有 ───────────────────────
+ * 桌面「插件页」的**提供商插件**栏（`ui-islands/src/islands/plugins-gallery-pane.tsx`
+ * + `plugins-page.tsx`）能浏览官方 / 社区 / 自定义源目录，并安装 / 更新 / 启停 / 卸载。
+ * 手机端此前只有定时任务插件（`/api/plugin-store/*`），提供商插件完全没有入口 ——
+ * 本模块把桌面那批接口接到手机，字段口径与桌面 `StorePlugin` / `PackSummary` /
+ * `PluginUpdate` 一一对应（见 `ui-shared/plugins.ts`）。
+ *
+ * ── 服务端契约（`desktop-tauri/src-tauri/server/src/server/api/`）─────────
+ *   GET  /api/plugins?scope=store&icons=url      → 目录三层：官方 / 社区 / 自定义源
+ *   GET  /api/plugins?scope=installed&icons=url  → 已装包（packs）+ 更新（updates）+ 操作（operations）
+ *   GET  /api/plugins/progress                   → 安装 / 更新任务进度（`operations`）
+ *   POST /api/plugins/install-from-release       { id }            → { operation }
+ *   POST /api/plugins/update                     { id }            → { operation }
+ *   POST /api/plugins/enable                     { id, enabled }  → 结果
+ *   POST /api/plugins/uninstall                  { id }            → 结果
+ *
+ * ── 为什么目录要读两发 ──────────────────────────────────────────
+ * `scope=store` 只给目录（`catalog` / `communityWasmCatalog` / `customSources`），
+ * **不带**已装状态与更新信息；`scope=installed` 反过来只保留「已装过的」目录条目。
+ * 界面上「能不能装」看目录、「装没装 / 有没有新版本 / 是否启用」看已装清单 ——
+ * 两条信息缺一条，列表就会把已装插件画成「可安装」，或者把可更新的画成最新。
+ * 所以这里并发两发再按 id 合并，不让界面自己拼。
+ *
+ * ── 为什么不在前端判 `role=user` ────────────────────────────────
+ * 读已经由网关放行（`http.rs::user_key_may_access` 对 `/api/plugins*` 的 GET 放行，
+ * 与 `/api/plugin-store/*` 同款）；写仍要管理员会话或 `role=admin` 的 Key，判定复用
+ * `plugin-store.ts::resolveCanWrite`，手机端不重复实现第二套。
+ */
+
+/* ─── 类型 ─────────────────────────────────────────────── */
+
+/**
+ * 条目来自哪一层目录 / 装自哪里。
+ *
+ * 取值直接对齐服务端 `PackInstallSource`（`core/plugin_host/install.rs`）与目录的
+ * `sourceKind`（`ui-shared/plugins.ts::StorePlugin`）—— 两个枚举本来就同名同义，
+ * 合并成一个前端类型，避免界面里出现两套「来源」概念。
+ */
+export type ProviderPluginSource =
+  | 'official'
+  | 'community_wasm'
+  | 'custom_source'
+  | 'github_repo'
+  | 'local'
+
+/** 目录条目 + 已装状态合并后的一条提供商插件（归一化，界面只吃这个形状）。 */
+export type ProviderPlugin = {
+  id: string
+  name: string
+  /** 目录里的最新版本；目录没有发布版本时为空串（不可安装）。 */
+  version: string
+  /** 一句话说明（服务端字段叫 `description`，桌面端也这么显示）。 */
+  summary: string
+  source: ProviderPluginSource
+  /** 自定义源的名字（`source === 'custom_source'` 时有值）。 */
+  sourceName: string
+  /** 自定义源的 id，用于区分同名源；其它来源为空串。 */
+  sourceId: string
+  installed: boolean
+  /** 已装版本；未装为空串。 */
+  installedVersion: string
+  /** 已装且启用。未装时恒为 false。 */
+  enabled: boolean
+  updateAvailable: boolean
+  /** 更新检查给出的最新版本；没有可用更新时为空串。 */
+  latestVersion: string
+  /** 签名 / 目录标记为已验证。 */
+  verified: boolean
+  /** 图标：`icons=url` 时是 `/plugins/pack-icons/{sha}.png` 这类站内链接。 */
+  icon: string
+  /** 目录分类：`agent` / `web`（定时任务与采集插件在服务端已被过滤掉）。 */
+  category: string
+  homepage: string
+  repository: string
+  /** 发布说明（Markdown 原文），详情页的「发布说明」块。 */
+  notes: string
+  prerelease: boolean
+  /** 目录这一条自身报错（拉不到 release / 校验失败），`reason` 是原因。 */
+  error: boolean
+  reason: string
+  /** 包声明的提供商（一个包可以带多个提供商）。 */
+  providers: Array<{ id: string; label: string }>
+  /** 包声明的宿主能力（`requires` / `wasmRequires`），详情页的权限清单。 */
+  permissions: PluginPermission[]
+  installedAt: number
+  /** 服务端支持状态：`supported` / `legacy_unsupported`。 */
+  supportState: string
+  /** 不可用的原因（归属冲突 / 兼容性），空串表示没有。 */
+  unavailableReason: string
+}
+
+/** `GET /api/plugins/progress` 的一条任务（服务端 `operations::Operation`）。 */
+export type ProviderOperation = {
+  id: string
+  action: string
+  stage: string
+  active: boolean
+  done: boolean
+  /** 0–100，服务端算不出时为 null。 */
+  percent: number | null
+  version: string
+  error: string
+}
+
+/** 安装 / 更新 / 启停 / 卸载 —— 四个动作，失败文案要能说清是哪一个。 */
+export type ProviderAction = 'install' | 'update' | 'toggle' | 'uninstall'
+
+/* ─── 归一化 ───────────────────────────────────────────── */
+
+type RawObject = Record<string, unknown>
+
+function isObject(value: unknown): value is RawObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function text(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return ''
+}
+
+function flag(value: unknown): boolean {
+  if (value === true) return true
+  if (value === false || value === undefined || value === null) return false
+  if (typeof value === 'number') return value !== 0
+  if (typeof value === 'string') {
+    const lowered = value.trim().toLowerCase()
+    return lowered === 'true' || lowered === '1' || lowered === 'yes'
+  }
+  return false
+}
+
+function count(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  const parsed = Number(text(value))
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+/** 字符串数组（`requires` 也可能是 `[{id,label}]`，两种都收）。 */
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const entry of value) {
+    if (typeof entry === 'string') {
+      const item = entry.trim()
+      if (item) out.push(item)
+      continue
+    }
+    if (isObject(entry)) {
+      const id = text(entry.id) || text(entry.label) || text(entry.name)
+      if (id) out.push(id)
+    }
+  }
+  return out
+}
+
+/**
+ * `packs[].source` → 来源枚举。
+ *
+ * 服务端是标签联合（`{ kind: 'custom_source', source_id, source_name, … }`），
+ * 也见过只给字符串的旧形状 —— 两种都认，认不出的落 `local`（「不知道从哪装的」
+ * 比硬塞进官方目录更诚实）。
+ */
+function readSource(raw: unknown): { source: ProviderPluginSource; sourceName: string; sourceId: string } {
+  if (typeof raw === 'string') {
+    const kind = raw.trim()
+    if (
+      kind === 'official' ||
+      kind === 'community_wasm' ||
+      kind === 'custom_source' ||
+      kind === 'github_repo' ||
+      kind === 'local'
+    ) {
+      return { source: kind, sourceName: '', sourceId: '' }
+    }
+    return { source: 'local', sourceName: '', sourceId: '' }
+  }
+  if (!isObject(raw)) return { source: 'local', sourceName: '', sourceId: '' }
+  const kind = text(raw.kind)
+  const source: ProviderPluginSource =
+    kind === 'official' || kind === 'community_wasm' || kind === 'custom_source' || kind === 'github_repo'
+      ? kind
+      : 'local'
+  return {
+    source,
+    sourceName: text(raw.source_name) || text(raw.sourceName),
+    sourceId: text(raw.source_id) || text(raw.sourceId),
+  }
+}
+
+/**
+ * 目录里这一条是不是**提供商**插件。
+ *
+ * 服务端把三类插件放在同一份目录里（`plugins_list.rs::is_provider_store_item` 的反面）：
+ * 提供商插件（`agent` / `web`）、定时任务插件（`scheduled_task`）、用量采集插件
+ * （`local_collector`）。后两类在手机端各有自己的入口（定时任务插件商店 / 采集插件），
+ * 混进「提供商插件」这一栏会让人以为装错了东西 —— 桌面端也是在同一处过滤的
+ * （`plugins-catalog-model.ts` 里那两行 `filter`），这里照抄同一条口径。
+ */
+function isProviderEntry(category: string): boolean {
+  return category !== 'scheduled_task' && category !== 'local_collector'
+}
+
+/** 目录条目：官方目录 / 社区目录 / 自定义源共用一套形状（`StorePlugin`）。 */
+function fromCatalogEntry(
+  raw: unknown,
+  source: ProviderPluginSource,
+  sourceName: string,
+  sourceId: string,
+): ProviderPlugin | null {
+  if (!isObject(raw)) return null
+  const id = text(raw.id)
+  if (!id) return null
+  const category = text(raw.category)
+  if (!isProviderEntry(category)) return null
+  const providers = Array.isArray(raw.providers)
+    ? raw.providers
+        .map(entry => {
+          if (!isObject(entry)) return null
+          const providerId = text(entry.id)
+          if (!providerId) return null
+          return { id: providerId, label: text(entry.label) || providerId }
+        })
+        .filter((entry): entry is { id: string; label: string } => entry !== null)
+    : []
+  return {
+    id,
+    name: text(raw.name) || id,
+    version: text(raw.version),
+    summary: text(raw.description) || text(raw.summary),
+    // 来源取「这一条是从哪层目录读出来的」，不信条目自带的 `sourceKind`：
+    // 服务端把三层目录分开给，调用点已经知道答案，条目里的字段只是冗余。
+    source,
+    sourceName,
+    sourceId,
+    installed: false,
+    installedVersion: '',
+    enabled: false,
+    updateAvailable: false,
+    latestVersion: '',
+    // 目录没给 `verified` 时退回 `requireSigned`：官方 / 社区目录都强制签名，
+    // 自定义源可以不签 —— 这里只表达「服务端认可这条的来源」，不代表已装包签名状态。
+    verified: flag(raw.verified) || flag(raw.requireSigned),
+    icon: text(raw.icon),
+    category,
+    homepage: text(raw.homepage),
+    repository: text(raw.repository),
+    notes: text(raw.notes),
+    prerelease: flag(raw.prerelease),
+    error: flag(raw.error),
+    reason: text(raw.reason),
+    providers,
+    permissions: normalizePermissions(raw.requires),
+    installedAt: 0,
+    supportState: '',
+    unavailableReason: '',
+  }
+}
+
+/** 已装包（`PackSummary`）：已装状态、启用开关、签名、图标、能力清单都在这里。 */
+function fromInstalledPack(raw: unknown): ProviderPlugin | null {
+  if (!isObject(raw)) return null
+  const id = text(raw.id)
+  if (!id) return null
+  const source = readSource(raw.source)
+  const providers = Array.isArray(raw.providers)
+    ? raw.providers
+        .map(entry => {
+          if (!isObject(entry)) return null
+          const providerId = text(entry.id)
+          if (!providerId) return null
+          return { id: providerId, label: text(entry.label) || providerId }
+        })
+        .filter((entry): entry is { id: string; label: string } => entry !== null)
+    : []
+  return {
+    id,
+    name: text(raw.name) || id,
+    version: '',
+    summary: text(raw.description),
+    source: source.source,
+    sourceName: source.sourceName,
+    sourceId: source.sourceId,
+    installed: true,
+    installedVersion: text(raw.version),
+    enabled: flag(raw.enabled),
+    updateAvailable: false,
+    latestVersion: '',
+    verified: flag(raw.signed),
+    icon: text(raw.icon),
+    category: text(raw.providerCategory),
+    homepage: text(raw.homepage),
+    repository: '',
+    notes: '',
+    prerelease: false,
+    error: false,
+    reason: '',
+    providers,
+    // 已装包的能力清单以包内 `wasm.json` 为准（服务端 `wasmRequires`）；
+    // 目录那条可能只是「作者写的」，装完以实际声明覆盖。
+    permissions: normalizePermissions(stringList(raw.wasmRequires)),
+    installedAt: count(raw.installedAt),
+    supportState: text(raw.supportState),
+    unavailableReason: text(raw.unavailableReason),
+  }
+}
+
+/** `updates[]` 一条：只关心「有没有更新 / 最新版本是多少 / 为什么没有」。 */
+function readUpdate(raw: unknown): { id: string; available: boolean; latest: string; reason: string } | null {
+  if (!isObject(raw)) return null
+  const id = text(raw.id)
+  if (!id) return null
+  return {
+    id,
+    available: flag(raw.available),
+    latest: text(raw.latest),
+    reason: text(raw.reason),
+  }
+}
+
+/**
+ * 目录三层 + 已装清单 → 一张扁平列表。
+ *
+ * 顺序：已装优先（用户最常看自己装了什么），其次官方 / 社区 / 自定义目录顺序，
+ * 未装且没有发布版本的条目**保留**（桌面端也这么画：显示为「未发布」而不是消失，
+ * 否则作者刚提交、release 还没出来的插件会凭空不见）。
+ */
+export function mergeProviderPlugins(storeRaw: unknown, installedRaw: unknown): ProviderPlugin[] {
+  const byId = new Map<string, ProviderPlugin>()
+  const order: string[] = []
+  const put = (item: ProviderPlugin) => {
+    if (!byId.has(item.id)) order.push(item.id)
+    byId.set(item.id, item)
+  }
+
+  /* ① 目录：官方 → 社区 → 自定义源（同名 id 先到先得，与服务端 `storeById` 一致） */
+  const store = isObject(storeRaw) ? storeRaw : {}
+  const catalog = isObject(store.catalog) ? store.catalog : {}
+  const official = Array.isArray(catalog.plugins) ? catalog.plugins : []
+  for (const entry of official) {
+    const item = fromCatalogEntry(entry, 'official', '', '')
+    if (item) put(item)
+  }
+  const community = isObject(store.communityWasmCatalog) ? store.communityWasmCatalog : {}
+  // `enabled === false` 表示用户在设置里关掉了社区目录：照桌面端的做法整层不列。
+  if (community.enabled !== false) {
+    const items = Array.isArray(community.plugins) ? community.plugins : []
+    for (const entry of items) {
+      const item = fromCatalogEntry(entry, 'community_wasm', '', '')
+      if (item && !byId.has(item.id)) put(item)
+    }
+  }
+  const customSources = Array.isArray(store.customSources) ? store.customSources : []
+  for (const source of customSources) {
+    if (!isObject(source)) continue
+    if (source.enabled === false) continue
+    const sourceId = text(source.id)
+    const sourceName = text(source.name) || sourceId
+    const items = Array.isArray(source.plugins) ? source.plugins : []
+    for (const entry of items) {
+      const item = fromCatalogEntry(entry, 'custom_source', sourceName, sourceId)
+      if (item && !byId.has(item.id)) put(item)
+    }
+  }
+
+  /* ② 已装清单：覆盖版本 / 启用 / 签名 / 能力；目录里没有的（本地装的）补一条 */
+  const installed = isObject(installedRaw) ? installedRaw : {}
+  const packs = Array.isArray(installed.packs) ? installed.packs : []
+  for (const raw of packs) {
+    const pack = fromInstalledPack(raw)
+    if (!pack) continue
+    const existing = byId.get(pack.id)
+    if (!existing) {
+      put(pack)
+      continue
+    }
+    byId.set(pack.id, {
+      ...existing,
+      // 已装信息覆盖目录：版本以磁盘为准，能力以包内清单为准。
+      name: existing.name || pack.name,
+      summary: existing.summary || pack.summary,
+      // 来源以安装记录为准（`PackInstallSource` 是权威口径）：目录里可能已经
+      // 下架或换了层，磁盘上那份记录才知道它当初装自哪里。`local` 表示
+      // 安装记录里没有来源（手工放进去的包），这时保留目录给的来源。
+      source: pack.source === 'local' ? existing.source : pack.source,
+      sourceName: pack.sourceName || existing.sourceName,
+      sourceId: pack.sourceId || existing.sourceId,
+      installed: true,
+      installedVersion: pack.installedVersion,
+      enabled: pack.enabled,
+      verified: pack.verified || existing.verified,
+      icon: existing.icon || pack.icon,
+      homepage: existing.homepage || pack.homepage,
+      notes: existing.notes,
+      providers: pack.providers.length ? pack.providers : existing.providers,
+      permissions: pack.permissions.length ? pack.permissions : existing.permissions,
+      installedAt: pack.installedAt,
+      supportState: pack.supportState,
+      unavailableReason: pack.unavailableReason,
+      category: existing.category || pack.category,
+    })
+  }
+
+  /* ③ 更新：`updates[]` 是权威口径（服务端已按通道 / 平台筛过） */
+  const updates = Array.isArray(installed.updates) ? installed.updates : []
+  for (const raw of updates) {
+    const update = readUpdate(raw)
+    if (!update) continue
+    const item = byId.get(update.id)
+    if (!item) continue
+    byId.set(update.id, {
+      ...item,
+      updateAvailable: update.available,
+      latestVersion: update.latest,
+      // 目录没有发布版本时，用更新检查拿到的 latest 兜住「可更新到哪个版本」。
+      version: item.version || update.latest,
+      reason: item.reason || update.reason,
+    })
+  }
+
+  const list = order.map(id => byId.get(id)).filter((item): item is ProviderPlugin => Boolean(item))
+  // 已装在前；同组内保持目录顺序（服务端已按 `order` 排过）。
+  return [...list.filter(item => item.installed), ...list.filter(item => !item.installed)]
+}
+
+/** 进度响应 → 操作列表。字段缺省一律按「没有任务」处理，不让渲染崩。 */
+export function normalizeOperations(raw: unknown): ProviderOperation[] {
+  const container = isObject(raw) ? raw : {}
+  const list = Array.isArray(container.operations) ? container.operations : []
+  const out: ProviderOperation[] = []
+  for (const entry of list) {
+    if (!isObject(entry)) continue
+    const id = text(entry.id)
+    if (!id) continue
+    const percent = entry.percent
+    out.push({
+      id,
+      action: text(entry.action),
+      stage: text(entry.stage),
+      active: flag(entry.active),
+      done: flag(entry.done),
+      percent: typeof percent === 'number' && Number.isFinite(percent) ? percent : null,
+      version: text(entry.version),
+      error: text(entry.error),
+    })
+  }
+  return out
+}
+
+/* ─── 错误文案 ─────────────────────────────────────────── */
+
+/** 服务端原文压成一行摘要（红条标题用），全文仍放在 `failure.detail`。 */
+const REASON_LIMIT = 96
+
+function reasonOf(detail: string): string {
+  const line = detail.split(/[\r\n]+/).map(part => part.trim()).find(Boolean) ?? ''
+  return line.length > REASON_LIMIT ? `${line.slice(0, REASON_LIMIT)}…` : line
+}
+
+/**
+ * 四个动作的失败 → 红条文案。
+ *
+ * 与 `plugin-store.ts::describePluginStoreActionError` 同一思路：401 / 403 / 404 /
+ * 能力令牌这几族原样返回（它们本身已经说清了下一步），其余（网关把「激活失败并
+ * 回滚」也报 400）换成「安装「X」失败：<原因>」。启停单独一条键，因为
+ * `PluginStoreAction` 里没有这个动作，而复用「安装失败」会把人指向错误的操作。
+ */
+export function describeProviderActionError(
+  error: unknown,
+  action: ProviderAction,
+  name: string,
+): PluginStoreFailure {
+  const failure = describePluginStoreError(error)
+  if (
+    failure.kind === 'auth' ||
+    failure.kind === 'capability' ||
+    failure.kind === 'forbidden' ||
+    failure.kind === 'not-found' ||
+    !failure.detail
+  ) {
+    return failure
+  }
+  const label = name.trim() || failure.detail
+  const reason = reasonOf(failure.detail)
+  switch (action) {
+    case 'install':
+      return {
+        ...failure,
+        kind: 'action-failed',
+        messageKey: '安装「{name}」失败：{reason}',
+        message: t('安装「{name}」失败：{reason}', { name: label, reason }),
+      }
+    case 'update':
+      return {
+        ...failure,
+        kind: 'action-failed',
+        messageKey: '更新「{name}」失败：{reason}',
+        message: t('更新「{name}」失败：{reason}', { name: label, reason }),
+      }
+    case 'uninstall':
+      return {
+        ...failure,
+        kind: 'action-failed',
+        messageKey: '卸载「{name}」失败：{reason}',
+        message: t('卸载「{name}」失败：{reason}', { name: label, reason }),
+      }
+    default:
+      return {
+        ...failure,
+        kind: 'action-failed',
+        messageKey: '启停「{name}」失败：{reason}',
+        message: t('启停「{name}」失败：{reason}', { name: label, reason }),
+      }
+  }
+}
+
+/* ─── 接口 ─────────────────────────────────────────────── */
+
+const PLUGINS_PATH = '/api/plugins'
+const PROGRESS_PATH = '/api/plugins/progress'
+
+/**
+ * `icons=url` 让服务端把内联 `data:image/...` 换成站内静态链接
+ * （`/plugins/pack-icons/{sha256}.{ext}`）—— 一条目录十几张图标时，内联 base64
+ * 会把响应撑到几 MB，手机流量与首屏都受不了。手机端 `<img>` 直接吃这个相对路径。
+ */
+function listPath(scope: 'store' | 'installed'): string {
+  return `${PLUGINS_PATH}?scope=${scope}&icons=url`
+}
+
+/** 读目录 + 已装清单，合并成一张列表。空列表是合法结果（没有任何插件）。 */
+export async function fetchProviderPlugins(signal?: AbortSignal): Promise<ProviderPlugin[]> {
+  const [store, installed] = await Promise.all([
+    apiCall<unknown>(listPath('store'), { signal }),
+    apiCall<unknown>(listPath('installed'), { signal }),
+  ])
+  return mergeProviderPlugins(store, installed)
+}
+
+/** 读任务进度（安装 / 更新是后台任务，POST 只负责启动）。 */
+export async function fetchProviderOperations(signal?: AbortSignal): Promise<ProviderOperation[]> {
+  const payload = await apiCall<unknown>(PROGRESS_PATH, { signal })
+  return normalizeOperations(payload)
+}
+
+/** 安装目录里的当前版本。`id` 走服务端默认 host target。 */
+export async function installProviderPlugin(id: string, signal?: AbortSignal): Promise<void> {
+  await apiCall<unknown>('/api/plugins/install-from-release', { method: 'POST', body: { id }, signal })
+}
+
+/** 更新到目录里的最新版本。 */
+export async function updateProviderPlugin(id: string, signal?: AbortSignal): Promise<void> {
+  await apiCall<unknown>('/api/plugins/update', { method: 'POST', body: { id }, signal })
+}
+
+/** 启用 / 停用（不动磁盘，只改加载状态）。 */
+export async function setProviderPluginEnabled(
+  id: string,
+  enabled: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  await apiCall<unknown>('/api/plugins/enable', { method: 'POST', body: { id, enabled }, signal })
+}
+
+/** 卸载（删目录 + 清注册表）。 */
+export async function uninstallProviderPlugin(id: string, signal?: AbortSignal): Promise<void> {
+  await apiCall<unknown>('/api/plugins/uninstall', { method: 'POST', body: { id }, signal })
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('请求已取消', 'AbortError'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DOMException('请求已取消', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** 轮询间隔：安装要下载几十 MB 的包，1.2 秒一次足够，也不会把网关压出流量。 */
+const OPERATION_POLL_MS = 1200
+/** 单次操作的最长等待。超时不报错 —— 返回最后一次快照，让界面自己说「还在进行」。 */
+const OPERATION_TIMEOUT_MS = 180_000
+
+/**
+ * 等一次安装 / 更新任务结束。
+ *
+ * 服务端 `POST /api/plugins/install-from-release` 立刻返回 `{ operation }`，真正
+ * 下载 / 校验 / 激活在后台跑（桌面端靠 SSE 推，手机端用轮询，少一条长连接）。
+ * 返回值只用于「按钮什么时候恢复」：`null` 表示整段时间都没看到这个 id 的任务
+ * （任务可能秒完，也可能被别处的操作接管），界面按「重新拉一遍目录」处理。
+ */
+export async function waitForProviderOperation(
+  id: string,
+  signal?: AbortSignal,
+): Promise<ProviderOperation | null> {
+  const startedAt = Date.now()
+  let last: ProviderOperation | null = null
+  while (Date.now() - startedAt < OPERATION_TIMEOUT_MS) {
+    if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
+    const operations = await fetchProviderOperations(signal)
+    const current = operations.find(item => item.id === id) ?? null
+    if (current) {
+      last = current
+      if (!current.active) return current
+    }
+    await delay(OPERATION_POLL_MS, signal)
+  }
+  return last
+}
+
+/** 列表里的 id 是否存在（卸载后重新拉目录时，界面用来判断选中的插件是否已消失）。 */
+export function findProviderPlugin(list: ProviderPlugin[], id: string): ProviderPlugin | null {
+  return list.find(item => item.id === id) ?? null
+}
+
+/** 这个 id 是不是「目录里有、但没有发布版本」—— 这种条目只能看不能装。 */
+export function isInstallable(item: ProviderPlugin): boolean {
+  return Boolean(item.version) && !item.error
+}
