@@ -45,23 +45,35 @@
 //! 说明写在 `summary` / `readme` 里。**文件存在但 `plugins` 为空不回落** ——
 //! 那是用户的明确配置，不能被示例覆盖。
 //!
-//! ── 远端源：三层目录与降级 ──────────────────────────────────
+//! ── 远端源：候选链 + 三层目录降级 ───────────────────────────
 //! 只有本地目录时，手机端永远看不到任何插件（`{config_dir}` 落在应用沙箱里，
-//! 用户不会预先放一份 `index.json`），商店等于没做完。所以 [`catalog`] 现在
-//! 合并**三层**，优先级从高到低：
+//! 用户不会预先放一份 `index.json`），商店等于没做完。所以 [`catalog`] 合并
+//! **三层**，优先级从高到低：
 //!
-//!   1. **远端**（[`DEFAULT_REMOTE_INDEX`]，可用 [`REMOTE_INDEX_ENV`] 或
-//!      `{store_dir}/remote.json` 覆盖）：`https://` 上的 `index.json`；
+//!   1. **远端**：`https://` 上的 `index.json`，地址是一张**候选链**
+//!      （[`default_index_candidates`]：版本 tag → `main`；可用
+//!      [`REMOTE_INDEX_ENV`] 或 `{store_dir}/remote.json` 整体覆盖成单个地址），
+//!      按顺序试、**第一个成功就停**；
 //!   2. **本地**：`{store_dir}/index.json`；
 //!   3. **内置**：仅当**本地文件不存在**且**远端一条都没拿到**时兜底。
+//!
+//! ── 为什么远端是候选链而不是一个地址 ────────────────────────
+//! 默认两条候选都在 jsDelivr 上（目标网络对 raw.githubusercontent.com 有 RST
+//! 阻断，指过去等于「远端源永远不可用」），但两种引用的缓存语义不同：`@main`
+//! 是**分支引用**，被 CDN 缓存很久，改了 `index.json` 并合进 main 之后手机端仍
+//! 可能拿到旧目录（实测还列着早已撤下的 `example-hello` / `example-echo`，点旧
+//! 条目的安装必然失败）；`@v{crate_version}` 是 **tag 引用**，按版本不可变，
+//! 读到的一定是那次发版的目录。tag 在前、`main` 兜底：既能拿到新目录，又不会
+//! 因为 tag 还没打出来就把商店变成空列表。代价是**目录更新必须伴随发版**，
+//! 见 `platform/plugin-store/README.md` §11.8。
 //!
 //! 同 `id` 以远端为准（远端是发布者的权威副本，本地那份可能是旧的手工副本），
 //! 每条条目都带 `source`（`remote` / `local` / `builtin`）供界面画来源角标。
 //!
-//! 远端**永远不能让商店报错**：拉取失败（离线、超时、404、DNS 解析到私网）时
-//! 退回上一次成功的缓存；没有缓存就只用本地 / 内置，并把原因放进响应里的
-//! `remoteError` 让界面提示一行。成功结果缓存 [`REMOTE_CACHE_TTL_MS`]，
-//! 避免每次刷新都打远端。
+//! 远端**永远不能让商店报错**：候选全失败（离线、超时、404、DNS 解析到私网）时
+//! 退回上一次成功的缓存；没有缓存就只用本地 / 内置，并把**每个候选**的失败原因
+//! 汇总进响应里的 `remoteError` 让界面提示一行。命中候选的结果按**它自己的 URL**
+//! 缓存 [`REMOTE_CACHE_TTL_MS`]，避免每次刷新都打远端。
 //!
 //! ── 远端归档 ────────────────────────────────────────────────
 //! `archive` 除了「商店目录内的相对路径」，还接受**绝对 `https://` 地址**
@@ -104,16 +116,27 @@ const INDEX_FILE: &str = "index.json";
 const REMOTE_CONFIG_FILE: &str = "remote.json";
 /// 覆盖远端目录地址的环境变量（空串或 `off` 表示整体关闭远端源）。
 const REMOTE_INDEX_ENV: &str = "AGENT2API_PLUGIN_STORE_REMOTE";
-/// 默认远端目录：本仓库 `main` 分支上的商店目录。
+/// 编译进二进制的 crate 版本 —— 远端候选里的 tag 名就是 `v{crate_version}`。
 ///
-/// 指 `main` 而不是某个版本 tag，是因为它是**商店自己的目录**，理应独立于
-/// 主程序版本滚动：新增一个插件不该要求用户升级网关。真正要钉住版本的用户
-/// 用 [`REMOTE_INDEX_ENV`] / `remote.json` 指到自己的 tag 或自建 registry。
-const DEFAULT_REMOTE_INDEX: &str =
-    // 默认走 jsDelivr 的 GitHub 镜像：目标网络（中国大陆）对
-    // raw.githubusercontent.com 有 RST 阻断，本机实测也是 `(56) Recv failure`，
-    // 指过去等于「远端源永远不可用」。jsDelivr 的 cdn/fastly/gcore 三个入口实测 200。
-    // 需要自建源时用 AGENT2API_PLUGIN_STORE_REMOTE 或 `{store_dir}/remote.json` 覆盖。
+/// 用 `env!` 而不是运行期读 `CARGO_PKG_VERSION`：候选链必须在编译期就钉死，
+/// 二进制与它的目录 tag 因此天然同版本，不会出现「跑的是 A 版、拉的是 B 版目录」。
+const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 默认远端目录的**首选候选**：本仓库版本 tag 上的商店目录。
+///
+/// ── 为什么把 tag 排在 `main` 前面 ───────────────────────────
+/// jsDelivr 对**分支引用**（`@main`）缓存很久：改了 `index.json`、合进 main，
+/// 手机端仍可能拿到旧内容（实测仍列着早已撤下的 `example-hello` /
+/// `example-echo`，点旧条目的安装必然失败）。**tag 引用**按版本不可变缓存，
+/// 读到的一定是那次发版的目录，既不会「改了不生效」也不会「读到一半被换掉」。
+/// 代价：**目录更新必须伴随发版** —— 只有打了新 tag，CDN 上才有新目录
+/// （`platform/plugin-store/README.md` §11.8）。
+const DEFAULT_INDEX_TAG_TEMPLATE: &str =
+    "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v{version}/platform/plugin-store/index.json";
+/// 默认远端目录的**兜底候选**：本仓库 `main` 分支上的商店目录。
+///
+/// tag 还没打出来（发版前）、或 tag 被删 / 打错时，商店不能变成空列表，所以
+/// 分支引用留在候选链末尾。分支引用可能给出旧目录，但那是「可能旧」，比「没有」好。
+const DEFAULT_INDEX_BRANCH: &str =
     "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/index.json";
 /// 远端目录拉取的超时（毫秒）。商店页在等这一发，5 秒已经够宽。
 const REMOTE_TIMEOUT_MS: u64 = 5_000;
@@ -494,18 +517,16 @@ fn parse_remote_setting(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// 默认远端目录地址。
+/// 默认候选链（生产默认值）：**版本 tag → `main`**。
 ///
-/// ── 单测里恒为 `None` ───────────────────────────────────────
-/// 默认值会让每一条目录用例都去打一次公网：CI 无外网时用例随机失败，有外网时
-/// 又把测试变成网络探测。远端行为由 [`fetch_remote_at`]（纯函数，注入 fetcher）
-/// 与 [`merge_layers`]（纯函数）覆盖，不需要真实网络。
-fn default_remote_index() -> Option<&'static str> {
-    if cfg!(test) {
-        None
-    } else {
-        Some(DEFAULT_REMOTE_INDEX)
-    }
+/// 单独抽出来是为了让单测能直接断言「默认先试哪个地址」：运行期入口
+/// [`remote_registry_candidates`] 在 `cfg!(test)` 下恒为空（见那里的注释），
+/// 候选顺序就无处可测了。
+fn default_index_candidates() -> Vec<String> {
+    vec![
+        DEFAULT_INDEX_TAG_TEMPLATE.replace("{version}", CRATE_VERSION),
+        DEFAULT_INDEX_BRANCH.to_string(),
+    ]
 }
 
 /// `{store_dir}/remote.json` 里的远端地址。
@@ -544,18 +565,30 @@ fn configured_remote_file() -> Option<Option<String>> {
     Some(parse_remote_setting(raw))
 }
 
-/// 最终生效的远端目录地址：**环境变量 > `remote.json` > 默认值**。
+/// 最终生效的远端候选链：**环境变量 > `remote.json` > 默认候选链**。
 ///
 /// 环境变量排第一是为了「临时换个镜像试试」不必动文件；它与 `remote.json` 的
 /// 差别是「设了就完全接管」—— 环境变量写成 `off` 时不会再去读文件，否则运维
-/// 想临时关掉远端源还得先把配置文件删了。`None` 表示远端源关闭。
-fn remote_registry_url() -> Option<String> {
+/// 想临时关掉远端源还得先把配置文件删了。空列表表示远端源关闭。
+///
+/// 显式指到具体地址时**只试那一个**：用户说的源就是用户要的源，不该再拿我们的
+/// 默认地址去兜底（自建 registry 的运维要能确定「拉的是哪一份」）。候选链只用于
+/// 默认值这一档。
+///
+/// ── 单测里恒为空 ───────────────────────────────────────────
+/// 默认值会让每一条目录用例都去打一次公网：CI 无外网时用例随机失败，有外网时
+/// 又把测试变成网络探测。候选链行为由 [`fetch_remote_candidates`]（纯函数，
+/// 注入 fetcher）覆盖，不需要真实网络。
+fn remote_registry_candidates() -> Vec<String> {
+    if cfg!(test) {
+        return Vec::new();
+    }
     if let Ok(value) = std::env::var(REMOTE_INDEX_ENV) {
-        return parse_remote_setting(&value);
+        return parse_remote_setting(&value).into_iter().collect();
     }
     match configured_remote_file() {
-        Some(setting) => setting,
-        None => default_remote_index().map(str::to_string),
+        Some(setting) => setting.into_iter().collect(),
+        None => default_index_candidates(),
     }
 }
 
@@ -676,22 +709,81 @@ where
     RemoteFetch { entries, error: None }
 }
 
-/// 远端那一层的条目 + 失败原因。
+/// 一次候选链拉取的结果（**不碰缓存**，便于单测直接喂 fetcher）。
+#[derive(Clone, Debug, Default)]
+struct RemoteCandidatesOutcome {
+    entries: Vec<CatalogEntry>,
+    /// 命中的候选地址（全失败时为 `None`）。
+    hit_url: Option<String>,
+    /// 每个候选的失败原因，按尝试顺序；全失败时拼进 `remoteError`。
+    errors: Vec<String>,
+}
+
+/// 按顺序试候选，**第一个成功就停**。`fetch` 是注入点：生产传
+/// [`super::third_party::net::fetch_public_bytes`]，单测传假 fetcher。
+///
+/// 只负责「顺序 + 首个成功 + 失败汇总」，不读写缓存、不做降级 —— 那两件事在
+/// [`remote_layer`] 里。拆开的好处是候选顺序能对着纯函数测，不用联网。
+///
+/// 每个候选都走完整的 [`fetch_remote_at`]：同样的 5s 超时、同样的体积 / 条数
+/// 上限、同样的坏 JSON 口径。代价是两条候选都挂时最坏 2×5s；商店页宁可多等
+/// 一个超时，也不要在 tag 404 时直接掉到「本地 + 内置」。
+async fn fetch_remote_candidates<F, Fut>(candidates: &[String], fetch: F) -> RemoteCandidatesOutcome
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let mut errors = Vec::new();
+    for candidate in candidates {
+        let outcome = fetch_remote_at(candidate, |target| fetch(target)).await;
+        match outcome.error {
+            None => {
+                return RemoteCandidatesOutcome {
+                    entries: outcome.entries,
+                    hit_url: Some(candidate.clone()),
+                    errors,
+                }
+            }
+            Some(error) => errors.push(format!("{candidate} → {error}")),
+        }
+    }
+    RemoteCandidatesOutcome { entries: Vec::new(), hit_url: None, errors }
+}
+
+/// 远端那一层的条目 + 失败原因 + 实际命中的候选地址。
 ///
 /// 降级顺序（模块头那条「远端永远不能让商店报错」的落实）：
-///   · 缓存新鲜 → 直接用，不发请求；
-///   · 拉取成功 → 写缓存；
-///   · 拉取失败但**有旧缓存** → 用旧条目 + 带上错误（界面提示「目录可能不是最新的」）；
-///   · 拉取失败且无缓存 → 空条目 + 带上错误（商店退化成「本地 + 内置」）。
+///   · 任一候选的缓存新鲜 → 直接用，不发请求（按候选顺序取最靠前的那条）；
+///   · 按候选顺序拉，**第一个成功就停** → 按该候选自己的 URL 写缓存；
+///   · 全失败但**有旧缓存** → 用旧条目 + 带上错误（界面提示「目录可能不是最新的」）；
+///   · 全失败且无缓存 → 空条目 + 带上错误（商店退化成「本地 + 内置」）。
+///
+/// 「命中的是哪一条」既进日志（`PluginStore` tag）也进响应的 `remoteUrl`：
+/// 排障时要能区分「读的是 tag 目录」和「tag 404 之后落到了 main」。
 async fn remote_layer() -> (Vec<CatalogEntry>, Option<String>, Option<String>) {
-    let Some(url) = remote_registry_url() else {
+    let candidates = remote_registry_candidates();
+    let Some(first_candidate) = candidates.first().cloned() else {
         return (Vec::new(), None, None);
     };
-    let cached = cache_read(&url);
-    if let Some(hit) = cached.as_ref().filter(|hit| cache_fresh(*hit, logging::now_ms())) {
-        return (hit.entries.clone(), None, Some(url));
+    // 缓存按 URL 绑定：只要有任一条候选在 TTL 内就直接用它。先取最靠前的候选，
+    // 等于「tag 一旦成功过，就不会再被兜底的 main 顶掉」——两条候选的内容可能
+    // 差一个版本，来回切换会让商店里的条目忽新忽旧。
+    let now = logging::now_ms();
+    if let Some((url, hit)) = candidates.iter().find_map(|candidate| {
+        cache_read(candidate)
+            .filter(|hit| cache_fresh(hit, now))
+            .map(|hit| (candidate.clone(), hit))
+    }) {
+        return (hit.entries, None, Some(url));
     }
-    let outcome = fetch_remote_at(&url, |target| async move {
+    // 这里刻意**不发** `Cache-Control: no-cache`：出网层
+    // （`third_party::net::fetch_public_bytes`）固定了自己的 UA / Accept /
+    // Accept-Encoding，不接受自定义请求头；要发这个头就得在 store.rs 里重写
+    // 「DNS 绑定 + 每跳重新校验」那套边界，安全上不可接受，收益也只是「CDN 也许
+    // 会遵守」。真正的 cache-busting 由候选链第一条（tag 引用）承担：tag 在
+    // jsDelivr 上按版本不可变，内容随发版走，不需要请求头来破缓存；
+    // 见 `platform/plugin-store/README.md` §11.8。
+    let outcome = fetch_remote_candidates(&candidates, |target| async move {
         super::third_party::net::fetch_public_bytes(
             &target,
             "application/json",
@@ -704,23 +796,32 @@ async fn remote_layer() -> (Vec<CatalogEntry>, Option<String>, Option<String>) {
         .map(|(bytes, _content_type)| bytes)
     })
     .await;
-    match outcome.error {
-        None => {
-            cache_write(&url, outcome.entries.clone());
-            (outcome.entries, None, Some(url))
+    let RemoteCandidatesOutcome { entries, hit_url, errors } = outcome;
+    for failure in &errors {
+        logging::log("PluginStore", &format!("远端目录候选失败（{failure}）"));
+    }
+    if let Some(url) = hit_url {
+        logging::log(
+            "PluginStore",
+            &format!("远端目录命中候选（{url}）：{} 条条目", entries.len()),
+        );
+        cache_write(&url, entries.clone());
+        return (entries, None, Some(url));
+    }
+    let error = errors.join("；");
+    logging::log("PluginStore", &format!("远端目录全部候选失败（{error}）"));
+    match candidates
+        .iter()
+        .find_map(|candidate| cache_read(candidate).map(|stale| (candidate.clone(), stale)))
+    {
+        Some((url, stale)) => {
+            // 带上「用了旧缓存」这件事：否则用户看到的是「远端源不可用」
+            // 却在列表里看到远端的插件，两句自相矛盾。
+            let notice = format!("{error}（正在使用上次成功拉取的目录缓存）");
+            (stale.entries, Some(notice), Some(url))
         }
-        Some(error) => {
-            logging::log("PluginStore", &format!("远端目录拉取失败（{url}）：{error}"));
-            match cached {
-                Some(stale) => {
-                    // 带上「用了旧缓存」这件事：否则用户看到的是「远端源不可用」
-                    // 却在列表里看到远端的插件，两句自相矛盾。
-                    let notice = format!("{error}（正在使用上次成功拉取的目录缓存）");
-                    (stale.entries, Some(notice), Some(url))
-                }
-                None => (Vec::new(), Some(error), Some(url)),
-            }
-        }
+        // 一条都没成功过：地址仍报首选候选，界面那行提示才有指向。
+        None => (Vec::new(), Some(error), Some(first_candidate)),
     }
 }
 
@@ -2800,6 +2901,149 @@ mod tests {
         assert!(cache_read("https://other.example.com/index.json").is_none(), "别的地址不该命中缓存");
         clear_remote_cache();
         assert!(cache_read(REMOTE_BASE).is_none(), "清掉之后必须读不到");
+    }
+
+    // ── 远端目录的候选链：tag 优先、main 兜底、首个成功即停 ──────
+
+    /// 一份最小的远端目录 JSON（一条条目，`archive` 写相对路径）。
+    fn remote_index_json(id: &str) -> String {
+        json!({
+            "plugins": [{
+                "id": id,
+                "name": id,
+                "version": "1.0.0",
+                "archive": format!("packs/{id}-1.0.0.zip"),
+                "sha256": "f".repeat(64),
+            }]
+        })
+        .to_string()
+    }
+
+    /// 一张与生产默认值同形的候选链，但版本号写成 9.9.9：用例不该跟着
+    /// `CARGO_PKG_VERSION` 一起变（默认顺序本身由 `default_candidates_try_the_version_tag_before_main` 守）。
+    fn candidate_urls() -> (String, String) {
+        (
+            "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@v9.9.9/platform/plugin-store/index.json"
+                .to_string(),
+            "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/index.json"
+                .to_string(),
+        )
+    }
+
+    /// 跑一遍候选链：`respond` 按候选地址给出字节或错误，返回结果与实际请求顺序。
+    fn run_candidates<F>(candidates: Vec<String>, respond: F) -> (RemoteCandidatesOutcome, Vec<String>)
+    where
+        F: Fn(&str) -> Result<Vec<u8>, String> + 'static,
+    {
+        let runtime = crate::test_support::runtime();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let outcome = runtime.block_on({
+            let calls = calls.clone();
+            async move {
+                fetch_remote_candidates(&candidates, move |target: String| {
+                    let calls = calls.clone();
+                    let result = respond(target.as_str());
+                    async move {
+                        calls.lock().expect("调用记录锁不该中毒").push(target);
+                        result
+                    }
+                })
+                .await
+            }
+        });
+        let recorded = calls.lock().expect("调用记录锁不该中毒").clone();
+        (outcome, recorded)
+    }
+
+    #[test]
+    fn default_candidates_try_the_version_tag_before_main() {
+        // 这是本切片的**产品断言**：默认先试 tag（不可变缓存），main 只兜底。
+        // 顺序反了就等于回到「改了目录手机端看不到」的老问题。
+        let candidates = default_index_candidates();
+
+        assert_eq!(candidates.len(), 2, "默认候选链是「tag → main」两条：{candidates:?}");
+        let tag = &candidates[0];
+        assert!(
+            tag.contains(&format!("@v{CRATE_VERSION}/")),
+            "第一条必须是版本 tag 引用（tag 名 = v{{crate_version}}）：{tag}"
+        );
+        assert!(!tag.contains("{version}"), "模板占位符必须被替换成 crate 版本：{tag}");
+        assert!(tag.ends_with("/platform/plugin-store/index.json"), "候选必须指商店目录：{tag}");
+        assert!(candidates[1].contains("@main/"), "第二条是 main 兜底：{}", candidates[1]);
+        assert_ne!(candidates[0], candidates[1], "两条候选不能是同一个地址，否则兜底没意义");
+        assert!(
+            candidates.iter().all(|url| url.starts_with("https://cdn.jsdelivr.net/gh/")),
+            "默认候选都走 jsDelivr（raw.githubusercontent.com 在目标网络被阻断）：{candidates:?}"
+        );
+    }
+
+    #[test]
+    fn remote_candidates_stop_at_the_first_success_in_order() {
+        let (tag, main) = candidate_urls();
+        let (outcome, calls) = run_candidates(vec![tag.clone(), main.clone()], |url| {
+            if url.contains("@v9.9.9/") {
+                Ok::<Vec<u8>, String>(remote_index_json("tag-pack").into_bytes())
+            } else {
+                Ok::<Vec<u8>, String>(remote_index_json("main-pack").into_bytes())
+            }
+        });
+
+        assert_eq!(outcome.hit_url.as_deref(), Some(tag.as_str()), "命中的必须是 tag 候选");
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].id, "tag-pack", "条目要来自 tag 那份目录");
+        assert!(outcome.errors.is_empty(), "第一条就成功时不该有失败记录：{:?}", outcome.errors);
+        assert_eq!(
+            calls,
+            vec![tag],
+            "tag 成功后不该再打 main —— 任一个成功就停止，不做多余请求"
+        );
+    }
+
+    #[test]
+    fn remote_candidates_fall_back_to_main_when_the_tag_is_missing() {
+        // tag 还没打出来（发版前）是最常见的 404：这时必须落到 main，
+        // 否则商店在发版前是空的。
+        let (tag, main) = candidate_urls();
+        let (outcome, calls) = run_candidates(vec![tag.clone(), main.clone()], |url| {
+            if url.contains("@v9.9.9/") {
+                Err::<Vec<u8>, String>("远端返回 HTTP 404".to_string())
+            } else {
+                Ok::<Vec<u8>, String>(remote_index_json("main-pack").into_bytes())
+            }
+        });
+
+        assert_eq!(outcome.hit_url.as_deref(), Some(main.as_str()), "tag 404 时命中 main");
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].id, "main-pack", "条目要来自 main 那份目录");
+        assert_eq!(outcome.errors.len(), 1, "tag 的失败要记下来：{:?}", outcome.errors);
+        assert!(
+            outcome.errors[0].contains("@v9.9.9/") && outcome.errors[0].contains("404"),
+            "失败原因要带候选地址与状态（日志 / remoteError 都靠它）：{:?}",
+            outcome.errors
+        );
+        assert_eq!(calls, vec![tag, main], "顺序必须是先 tag、后 main");
+    }
+
+    #[test]
+    fn remote_candidates_report_every_failure_and_degrade_to_empty() {
+        // 全部候选都挂：远端这一层退化成空 + 带错误，交给 `catalog` 合并成本地 /
+        // 内置（那两档由 `remote_off_degrades_to_local_without_reporting_an_error`
+        // 与 `catalog_falls_back_to_builtin_when_file_is_missing` 守）。
+        let (tag, main) = candidate_urls();
+        let (outcome, calls) =
+            run_candidates(vec![tag.clone(), main.clone()], |_url| {
+                Err::<Vec<u8>, String>("连接 cdn.jsdelivr.net 超时".to_string())
+            });
+
+        assert!(outcome.hit_url.is_none(), "全失败时没有命中的候选");
+        assert!(outcome.entries.is_empty(), "失败时不能凭空造出条目");
+        assert_eq!(outcome.errors.len(), 2, "每条候选的失败都要留下：{:?}", outcome.errors);
+        assert!(
+            outcome.errors[0].contains("@v9.9.9/") && outcome.errors[1].contains("@main/"),
+            "失败记录要按尝试顺序带上各自的地址：{:?}",
+            outcome.errors
+        );
+        assert_eq!(calls, vec![tag, main], "全失败也要按顺序把每条候选都试完");
     }
 
     // ── ⑪ 远端归档地址：只允许 https、私网必须被拒 ────────────────
