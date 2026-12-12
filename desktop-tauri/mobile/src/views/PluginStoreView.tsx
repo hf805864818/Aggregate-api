@@ -14,6 +14,7 @@ import {
   rollbackPlugin,
   uninstallPlugin,
   updatePlugin,
+  type PluginCatalogSnapshot,
   type PluginStoreAction,
   type PluginStoreDetail,
   type PluginStoreFailure,
@@ -51,11 +52,13 @@ import { ProviderPluginsSection, type ProviderWriteProps } from './ProviderPlugi
  * `CommonScaffold`，所以顶部栏、返回手势与其它页面完全一致。
  *
  * ── 权限为什么要单独一路数据 ────────────────────────────────────
- * 目录接口只保证 `id/name/version/summary/installed/installedVersion/
- * updateAvailable/verified/source`，**不含 permissions**。可权限恰恰是装之前
- * 最该看的东西，藏到详情里等于默认用户不会看。所以列表这边对「目录没带权限」
- * 的条目补读一次详情，把权限数量提到行首角标（见 `probePermissions`）。
+ * 目录接口现在也带 `permissions` / `permissionsUnverified`，但**补读**仍然留着：
+ * 老网关的目录接口不带权限（只有详情带），而权限恰恰是装之前最该看的东西，
+ * 藏到详情里等于默认用户不会看。所以列表这边对「目录没带权限」的条目补读一次
+ * 详情，把权限数量提到行首角标（见 `probePermissions`）。
  * 补读有上限，不为一屏列表打上百个请求。
+ * `permissionsUnverified` 为真时**不画数量**、画「权限未核对」：服务端说的
+ * 「清单读不出来」不是「这个插件不要权限」（D2）。
  *
  * ── 动作的状态机 ────────────────────────────────────────────────
  * 同一时刻只允许一个动作在跑（`busy` 只有一个），按钮全部禁用 —— 商店的
@@ -110,10 +113,18 @@ function busyLabel(kind: ActionKind): string {
   }
 }
 
-/** `source` 是服务端给的枚举串，已知值翻成文案，未知值原样显示。 */
+/**
+ * `source` 是服务端给的枚举串，已知值翻成文案，未知值原样显示。
+ *
+ * 取值见服务端 `CatalogSource`（`plugin_host/store.rs`）**五个**：`tag` / `branch` /
+ * `remote` / `local` / `builtin`。`tag` 与 `branch` 是**默认生产配置**下的两层远端
+ * 来源（版本 tag 目录 ∪ main 分支目录），旧版这里没认它们，于是列表上直接露出
+ * 英文原值 `tag` / `branch`（D1）。
+ */
 function sourceLabel(source: string): string {
   if (!source) return ''
-  // 远端 / 本地 / 内置是服务端 `CatalogSource` 的三个取值（见 `plugin_host/store.rs`）。
+  if (source === 'tag') return t('版本目录')
+  if (source === 'branch') return t('主分支')
   if (source === 'remote') return t('远端源')
   if (source === 'builtin') return t('内置')
   if (source === 'local') return t('本地')
@@ -145,8 +156,23 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
    * 与 `listError` 是两件事：远端挂了不等于商店挂了 —— 服务端会退回本地 /
    * 内置 / 上次成功的缓存，条目照样有。所以这里只画**一行**提示，不占据整个
    * 列表区，也不提供「重试」（刷新按钮本来就在，且远端有 10 分钟缓存）。
+   *
+   * 三个字段是一组：
+   *   · `remoteError` —— 失败原因（空串 = 这一跳没失败）；
+   *   · `remotePartial` —— 那一轮「有候选成功、也有候选失败」，条目正是远端来的；
+   *   · `remoteUrl` —— 生效 / 成功的那条地址，提示行尾带上它（D11）。
    */
   const [remoteError, setRemoteError] = useState('')
+  const [remotePartial, setRemotePartial] = useState(false)
+  const [remoteUrl, setRemoteUrl] = useState('')
+  /**
+   * 本地 `index.json` 在、但读不到 / 坏 JSON 的原因（服务端 `localError`）。
+   *
+   * 与「文件不存在」分开：那种情况服务端回落内置目录、不带这个字段，界面照常
+   * 列条目；这一条要单独说一句「本地目录无法解析」，否则用户对着已经放好的文件
+   * 反复看到「把 index.json 放进去」（D5）。
+   */
+  const [localError, setLocalError] = useState('')
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [detail, setDetail] = useState<PluginStoreDetail | null>(null)
@@ -233,29 +259,62 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
 
   /* ─── 目录 ───────────────────────────────────────────── */
 
-  const loadCatalog = useCallback(async (signal?: AbortSignal) => {
+  /**
+   * 当前这一发目录请求的取消开关。
+   *
+   * 由 `loadCatalog` 自己持有（而不是 effect 里建一个）：刷新按钮、动作成功后的
+   * 重拉、超时重发都会发起新的请求，旧的那一发必须被 abort —— 否则两发竞速，
+   * 后回来的那发会盖掉先回来的结果。
+   */
+  const catalogAbort = useRef<AbortController | null>(null)
+
+  const loadCatalog = useCallback(async () => {
+    catalogAbort.current?.abort()
+    const controller = new AbortController()
+    catalogAbort.current = controller
     setLoading(true)
     setListError(null)
     try {
-      const snapshot = await fetchPluginCatalogSnapshot(signal)
-      if (signal?.aborted) return
+      let snapshot: PluginCatalogSnapshot
+      try {
+        snapshot = await fetchPluginCatalogSnapshot(controller.signal)
+      } catch (error) {
+        if (isAbort(error) || controller.signal.aborted) return
+        const failure = describePluginStoreError(error)
+        if (failure.kind !== 'catalog-timeout') throw error
+        /**
+         * 弱网下第一发超时（D8）：按「远端超时」处理 —— **立刻重发一次**。
+         * 服务端那一轮已经把失败 / 超时的远端候选记进 60 秒负缓存，重发通常直接
+         * 拿到「本地 + 内置」条目并附一行远端提示，而不是让人一直转圈。
+         * 第二发还超时才落到下面的 `listError`（带「重试」按钮），不再无限挂着。
+         */
+        snapshot = await fetchPluginCatalogSnapshot(controller.signal)
+      }
+      if (controller.signal.aborted) return
       setItems(snapshot.items)
       setRemoteError(snapshot.remoteError)
+      setRemotePartial(snapshot.remotePartial)
+      setRemoteUrl(snapshot.remoteUrl)
+      setLocalError(snapshot.localError)
     } catch (error) {
       if (isAbort(error)) return
-      // 整个目录接口失败（网关不通 / 版本没有商店接口）时不再谈远端那一跳：
-      // 两行错误叠在一起只会让人以为有两个问题。
+      // 整个目录接口失败（网关不通 / 版本没有商店接口 / 连超时都没等到）时不再谈
+      // 远端那一跳与本地目录：三行错误叠在一起只会让人以为有三个问题。
       setRemoteError('')
+      setRemotePartial(false)
+      setRemoteUrl('')
+      setLocalError('')
       setListError(describePluginStoreError(error))
     } finally {
-      if (!signal?.aborted) setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    const controller = new AbortController()
-    void loadCatalog(controller.signal)
-    return () => controller.abort()
+    void loadCatalog()
+    return () => {
+      catalogAbort.current?.abort()
+    }
   }, [loadCatalog])
 
   /**
@@ -467,7 +526,24 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     return (known || item.permissions).length
   }
 
+  /**
+   * 权限角标：**「读不出来」优先于「几项」**。
+   *
+   * ── 为什么这一条排在数量前面 ──────────────────────────────────
+   * 服务端在包内清单读不出来时给 `permissionsUnverified: true` + 空 `permissions`。
+   * 旧版把这一态当成「零权限」，于是列表画成「没有权限角标」、详情写「这个插件
+   * 没有声明任何权限」—— 与安全默认值正好相反（D2）。空数组配 `true` 时必须说
+   * 「权限未核对」，而且不能被后面补读到的详情权限盖掉这一句。
+   */
   const renderPermissionBadge = (item: PluginStoreItem, compact: boolean) => {
+    if (item.permissionsUnverified) {
+      return (
+        <span className={`fc-plugin-perm-chip ${compact ? 'is-compact' : ''}`}>
+          <GlyphIcon name='alert' size={compact ? 11 : 12} />
+          <span>{t('权限未核对')}</span>
+        </span>
+      )
+    }
     const count = permissionCountOf(item)
     if (count === 0) return null
     return (
@@ -487,12 +563,45 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
    * 服务端已经退回本地目录 / 内置目录 / 上次成功的缓存。用中性提示条而不是
    * 红色错误块，因为它不阻断任何操作；`remoteError` 的原文（含超时 / 404 /
    * 地址被拒等具体原因）原样展示，翻译不了的细节交给用户自己看。
+   *
+   * ── 三种形态（D4 / D11）────────────────────────────────────
+   *   · 部分候选失败（`remotePartial`）—— 列出的条目**正是成功的那条远端给的**，
+   *     说「远端源不可用」会和自己下面的列表打脸；
+   *   · 全失败 —— 才是「远端源不可用」；
+   *   · 行尾带 `remoteUrl` —— 让人知道到底在拉哪个目录（有多个候选时尤其重要）。
    */
-  const renderRemoteNotice = () =>
-    remoteError ? (
+  const renderRemoteNotice = () => {
+    if (!remoteError) return null
+    let text: string
+    if (remotePartial) {
+      text = remoteUrl
+        ? t('部分远端候选失败：{error}（源：{url}）', { error: remoteError, url: remoteUrl })
+        : t('部分远端候选失败：{error}', { error: remoteError })
+    } else {
+      text = remoteUrl
+        ? t('远端源不可用：{error}（源：{url}）', { error: remoteError, url: remoteUrl })
+        : t('远端源不可用：{error}', { error: remoteError })
+    }
+    return (
       <div className='fc-plugin-note' style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
         <GlyphIcon name='alert' size={14} />
-        <span>{t('远端源不可用：{error}', { error: remoteError })}</span>
+        <span>{text}</span>
+      </div>
+    )
+  }
+
+  /**
+   * 本地目录坏掉的一行提示（D5）。
+   *
+   * 服务端只在「文件在、但读不到 / 不是合法 JSON / 缺 plugins 数组」时给
+   * `localError`；文件不存在是「没配置」，不带这个字段。两句必须分开：
+   * 前者让用户改内容，后者才让用户放文件。
+   */
+  const renderLocalNotice = () =>
+    localError ? (
+      <div className='fc-plugin-note' style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <GlyphIcon name='alert' size={14} />
+        <span>{t('本地目录无法解析：{error}', { error: localError })}</span>
       </div>
     ) : null
 
@@ -531,15 +640,23 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
      * 目录文件，用户要做的动作是「把文件放进去」，而不是等网关公布。
      * 远端源上线后手机端默认就有目录（服务端默认指本仓库的商店目录），所以这一段
      * 只在**远端与本地都空**时出现。
+     *
+     * 本地文件坏了时（`localError`）空态的说明要换一句：文件其实在，让人再放一次
+     * 只会让他对着同一个文件反复试（D5）。
      */
     if (items.length === 0) {
       return (
         <>
           {renderRemoteNotice()}
+          {renderLocalNotice()}
           <EmptyBlock
             icon='cube'
             title={t('商店目录还是空的')}
-            description={t('把插件包与 index.json 放到网关的 plugin-store 目录')}
+            description={
+              localError
+                ? t('本地 index.json 在，但内容无法解析；改好它再刷新')
+                : t('把插件包与 index.json 放到网关的 plugin-store 目录')
+            }
             action={
               <button
                 type='button'
@@ -556,6 +673,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     return (
       <>
         {renderRemoteNotice()}
+        {renderLocalNotice()}
         <ListGroup>
         {items.map(item => {
           const pending = busy && busy.id === item.id ? busy.kind : null
@@ -569,13 +687,19 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
               <div className='fc-plugin-row-head'>
                 <span className='fc-plugin-row-name'>{item.name}</span>
                 {item.version ? <span className='fc-plugin-row-version'>v{item.version}</span> : null}
-                {item.verified ? (
-                  <TonalChip tone='success'>{t('已验证')}</TonalChip>
-                ) : (
-                  // 未验证用中性色：后端的 verified 是「已装包的签名状态」，没装的
-                  // 插件必然是 false —— 给它 warning 色等于把「还没装」说成「签名有问题」。
-                  <TonalChip>{t('未验证')}</TonalChip>
-                )}
+                {/*
+                  「已验证 / 未验证」只在**已安装**时画（D3）。
+                  `verified` 是「已装包的签名状态」，未安装的条目必然是 false ——
+                  旧版无条件画它，于是目录里每一行都挂着「未验证」，把「还没装」
+                  说成「签名有问题」。三态：已装且签名 / 已装未签名 / 未安装（不画）。
+                */}
+                {item.installed ? (
+                  item.verified ? (
+                    <TonalChip tone='success'>{t('已验证')}</TonalChip>
+                  ) : (
+                    <TonalChip>{t('未验证')}</TonalChip>
+                  )
+                ) : null}
               </div>
               {item.summary ? <div className='fc-plugin-row-summary'>{item.summary}</div> : null}
               <div className='fc-plugin-row-foot'>
@@ -620,9 +744,19 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     if (!item) return <EmptyBlock icon='cube' title={t('插件已不在目录里')} />
 
     const permissions = (detail?.permissions.length ? detail.permissions : permissionsById[item.id]) || item.permissions
+    /**
+     * 包内清单读不出来：**「未核对」而不是「没有权限」**（D2）。
+     *
+     * 详情接口与目录接口同口径（服务端 `permissionsUnverified` 见
+     * `plugin_host/store.rs::installed_permissions`）。用 `detail || selectedItem`
+     * 取：详情还没回来时先按列表那条的说法画，不会先说「没有权限」再改成「未核对」。
+     */
+    const permissionsUnverified = Boolean((detail || item).permissionsUnverified)
     const readme = detail?.readme || ''
     const pending = busy && busy.id === item.id ? busy.kind : null
     const disabled = Boolean(busy)
+    /** 没有回滚点就不要让「回滚」可点（D9）：服务端会回 409。 */
+    const canRollback = Boolean(item.canRollback)
 
     return (
       <>
@@ -632,11 +766,14 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
             {item.version ? <span className='fc-plugin-row-version'>v{item.version}</span> : null}
           </div>
           <div className='fc-plugin-hero-chips'>
-            {item.verified ? (
-              <TonalChip tone='success'>{t('已验证')}</TonalChip>
-            ) : (
-              <TonalChip>{t('未验证')}</TonalChip>
-            )}
+            {/* 与列表同一口径（D3）：只有已安装的条目才有「签名状态」可谈。 */}
+            {item.installed ? (
+              item.verified ? (
+                <TonalChip tone='success'>{t('已验证')}</TonalChip>
+              ) : (
+                <TonalChip>{t('未验证')}</TonalChip>
+              )
+            ) : null}
             {item.installed ? (
               <TonalChip tone='primary'>
                 {item.installedVersion
@@ -686,11 +823,18 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
                   {t('已是最新')}
                 </button>
               )}
+              {/*
+                「回滚」只在**有回滚点**时可用（D9）。
+                判据在服务端（安装记录里 `previous_version` 非空）：没有回滚点时
+                回滚接口回 409，点了只会白跑一次并弹「插件状态已变化」。灰着并给出
+                原因，比让人猜「为什么点了没反应」好。
+              */}
               <button
                 type='button'
                 className='fc-btn is-tonal is-sm is-pill'
-                disabled={disabled}
-                {...writeProps(() => void runAction('rollback', item))}
+                disabled={disabled || !canRollback}
+                title={canRollback ? undefined : t('没有可回滚的版本')}
+                {...(canRollback ? writeProps(() => void runAction('rollback', item)) : {})}
               >
                 {pending === 'rollback' ? t('回滚中…') : t('回滚')}
               </button>
@@ -765,10 +909,23 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
               {t('权限')}
             </span>
             <span className='fc-plugin-block-count'>
-              {permissions.length > 0 ? t('共 {count} 项', { count: permissions.length }) : t('未声明')}
+              {permissionsUnverified
+                ? t('未核对')
+                : permissions.length > 0
+                  ? t('共 {count} 项', { count: permissions.length })
+                  : t('未声明')}
             </span>
           </div>
-          {permissions.length === 0 ? (
+          {permissionsUnverified ? (
+            /*
+              清单读不出来（D2）：这一句必须和「没有声明任何权限」分开写。
+              空权限数组 + `permissionsUnverified` 的真实含义是「我们不知道它要
+              什么」，把它画成「不需要权限」正好是安全默认值的反面。
+            */
+            <div className='fc-plugin-note'>
+              {t('无法读取插件包内的权限清单，这个插件实际申请的权限未核对')}
+            </div>
+          ) : permissions.length === 0 ? (
             <div className='fc-plugin-note'>{t('这个插件没有声明任何权限')}</div>
           ) : (
             <>
@@ -893,10 +1050,16 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
         onBack={goBack}
         actions={
           atListLevel ? (
+            /*
+              刷新按钮只在**真正的动作**进行中禁用（D8）。
+              旧版写的是 `source === 'tasks' && loading`：目录请求一挂住（弱网、没有
+              超时的旧实现），按钮就永远灰着 —— 用户既等不到列表，也刷不动。
+              重发由 `loadCatalog` 自己 abort 上一发，所以刷新在加载中点是安全的。
+            */
             <TonalIconButton
               icon='refresh'
               label={loading && source === 'tasks' ? t('读取中') : t('刷新')}
-              disabled={source === 'tasks' && loading}
+              disabled={Boolean(busy)}
               onClick={refreshCurrent}
             />
           ) : null

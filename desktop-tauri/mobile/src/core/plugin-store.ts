@@ -6,17 +6,25 @@ import { serverIdentity } from './servers'
  * S3 插件商店 —— 手机端数据层。
  *
  * ── 服务端契约（`feat/s3-store` 起，`feat/store-remote` 加了远端源）──────
- *   GET    /api/plugin-store/catalog        → { items: [...], remoteUrl?, remoteError? }
- *   GET    /api/plugin-store/{id}           → 详情（含 readme / permissions / source）
+ *   GET    /api/plugin-store/catalog        → { items: [...], remoteUrl?, remoteError?,
+ *                                               remotePartial?, localError? }
+ *   GET    /api/plugin-store/{id}           → 详情（含 readme / permissions / source / canRollback）
  *   POST   /api/plugin-store/{id}/install   { version? } → { ok, installedVersion }
  *   POST   /api/plugin-store/{id}/update             → { ok, installedVersion }
  *   POST   /api/plugin-store/{id}/rollback           → { ok, installedVersion }
  *   DELETE /api/plugin-store/{id}                    → { ok }
  *
- * ── `source` 与 `remoteError` ──────────────────────────────────
- * 目录条目带 `source`（`remote` / `local` / `builtin`），界面画来源角标；
+ * ── `source` 与远端那几个可选字段 ──────────────────────────────
+ * 目录条目带 `source`（`tag` / `branch` / `remote` / `local` / `builtin`），界面画
+ * 来源角标。默认生产配置下就是 `tag`（版本目录）与 `branch`（主分支）两层远端 ——
+ * 这两个取值曾经因为界面没翻而英文原值直出（D1），别再漏。
  * `remoteError` 是**可选的**一行提示，只在远端源这一跳失败时出现 —— 出现它
  * 不代表商店不可用（服务端已退回本地 / 内置 / 上次成功的缓存）。
+ *   · `remotePartial` = 那一轮「有候选成功、也有候选失败」：列出的条目正是远端
+ *     来的，文案要说「部分远端候选失败」而不是「远端源不可用」（D4）；
+ *   · `remoteUrl` = 当前生效 / 成功的那条远端地址，提示行尾带上它（D11）；
+ *   · `localError` = 本机 `index.json` 在、但读不到 / 坏 JSON 的原因，与「文件不存在」
+ *     分开说（D5）。
  * 条目默认**只来自远端**：手机端没有「手工放 index.json」这条路径，远端源
  * 是它唯一能真正列出可安装插件的通道。
  *
@@ -63,19 +71,35 @@ export type PluginStoreItem = {
   installedVersion: string | null
   updateAvailable: boolean
   verified: boolean
-  /** 条目来自哪一层目录：`remote` / `local` / `builtin`（服务端 `CatalogSource`）。 */
+  /** 条目来自哪一层目录：`tag` / `branch` / `remote` / `local` / `builtin`（服务端 `CatalogSource`）。 */
   source: string
   permissions: PluginPermission[]
+  /**
+   * `permissions` 是「读不出来」而不是「没有权限」。
+   *
+   * 服务端在包内清单（`wasm.json`）读不出来时给 `true`，此时 `permissions` 是空
+   * 数组但**不代表这个插件不要权限**。旧版界面把这一态画成「未声明 / 这个插件
+   * 没有声明任何权限」，正好与安全默认值相反（D2）—— 空数组配 `true` 时列表要画
+   * 「权限未核对」，详情要写「无法读取包内清单」。
+   */
+  permissionsUnverified: boolean
+  /**
+   * 有没有回滚点（服务端判据 = 安装记录里的 `previous_version` 非空）。
+   *
+   * `false` 时「回滚」按钮该是灰的：没有回滚点时服务端回 409，点一下只是白跑
+   * 一次并弹一条「插件状态已变化」（D9）。
+   */
+  canRollback: boolean
 }
 
 /**
- * 目录接口的完整响应（条目 + 远端源状态）。
+ * 目录接口的完整响应（条目 + 远端源 / 本地目录状态）。
  *
  * ── 为什么 `remoteError` 和条目分开 ──────────────────────────
  * 远端源拉不到时服务端**仍是 200**：条目退到本地 / 内置 / 上次成功的缓存，
  * 失败原因单独放在 `remoteError`。这两种信息必须分开走两条路：
  *   · `items` 决定画什么；
- *   · `remoteError` 决定在列表上方补一行「远端源不可用」的提示。
+ *   · `remoteError` 决定在列表上方补一行提示。
  * 合成一个错误态会把「离线时商店照常可用」变成「离线时商店打不开」。
  */
 export type PluginCatalogSnapshot = {
@@ -84,6 +108,15 @@ export type PluginCatalogSnapshot = {
   remoteError: string
   /** 当前生效的远端目录地址（远端源关闭时为空串）。 */
   remoteUrl: string
+  /**
+   * 那一轮「部分远端候选失败」：另有候选成功，`items` 里的远端条目就是它给的。
+   *
+   * 与 `remoteError` 一起读：`remoteError` 非空且 `remotePartial` 为真时说「部分远端
+   * 候选失败」，否则才说「远端源不可用」（D4）。
+   */
+  remotePartial: boolean
+  /** 本机 `index.json` 在、但读不到 / 坏 JSON 的原因。空串 = 没这回事（D5）。 */
+  localError: string
 }
 
 /** 详情 = 条目 + README。README 是 Markdown 原文，手机端按纯文本折叠展示。 */
@@ -102,6 +135,16 @@ export type PluginStoreErrorKind =
   | 'forbidden'
   | 'not-found'
   | 'catalog-missing'
+  /**
+   * 目录请求自己超时（本机到网关这一跳，或网关到远端那一跳）。
+   *
+   * ── 为什么单独一族 ──────────────────────────────────────────
+   * 旧版目录请求没有超时：弱网下 `fetch` 会一直挂着，`loading` 永远为真，界面
+   * 就停在「正在读取插件目录…」，连刷新按钮都被禁用（D8）。超时与「连不上网关」
+   * 的出路不同：前者该重发（服务端这一轮已把失败的远端候选记进负缓存，重发
+   * 通常直接拿到本地 / 内置条目），后者该去查服务器地址。
+   */
+  | 'catalog-timeout'
   | 'conflict'
   | 'auth'
   /**
@@ -346,6 +389,9 @@ export const PLUGIN_STORE_ERROR_KEYS: Record<PluginStoreErrorKind, string> = {
   // 目录接口 404 与「某个插件 404」是两件事：前者是网关版本没有商店接口，
   // 把它说成「插件不存在或已下架」会让人去刷新列表，而刷新永远好不了。
   'catalog-missing': '当前网关版本还没有插件商店接口',
+  // 超时不是「不可用」：把超时说成「连不上网关」会让人去改服务器地址，而实际
+  // 该做的是重发（服务端这边已经把失败的远端候选记进负缓存，重发走本地 / 内置）。
+  'catalog-timeout': '插件目录读取超时，远端长时间没有响应',
   conflict: '插件状态已变化，请刷新后重试',
   auth: '网关登录状态已失效，请重新登录',
   // 401 的第二种：能力令牌缺失。不能复用 auth 那句 —— 登录治不好，要重启本机网关。
@@ -405,6 +451,10 @@ export function pluginStoreErrorText(kind: PluginStoreErrorKind, detail = ''): s
       // 只出现在目录接口本身 404 时（网关没有 `GET /api/plugin-store/catalog`）。
       // 详情接口的 404 仍走上面那条 not-found。
       return t('当前网关版本还没有插件商店接口')
+    case 'catalog-timeout':
+      // 弱网下目录请求一直挂着会让人永远停在「正在读取插件目录…」（D8）；
+      // 超时后说清是「远端没响应」，而不是「连不上网关」（那一族让人去改地址）。
+      return t('插件目录读取超时，远端长时间没有响应')
     case 'conflict':
       return t('插件状态已变化，请刷新后重试')
     case 'auth':
@@ -473,10 +523,11 @@ export function isCapabilityFailure(error: unknown): boolean {
 /** 管理面中间件把「Key 只读 / 没有会话」报成 403 且带 type 的情形。 */
 export const MANAGEMENT_ACCESS_DENIED_TYPE = 'management_access_denied'
 
-/** 异常 → 失败族：能力令牌与目录 404 先按 type 判，其余仍按状态码。 */
+/** 异常 → 失败族：能力令牌 / 目录超时 / 目录 404 先按 type 判，其余仍按状态码。 */
 function kindOfError(error: unknown): PluginStoreErrorKind {
   if (isCapabilityFailure(error)) return 'capability'
   if (error instanceof ApiError && error.type === CATALOG_MISSING_TYPE) return 'catalog-missing'
+  if (error instanceof ApiError && error.type === CATALOG_TIMEOUT_TYPE) return 'catalog-timeout'
   return kindOfStatus(error instanceof ApiError ? error.status : 0)
 }
 
@@ -526,6 +577,9 @@ export function isRetriableFailure(failure: PluginStoreFailure | null): boolean 
     failure.kind === 'not-found' ||
     // 目录接口 404 多半是网关旧版本；重启/升级网关后重试有意义。
     failure.kind === 'catalog-missing' ||
+    // 目录超时：服务端这一轮已把失败的远端候选记进 60 秒负缓存，重发一次通常
+    // 直接拿到本地 / 内置条目 + 远端提示（D8）。
+    failure.kind === 'catalog-timeout' ||
     // 能力令牌缺失：重启本机网关（或 App）后宿主会重新写入令牌，原地重试就有意义。
     failure.kind === 'capability'
   )
@@ -606,6 +660,11 @@ export function normalizeStoreItem(raw: unknown): PluginStoreItem | null {
     verified: flag(raw.verified),
     source: text(raw.source) || text(raw.registry) || '',
     permissions: normalizePermissions(raw.permissions),
+    // 「读不出清单」与「没有权限」是两件事（D2）。旧版整体丢掉这个字段，于是
+    // 服务端明确说的「没核对」被界面画成「未声明 Permission」—— 与安全默认值相反。
+    permissionsUnverified: flag(raw.permissionsUnverified),
+    // 没有回滚点就别让「回滚」亮着（D9）。旧网关不带这个字段时按「没有」处理。
+    canRollback: flag(raw.canRollback),
   }
 }
 
@@ -626,11 +685,11 @@ export function normalizeCatalog(raw: unknown): PluginStoreItem[] {
 }
 
 /**
- * 目录响应 → `{ items, remoteError, remoteUrl }`。
+ * 目录响应 → `{ items, remoteError, remoteUrl, remotePartial, localError }`。
  *
- * 内部的 `items` 解析与 [`normalizeCatalog`] 完全同一条路，区别只在于把远端源
- * 状态一并带出来。`remoteError` / `remoteUrl` 缺失、类型不对都按空串处理：
- * 它们是可选提示，不是渲染必需品，缺了不该让整张列表判成非法。
+ * 内部的 `items` 解析与 [`normalizeCatalog`] 完全同一条路，区别只在于把远端源 /
+ * 本地目录的状态一并带出来。除 `remotePartial` 外都是可选提示，缺失、类型不对
+ * 都按空串 / `false` 处理：它们不是渲染必需品，缺了不该让整张列表判成非法。
  */
 export function normalizeCatalogSnapshot(raw: unknown): PluginCatalogSnapshot {
   const container = isObject(raw) && !Array.isArray(raw.items) && isObject(raw.data) ? raw.data : raw
@@ -649,6 +708,8 @@ export function normalizeCatalogSnapshot(raw: unknown): PluginCatalogSnapshot {
     items: out,
     remoteError: text(envelope.remoteError),
     remoteUrl: text(envelope.remoteUrl),
+    remotePartial: flag(envelope.remotePartial),
+    localError: text(envelope.localError),
   }
 }
 
@@ -675,6 +736,28 @@ function ensureActionOk(result: PluginStoreActionResult): PluginStoreActionResul
 
 const CATALOG_PATH = '/api/plugin-store/catalog'
 
+/**
+ * 目录请求的硬超时。
+ *
+ * ── 为什么必须有 ──────────────────────────────────────────────
+ * 服务端自己给远端候选留了 2.5 秒 / 候选（两个候选最坏约 5 秒），正常情况远低于
+ * 这个数。剩下的情形是「本机到网关这一跳挂住」：TCP 半开、弱网、网关卡在别处。
+ * 没有这道闸时 `fetch` 会一直挂着，`loading` 永远为真，界面就停在「正在读取插件
+ * 目录…」，连刷新按钮都是禁用的（D8）。
+ *
+ * 取值 9 秒：够覆盖「服务端两个候选各等满 2.5 秒再回落本地 / 内置」这条最慢的
+ * 正常路径，又不至于让人对着转圈等到放弃。
+ */
+const CATALOG_TIMEOUT_MS = 9_000
+
+/**
+ * 目录超时的标记 `error.type`。
+ *
+ * 与 `CATALOG_MISSING_TYPE` 同一个用法：不为它加新异常类，只借 `ApiError.type`
+ * 把「超时」从「连不上网关（status 0）」里分出来 —— 两者的出路不同（重发 vs 查地址）。
+ */
+const CATALOG_TIMEOUT_TYPE = 'catalog-timeout'
+
 function itemPath(id: string, suffix = ''): string {
   return `/api/plugin-store/${encodeURIComponent(id)}${suffix}`
 }
@@ -692,14 +775,38 @@ export async function fetchPluginCatalog(signal?: AbortSignal): Promise<PluginSt
  *
  * 目录接口自己的 404 仍然按 `catalog-missing` 归族（网关版本没有这个接口），
  * 与「某个插件不存在」区分开 —— 这条历史行为保持不变。
+ *
+ * ── 超时（D8）────────────────────────────────────────────────
+ * 内置一道 `timeoutMs` 硬超时：到点就 abort，抛 `catalog-timeout`（**不是**
+ * `network`）。调用方（商店页）据此按「远端超时」处理：重发一次通常就能拿到
+ * 服务端那一轮的本地 / 内置兜底；仍不行才把它画成可重试的错误。
+ * 调用方传进来的 `signal` 仍然有效 —— 关页面 / 换来源时的取消照旧原样抛出
+ * `AbortError`，不会被这里改写成「失败」。
  */
 export async function fetchPluginCatalogSnapshot(
   signal?: AbortSignal,
+  timeoutMs: number = CATALOG_TIMEOUT_MS,
 ): Promise<PluginCatalogSnapshot> {
+  let timedOut = false
+  const controller = new AbortController()
+  const forwardAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', forwardAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
   try {
-    const payload = await apiCall<unknown>(CATALOG_PATH, { signal })
+    const payload = await apiCall<unknown>(CATALOG_PATH, { signal: controller.signal })
     return normalizeCatalogSnapshot(payload)
   } catch (error) {
+    // 调用方主动取消：原样抛回，界面按 `AbortError` 静默处理（不是失败）。
+    if (signal?.aborted) throw error
+    if (timedOut) {
+      throw new ApiError(t('插件目录读取超时，远端长时间没有响应'), 0, CATALOG_TIMEOUT_TYPE)
+    }
     // 目录接口自己的 404 = 网关没有这个接口（旧版本），**不是**「某个插件下架」。
     // 打上 type 标记让它归到 catalog-missing，否则界面会显示「插件不存在或已下架，
     // 请刷新列表」—— 而刷新永远好不了，用户会一直刷。
@@ -708,6 +815,9 @@ export async function fetchPluginCatalogSnapshot(
       throw new ApiError(error.message, 404, CATALOG_MISSING_TYPE)
     }
     throw error
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', forwardAbort)
   }
 }
 

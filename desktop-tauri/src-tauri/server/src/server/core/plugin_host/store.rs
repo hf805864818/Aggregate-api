@@ -497,22 +497,40 @@ static BUILTIN_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 ///
 /// `origin` 只用于日志：文件路径与「远端目录」「内置目录」在这里的区分对调用方
 /// 没意义，但排障时要知道读的是哪一份。`base` 只在远端那一层给。
+///
+/// 远端与内置两份目录读不懂只可能是发布内容 / 编译产物坏了，本机没人能动手，
+/// 所以这两个调用点只要能用的条目（空目录 + 日志）就够。**本地** `index.json` 是
+/// 用户手写手改的文件，走 [`parse_catalog_checked`]，把「读不懂」的原因带到响应里
+/// —— 否则界面会在文件明明存在时让人「把 index.json 放进去」（D5）。
 fn parse_catalog(
     text: &str,
     origin: &str,
     source: CatalogSource,
     base: Option<&url::Url>,
 ) -> Vec<CatalogEntry> {
-    let value: Value = match serde_json::from_str(text) {
-        Ok(value) => value,
-        Err(error) => {
-            logging::log("PluginStore", &format!("{origin}不是合法 JSON，按空目录处理：{error}"));
-            return Vec::new();
+    match parse_catalog_checked(text, origin, source, base) {
+        Ok(entries) => entries,
+        Err(reason) => {
+            logging::log("PluginStore", &format!("{reason}，按空目录处理"));
+            Vec::new()
         }
-    };
+    }
+}
+
+/// 与 [`parse_catalog`] 同一套字段校验，但把「读不懂」的原因**返回**给调用方。
+///
+/// 错误文本是给界面看的整句（`localError`），所以带上 `origin`：用户才知道是哪一份
+/// 文件坏了、坏在哪个位置。
+fn parse_catalog_checked(
+    text: &str,
+    origin: &str,
+    source: CatalogSource,
+    base: Option<&url::Url>,
+) -> Result<Vec<CatalogEntry>, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| format!("{origin}不是合法 JSON：{error}"))?;
     let Some(items) = value.get("plugins").and_then(Value::as_array) else {
-        logging::log("PluginStore", &format!("{origin}缺少 plugins 数组，按空目录处理"));
-        return Vec::new();
+        return Err(format!("{origin}缺少 plugins 数组"));
     };
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -530,7 +548,7 @@ fn parse_catalog(
     if skipped > 0 {
         logging::log("PluginStore", &format!("{origin}里有 {skipped} 条条目缺字段或不合法，已跳过"));
     }
-    out
+    Ok(out)
 }
 
 /// 内置目录的条目（本地文件不存在、远端也没拿到东西时才用）。
@@ -822,12 +840,17 @@ struct RemoteLayersOutcome {
     errors: Vec<String>,
 }
 
-/// 远端那一层：各候选的条目 + 失败原因 + 生效地址。
+/// 远端那一层：各候选的条目 + 失败原因 + 生效地址 + 「部分失败」标记。
 #[derive(Debug, Default)]
 struct RemoteLayers {
     layers: Vec<(CatalogSource, Vec<CatalogEntry>)>,
     error: Option<String>,
     url: Option<String>,
+    /// `true` = 有候选成功、也有候选失败（`error` 非空但目录内容正常）。
+    ///
+    /// 界面靠它区分「远端源不可用」与「部分远端候选失败」：后者列出的条目正是
+    /// 远端来的，说成「不可用」等于让提示和自己下面的列表互相打脸（D4）。
+    partial: bool,
 }
 
 /// 扫一遍候选链：**每个候选都拉**，能拿到的各自成层，全失败时写负缓存。
@@ -957,6 +980,10 @@ async fn remote_layers() -> RemoteLayers {
     .await;
 
     let RemoteLayersOutcome { layers, hit_urls, stale_urls, errors } = outcome;
+    // 「有候选成功」与「一条都没拿到」分开：旧缓存不算成功 —— 它是全失败之后的
+    // 兜底，所以要从 `hit_urls` 里减掉，否则全失败的一轮会被误判成部分失败。
+    let succeeded = hit_urls.len().saturating_sub(stale_urls.len());
+    let partial = !errors.is_empty() && succeeded > 0;
     let mut error = (!errors.is_empty()).then(|| errors.join("；"));
     if error.is_some() && !stale_urls.is_empty() {
         // 带上「用了旧缓存」这件事：否则用户看到的是「远端源不可用」
@@ -968,7 +995,7 @@ async fn remote_layers() -> RemoteLayers {
     }
     // 一条都没拿到时地址仍报首选候选，界面那行提示才有指向。
     let url = hit_urls.first().cloned().or(Some(first_candidate));
-    RemoteLayers { layers, error, url }
+    RemoteLayers { layers, error, url, partial }
 }
 
 /// 合并各层目录：同 `id` 保留**版本更高**的一条。
@@ -1014,26 +1041,40 @@ fn version_is_newer(candidate: &str, current: &str) -> bool {
     crate::server::core::update::compare_versions(candidate, current) == Some(1)
 }
 
-/// 本地目录这一层。`None` = 索引文件**不存在**（与「存在但为空」区分）。
-///
-/// 读失败（权限、坏链接）按空目录处理：既有口径，不回落内置 —— 一个读不了的
-/// 文件不能当成「没配置」。
-fn local_layer() -> Option<Vec<CatalogEntry>> {
+/// 本地目录这一层：条目 + 「文件在但读不出来」的原因。
+struct LocalLayer {
+    /// `None` = 索引文件**不存在**（与「存在但为空」区分）。
+    entries: Option<Vec<CatalogEntry>>,
+    /// 文件在、但读不到或读不懂时的原因；`None` = 没这回事。
+    ///
+    /// 单独带出来是因为「文件不存在」与「文件坏了」要给用户两句不同的文案：
+    /// 前者该去放文件，后者该去修内容（D5）。条目仍是空目录 —— 既有口径，
+    /// 一个读不了的文件不能当成「没配置」而回落内置。
+    error: Option<String>,
+}
+
+/// 读本地 `index.json`：三种结果分开（不存在 / 坏了 / 正常）。
+fn local_layer() -> LocalLayer {
     let path = index_path();
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return LocalLayer { entries: None, error: None };
+        }
         Err(error) => {
-            logging::log("PluginStore", &format!("读不到目录索引（{}）：{error}", path.display()));
-            return Some(Vec::new());
+            let reason = format!("读不到目录索引（{}）：{error}", path.display());
+            logging::log("PluginStore", &reason);
+            return LocalLayer { entries: Some(Vec::new()), error: Some(reason) };
         }
     };
-    Some(parse_catalog(
-        &text,
-        &format!("目录索引（{}）", path.display()),
-        CatalogSource::Local,
-        None,
-    ))
+    let origin = format!("目录索引（{}）", path.display());
+    match parse_catalog_checked(&text, &origin, CatalogSource::Local, None) {
+        Ok(entries) => LocalLayer { entries: Some(entries), error: None },
+        Err(reason) => {
+            logging::log("PluginStore", &format!("{reason}，按空目录处理"));
+            LocalLayer { entries: Some(Vec::new()), error: Some(reason) }
+        }
+    }
 }
 
 /// 合并后的目录快照。
@@ -1043,6 +1084,13 @@ pub(crate) struct CatalogSnapshot {
     pub remote_error: Option<String>,
     /// 当前生效的远端地址（远端源整体关闭时为 `None`）。
     pub remote_url: Option<String>,
+    /// 远端这一轮**部分**候选失败：另有候选成功，列出的条目正是远端来的。
+    ///
+    /// 与「一条都没拿到」必须分开报（D4）：后者才配说「远端源不可用」，
+    /// 前者说这句会和它下面那堆远端条目自相矛盾。
+    pub remote_partial: bool,
+    /// 本地 `index.json` 读不懂 / 读不到的原因（文件不存在时 `None`）。
+    pub local_error: Option<String>,
 }
 
 /// 读整个目录：**tag → main → 本地 → 内置**，同 `id` 取版本更高的那条。
@@ -1050,7 +1098,8 @@ pub(crate) struct CatalogSnapshot {
 /// 各层的缺席口径见 [`remote_layers`] / [`local_layer`] / [`builtin_catalog`]：
 ///   · 本地 `index.json` 不存在 → 用内置兜底（手机端第一次打开商店靠这一档）；
 ///   · 本地文件存在但 `plugins: []` → 用户的明确配置，**不**塞内置条目；
-///   · 本地文件读不懂 → 空目录 + 日志（既有口径，不变）；
+///   · 本地文件读不懂 → 空目录 + 日志 + `local_error`（既有口径不变，只是把原因
+///     带出来给界面看）；
 ///   · 远端拉不到 → 旧缓存 / 本地 / 内置，并把原因带在 `remote_error` 里；
 ///   · 远端在一个负缓存窗口内 → 直接用本地 / 内置，不再等超时。
 ///
@@ -1058,7 +1107,7 @@ pub(crate) struct CatalogSnapshot {
 /// 再混进两条装不上的示例条目只会让人以为商店里有一半是坏的。
 pub(crate) async fn catalog() -> CatalogSnapshot {
     let remote = remote_layers().await;
-    let local = local_layer();
+    let LocalLayer { entries: local, error: local_error } = local_layer();
     let remote_count: usize = remote.layers.iter().map(|(_, entries)| entries.len()).sum();
     let builtin = match (&local, remote_count == 0) {
         (None, true) => {
@@ -1079,7 +1128,13 @@ pub(crate) async fn catalog() -> CatalogSnapshot {
     layers.push((CatalogSource::Local, local.unwrap_or_default()));
     layers.push((CatalogSource::Builtin, builtin));
     let entries = merge_layers(&layers);
-    CatalogSnapshot { entries, remote_error: remote.error, remote_url: remote.url }
+    CatalogSnapshot {
+        entries,
+        remote_error: remote.error,
+        remote_url: remote.url,
+        remote_partial: remote.partial,
+        local_error,
+    }
 }
 
 /// 按 id 找一条。找不到即 404（**目录里没有**这个包）。
@@ -1231,11 +1286,72 @@ fn permissions_for(
     }
 }
 
+/// 目录里哪些 id 现在**有回滚点**（`plugin_store_installs.previous_version` 非空）。
+///
+/// ── 为什么要有这个快照 ────────────────────────────────────────
+/// 与 [`TaskPlugins::snapshot`] 同一个理由：目录接口逐条构造，每条都去
+/// [`record`] 一次等于 N 次库查询。一次 `SELECT` 取回全部有回滚点的 id，之后在
+/// 内存里查；详情接口只认一个 id，走 [`RollbackPoints::one`] 只读那一行。
+///
+/// 判据只有一条：安装记录里的 `previous_version` 非空（见 [`InstallRecord`] 的
+/// 「回滚点」说明）。没有回滚点时服务端回滚会 409，界面上的「回滚」按钮因此
+/// 该是灰的（D9）—— 点了白跑一次、还弹一条「插件状态已变化」的错误。
+#[derive(Debug, Default)]
+struct RollbackPoints(std::collections::HashSet<String>);
+
+impl RollbackPoints {
+    /// 全表快照：目录接口用（一次查询，开销与条目数无关）。
+    ///
+    /// 库不可用 / 读失败时快照为空：与 `record` 读失败的结果一致（「解不出回滚
+    /// 点」），不能因为库没挂上就把整个商店列表变成错误页。
+    fn snapshot(db: Option<&Db>) -> Self {
+        let Some(db) = db else { return Self::default() };
+        let queried = db.with(|conn| {
+            match conn.prepare("SELECT id FROM plugin_store_installs WHERE previous_version <> ''") {
+                Ok(mut statement) => statement
+                    .query_map(rusqlite::params![], |row| row.get::<_, String>(0))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>()),
+                Err(error) => Err(error),
+            }
+        });
+        match queried {
+            Some(Ok(ids)) => Self(ids.into_iter().collect()),
+            Some(Err(error)) => {
+                logging::log(
+                    "PluginStore",
+                    &format!("读回滚点失败，目录按「没有回滚点」显示：{error}"),
+                );
+                Self::default()
+            }
+            None => Self::default(),
+        }
+    }
+
+    /// 单个 id：详情接口用（只读那一行，不扫全表）。
+    fn one(db: Option<&Db>, id: &str) -> Self {
+        match record(db, id) {
+            Some(row) if !row.previous_version.trim().is_empty() => {
+                Self(std::iter::once(row.id).collect())
+            }
+            _ => Self::default(),
+        }
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+}
+
 /// 目录列表里的一条条目（`catalog_json` 逐条调它）。
 ///
-/// `packs` / `tasks` 都是本轮**取一次**的快照：目录里几十条也只查一次注册表、
-/// 一次 `task_plugins`，开销不随条目数增长。
-fn item_json(entry: &CatalogEntry, packs: &[PackSummary], tasks: &TaskPlugins) -> Value {
+/// `packs` / `tasks` / `rollback` 都是本轮**取一次**的快照：目录里几十条也只查一次
+/// 注册表、一次 `task_plugins`、一次安装记录，开销不随条目数增长。
+fn item_json(
+    entry: &CatalogEntry,
+    packs: &[PackSummary],
+    tasks: &TaskPlugins,
+    rollback: &RollbackPoints,
+) -> Value {
     let status = status_of(packs, tasks, &entry.id);
     let has_update = status.installed && update_available(&entry.version, &status.version);
     let (permissions, unverified) = permissions_for(entry, &status, tasks);
@@ -1250,31 +1366,42 @@ fn item_json(entry: &CatalogEntry, packs: &[PackSummary], tasks: &TaskPlugins) -
         "installedVersion": status.version,
         "updateAvailable": has_update,
         "verified": status.verified,
-        // 条目来自哪一层目录：`remote` / `local` / `builtin`（见 `CatalogSource`）。
-        // 界面据此画来源角标，排障时也能一眼看出「这条是远端来的还是本机的」。
+        // 条目来自哪一层目录：`tag` / `branch` / `remote` / `local` / `builtin`
+        // （见 `CatalogSource`）。界面据此画来源角标，排障时也能一眼看出
+        // 「这条是远端 tag 目录、main 目录、本机 index.json 还是内置目录来的」。
         "source": entry.source.as_str(),
         // 已安装时来自包内清单，未安装时退目录条目；`permissionsUnverified` 见
         // [`installed_permissions`] 的说明。
         "permissions": permissions,
         "permissionsUnverified": unverified,
+        // 有回滚点才让界面把「回滚」点亮（D9）：判据 = 安装记录里
+        // `previous_version` 非空。未安装的条目一律没有回滚点。
+        "canRollback": status.installed && rollback.has(&entry.id),
     })
 }
 
-/// `GET /api/plugin-store/catalog` 的 data：`{ items: [...] }`（可带远端提示）。
+/// `GET /api/plugin-store/catalog` 的 data：`{ items: [...] }`（可带远端 / 本地提示）。
 ///
-/// `remoteError` / `remoteUrl` 只在有意义时出现：
+/// 四个可选字段只在有意义时出现：
 ///   · `remoteError` —— 远端这一跳失败（离线 / 超时 / 404 / 地址被拒）。界面把它
 ///     显示成一行提示，**不是**错误态：目录本身照样可用（本地 + 内置 + 旧缓存）。
-///   · `remoteUrl` —— 当前生效的远端地址，排障时用来回答「到底在拉哪个目录」。
-pub(crate) async fn catalog_json() -> Value {
+///   · `remotePartial` —— 远端**部分**候选失败（`true` 时 `remoteError` 里是失败原因，
+///     `remoteUrl` 是成功的那条）。界面据此说「部分远端候选失败」而不是「远端源
+///     不可用」（D4）。
+///   · `remoteUrl` —— 当前生效的远端地址，界面提示行尾带上它，排障时用来回答
+///     「到底在拉哪个目录」（D11）。
+///   · `localError` —— 本地 `index.json` 在、但读不到 / 不是合法 JSON。界面要与
+///     「文件不存在」分开说：后者是「放进去」，前者是「修内容」（D5）。
+pub(crate) async fn catalog_json(db: Option<&Db>) -> Value {
     let packs = super::list_packs();
-    // 已装判定要的两份快照都只取一次：wasm 注册表 + `task_plugins` 全表。
+    // 已装判定要的三份快照都只取一次：wasm 注册表 + `task_plugins` 全表 + 回滚点。
     let tasks = TaskPlugins::snapshot();
+    let rollback = RollbackPoints::snapshot(db);
     let snapshot = catalog().await;
     let items: Vec<Value> = snapshot
         .entries
         .iter()
-        .map(|entry| item_json(entry, &packs, &tasks))
+        .map(|entry| item_json(entry, &packs, &tasks, &rollback))
         .collect();
     let mut body = json!({ "items": items });
     if let Some(url) = snapshot.remote_url {
@@ -1283,25 +1410,38 @@ pub(crate) async fn catalog_json() -> Value {
     if let Some(error) = snapshot.remote_error {
         body["remoteError"] = json!(error);
     }
+    if snapshot.remote_partial {
+        body["remotePartial"] = json!(true);
+    }
+    if let Some(error) = snapshot.local_error {
+        body["localError"] = json!(error);
+    }
     body
 }
 
 /// `GET /api/plugin-store/{id}` 的 data。目录里没有 → 404。
-pub(crate) async fn detail_json(id: &str) -> Result<Value, StoreError> {
+pub(crate) async fn detail_json(id: &str, db: Option<&Db>) -> Result<Value, StoreError> {
     let entry = find(id).await.ok_or_else(|| {
         StoreError::not_found(format!("插件商店里没有这个插件：{id}"))
     })?;
     let packs = super::list_packs();
     let tasks = TaskPlugins::snapshot();
-    Ok(detail_body(&entry, &packs, &tasks))
+    // 详情只认一个 id：只读那一行安装记录，不拉全表。
+    let rollback = RollbackPoints::one(db, &entry.id);
+    Ok(detail_body(&entry, &packs, &tasks, &rollback))
 }
 
-/// 详情 payload 的正文：目录条目 + 注册表快照 + `task_plugins` 快照 → JSON。
+/// 详情 payload 的正文：目录条目 + 注册表快照 + `task_plugins` 快照 + 回滚点 → JSON。
 ///
 /// 与 [`item_json`] 走同一个 [`status_of`] / [`permissions_for`]：列表与详情的
-/// `installed` / `installedVersion` / 权限字段因此不可能再分叉（真机 bug：同一个
-/// 包装好之后，列表画「可安装」、详情报「已安装 1.0.0」）。
-fn detail_body(entry: &CatalogEntry, packs: &[PackSummary], tasks: &TaskPlugins) -> Value {
+/// `installed` / `installedVersion` / 权限字段 / `canRollback` 因此不可能再分叉
+/// （真机 bug：同一个包装好之后，列表画「可安装」、详情报「已安装 1.0.0」）。
+fn detail_body(
+    entry: &CatalogEntry,
+    packs: &[PackSummary],
+    tasks: &TaskPlugins,
+    rollback: &RollbackPoints,
+) -> Value {
     let status = status_of(packs, tasks, &entry.id);
     let has_update = status.installed && update_available(&entry.version, &status.version);
     let (permissions, unverified) = permissions_for(entry, &status, tasks);
@@ -1320,6 +1460,8 @@ fn detail_body(entry: &CatalogEntry, packs: &[PackSummary], tasks: &TaskPlugins)
         // 权限以包内清单为准（S3-04）：目录条目可以低报，界面角标不能跟着低报。
         "permissions": permissions,
         "permissionsUnverified": unverified,
+        // 与目录接口同口径（D9）：没有回滚点时按钮该是灰的，而不是点了撞 409。
+        "canRollback": status.installed && rollback.has(&entry.id),
     })
 }
 
@@ -1759,8 +1901,8 @@ async fn install_entry(
             previous_version: previous,
             installed_at: logging::now_ms(),
             verified: signed,
-            // 记下这一版从哪一层目录装的（`remote` / `local` / `builtin`）：
-            // 排障时要能回答「同一版本为什么两台的来源不一样」。
+            // 记下这一版从哪一层目录装的（`tag` / `branch` / `remote` / `local` /
+            // `builtin`）：排障时要能回答「同一版本为什么两台的来源不一样」。
             source: entry.source.as_str().to_string(),
             archive_sha256: rollback_digest,
         },
@@ -2564,7 +2706,7 @@ mod tests {
     fn unknown_id_is_not_found() {
         let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-missing");
         let runtime = crate::test_support::runtime();
-        let detail = runtime.block_on(async { detail_json("no-such-plugin").await });
+        let detail = runtime.block_on(async { detail_json("no-such-plugin", None).await });
         assert_eq!(detail.expect_err("目录里没有必须 404").status, 404);
         let outcome = runtime.block_on(async {
             install("no-such-plugin", None, Some(&db), ApplyMode::RegistryOnly).await
@@ -2613,11 +2755,11 @@ mod tests {
             "缺字段的条目不能被当成存在"
         );
         assert!(
-            runtime.block_on(async { detail_json("broken-missing").await }).is_err(),
+            runtime.block_on(async { detail_json("broken-missing", None).await }).is_err(),
             "缺字段条目的详情要 404 而不是 panic"
         );
         // 目录响应照样能出（空 items 也是合法响应）
-        let body = runtime.block_on(async { catalog_json().await });
+        let body = runtime.block_on(async { catalog_json(None).await });
         assert!(body["items"].is_array());
         assert!(body.get("remoteError").is_none(), "远端源关闭时不该出现 remoteError");
     }
@@ -2634,11 +2776,53 @@ mod tests {
             runtime.block_on(async { catalog().await }).entries.is_empty(),
             "坏索引 = 空目录（不是 panic / 500）"
         );
+        // 坏索引不能只是「空目录」混过去：文件明明在，界面必须能说出坏在哪，
+        // 否则会提示「把 index.json 放进去」（D5）。
+        let body = runtime.block_on(async { catalog_json(None).await });
+        let reported = body["localError"].as_str().expect("坏索引必须在响应里带 localError");
+        assert!(
+            reported.contains("不是合法 JSON"),
+            "localError 要说清是 JSON 坏了：{reported}"
+        );
         std::fs::write(index_path(), "{\"plugins\": 42}").expect("写错形状");
         assert!(
             runtime.block_on(async { catalog().await }).entries.is_empty(),
             "plugins 不是数组 = 空目录"
         );
+        let body = runtime.block_on(async { catalog_json(None).await });
+        let reported = body["localError"].as_str().expect("形状不对也要带 localError");
+        assert!(
+            reported.contains("plugins"),
+            "localError 要指出缺的是 plugins 数组：{reported}"
+        );
+        // 正常文件不能带 localError（「没配置」与「坏了」是两件事）
+        std::fs::write(index_path(), "{\"plugins\": []}").expect("写空目录");
+        let body = runtime.block_on(async { catalog_json(None).await });
+        assert!(
+            body.get("localError").is_none(),
+            "能解析的索引不该报 localError：{body}"
+        );
+    }
+
+    #[test]
+    fn local_index_parse_error_is_reported_not_swallowed() {
+        // 纯函数一层：坏 JSON / 缺 plugins 都要给出可展示的原因（`localError` 的
+        // 文本就是它），合法（含空目录）则不能报错。
+        let broken = parse_catalog_checked("{ this is not json", "目录索引", CatalogSource::Local, None)
+            .expect_err("坏 JSON 必须报错而不是静默变成空目录");
+        assert!(broken.contains("目录索引"), "错误要指出是哪一份文件：{broken}");
+        assert!(broken.contains("不是合法 JSON"), "错误要指出坏在 JSON：{broken}");
+
+        let wrong_shape = parse_catalog_checked("{\"plugins\": 42}", "目录索引", CatalogSource::Local, None)
+            .expect_err("plugins 不是数组必须报错");
+        assert!(
+            wrong_shape.contains("plugins"),
+            "错误要指出缺 plugins 数组：{wrong_shape}"
+        );
+
+        let empty = parse_catalog_checked("{\"plugins\": []}", "目录索引", CatalogSource::Local, None)
+            .expect("空目录是合法结果，不是错误");
+        assert!(empty.is_empty(), "空目录不该冒出条目");
     }
 
     #[test]
@@ -2724,7 +2908,7 @@ mod tests {
 
         let runtime = crate::test_support::runtime();
         let detail = runtime
-            .block_on(async { detail_json(id).await })
+            .block_on(async { detail_json(id, None).await })
             .expect("目录里有条目，详情应可读");
 
         assert_eq!(detail["installed"], json!(false));
@@ -2750,7 +2934,7 @@ mod tests {
             .expect("多报应允许安装");
 
         let detail = runtime
-            .block_on(async { detail_json(id).await })
+            .block_on(async { detail_json(id, None).await })
             .expect("装完之后详情应可读");
 
         assert_eq!(detail["installed"], json!(true));
@@ -2776,7 +2960,7 @@ mod tests {
             .expect("破坏包内清单");
 
         let detail = runtime
-            .block_on(async { detail_json(id).await })
+            .block_on(async { detail_json(id, None).await })
             .expect("详情本身仍应可读");
 
         assert_eq!(detail["permissions"], json!([]), "读不到时给空数组");
@@ -2825,7 +3009,7 @@ mod tests {
         );
         // 详情也走同一份目录：否则列表点得进去、详情却 404。
         assert!(
-            runtime.block_on(async { detail_json("example-echo-live").await }).is_ok(),
+            runtime.block_on(async { detail_json("example-echo-live", None).await }).is_ok(),
             "内置条目的详情应可读"
         );
     }
@@ -4442,7 +4626,7 @@ mod tests {
         // 列表条目的构造就是 `item_json`，这里拿目录条目 + 真实的注册表 /
         // 真实的 `task_plugins` 表把这条 JSON 造出来断言。
         let packs = super::super::list_packs();
-        let item = item_json(&entry, &packs, &TaskPlugins::snapshot());
+        let item = item_json(&entry, &packs, &TaskPlugins::snapshot(), &RollbackPoints::default());
         assert_eq!(item["id"], json!("usage-digest"));
         assert_eq!(
             item["installed"],
@@ -4489,8 +4673,8 @@ mod tests {
 
         let packs = super::super::list_packs();
         let tasks = TaskPlugins::snapshot();
-        let list = item_json(&entry, &packs, &tasks);
-        let detail = detail_body(&entry, &packs, &tasks);
+        let list = item_json(&entry, &packs, &tasks, &RollbackPoints::default());
+        let detail = detail_body(&entry, &packs, &tasks, &RollbackPoints::default());
         assert_eq!(
             installed_triplet(&list),
             installed_triplet(&detail),
@@ -4528,7 +4712,7 @@ mod tests {
             })
             .expect("用量日报必须能被商店装上");
 
-        let before = item_json(&entry, &super::super::list_packs(), &TaskPlugins::snapshot());
+        let before = item_json(&entry, &super::super::list_packs(), &TaskPlugins::snapshot(), &RollbackPoints::default());
         assert_eq!(
             installed_triplet(&before),
             (true, "1.0.0".to_string(), false),
@@ -4540,18 +4724,85 @@ mod tests {
             .expect("商店必须能卸载定时脚本包");
 
         let packs = super::super::list_packs();
-        let after = item_json(&entry, &packs, &TaskPlugins::snapshot());
+        let after = item_json(&entry, &packs, &TaskPlugins::snapshot(), &RollbackPoints::default());
         assert_eq!(
             installed_triplet(&after),
             (false, String::new(), false),
             "卸载后列表必须回到未安装：{after}"
         );
         // 详情同口径：卸载后也不能还挂着「已安装 1.0.0」
-        let detail = detail_body(&entry, &packs, &TaskPlugins::snapshot());
+        let detail = detail_body(&entry, &packs, &TaskPlugins::snapshot(), &RollbackPoints::default());
         assert_eq!(
             installed_triplet(&detail),
             installed_triplet(&after),
             "卸载后列表与详情都要说未安装：list={after} detail={detail}"
+        );
+    }
+
+    // ── ⑩ 回滚点 → `canRollback`（D9：没有回滚点时按钮不该亮着撞 409）
+
+    #[test]
+    fn can_rollback_follows_the_install_record() {
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("plugin-store-rollback-flag");
+        // 没有安装记录 = 没有回滚点（未装过 / 刚卸载）
+        assert!(!RollbackPoints::one(Some(&db), "demo").has("demo"), "没有记录就没有回滚点");
+        // 首装：`previous_version` 为空 → 仍然没有回滚点
+        save_record(
+            Some(&db),
+            &InstallRecord {
+                id: "demo".into(),
+                version: "1.0.0".into(),
+                source: "remote".into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !RollbackPoints::one(Some(&db), "demo").has("demo"),
+            "首装没有上一版，不能点亮回滚"
+        );
+        // 从 0.9.0 更新上来 → 有回滚点
+        save_record(
+            Some(&db),
+            &InstallRecord {
+                id: "demo".into(),
+                version: "1.0.0".into(),
+                previous_version: "0.9.0".into(),
+                source: "remote".into(),
+                ..Default::default()
+            },
+        );
+        assert!(RollbackPoints::one(Some(&db), "demo").has("demo"), "有回滚点必须认出来");
+        assert!(
+            RollbackPoints::snapshot(Some(&db)).has("demo"),
+            "目录列表用的全表快照要与详情同口径"
+        );
+        // 库不可用 → 解不出回滚点（不能凭空说有）
+        assert!(!RollbackPoints::one(None, "demo").has("demo"), "库不可用时不能假装有回滚点");
+
+        // 接口字段：未安装的条目一律 `canRollback=false`（列表与详情同一判据）
+        let entry = CatalogEntry {
+            id: "demo".into(),
+            name: "demo".into(),
+            version: "1.0.0".into(),
+            summary: String::new(),
+            readme: String::new(),
+            archive: "archives/demo/1.0.0.zip".into(),
+            sha256: "0".repeat(64),
+            signature: None,
+            permissions: Vec::new(),
+            source: CatalogSource::Local,
+        };
+        let body = detail_body(
+            &entry,
+            &[],
+            &TaskPlugins(Vec::new()),
+            &RollbackPoints::one(Some(&db), "demo"),
+        );
+        assert_eq!(body["installed"], json!(false), "这条 fabricate 的条目没有装过：{body}");
+        assert_eq!(
+            body["canRollback"],
+            json!(false),
+            "未安装的条目不能点亮回滚：{body}"
         );
     }
 }
