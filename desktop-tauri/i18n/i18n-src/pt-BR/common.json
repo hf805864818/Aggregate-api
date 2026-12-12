@@ -302,6 +302,7 @@
   "即将就绪": "Quase pronto",
   "卸载": "Desinstalar",
   "卸载「{name}」失败：{reason}": "Falha ao desinstalar \"{name}\": {reason}",
+  "回滚「{name}」失败：{reason}": "Falha ao reverter \"{name}\": {reason}",
   "卸载中…": "Desinstalando…",
   "卸载插件": "Desinstalar plugin",
   "卸载插件包": "Desinstalar pacote de plugin",

@@ -92,7 +92,10 @@ impl Host {
             let error_rules = super::super::error_rules::parse(&value);
             let usage_policies = super::super::usage_policy::parse(&value);
             super::desktop_launch::validate_metadata(&runtime.shared.options, &value)?;
-            let providers: Vec<proto::ProviderInfo> = serde_json::from_value(value).map_err(|_| "Wasm 握手返回无效提供商信息")?;
+            // INIT 的回包必须是一家的 provider 列表。这里说不清时，用户看到的
+            // 是「插件 init 返回的不是合法的 provider 列表」，而不是笼统的无效消息。
+            let providers: Vec<proto::ProviderInfo> = serde_json::from_value(value)
+                .map_err(|error| format!("插件 init 返回的不是合法的 provider 列表：{error}"))?;
             if providers.len() != 1 || providers[0].id.as_str() != runtime.shared.options.provider {
                 return Err("Wasm 提供商身份与安装清单不一致".to_string());
             }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { t } from '../core/i18n'
 import {
+  describePluginStoreActionError,
   describePluginStoreError,
   fetchPluginCatalogSnapshot,
   fetchPluginDetail,
@@ -12,6 +13,7 @@ import {
   rollbackPlugin,
   uninstallPlugin,
   updatePlugin,
+  type PluginStoreAction,
   type PluginStoreDetail,
   type PluginStoreFailure,
   type PluginStoreItem,
@@ -64,7 +66,8 @@ const PERMISSION_PROBE_LIMIT = 24
 /** 补读并发的详情请求数。 */
 const PERMISSION_PROBE_CONCURRENCY = 3
 
-type ActionKind = 'install' | 'update' | 'rollback' | 'uninstall'
+/** 写操作的类型与数据层同一份定义（少一处会漂的枚举）。 */
+type ActionKind = PluginStoreAction
 
 type BusyState = { id: string; kind: ActionKind } | null
 
@@ -308,7 +311,10 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       }
     } catch (error) {
       if (isAbort(error)) return
-      const failure = describePluginStoreError(error)
+      // 动作失败要说清「哪一步、哪个插件、为什么」：网关把「激活失败并回滚」也报
+      // 400，用通用 4xx 文案（「无法接受这次请求，请刷新后重试」）会把人引到刷新上，
+      // 而真实原因（例如包没导出 `a2a_abi_version`）只写在下面那行详情里。
+      const failure = describePluginStoreActionError(error, kind, item.name || item.id)
       setActionError(failure)
       store.toast(failure.message, 'danger')
     } finally {

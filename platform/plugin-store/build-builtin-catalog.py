@@ -17,44 +17,13 @@ PACKS = os.path.join(ROOT, "platform", "plugin-store", "packs")
 TARGET = os.path.join(ROOT, "desktop-tauri", "src-tauri", "server", "assets", "plugin-store", "index.json")
 
 ENTRIES = [
-    {
-        "id": "example-hello",
-        "name": "示例 · Hello",
-        "version": "0.1.0",
-        "zip": "example-hello-0.1.0.zip",
-        "permissions": [],
-        "summary": "示例条目：链路验证用，归档内置在程序里（不联网也能装）；包里的 wasm 是空模块，激活会失败并回滚。",
-        "readme": (
-            "# 示例 · Hello\n\n"
-            "这是**内置目录**里的链路验证条目。归档（zip）编进了程序二进制，"
-            "所以「点安装」不需要联网、也不需要你先把文件拷进商店目录。\n\n"
-            "它验证的是：内置/远端归档 → sha256 校验 → 解包 → 权限对账 → 起宿主做 INIT 握手。\n\n"
-            "## 它会失败（这是设计）\n\n"
-            "包里的 `plugin.wasm` 是 8 字节空模块，没有导出 "
-            "`memory` / `a2a_abi_version` / `a2a_alloc` / `a2a_call`，"
-            "宿主握手必然失败，安装事务回滚 —— 界面会显示明确的失败原因。\n\n"
-            "想看「装上并激活成功」的那一个，用同目录里的 `example-echo-live`。\n\n"
-            "- 包内文件：`pack.json`、`wasm.json`、`plugin.wasm`\n"
-            "- 能力声明：无（`requires: []`）；签名：无（界面标「未验证」）"
-        ),
-    },
-    {
-        "id": "example-echo",
-        "name": "示例 · Echo",
-        "version": "0.2.1",
-        "zip": "example-echo-0.2.1.zip",
-        "permissions": ["clock.v1"],
-        "summary": "示例条目：链路验证用，多声明一项宿主能力（clock.v1）验证「目录权限必须覆盖包内能力」；同样是空模块，激活失败回滚。",
-        "readme": (
-            "# 示例 · Echo\n\n"
-            "第二个链路验证条目：`wasm.json` 声明了 `clock.v1`，因此目录条目的 "
-            "`permissions` 必须包含它 —— 商店只允许「目录多报」，不允许「包内有能力但目录没写」。"
-            "少报会在解包之后、落盘之前被拒绝。\n\n"
-            "归档同样内置在程序里；和 Hello 一样**不是功能插件**：`plugin.wasm` 是空模块，"
-            "激活阶段的 INIT 握手会失败，安装事务回滚。\n\n"
-            "- 能力声明：`clock.v1`（`origins: []`，不联网）；签名：无"
-        ),
-    },
+# 目录里只放「点得动、装得上、跑得起来」的条目 —— 商店不是链路验证台。
+#
+# `example-hello` / `example-echo` 是空 wasm 的链路验证包：归档（zip）与
+# `README.md` §7 的说明都还留在仓库里，但**不再随目录分发**。它们的
+# `plugin.wasm` 是 8 字节空模块，点安装必然在激活阶段失败并回滚 —— 摆在
+# 默认目录里就是两个坑。要复验安装链路，用同目录的 `example-echo-live`
+# （真 wasm，INIT 能过）。
     {
         "id": "example-echo-live",
         "name": "示例 · Echo Live（真模块）",

@@ -2470,15 +2470,24 @@ mod tests {
         let entries = runtime.block_on(async { catalog().await }).entries;
 
         assert!(!entries.is_empty(), "缺 index.json 时应回落到内置目录，而不是空列表");
+        // 内置目录只放「点了能装上、装完能跑」的条目：空 wasm 的链路验证包
+        // （example-hello / example-echo）已从目录撤下，只剩真模块与定时任务插件。
         assert!(
-            entries.iter().any(|entry| entry.id == "example-hello"),
-            "内置目录要有 example-hello：{:?}",
+            entries.iter().any(|entry| entry.id == "example-echo-live"),
+            "内置目录要有 example-echo-live（真模块）：{:?}",
             entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>()
         );
         assert!(
-            entries.iter().any(|entry| entry.id == "example-echo"),
-            "内置目录要有 example-echo"
+            entries.iter().any(|entry| entry.id == "key-expiry-watch"),
+            "内置目录要有 key-expiry-watch（定时任务插件）"
         );
+        // 撤回的两条不能再回来：它们的 wasm 是空模块，点安装必然失败并回滚。
+        for retired in ["example-hello", "example-echo"] {
+            assert!(
+                !entries.iter().any(|entry| entry.id == retired),
+                "内置目录不该再分发注定装不上的 {retired}"
+            );
+        }
         // 回落出来的条目必须标 builtin：界面据此画「内置」角标，用户才知道没装来源。
         assert!(
             entries.iter().all(|entry| entry.source == CatalogSource::Builtin),
@@ -2486,7 +2495,7 @@ mod tests {
         );
         // 详情也走同一份目录：否则列表点得进去、详情却 404。
         assert!(
-            runtime.block_on(async { detail_json("example-hello").await }).is_ok(),
+            runtime.block_on(async { detail_json("example-echo-live").await }).is_ok(),
             "内置条目的详情应可读"
         );
     }
@@ -2512,8 +2521,8 @@ mod tests {
 
         assert_eq!(
             entries.len(),
-            4,
-            "内置目录：三条 wasm 链路验证示例 + 一条真能干活的定时任务插件（key-expiry-watch）"
+            2,
+            "内置目录只留「能装能跑」的两条：example-echo-live（真 wasm）+ key-expiry-watch（定时任务插件）"
         );
         let mut ids = BTreeSet::new();
         for entry in &entries {
@@ -2545,8 +2554,8 @@ mod tests {
                 "内置目录的每一条都必须有内置副本，否则不联网时装不上：{}",
                 entry.archive
             );
-            // 三条 `example-*` 是链路验证包，summary 都写明了「示例条目」；
-            // `key-expiry-watch` 是第一个真能干活的条目，不套「示例」的措辞 ——
+            // 剩下的 `example-echo-live` 是链路验证包，summary 写明了「示例条目」；
+            // `key-expiry-watch` 是真能干活的条目，不套「示例」的措辞 ——
             // 反而要钉住它是「定时任务插件」，否则用户在商店里分不出这两类。
             if entry.id.starts_with("example-") {
                 assert!(

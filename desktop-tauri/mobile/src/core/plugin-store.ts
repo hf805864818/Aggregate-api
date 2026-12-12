@@ -103,6 +103,16 @@ export type PluginStoreErrorKind =
   | 'auth'
   | 'network'
   | 'unknown'
+  /**
+   * 安装 / 更新 / 回滚 / 卸载这一步本身失败（`describePluginStoreActionError` 产出）。
+   *
+   * ── 为什么单独一族 ──────────────────────────────────────────
+   * 网关把「激活失败并回滚」也报 400（`api/plugin_store.rs` 的 `management_error(400,
+   * …)`），于是点「安装」失败时顶部红条显示的是通用 4xx 文案「插件商店无法接受这次
+   * 请求，请刷新后重试」—— 用户以为是自己刷新姿势不对，而真实原因（包没导出
+   * `a2a_abi_version`）只写在下面那行详情里。这一族把「哪一步、哪个插件」提到标题上。
+   */
+  | 'action-failed'
 
 export type PluginStoreFailure = {
   kind: PluginStoreErrorKind
@@ -119,6 +129,91 @@ export type PluginStoreFailure = {
    * 界面据此显示「去登录」，而不是只甩一句「没有权限」。
    */
   needsLogin: boolean
+}
+
+/**
+ * 商店里的一次写操作。四个动作的失败要分别说清「哪一步、哪个插件」，
+ * 所以错误描述入口按动作分派（见 `describePluginStoreActionError`）。
+ */
+export type PluginStoreAction = 'install' | 'update' | 'rollback' | 'uninstall'
+
+/** 红条标题里那一句原因摘要的上限：够看出是「缺导出」还是「ABI 不符」，又不至于占满屏。 */
+const ACTION_REASON_LIMIT = 96
+
+/**
+ * 服端原文压成一行摘要（红条标题用）。
+ *
+ * 全文仍然放在 `failure.detail` 里，由详情红块原样显示 —— 摘要只负责让用户
+ * 在第一行就知道「是哪一步、因为什么」，不必先去读下面那行。
+ */
+function actionReason(detail: string): string {
+  const line =
+    detail
+      .split(/[\r\n]+/)
+      .map(part => part.trim())
+      .find(Boolean) ?? ''
+  return line.length > ACTION_REASON_LIMIT ? `${line.slice(0, ACTION_REASON_LIMIT)}…` : line
+}
+
+/** 动作 → 文案键（字面量：i18n 扫描器只认字面量首参）。 */
+function actionFailureKey(action: PluginStoreAction): string {
+  switch (action) {
+    case 'install':
+      return '安装「{name}」失败：{reason}'
+    case 'update':
+      return '更新「{name}」失败：{reason}'
+    case 'rollback':
+      return '回滚「{name}」失败：{reason}'
+    default:
+      return '卸载「{name}」失败：{reason}'
+  }
+}
+
+function actionFailureText(action: PluginStoreAction, name: string, reason: string): string {
+  switch (action) {
+    case 'install':
+      return t('安装「{name}」失败：{reason}', { name, reason })
+    case 'update':
+      return t('更新「{name}」失败：{reason}', { name, reason })
+    case 'rollback':
+      return t('回滚「{name}」失败：{reason}', { name, reason })
+    default:
+      return t('卸载「{name}」失败：{reason}', { name, reason })
+  }
+}
+
+/**
+ * 安装 / 更新 / 回滚 / 卸载的失败 → 红条文案。
+ *
+ * ── 与 `describePluginStoreError` 的分工 ────────────────────────
+ * 通用入口按状态码归族，用来描述「这一次请求怎么了」；这个入口再叠一层语境：
+ * 是**哪个动作**、**哪个插件**、**服务端说了什么原因**。四类仍然原样返回：
+ *   · 401 / 403：鉴权问题，原文与「去登录」按钮已经说明白；
+ *   · 404：插件不在目录里，用户要做的是刷新列表；
+ *   · 没有服务端原文（网络断了 / 超时）：`network` 那句已经够具体。
+ * 其余（含网关用 400 报上来的「激活失败并回滚」）一律换成
+ * 「安装「X」失败：<原因摘要>」，全文继续走 `detail`。
+ */
+export function describePluginStoreActionError(
+  error: unknown,
+  action: PluginStoreAction,
+  name: string,
+): PluginStoreFailure {
+  const failure = describePluginStoreError(error)
+  if (
+    failure.kind === 'auth' ||
+    failure.kind === 'forbidden' ||
+    failure.kind === 'not-found' ||
+    !failure.detail
+  ) {
+    return failure
+  }
+  return {
+    ...failure,
+    kind: 'action-failed',
+    messageKey: actionFailureKey(action),
+    message: actionFailureText(action, name.trim() || failure.detail, actionReason(failure.detail)),
+  }
 }
 
 /* ─── 写权限：面板会话 or role=admin 的 Key ─────────────── */
@@ -235,6 +330,9 @@ export const PLUGIN_STORE_ERROR_KEYS: Record<PluginStoreErrorKind, string> = {
   auth: '网关登录状态已失效，请重新登录',
   network: '无法连接网关，请检查服务器地址',
   unknown: '插件操作失败，请稍后重试',
+  // 这一族由 `describePluginStoreActionError` 按动作拼出「安装「X」失败：<原因>」，
+  // 表里这条只是退路（与服务端没给原因时的 default 分支同值）。
+  'action-failed': '插件操作失败，请稍后重试',
 }
 
 /**
@@ -283,6 +381,10 @@ export function pluginStoreErrorText(kind: PluginStoreErrorKind, detail = ''): s
       return t('网关登录状态已失效，请重新登录')
     case 'network':
       return t('无法连接网关，请检查服务器地址')
+    case 'action-failed':
+      // 正常路径下标题已由 `describePluginStoreActionError` 填好；这里只服务
+      // 「拿到这一族但没拿到具体文案」的调用方（例如以后新增的动作忘了拼标题）。
+      return t('插件操作失败，请稍后重试')
     default:
       return t('插件操作失败，请稍后重试')
   }

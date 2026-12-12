@@ -43,12 +43,17 @@
 ├── index.json                     # 本地目录索引（可选：不放就走远端 / 内置）
 ├── remote.json                    # 远端源配置（可选，见 §11）
 ├── packs/                         # 本地示例归档（archive 指向这里）
-│   ├── example-hello-0.1.0.zip
-│   ├── example-echo-0.2.1.zip
-│   └── example-echo-live-0.1.0.zip   # 真模块，装完能激活（见 §7.1）
+│   ├── example-echo-live-0.1.0.zip   # 真模块，装完能激活（见 §7.1）
+│   ├── example-hello-0.1.0.zip       # 链路验证包（空模块）：**不在目录里**，见下
+│   └── example-echo-0.2.1.zip        # 链路验证包（空模块）：**不在目录里**，见下
 └── archives/                      # 网关安装时写入的回滚缓存
     └── <id>/<version>.zip
 ```
+
+`example-hello` / `example-echo` 的 zip **仍然留在仓库里**（`packs/` 下，§7 有说明），
+但**不再随任何一份目录分发**：它们的 `plugin.wasm` 是 8 字节空模块，点安装必然在
+激活阶段失败并回滚。商店只列「点了能装上、装完能跑」的条目 —— 把注定失败的包摆在
+默认目录里，用户看到的就是两个坑。要复验安装链路，用 `example-echo-live`。
 
 同一份 `index.json` 在本仓库里有两处形态，别混：
 
@@ -253,6 +258,11 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 `example/packs/*.zip` 里的 `plugin.wasm` 是 **8 字节的空模块**
 （`\0asm` + version，与仓库自带单测 `store.rs::pack_zip` 用的字节完全一致）。
 
+> **它们已经不在目录里（2026-12）。** `example-hello` / `example-echo` 两条已从
+> `platform/plugin-store/index.json` 与内置目录（`server/assets/plugin-store/index.json`）
+> 撤下；zip 与本节说明保留，供链路复验与文档引用。原因很直白：点它们必然失败并回滚，
+> 摆在默认目录里等于给用户两个坑。要演示「装完能激活」，用 §7.1 的 `example-echo-live`。
+
 - ✅ **能**：目录解析（`catalog` / `detail`）、`sha256` 校验、zip 解包、清单校验、协议/ABI 校验、
   权限对账 —— 这些都在安装前的 `packages::prepare` 里跑，示例包全部通过。
 - ❌ **不能**：真正点「安装」时，网关会在激活阶段起宿主并做一次 INIT 握手
@@ -260,13 +270,15 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
   `memory` / `a2a_abi_version` / `a2a_alloc` / `a2a_call`（`wasm/runtime.rs`），
   空模块一个都没有，握手必失败 → `start_install` 报错 → `transaction.rollback()`
   把这一版撤掉。所以它是**解析与安装前链路的样例**，不是功能插件。
+  失败文案会点名缺的符号（`plugin_missing_export`），不再折成
+  「超过资源限制或返回了无效消息」。
 - 想要装完能跑的包：用 `agent2api-wasm-sdk` 编出真模块替换 `plugin.wasm`，其余字段照抄。
 
 这也是为什么两个示例都**不签名**：它演示的是目录格式，不是发布流程。
 
 ### 7.1 `example-echo-live`：装上就能**激活**的那一个
 
-上面那个缺口（装得上、激活必失败）现在有一条反例：根级目录里的第三条
+上面那个缺口（装得上、激活必失败）现在有一条反例：根级目录里的
 `example-echo-live`，包里的 `plugin.wasm` 是**真模块**，不是空模块。
 
 **它是谁**：一个 provider，id `echo-live`，label `Echo Live`，
@@ -392,7 +404,7 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 | 报「签名校验未通过」 | `index.json` 写了 `signature` 但包里没签或签的不是这把钥匙（§5）；本地自建包留空即可 |
 | 报「目录里的权限声明少于包内实际能力」 | `wasm.json` 的 `requires` 有某项没写进目录 `permissions` |
 | 报「插件包要求协议版本 N，而当前网关是 M」 | `pack.json.protocol` 与网关版本不匹配 |
-| 安装到一半失败并回滚 | 激活阶段（启动宿主 / 实例化 wasm）失败；`example-hello` / `example-echo` 的空模块必然命中（见 §7）。`example-echo-live` 是真模块，若它也在这一步失败，说明是宿主/ABI 侧的问题而不是包的问题 —— 先跑 `verify-wasm-plugin.mjs` 排除模块，再看网关日志的 `Wasm …` 文案 |
+| 安装到一半失败并回滚 | 激活阶段（启动宿主 / 实例化 wasm）失败。看失败文案的 code：`plugin_missing_export`＝包的 `plugin.wasm` 没导出 `memory` / `a2a_abi_version` / `a2a_alloc` / `a2a_call`（空模块的链路验证包就是这样，见 §7）；`plugin_abi_mismatch`＝插件 ABI 版本与宿主不符；`plugin_invalid_reply`＝回包不是合法 JSON / 不是 provider 列表；`plugin_instantiate_failed`＝模块起不来。`example-echo-live` 是真模块，若它也在这一步失败，先跑 `verify-wasm-plugin.mjs` 排除模块，再看网关日志的 `Wasm …` 文案 |
 
 ---
 
@@ -407,15 +419,16 @@ certutil -hashfile packs\example-hello-0.1.0.zip SHA256          # cmd
 为了让手机第一次打开商店不是空白/报错，网关内置了一份目录
 （`desktop-tauri/src-tauri/server/assets/plugin-store/index.json`）：
 
-- `{store_dir}/index.json` **不存在** → 返回内置目录，列表里能看到 `example-hello` /
-  `example-echo` 两条**示例条目**，`readme` 里写着「把包放到 `packs/` 才能装」；
-- 内置条目的 `archive` 指向 `{store_dir}/packs/…zip`，**仓库不附带这两个 zip 到这个目录**。
-  所以点「安装」会明确失败 —— 这是有意的：内置目录只负责「讲清怎么装」，不伪造可安装的包；
+- `{store_dir}/index.json` **不存在** → 返回内置目录，列表里能看到 `example-echo-live`
+  （真 wasm）与 `key-expiry-watch`（定时任务插件）两条**能装上、能跑**的条目；
+  空 wasm 的 `example-hello` / `example-echo` 已从目录撤下（见 §7），zip 仍留在
+  `platform/plugin-store/packs/` 供链路复验；
+- 内置条目的 `archive` 指向 `packs/…zip`，归档**字节编进程序**（`plugin_host/bundled.rs`），
+  所以不联网也能装上，取到的字节仍要过目录 `sha256`；
 - `index.json` **存在但 `plugins: []`** → 如实返回空列表，**不会**被内置目录替换
   （那是用户明确写了「没有插件」）；
-- 想真的装示例：把 `platform/plugin-store/example/packs/*.zip` 放进
-  `{store_dir}/packs/`，刷新商店，`sha256` 与内置条目一致，点「安装」就能走完校验链路
-  （示例包是空模块，激活阶段仍会失败，见 §7）。
+- 想真的装示例：把 `platform/plugin-store/packs/*.zip` 放进
+  `{store_dir}/packs/`，刷新商店，`sha256` 与内置条目一致，点「安装」就能走完校验链路。
 
 内置条目在界面上与真实条目同形（`source: local`），区别只在 `readme` 与「归档不存在」。
 
@@ -662,14 +675,16 @@ export AGENT2API_PLUGIN_STORE_REMOTE=https://registry.example.com/plugin-store/i
 `platform/plugin-store/index.json`（**根级**，与 `example/index.json` 不是一个东西）
 就是默认远端源指向的文件，条目指向 `platform/plugin-store/packs/*.zip` 的 raw 地址。
 
-三条条目分两类：
+两条条目，都是「点得动、装得上、跑得起来」：
 
-- `example-hello` / `example-echo`：`plugin.wasm` 是 8 字节空模块，安装会在激活阶段的
-  INIT 握手处失败并回滚（详见 [§7](#7-已知限制示例包能做什么不能做什么)）。
-  「点安装 → 下载 → sha256 校验 → 解包 → 权限对账 → 报告明确的失败原因」这条链是通的。
 - `example-echo-live`：真模块，**装完能激活**（详见 [§7.1](#71-example-echo-live装上就能激活的那一个)）。
   它仍然不是功能插件（`chat: false`，只应 `init` 与 `ping`），但「装上 → 实例化 →
   INIT 握手 → 宿主调用拿回合法回包」这一段有端到端证据。
+- `key-expiry-watch`：`target: task-script` 的定时任务插件，装完在「定时任务」页配 cron
+  真跑（详见 §12）。
+
+`example-hello` / `example-echo` 已从这份目录撤下（见 §7）：空 wasm 的包点安装必然在
+激活阶段失败并回滚，留在默认目录里就是两个坑。zip 与说明仍保留，供链路复验。
 
 要装完真能跑业务，得用插件 SDK 编出真模块替换 `plugin.wasm`。
 
