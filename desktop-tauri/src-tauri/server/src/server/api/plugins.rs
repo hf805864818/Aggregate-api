@@ -394,11 +394,37 @@ pub async fn set_provider(headers: HeaderMap, body: Bytes) -> Response {
     }).await
 }
 
-pub async fn check_update() -> Response {
+/// GET /api/plugins/update —— 查更新。
+///
+/// ── 只读身份只读缓存（D4）────────────────────────────────────
+/// 这条 GET 会给「官网目录」与「第三方目录」各发一轮出站刷新。`role=user` 的
+/// 只读 Key 仍在读豁免里（手机端插件商店要显示有没有更新），但**不能**借一次
+/// GET 让宿主持续出网：它拿到的永远是缓存快照，强制刷新只由写身份（面板 /
+/// 本机壳会话、`role=admin` 的 Key）触发。
+pub async fn check_update(headers: HeaderMap) -> Response {
+    if !may_refresh_catalog(&headers) {
+        return ok_json(cached_updates());
+    }
     let (official_res, _) = tokio::join!(
         plugin_host::catalog::refresh(true),
         plugin_host::third_party::catalog::refresh_all(true),
     );
+    let mut result = cached_updates();
+    if let Err(error) = official_res {
+        result["error"] = json!(true);
+        result["reason"] = json!(error);
+    }
+    ok_json(result)
+}
+
+/// 当前请求有没有「触发出站刷新」的写身份。判据复用 `plugin_store::write_gate`
+/// —— 与插件写入口同一份角色表，不另写一套（各写一份迟早会漂）。
+fn may_refresh_catalog(headers: &HeaderMap) -> bool {
+    super::plugin_store::write_gate(headers).is_ok()
+}
+
+/// 只读缓存快照：官网目录的更新表 + 第三方目录覆盖，不发任何出站请求。
+fn cached_updates() -> Value {
     let mut result = plugin_host::catalog::updates();
     let packs = plugin_host::list_packs();
     let states = crate::server::core::task_state::read_all().unwrap_or_default();
@@ -412,11 +438,7 @@ pub async fn check_update() -> Response {
             }
         }
     }
-    if let Err(error) = official_res {
-        result["error"] = json!(true);
-        result["reason"] = json!(error);
-    }
-    ok_json(result)
+    result
 }
 
 pub async fn run_update(headers: HeaderMap, body: Bytes) -> Response {

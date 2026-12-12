@@ -218,6 +218,118 @@ async fn retired_provider_login() -> Response {
     errors::management_error(410, "请从添加账号页面选择当前提供商声明的登录方式；旧版默认登录入口已停止支持。")
 }
 
+/// `/api/plugins*` 子路由 —— 提供商插件的**全部**入口都注册在这里。
+///
+/// ── 为什么单独一个 Router（D2 / D7）──────────────────────────
+/// 这条前缀下的写路由分散在九个模块里（`api::plugins` / `plugin_tasks` /
+/// `plugin_helpers` / `plugin_desktop_launch` / `plugin_desktop_import` /
+/// `plugin_permissions` / `runtime_capacity` / `plugin_provider_settings` /
+/// `plugin_third_party`），但过去只有 `api::plugins` 的 14 个处理器在入口判了
+/// 写身份，其余写路由仅靠「方法 ≠ GET」这一层中间件间接保护：任一条被改成
+/// GET，或有人再给前缀放宽只读豁免，`role=user` 的 Key 就能装插件、改插件源。
+///
+/// 把整棵前缀收进一个 Router 后，[`with_plugin_write_gate`] 一次罩住里面已
+/// 注册的每一条 —— 新增插件写路由不必再想起加闸门。注册表与原先
+/// `panel_router_inner` 里逐条登记的完全一致，只是搬了个位置。
+fn plugin_routes() -> Router<ServerState> {
+    Router::new()
+        .route("/api/plugins", get(api::plugins::list))
+        .route("/api/plugins/startup", get(api::plugins::startup))
+        .route("/api/plugins/tasks", get(api::plugin_tasks::list).patch(api::plugin_tasks::configure))
+        .route("/api/plugins/tasks/run", post(api::plugin_tasks::run))
+        .route("/api/plugins/helpers", get(api::plugin_helpers::list).patch(api::plugin_helpers::configure))
+        .route("/api/plugins/desktop-launch/pending", get(api::plugin_desktop_launch::pending))
+        .route("/api/plugins/desktop-launch/recovery-prepare", post(api::plugin_desktop_launch::recovery_prepare))
+        .route("/api/plugins/desktop-launch/prepare", post(api::plugin_desktop_launch::prepare))
+        .route("/api/plugins/desktop-launch/confirm", post(api::plugin_desktop_launch::confirm))
+        .route("/api/plugins/desktop-launch/status", get(api::plugin_desktop_launch::status))
+        .route("/api/plugins/desktop-launch/cancel", post(api::plugin_desktop_launch::cancel))
+        .route("/api/plugins/desktop-launch/retry-start", post(api::plugin_desktop_launch::retry_start))
+        .route("/api/plugins/desktop-launch/restore", post(api::plugin_desktop_launch::restore))
+        .route("/api/plugins/desktop-launch/settings", post(api::plugin_desktop_launch::settings).patch(api::plugin_desktop_launch::configure))
+        .route("/api/plugins/desktop-launch/remote-spec", post(api::plugin_desktop_launch::remote_spec))
+        .route("/api/plugins/desktop-launch/remote-check", post(api::plugin_desktop_launch::remote_check))
+        .route("/api/plugins/desktop-launch/remote-prepare", post(api::plugin_desktop_launch::remote_prepare))
+        .route("/api/plugins/desktop-import/chatglm/prepare", post(api::plugin_desktop_import::prepare))
+        .route("/api/plugins/desktop-import/chatglm/confirm", post(api::plugin_desktop_import::confirm))
+        .route("/api/plugins/desktop-import/chatglm/cancel", post(api::plugin_desktop_import::cancel))
+        .route("/api/plugins/desktop-import/chatglm/status", get(api::plugin_desktop_import::status))
+        .route("/api/plugins/permissions", get(api::plugin_permissions::list).patch(api::plugin_permissions::configure))
+        .route("/api/plugins/settings", get(api::plugins::settings).patch(api::plugins::save_settings))
+        .route("/api/plugins/capacity", get(api::runtime_capacity::get).patch(api::runtime_capacity::save))
+        .route("/api/plugins/provider-settings", get(api::plugin_provider_settings::list).patch(api::plugin_provider_settings::configure))
+        .route("/api/plugins/provider-settings/upstream-sync", post(api::plugin_provider_settings::sync_upstream))
+        .route("/api/plugins/progress", get(api::plugins::progress))
+        .route("/api/plugins/scripts/install", post(api::plugins::install_script))
+        .route("/api/plugins/scripts/change", post(api::plugins::change_script))
+        .route("/api/plugins/scripts/settings", post(api::plugins::script_settings))
+        .route(
+            "/api/plugins/scripts/runtime",
+            get(api::plugins::script_runtime).post(api::plugins::save_script_runtime),
+        )
+        .route("/api/plugins/scripts/runtime/test", post(api::plugins::test_script_runtime))
+        .route("/api/plugins/scripts/prompts", post(api::plugins::script_prompts))
+        .route("/api/plugins/scripts/check", get(api::plugins::check_script_updates))
+        .route("/api/plugins/scripts/catalog/refresh", post(api::plugins::refresh_script_catalog))
+        .route(
+            "/api/plugins/install",
+            post(api::plugins::install).route_layer(axum::extract::DefaultBodyLimit::max(
+                api::plugins::MAX_PACK_UPLOAD_BYTES,
+            )),
+        )
+        .route("/api/plugins/uninstall", post(api::plugins::uninstall))
+        .route("/api/plugins/reload", post(api::plugins::reload))
+        .route("/api/plugins/enable", post(api::plugins::set_enabled))
+        .route("/api/plugins/provider", post(api::plugins::set_provider))
+        // 应用内更新：查插件仓库的最新版 / 一键升级。同样挂 protected ——
+        // 升级会下载并执行新二进制，敏感度与安装同级。
+        .route("/api/plugins/update", get(api::plugins::check_update).post(api::plugins::run_update))
+        // 商店页：查仓库里有什么可装 / 从仓库直接装（不要求已装过包）。
+        // 「安装」同样能 spawn 任意二进制，敏感度与 /api/plugins/install 同级。
+        .route("/api/plugins/release", get(api::plugins::release))
+        .route("/api/plugins/install-from-release", post(api::plugins::install_from_release))
+        .route(
+            "/api/plugins/sources",
+            get(api::plugin_third_party::list_sources)
+                .post(api::plugin_third_party::add_source)
+                .patch(api::plugin_third_party::update_source)
+                .delete(api::plugin_third_party::delete_source),
+        )
+        .route("/api/plugins/sources/refresh", post(api::plugin_third_party::refresh_sources))
+        .route("/api/plugins/third-party/prepare", post(api::plugin_third_party::prepare_install))
+        .route("/api/plugins/third-party/confirm", post(api::plugin_third_party::confirm_install))
+}
+
+/// 给子 Router 罩上写闸门。
+///
+/// `route_layer` 只作用于**本 Router 里已注册的路由**（与 `panel_router_inner`
+/// 里 `setup_guard` 那段注释同一形态），所以合并进 `protected` 之后不会顺手
+/// 罩住 `/api/config`、`/api/keys` 这些前缀。
+fn with_plugin_write_gate<S>(router: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.route_layer(middleware::from_fn(plugin_write_gate))
+}
+
+/// `/api/plugins*` 的写闸门：非 GET / HEAD / OPTIONS 必须带写身份。
+///
+/// 判据与 403 文案都复用 `api::plugin_store::write_gate` —— 手机端把两类插件
+/// 画在同一页，口径不能一份能写一份不能写。这一层与 `api::plugins` 处理器里
+/// 的 `write_denied` **并存**（双保险）：那 14 处照旧在入口再判一次。
+async fn plugin_write_gate(request: Request, next: Next) -> Response {
+    let read = matches!(
+        request.method(),
+        &Method::GET | &Method::HEAD | &Method::OPTIONS
+    );
+    if !read {
+        if let Err(response) = api::plugin_store::write_gate(request.headers()) {
+            return response;
+        }
+    }
+    next.run(request).await
+}
+
 pub fn router(state: ServerState) -> Router {
     // 单端口形态下 /health 由 `gateway_router` 统一登记，避免与 `panel_router`
     // 合并时触发 axum 重复路径 panic；分端口形态下两者各挂一个监听，
@@ -906,10 +1018,10 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 各家 provider 的转发与账号实现都在用户安装的插件里。这些管理接口
         // **全部挂 protected**：装插件等于允许本机跑任意代码，与备份导入同级敏感。
         // 安装的 Bytes 提取器读取最终扩展：局部有限上限后写覆盖外层 32 MiB。
-        .route("/api/plugins", get(api::plugins::list))
-        .route("/api/plugins/startup", get(api::plugins::startup))
-        .route("/api/plugins/tasks", get(api::plugin_tasks::list).patch(api::plugin_tasks::configure))
-        .route("/api/plugins/tasks/run", post(api::plugin_tasks::run))
+        //
+        // 提供商插件本体（`/api/plugins*`）已收进下面 `plugin_routes()` 那个子
+        // Router，写方法由那层的 `plugin_write_gate` 统一罩住（D2）；留在这里的
+        // 是定时任务插件 / 采集插件 / 任务作业，前缀不同、处理器也不同。
         .route("/api/task-plugins", get(api::task_plugins::list).post(api::task_plugins::create))
         .route("/api/task-plugins/import", post(api::task_plugins::import_plugin))
         .route("/api/task-plugins/install-store", post(api::task_plugins::install_store))
@@ -948,67 +1060,6 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
             "/api/task-jobs/{id}/runs",
             get(api::task_jobs::list_runs).delete(api::task_jobs::clear_runs),
         )
-        .route("/api/plugins/helpers", get(api::plugin_helpers::list).patch(api::plugin_helpers::configure))
-        .route("/api/plugins/desktop-launch/pending", get(api::plugin_desktop_launch::pending))
-        .route("/api/plugins/desktop-launch/recovery-prepare", post(api::plugin_desktop_launch::recovery_prepare))
-        .route("/api/plugins/desktop-launch/prepare", post(api::plugin_desktop_launch::prepare))
-        .route("/api/plugins/desktop-launch/confirm", post(api::plugin_desktop_launch::confirm))
-        .route("/api/plugins/desktop-launch/status", get(api::plugin_desktop_launch::status))
-        .route("/api/plugins/desktop-launch/cancel", post(api::plugin_desktop_launch::cancel))
-        .route("/api/plugins/desktop-launch/retry-start", post(api::plugin_desktop_launch::retry_start))
-        .route("/api/plugins/desktop-launch/restore", post(api::plugin_desktop_launch::restore))
-        .route("/api/plugins/desktop-launch/settings", post(api::plugin_desktop_launch::settings).patch(api::plugin_desktop_launch::configure))
-        .route("/api/plugins/desktop-launch/remote-spec", post(api::plugin_desktop_launch::remote_spec))
-        .route("/api/plugins/desktop-launch/remote-check", post(api::plugin_desktop_launch::remote_check))
-        .route("/api/plugins/desktop-launch/remote-prepare", post(api::plugin_desktop_launch::remote_prepare))
-        .route("/api/plugins/desktop-import/chatglm/prepare", post(api::plugin_desktop_import::prepare))
-        .route("/api/plugins/desktop-import/chatglm/confirm", post(api::plugin_desktop_import::confirm))
-        .route("/api/plugins/desktop-import/chatglm/cancel", post(api::plugin_desktop_import::cancel))
-        .route("/api/plugins/desktop-import/chatglm/status", get(api::plugin_desktop_import::status))
-        .route("/api/plugins/permissions", get(api::plugin_permissions::list).patch(api::plugin_permissions::configure))
-        .route("/api/plugins/settings", get(api::plugins::settings).patch(api::plugins::save_settings))
-        .route("/api/plugins/capacity", get(api::runtime_capacity::get).patch(api::runtime_capacity::save))
-        .route("/api/plugins/provider-settings", get(api::plugin_provider_settings::list).patch(api::plugin_provider_settings::configure))
-        .route("/api/plugins/provider-settings/upstream-sync", post(api::plugin_provider_settings::sync_upstream))
-        .route("/api/plugins/progress", get(api::plugins::progress))
-        .route("/api/plugins/scripts/install", post(api::plugins::install_script))
-        .route("/api/plugins/scripts/change", post(api::plugins::change_script))
-        .route("/api/plugins/scripts/settings", post(api::plugins::script_settings))
-        .route(
-            "/api/plugins/scripts/runtime",
-            get(api::plugins::script_runtime).post(api::plugins::save_script_runtime),
-        )
-        .route("/api/plugins/scripts/runtime/test", post(api::plugins::test_script_runtime))
-        .route("/api/plugins/scripts/prompts", post(api::plugins::script_prompts))
-        .route("/api/plugins/scripts/check", get(api::plugins::check_script_updates))
-        .route("/api/plugins/scripts/catalog/refresh", post(api::plugins::refresh_script_catalog))
-        .route(
-            "/api/plugins/install",
-            post(api::plugins::install).route_layer(axum::extract::DefaultBodyLimit::max(
-                api::plugins::MAX_PACK_UPLOAD_BYTES,
-            )),
-        )
-        .route("/api/plugins/uninstall", post(api::plugins::uninstall))
-        .route("/api/plugins/reload", post(api::plugins::reload))
-        .route("/api/plugins/enable", post(api::plugins::set_enabled))
-        .route("/api/plugins/provider", post(api::plugins::set_provider))
-        // 应用内更新：查插件仓库的最新版 / 一键升级。同样挂 protected ——
-        // 升级会下载并执行新二进制，敏感度与安装同级。
-        .route("/api/plugins/update", get(api::plugins::check_update).post(api::plugins::run_update))
-        // 商店页：查仓库里有什么可装 / 从仓库直接装（不要求已装过包）。
-        // 「安装」同样能 spawn 任意二进制，敏感度与 /api/plugins/install 同级。
-        .route("/api/plugins/release", get(api::plugins::release))
-        .route("/api/plugins/install-from-release", post(api::plugins::install_from_release))
-        .route(
-            "/api/plugins/sources",
-            get(api::plugin_third_party::list_sources)
-                .post(api::plugin_third_party::add_source)
-                .patch(api::plugin_third_party::update_source)
-                .delete(api::plugin_third_party::delete_source),
-        )
-        .route("/api/plugins/sources/refresh", post(api::plugin_third_party::refresh_sources))
-        .route("/api/plugins/third-party/prepare", post(api::plugin_third_party::prepare_install))
-        .route("/api/plugins/third-party/confirm", post(api::plugin_third_party::confirm_install))
         // ── 插件商店（`/api/plugin-store/*`，本地目录源）──
         // 六条全挂 protected：它们与上面 `/api/plugins/*` 是同一敏感度（安装会
         // 落盘并起子进程），区别只在「来源是商店目录索引」而不是本地上传的 zip。
@@ -1285,6 +1336,10 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         //      按 warning 逐条处理遗留的未使用公共设施；
         //   ③ 版本号与 `.zcode/release-notes` 更新（安装包名与 asset 命名约定
         //      要与 update 的 pickInstaller 规则相符：带 setup 的 .exe 优先）。
+        // `/api/plugins*` 子路由：写方法统一走 `plugin_write_gate`（见该函数的注释）。
+        // 必须在 `.layer(require_api_key)` **之前**合并 —— `Router::layer` 只罩
+        // 调用它时已注册的路由，后并进来的路由拿不到鉴权那一层。
+        .merge(with_plugin_write_gate(plugin_routes()))
         .layer(middleware::from_fn(require_api_key));
 
     if include_health {
@@ -1769,47 +1824,51 @@ fn attach_cors(headers: &mut axum::http::HeaderMap) {
     }
 }
 
-/// `role=user` 的 Key 在管理面上的**全部**例外。
+/// `role=user` 的 Key 能读的**显式路径表**。
 ///
-/// 只有两类：模型端点本身（由 `model_access::is_model_endpoint` 定义），以及
-/// 三条只读入口 —— `/api/profiles` 读、`/api/plugin-store/*` 读、`/api/plugins*` 读
-/// （提供商插件目录 / 已装清单 / 更新检查 / 操作进度）。其余管理面
-/// （keys / config / accounts / logs / routing / update …）一律 403。
+/// ── 为什么是表不是前缀（D1）────────────────────────────────────
+/// 上一版用 `path.starts_with("/api/plugins/")` 放行**整棵子树**，于是只读
+/// Key 也能读到 `provider-settings` / `permissions` / `helpers` / `tasks` /
+/// `capacity` / `settings` / `sources` / `scripts/runtime` / `scripts/check`。
+/// 反证就在隔壁：`GET /api/provider-settings`（`panel_router_inner` 里同一批
+/// handler 的另一个挂点）从来不在豁免里 —— 同一个处理器换个前缀就放宽，
+/// 说明当时放宽的是前缀，不是「只读」这个语义。
 ///
-/// 为什么按方法而不是按路径细分：新增的写接口只要挂在 `/api/*` 上就自动被
-/// 拒绝，不会出现「新加的写接口忘了加校验」；只读例外也必须是 GET/HEAD/OPTIONS，
-/// 同一路径的 POST/PATCH/DELETE 仍然落到 403。
-///
-/// `/api/plugins` 这一条是手机端「插件商店 → 提供商插件」那一栏的入口
-/// （桌面端插件页读的是同一批接口）：`GET /api/plugins?scope=store|installed&icons=url`
-/// 列目录与已装清单、`GET /api/plugins/update` 查更新、`GET /api/plugins/progress`
-/// 轮询安装进度。手机端存的是裸 Key，`role=user` 的 Key 也必须能把这些列出来 ——
-/// 否则商店页在手机上一个条目都看不到（本轮之前的实际表现）。
-///
-/// 写（安装 / 更新 / 启停 / 卸载 / 改脚本运行时）全是 POST，`read` 为 false 在这
-/// 里就落到 403；`api::plugins` 的写处理器另有一层 `write_gate`（与
-/// `api::plugin_store::write_gate` 同口径），两层各自独立成立。
+/// 现在只认表里的具体路径，其余 `/api/plugins/*` 一律 403。加一条要显式改表，
+/// 评审看得见；前缀匹配那种「顺手放宽」不再可能。
+const USER_READ_PATHS: &[&str] = &[
+    // 管理面的既有只读入口（原样保留）。
+    "/api/profiles",
+    "/api/profiles/",
+    // 手机端「插件商店 → 提供商插件」那一栏读的四条：
+    //   GET /api/plugins?scope=store|installed&icons=url → 目录 / 已装清单
+    //   GET /api/plugins/startup  → 启动快照
+    //   GET /api/plugins/progress → 安装进度轮询
+    //   GET /api/plugins/update   → 更新检查（只读身份只读缓存，不触发出网刷新，
+    //                              见 api::plugins::check_update）
+    "/api/plugins",
+    "/api/plugins/startup",
+    "/api/plugins/progress",
+    "/api/plugins/update",
+];
+
 fn user_key_may_access(method: &Method, path: &str) -> bool {
     if api::model_access::is_model_endpoint(path) {
         return true;
     }
     let read = matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS);
-    read && (path == "/api/profiles"
-        || path == "/api/profiles/"
-        || path.starts_with("/api/plugin-store/")
-        // 只认 `/api/plugins` 与带斜杠的下一段：`/api/pluginsfoo` 这种近邻路径
-        // 不能被前缀吞进来。
-        || path == "/api/plugins"
-        || path.starts_with("/api/plugins/"))
+    // `/api/plugin-store/*` 保留前缀判定：`{id}` 是整段捕获，无法枚举成静态表。
+    // 写入口是同前缀下的 POST / DELETE，被上面的 `read` 挡在外面。
+    read && (USER_READ_PATHS.contains(&path) || path.starts_with("/api/plugin-store/"))
 }
 
 /// 模型调用必须携带有效网关 Key，管理员会话不能代替模型鉴权。
 /// 管理接口另认可管理员会话或 `role=admin` 的网关 Key。
 ///
 /// ── 角色闸门（schema v50）─────────────────────────────────────
-/// 一把 `role=user` 的 Key 只能调模型端点，外加三条只读管理面：
-/// `/api/profiles`（读）、`/api/plugin-store/*`（只读）与 `/api/plugins*`（只读，
-/// 手机端插件商店的提供商插件栏）。其余 `/api/*`
+/// 一把 `role=user` 的 Key 只能调模型端点，外加几处只读管理面：
+/// `/api/profiles`（读）、`/api/plugin-store/*`（只读）与 `/api/plugins` 的四条
+/// 只读入口（`USER_READ_PATHS`，手机端插件商店的提供商插件栏）。其余 `/api/*`
 /// 一律 403 —— 尤其是 `/api/keys`、`/api/config`、`/api/accounts`，它们
 /// 没有各自的二次闸门，必须在这里拦住。判据是**显式角色**，不再是历史上
 /// 的「没设限制 = 管理员」（后者让默认 Key 直接拿到管理面，见 S-40）。
@@ -2810,33 +2869,26 @@ mod body_limit_tests {
 }
 
 
-/// `role=user` 的 Key 在管理面上的例外集合 —— 手机端插件商店读的那几条。
-///
-/// 两个用例成对存在，缺任何一个都会让「只读放行」与「写仍拒绝」的边界失去保护：
-///   · `user_key_can_read_the_provider_catalog` —— 目录 / 已装 / 进度 / 查更新能读；
-///   · `user_key_cannot_install_provider_plugins` —— 安装 / 更新 / 启停 / 卸载仍 403。
+/// `role=user` 的 Key 在管理面上的例外 —— 只认 `USER_READ_PATHS` 里的具体路径（D1）。
 ///
 /// 判据是纯函数 `user_key_may_access(method, path)`，不读环境、不碰全局状态，
-/// 所以这两个用例不需要起网关，直接把方法与路径喂进去即可。
+/// 所以这组用例不需要起网关。
 #[cfg(test)]
 mod user_key_read_tests {
     use super::*;
 
     /// 手机端「插件商店 → 提供商插件」拉目录的那几发，`role=user` 必须能读。
-    ///
-    /// 路径取自 `http::router` 里实际注册的 `/api/plugins*` GET 路由：
-    /// `list`（`?scope=store|installed&icons=url`）、`update`（查更新）、
-    /// `progress`（轮询安装进度）、`release`、`startup`。
     #[test]
-    fn user_key_can_read_the_provider_catalog() {
+    fn user_key_can_read_the_catalog() {
         for method in [Method::GET, Method::HEAD] {
             for path in [
                 "/api/plugins",
-                "/api/plugins/",
+                "/api/plugins/startup",
                 "/api/plugins/progress",
                 "/api/plugins/update",
-                "/api/plugins/release",
-                "/api/plugins/startup",
+                "/api/plugin-store/catalog",
+                "/api/plugin-store/agent2api-providers",
+                "/api/profiles",
             ] {
                 assert!(
                     user_key_may_access(&method, path),
@@ -2844,13 +2896,95 @@ mod user_key_read_tests {
                 );
             }
         }
-        // 只读豁免仍必须是「读」：同一批路径的 OPTIONS 预检照旧放行（CORS 需要）。
+        // 只读豁免仍必须是「读」：OPTIONS 预检照旧放行（CORS 需要）。
         assert!(user_key_may_access(&Method::OPTIONS, "/api/plugins"));
-        // 前缀只认带斜杠的下一段，近邻路径不能被吞进来。
+        // 相邻但未纳入的管理面保持拒绝；前缀不再吞近邻路径。
         assert!(!user_key_may_access(&Method::GET, "/api/pluginsfoo"));
-        // 相邻但未纳入的管理面保持拒绝。
         assert!(!user_key_may_access(&Method::GET, "/api/plugin-store"));
         assert!(!user_key_may_access(&Method::GET, "/api/keys"));
+    }
+
+    /// 同一个 handler 的另一个挂点 `/api/provider-settings` 从来不在豁免里，
+    /// `/api/plugins/provider-settings` 必须一样 —— 这是 D1 的反证。
+    #[test]
+    fn user_key_cannot_read_provider_settings() {
+        for path in ["/api/plugins/provider-settings", "/api/provider-settings"] {
+            for method in [Method::GET, Method::HEAD] {
+                assert!(
+                    !user_key_may_access(&method, path),
+                    "role=user 的 Key 不能读 {path}（{method}）"
+                );
+            }
+        }
+    }
+
+    /// 第三方插件源（自定义源地址、启用状态）不在豁免里。
+    #[test]
+    fn user_key_cannot_read_plugin_sources() {
+        for path in [
+            "/api/plugins/sources",
+            "/api/plugins/sources/refresh",
+            "/api/plugins/third-party/prepare",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert!(
+                    !user_key_may_access(&method, path),
+                    "role=user 的 Key 不能读 {path}（{method}）"
+                );
+            }
+        }
+    }
+
+    /// 权限表（每个插件声明了哪些宿主能力）不在豁免里。
+    #[test]
+    fn user_key_cannot_read_plugin_permissions() {
+        for method in [Method::GET, Method::HEAD] {
+            assert!(
+                !user_key_may_access(&method, "/api/plugins/permissions"),
+                "role=user 的 Key 不能读插件权限表（{method}）"
+            );
+        }
+    }
+
+    /// 插件设置 / 运行时容量 / 定时任务 / 助手开关 / 脚本运行时与更新检查都不在豁免里。
+    #[test]
+    fn user_key_cannot_read_plugin_settings() {
+        for path in [
+            "/api/plugins/settings",
+            "/api/plugins/capacity",
+            "/api/plugins/tasks",
+            "/api/plugins/helpers",
+            "/api/plugins/scripts/runtime",
+            "/api/plugins/scripts/check",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert!(
+                    !user_key_may_access(&method, path),
+                    "role=user 的 Key 不能读 {path}（{method}）"
+                );
+            }
+        }
+    }
+
+    /// 前缀里剩下的其它只读入口也必须拒绝。
+    ///
+    /// `GET /api/plugins/release` 会被移出豁免：它不是手机端插件商店的入口
+    /// （那一栏读的是 `GET /api/plugins?scope=store`），而一次调用会强制刷新
+    /// 官网目录、第三方目录与脚本目录三轮出站请求 —— 只读 Key 不该能触发它。
+    #[test]
+    fn user_key_cannot_read_plugin_internals() {
+        for path in [
+            "/api/plugins/release",
+            "/api/plugins/desktop-launch/pending",
+            "/api/plugins/desktop-import/chatglm/status",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert!(
+                    !user_key_may_access(&method, path),
+                    "role=user 的 Key 不能读 {path}（{method}）"
+                );
+            }
+        }
     }
 
     /// 写一律不因这条豁免而放行：安装 / 更新 / 启停 / 卸载都是 POST，必须落到 403。
@@ -2877,5 +3011,133 @@ mod user_key_read_tests {
                 );
             }
         }
+    }
+}
+
+/// `/api/plugins*` 子路由的写闸门（D2 / D7）。
+///
+/// 这里用的是**生产代码里同一个** [`with_plugin_write_gate`]：桩路由只把处理器
+/// 换成回 200 的空壳，middleware 与判据都是真的。真 Router 需要 `ServerState`
+/// （要开库），不适合放进单测；「哪些路由被罩住」由 `plugin_routes` 是唯一
+/// 注册点来保证。
+#[cfg(test)]
+mod plugin_write_gate_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::HeaderMap;
+    use tower::ServiceExt;
+
+    async fn stub() -> Response {
+        ok_json(json!({ "ok": true }))
+    }
+
+    /// 与 `plugin_routes()` 同形：同样的 middleware、同样的 `route_layer` 挂法。
+    fn probe_router() -> Router {
+        with_plugin_write_gate(
+            Router::new()
+                .route("/api/plugins/tasks", patch(stub))
+                .route("/api/plugins/helpers", patch(stub))
+                .route("/api/plugins/capacity", patch(stub))
+                .route("/api/plugins/provider-settings", patch(stub))
+                .route("/api/plugins/permissions", patch(stub))
+                .route("/api/plugins/sources", post(stub).patch(stub).delete(stub))
+                .route("/api/plugins/sources/refresh", post(stub))
+                .route("/api/plugins/progress", get(stub)),
+        )
+    }
+
+    async fn call(router: &Router, method: Method, path: &str, token: Option<&str>) -> Response {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        router
+            .clone()
+            .oneshot(builder.body(Body::empty()).expect("请求构造不应失败"))
+            .await
+            .expect("Router 的错误类型是 Infallible")
+    }
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("读取响应体失败")
+            .to_vec()
+    }
+
+    /// 非 GET 的插件写路由必须带写身份：没有会话、没有 `role=admin` 的 Key → 403。
+    ///
+    /// 覆盖审计点名的四条（tasks PATCH / helpers PATCH / sources POST / capacity
+    /// PATCH），外加同批次里**没有任何 handler 级闸门**的另外几条。
+    #[test]
+    fn non_get_plugin_routes_require_a_write_identity() {
+        crate::test_support::runtime().block_on(async {
+            let app = probe_router();
+            let writes = [
+                (Method::PATCH, "/api/plugins/tasks"),
+                (Method::PATCH, "/api/plugins/helpers"),
+                (Method::POST, "/api/plugins/sources"),
+                (Method::PATCH, "/api/plugins/sources"),
+                (Method::DELETE, "/api/plugins/sources"),
+                (Method::POST, "/api/plugins/sources/refresh"),
+                (Method::PATCH, "/api/plugins/capacity"),
+                (Method::PATCH, "/api/plugins/permissions"),
+                (Method::PATCH, "/api/plugins/provider-settings"),
+            ];
+
+            for (method, path) in writes.iter() {
+                let response = call(&app, method.clone(), path, None).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "没有写身份的 {method} {path} 必须 403（处理器不能被执行）"
+                );
+            }
+
+            // 读不经写闸门：同一个子 router 上的 GET 照旧放行。
+            let read = call(&app, Method::GET, "/api/plugins/progress", None).await;
+            assert_eq!(
+                read.status(),
+                StatusCode::OK,
+                "GET 不应被写闸门拦下"
+            );
+
+            // 写身份（桌面壳进程内会话 = owner）照旧能写：闸门不是「一律 403」。
+            let session =
+                crate::server::access::local_session::issue().expect("应能签发本机会话");
+            for (method, path) in writes.iter() {
+                let response = call(&app, method.clone(), path, Some(&session.access_token)).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "带写身份的 {method} {path} 应通过闸门"
+                );
+            }
+        });
+    }
+
+    /// D7：同一种身份在两条插件前缀上必须得到同一个结论。
+    ///
+    /// 「零 Key + 回环 + 能力令牌」在插件商店的写入口一律 403，`/api/plugins*` 的
+    /// 写不能例外 —— 两条前缀共用 `api::plugin_store::write_gate`，403 文案也逐字相同。
+    #[test]
+    fn zero_key_write_is_denied_on_both_plugin_prefixes() {
+        crate::test_support::runtime().block_on(async {
+            let app = probe_router();
+            let store_denied = api::plugin_store::write_gate(&HeaderMap::new())
+                .err()
+                .expect("零凭据在插件商店的写闸门上必须被拒");
+            let via_plugins = call(&app, Method::PATCH, "/api/plugins/tasks", None).await;
+            assert_eq!(
+                via_plugins.status(),
+                StatusCode::FORBIDDEN,
+                "/api/plugins 的写必须与插件商店同口径 403"
+            );
+            assert_eq!(
+                body_bytes(via_plugins).await,
+                body_bytes(store_denied).await,
+                "两条前缀的 403 文案必须逐字相同（同一份 write_gate）"
+            );
+        });
     }
 }
