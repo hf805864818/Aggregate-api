@@ -412,6 +412,26 @@ impl ServerState {
         // 放在这里而不是各入口，是因为 `bootstrap` 是三种形态共同的那一段；
         // `attach_db` 内部是 `OnceLock::set(...).ok()`，桌面/headless 的第二次调用自动空操作。
         crate::server::access::attach_db(db.clone());
+        // ── 面板会话 / 管理员状态：**从库载回**（四种形态共享的一段）─────────
+        //
+        // 这三行原先只有 headless 入口（`bin/agent2api-server.rs`）调，桌面壳靠
+        // `panel_session::ensure_local_access()` 自愈自己那一条本机会话，而**内嵌
+        // 形态（iOS / Android staticlib）两边都没有**：进程一重启（= App 每次冷启动）
+        // 内存里的会话表就是空的 —— `session_valid` 全假、refresh 续期必失败、
+        // 管理面整片 401，手机每次冷启动都得重新登录。
+        // 放进 `bootstrap` 是因为它正是四种形态（桌面 / headless / iOS / Android）
+        // 共同走的那一段；载回一次，四种形态拿到的就是同一份「库里的会话」。
+        //   · 必须在 `attach_db` **之后**：这三个函数只通过 `access::db()` 读 kv，
+        //     没有句柄时只会空返回（全新安装第一次启动走的就是空返回那一支）；
+        //   · 必须在 `config::init` **之前**：它们不读配置快照，而载回越早，后面
+        //     任何一块初始化碰到管理面时看到的会话越完整。
+        // 重复调用是安全的（桌面 / headless 入口后续还会各调一次，见
+        // `bin/agent2api-server.rs`）：`load_*` 是「以库为准的整表替换」而不是追加，
+        // `sync_env_admin_to_store` 的写入是 `INSERT … ON CONFLICT DO NOTHING`
+        // —— 都不产生第二条记录（`access::seed_admin` 的注释与单测钉这一条）。
+        crate::server::access::load_refresh_tokens();
+        crate::server::access::load_access_tokens();
+        crate::server::access::sync_env_admin_to_store();
         let snapshot = config::init(db.clone());
         core::task_state::install(db.clone());
         core::upstream_versions::install(db.clone());
