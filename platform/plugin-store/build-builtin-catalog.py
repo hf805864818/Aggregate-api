@@ -23,7 +23,7 @@ ENTRIES = [
         "version": "0.1.0",
         "zip": "example-hello-0.1.0.zip",
         "permissions": [],
-        "summary": "链路验证条目：归档内置在程序里，所以不联网也能装上；包里的 wasm 是空模块，激活会失败并回滚。",
+        "summary": "示例条目：链路验证用，归档内置在程序里（不联网也能装）；包里的 wasm 是空模块，激活会失败并回滚。",
         "readme": (
             "# 示例 · Hello\n\n"
             "这是**内置目录**里的链路验证条目。归档（zip）编进了程序二进制，"
@@ -44,7 +44,7 @@ ENTRIES = [
         "version": "0.2.1",
         "zip": "example-echo-0.2.1.zip",
         "permissions": ["clock.v1"],
-        "summary": "链路验证条目：比 Hello 多声明一项宿主能力（clock.v1），用来验证「目录权限必须覆盖包内能力」；同样是空模块，激活失败回滚。",
+        "summary": "示例条目：链路验证用，多声明一项宿主能力（clock.v1）验证「目录权限必须覆盖包内能力」；同样是空模块，激活失败回滚。",
         "readme": (
             "# 示例 · Echo\n\n"
             "第二个链路验证条目：`wasm.json` 声明了 `clock.v1`，因此目录条目的 "
@@ -61,7 +61,7 @@ ENTRIES = [
         "version": "0.1.0",
         "zip": "example-echo-live-0.1.0.zip",
         "permissions": [],
-        "summary": "真 Wasm 模块示例：归档内置，装完能通过宿主 INIT 握手并激活（不回滚）。只实现 init 与 ping。",
+        "summary": "示例条目：真 Wasm 模块，归档内置，装完能通过宿主 INIT 握手并激活（不回滚）。只实现 init 与 ping。",
         "readme": (
             "# 示例 · Echo Live（真模块）\n\n"
             "这个包里的 `plugin.wasm` **不是空模块**：它是五百来字节的合法 wasm32 模块，"

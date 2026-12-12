@@ -2382,33 +2382,45 @@ mod tests {
     fn builtin_entries_parse_like_a_real_catalog() {
         let entries = builtin_catalog();
 
-        assert_eq!(entries.len(), 2, "内置目录保持与 example/index.json 同形的两条示例");
+        assert_eq!(
+            entries.len(),
+            3,
+            "内置目录：两条链路验证示例 + 一条真模块示例（example-echo-live）"
+        );
         let mut ids = BTreeSet::new();
         for entry in &entries {
             assert!(ids.insert(entry.id.clone()), "内置目录 id 不能重复：{}", entry.id);
             assert_eq!(entry.id, entry.id.to_ascii_lowercase(), "id 必须是小写");
             assert!(is_sha256_hex(&entry.sha256), "sha256 必须是 64 位十六进制：{}", entry.sha256);
             assert!(entry.archive.starts_with("packs/"), "内置归档放在 packs/ 下：{}", entry.archive);
-            // 内置目录**不伪造可安装的包**：归档必须落在商店目录内、且此刻不存在，
-            // 这样「安装」会明确失败，用户会去读 readme 里「把包放到 packs/」那段。
+            // 归档落在商店目录内、且此刻**不在磁盘上** —— 内置目录不再靠「先把 zip
+            // 拷进 `{store_dir}/packs/`」，而是靠编进二进制的内置副本
+            // （`plugin_host/bundled.rs`）。所以这里要同时钉住两件事：
+            //   ① 不能假装文件已经在磁盘上；
+            //   ② 这一条必须真有内置副本，否则手机沙箱里点安装就是必失败。
             let archive = match archive_ref(&entry.archive).expect("内置 archive 必须是可解析的地址") {
                 ArchiveRef::Local(path) => path,
                 ArchiveRef::Remote(url) => panic!("内置目录的 archive 不该是远端地址：{url}"),
             };
             assert!(
                 !archive.exists(),
-                "内置目录不能声称归档已存在（会让人以为点一下就能装）：{}",
+                "内置目录不能声称归档已在磁盘上：{}",
                 archive.display()
+            );
+            let file_name = entry
+                .archive
+                .rsplit(|ch| ch == '/' || ch == '\\')
+                .next()
+                .unwrap_or_default();
+            assert!(
+                super::super::bundled::archive(file_name).is_some(),
+                "内置目录的每一条都必须有内置副本，否则不联网时装不上：{}",
+                entry.archive
             );
             assert!(
                 entry.summary.contains("示例条目"),
                 "summary 要写明这是示例条目：{}",
                 entry.summary
-            );
-            assert!(
-                entry.readme.contains("packs/"),
-                "readme 要写清把包放到 packs/ 才能装：{}",
-                entry.readme
             );
         }
     }
