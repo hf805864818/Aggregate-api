@@ -579,6 +579,10 @@ export async function uninstallProviderPlugin(id: string, signal?: AbortSignal):
   await apiCall<unknown>('/api/plugins/uninstall', { method: 'POST', body: { id }, signal })
 }
 
+function isAbort(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError'
+}
+
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -599,34 +603,85 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 
 /** 轮询间隔：安装要下载几十 MB 的包，1.2 秒一次足够，也不会把网关压出流量。 */
 const OPERATION_POLL_MS = 1200
-/** 单次操作的最长等待。超时不报错 —— 返回最后一次快照，让界面自己说「还在进行」。 */
+/** 单次操作的最长等待。超时不再当成成功 —— 见 `waitForProviderOperation` 的返回值。 */
 const OPERATION_TIMEOUT_MS = 180_000
+/**
+ * 单次轮询失败后的退避（1s / 2s / 4s，最多三轮）。
+ *
+ * 手机上切个网络、网关重启一下都很常见：一次读不到进度不代表装失败，更不代表
+ * 装成功。退避重试把这几秒的不确定性挡在「结论」之外。
+ */
+const OPERATION_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const
+
+/** 一次安装 / 更新的真实结局。只有 `done` 允许弹「已安装 / 已更新」。 */
+export type ProviderOperationState = 'done' | 'failed' | 'timeout' | 'unknown'
+
+export type ProviderOperationWait = {
+  state: ProviderOperationState
+  /** 最后一次看到的快照；整段时间一条任务都没看到时为 `null`。 */
+  operation: ProviderOperation | null
+}
+
+/** 轮询读进度，单次失败按 1s / 2s / 4s 退避重试 ≤3 次。 */
+async function fetchProviderOperationsRetrying(signal?: AbortSignal): Promise<ProviderOperation[]> {
+  let attempt = 0
+  for (;;) {
+    try {
+      return await fetchProviderOperations(signal)
+    } catch (error) {
+      if (isAbort(error)) throw error
+      if (attempt >= OPERATION_RETRY_DELAYS_MS.length) throw error
+      await delay(OPERATION_RETRY_DELAYS_MS[attempt], signal)
+      attempt += 1
+    }
+  }
+}
 
 /**
- * 等一次安装 / 更新任务结束。
+ * 等一次安装 / 更新任务结束，并给出**结局**而不是「最后一次快照」。
  *
  * 服务端 `POST /api/plugins/install-from-release` 立刻返回 `{ operation }`，真正
  * 下载 / 校验 / 激活在后台跑（桌面端靠 SSE 推，手机端用轮询，少一条长连接）。
- * 返回值只用于「按钮什么时候恢复」：`null` 表示整段时间都没看到这个 id 的任务
- * （任务可能秒完，也可能被别处的操作接管），界面按「重新拉一遍目录」处理。
+ *
+ * ── 为什么返回值要带 state ────────────────────────────────────
+ * 上一版超时时把 `last`（很可能还 `active: true`）返回给调用方、整段时间没看到
+ * 这个 id 的任务时返回 `null`，而调用方两者都当成功 —— 「装到一半」和「根本
+ * 没开始」都会弹「已安装 / 已更新」。这里把不确定性显式说出来：
+ *   · `done`    任务结束且没有 error —— 只有这一种可以弹成功；
+ *   · `failed`  任务结束但带 error（原因在 `operation.error`）；
+ *   · `timeout` 等满 `OPERATION_TIMEOUT_MS` 仍在跑（`operation.active`）；
+ *   · `unknown` 整段时间都没看到这个 id 的任务（可能瞬间完成，也可能被别处的
+ *               操作接管），或者进度本身读不到。
+ * 后三种一律让界面说「后台仍在安装，稍后刷新列表」并重拉一次目录。
  */
 export async function waitForProviderOperation(
   id: string,
   signal?: AbortSignal,
-): Promise<ProviderOperation | null> {
+): Promise<ProviderOperationWait> {
   const startedAt = Date.now()
   let last: ProviderOperation | null = null
   while (Date.now() - startedAt < OPERATION_TIMEOUT_MS) {
     if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
-    const operations = await fetchProviderOperations(signal)
+    let operations: ProviderOperation[]
+    try {
+      operations = await fetchProviderOperationsRetrying(signal)
+    } catch (error) {
+      if (isAbort(error)) throw error
+      // 退避重试用尽仍读不到进度：不知道后台现在怎么样，按「未知」返回，
+      // 由调用方提示「稍后刷新」—— 既不当成功，也不谎报失败。
+      return { state: 'unknown', operation: last }
+    }
     const current = operations.find(item => item.id === id) ?? null
     if (current) {
       last = current
-      if (!current.active) return current
+      if (!current.active) {
+        return { state: current.done && !current.error ? 'done' : 'failed', operation: current }
+      }
     }
     await delay(OPERATION_POLL_MS, signal)
   }
-  return last
+  if (!last) return { state: 'unknown', operation: null }
+  return { state: 'timeout', operation: last }
 }
 
 /** 列表里的 id 是否存在（卸载后重新拉目录时，界面用来判断选中的插件是否已消失）。 */

@@ -1577,20 +1577,51 @@ fn delete_record(db: Option<&Db>, id: &str) {
 /// 为什么不能在 `fs::read` 之后才判：`fs::read` 会按文件大小一次性分配并读入
 /// 内存，一个被换掉/超大的归档会在校验之前先把进程的内存打满（S3-07）。
 fn read_archive_file(path: &Path) -> Result<Vec<u8>, StoreError> {
-    let metadata = std::fs::metadata(path).map_err(|error| {
-        StoreError::invalid(format!("读不到归档（{}）：{error}", path.display()))
-    })?;
+    read_archive_checked(path).map_err(ArchiveReadFailure::into_error)
+}
+
+/// [`read_archive_file`] 的失败原因：只有「文件不存在」允许退内置副本。
+///
+/// ── 为什么要分开（D10）──────────────────────────────────────
+/// [`read_archive`] 的兜底分支是「本机没有这个归档 → 用编进二进制的那份」。把
+/// 「读失败」（超过 `MAX_PACK_BYTES`、EACCES、IO 错）也算成「没有文件」，内置
+/// 副本就会把真实故障掩盖成一次成功安装 —— 症状是「目录 / 权限明明坏了，却装上了
+/// 另一份字节」，日志里只剩下那行「改用内置副本」。
+enum ArchiveReadFailure {
+    /// 文件不存在：可以退内置副本。
+    Missing(StoreError),
+    /// 文件在，但读不出来（超限 / 权限 / IO 错）：必须原样报错。
+    Failed(StoreError),
+}
+
+impl ArchiveReadFailure {
+    fn into_error(self) -> StoreError {
+        match self {
+            ArchiveReadFailure::Missing(error) | ArchiveReadFailure::Failed(error) => error,
+        }
+    }
+}
+
+/// 归档读取失败 → 分类。只有 `ErrorKind::NotFound` 属于「没有这个文件」。
+fn archive_read_failure(error: &std::io::Error, path: &Path) -> ArchiveReadFailure {
+    let mapped = StoreError::invalid(format!("读不到归档（{}）：{error}", path.display()));
+    match error.kind() {
+        std::io::ErrorKind::NotFound => ArchiveReadFailure::Missing(mapped),
+        _ => ArchiveReadFailure::Failed(mapped),
+    }
+}
+
+fn read_archive_checked(path: &Path) -> Result<Vec<u8>, ArchiveReadFailure> {
+    let metadata = std::fs::metadata(path).map_err(|error| archive_read_failure(&error, path))?;
     if metadata.len() > super::packages::MAX_PACK_BYTES as u64 {
-        return Err(StoreError::invalid(format!(
+        return Err(ArchiveReadFailure::Failed(StoreError::invalid(format!(
             "归档超过 {} MiB 上限（{} 字节）：{}。已拒绝读取。",
             super::packages::MAX_PACK_BYTES / (1024 * 1024),
             metadata.len(),
             path.display()
-        )));
+        ))));
     }
-    std::fs::read(path).map_err(|error| {
-        StoreError::invalid(format!("读不到归档（{}）：{error}", path.display()))
-    })
+    std::fs::read(path).map_err(|error| archive_read_failure(&error, path))
 }
 
 /// 比对归档字节与目录登记的 `sha256`（本地与远端两条路共用）。
@@ -1665,10 +1696,14 @@ fn bundled_archive(entry: &CatalogEntry) -> Option<Vec<u8>> {
 async fn read_archive(entry: &CatalogEntry) -> Result<Vec<u8>, StoreError> {
     match archive_ref(&entry.archive)? {
         ArchiveRef::Local(path) => {
-            let bytes = match read_archive_file(&path) {
+            let bytes = match read_archive_checked(&path) {
                 Ok(bytes) => bytes,
                 // 商店目录里没有这个文件（新装的应用 / 手机沙箱）：退内置副本
-                Err(missing) => bundled_archive(entry).ok_or(missing)?,
+                Err(ArchiveReadFailure::Missing(missing)) => {
+                    bundled_archive(entry).ok_or(missing)?
+                }
+                // 超限 / EACCES / IO 错：文件在却读不成，不能拿内置副本把它盖掉。
+                Err(ArchiveReadFailure::Failed(error)) => return Err(error),
             };
             verify_archive_digest(entry, &bytes)?;
             Ok(bytes)
@@ -1882,7 +1917,7 @@ async fn install_entry(
     // 这一种形态，把第二种形态塞进去会让那层的校验语义变模糊；`install_entry`
     // 是唯一同时握着「目录条目 + 已验过 sha256 的归档字节」的地方。
     if crate::server::core::task_plugins::store_remote::looks_like_task_plugin_zip(&bytes) {
-        return install_task_entry(entry, previous, rollback_digest, db, &bytes);
+        return install_task_entry(entry, previous, rollback_digest, db, &bytes).await;
     }
     let require_signed = entry.signature.is_some();
     let prepared = prepare_bytes(&entry.id, &entry.version, &bytes, require_signed)?;
@@ -1919,7 +1954,9 @@ async fn install_entry(
 /// 2. **落盘位置不同**：不写 `plugins/<id>/<version>/`，而是 upsert 进
 ///    `task_plugins` 表（`task_plugins::store`），所以**没有 schema 变更**，
 ///    也没有「版本目录」这回事 —— 表里一行就是当前版本。
-/// 3. **生命周期不同**：没有 `operations::install_prepared`（不启宿主进程）。
+/// 3. **生命周期不同**：没有 `operations::install_prepared`（不启宿主进程），但
+///    **照样 claim**（`operations::begin`）：并发上传同一个包不再是谁最后写完谁
+///    赢，`/api/plugins/progress` 也能看到 `installing → done/failed`。
 ///    安装完成即生效，「定时任务」页下一次读 `/api/task-plugins` 就能看到。
 /// 4. **权限对账的判据不同**：不做 `ensure_catalog_covers_pack`（那是拿目录
 ///    `permissions` 比 `wasm.json` 的 `requires`，这里两边都没有这个集合）。
@@ -1928,7 +1965,32 @@ async fn install_entry(
 ///
 /// 归档仍要进 `archives/{id}/{version}.zip`：回滚（`rollback` → `install_entry`）
 /// 靠它拿上一版的字节，和 wasm 包共用同一套缓存与记录。
-fn install_task_entry(
+async fn install_task_entry(
+    entry: &CatalogEntry,
+    previous: String,
+    rollback_digest: String,
+    db: Option<&Db>,
+    bytes: &[u8],
+) -> Result<String, StoreError> {
+    // ── 先占位，再干活 ──────────────────────────────────────────
+    // 判据与 wasm 路径同一份（`operations::begin` → `claim_operation`）：同一个包
+    // id 同时只允许一个安装任务。占位失败（已有在途操作 / 任务状态库不可用）时
+    // 直接拒，绝不与在途那次并排写 `task_plugins`。
+    let lease = super::operations::begin(&entry.id, "install", &entry.version).map_err(|error| {
+        StoreError::conflict(format!("定时任务插件安装未能开始：{error}"))
+    })?;
+    let result = install_task_entry_claimed(entry, previous, rollback_digest, db, bytes).await;
+    // 成功与失败都要收尾：不收尾时 `active` 一直挂着，之后该 id 的卸载 / 重装
+    // 都会被判成「正在安装」。
+    match &result {
+        Ok(_) => lease.finish(Ok(&Value::Null)),
+        Err(error) => lease.finish(Err(&error.message)),
+    }
+    result
+}
+
+/// [`install_task_entry`] 的实体；占位已由调用方拿好。
+async fn install_task_entry_claimed(
     entry: &CatalogEntry,
     previous: String,
     rollback_digest: String,
@@ -1960,9 +2022,21 @@ fn install_task_entry(
     let signed = prepared.signed();
     // 先缓存再落盘：落盘成功之后这份归档就是回滚的唯一来源（与 wasm 路径同序）。
     cache_archive(&entry.id, &entry.version, bytes);
-    let installed = prepared.install().map_err(|error| {
-        StoreError::invalid(format!("定时任务插件安装失败：{error}"))
-    })?;
+    // upsert 进 `task_plugins` 表是一次同步 SQLite 写（还带来源冲突检查），放进
+    // blocking 池，不在 async 线程上占着。
+    let installed = match tokio::task::spawn_blocking(move || prepared.install()).await {
+        Ok(Ok(installed)) => installed,
+        Ok(Err(error)) => {
+            return Err(StoreError::invalid(format!(
+                "定时任务插件安装失败：{error}"
+            )));
+        }
+        Err(error) => {
+            return Err(StoreError::invalid(format!(
+                "定时任务插件安装任务中断：{error}"
+            )));
+        }
+    };
 
     save_record(
         db,
@@ -2153,6 +2227,15 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
 
 /// `DELETE /api/plugin-store/{id}`：卸载并清掉记录与归档缓存。
 pub(crate) async fn remove(id: &str, db: Option<&Db>) -> Result<(), StoreError> {
+    // ── 在途安装 / 更新期间不许卸载（D1）────────────────────────
+    // 安装还没提交时点卸载，这一层什么都不删却回 200；等安装跑完，最终状态又是
+    // 「已安装」—— 两个请求都成功，用户的意图（卸掉）却被静默丢掉了。判据放在
+    // 最前面：这类请求连目录都不该读、更不该删记录。
+    if super::operations::active(id) {
+        return Err(StoreError::conflict(
+            "这个插件正在安装或更新，请等它结束后再卸载".to_string(),
+        ));
+    }
     let in_catalog = find(id).await.is_some();
     // 卸载判据是**注册表**，不是 `installed`（后者还要求入口文件存在）。否则
     // 入口文件被外部删掉时，`installed == false` 会让卸载变成「返回 200 但
@@ -2178,8 +2261,10 @@ pub(crate) async fn remove(id: &str, db: Option<&Db>) -> Result<(), StoreError> 
             dir.display()
         )));
     }
+    // 卸载同样走既有的 `operations::change`（先停宿主再删目录，见 api::plugins）。
+    // 它失败时这里直接 `?` 返回：记录与归档缓存都还留着 —— 反过来的顺序（先删
+    // 记录）会让一次失败的卸载顺手把回滚点也清掉，而插件还挂在磁盘上。
     if entry_present == Some(true) {
-        // 卸载同样走既有的 `operations::change`（先停宿主再删目录，见 api::plugins）
         super::operations::change(id.to_string(), super::operations::PackChange::Uninstall)
             .await
             .map_err(gateway_error)?;
@@ -2191,6 +2276,8 @@ pub(crate) async fn remove(id: &str, db: Option<&Db>) -> Result<(), StoreError> 
         crate::server::core::task_plugins::store::delete_plugin(id)
             .map_err(StoreError::invalid)?;
     }
+    // `change(Uninstall)` 已经成功返回（注册表里没有这一条时本来就没有宿主可停），
+    // 这时才轮到记录与归档缓存：失败路径不会走到这里。
     delete_record(db, id);
     let cache = archives_dir(id);
     if cache.exists() {
@@ -2219,7 +2306,7 @@ mod tests {
     use std::io::Write;
 
     use agent2api_provider_protocol as proto;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::*;
 
@@ -3989,6 +4076,10 @@ mod tests {
             let (db, guard) = crate::server::db::test_temp::TempDb::open("plugin-store-task-scripts");
             let _ = GUARD.set(guard);
             crate::server::core::task_plugins::store::install(Some(db.clone()));
+            // 安装占位（`operations::begin` → `task_state::claim`）与 `task_plugins`
+            // 一样是进程级 `OnceLock`：两边给同一份库，用例才能既真装包、又看到
+            // `/api/plugins/progress` 里那条 `installing → done`。
+            crate::server::core::task_state::install(Some(db.clone()));
             db
         })
         .clone()
@@ -4804,5 +4895,104 @@ mod tests {
             json!(false),
             "未安装的条目不能点亮回滚：{body}"
         );
+    }
+
+    /// 进度快照里某个 id 的那条 operation；没有就把整份快照打出来。
+    fn operation_json(id: &str) -> Value {
+        let snapshot = super::super::operations::snapshot();
+        snapshot["operations"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == id))
+            .cloned()
+            .unwrap_or_else(|| panic!("进度里应当有 {id} 这条操作：{snapshot}"))
+    }
+
+    // ── D1：在途安装期间卸载 ────────────────────────────────────
+
+    /// 安装还没提交时点卸载，以前会「回 200 却什么都不删」，等安装跑完又落成
+    /// 「已安装」—— 两个请求都成功，用户的意图被静默丢掉。这里钉住三件事：
+    /// 在途时卸载是 409、被拒的那次不能删表 / 记录 / 归档、放开占位后卸载真生效。
+    #[test]
+    fn uninstalling_during_an_install_is_rejected() {
+        std::env::set_var(REMOTE_INDEX_ENV, "off");
+        let _serial = task_script_lock();
+        let db = task_script_db();
+        let id = "key-expiry-watch";
+        let entry = seed_task_pack_bytes(id, "凭据到期巡检", "1.0.0", TASK_SCRIPT_PACK);
+        let runtime = crate::test_support::runtime();
+
+        runtime
+            .block_on(async { install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("先真装一次：卸载判据要对着一个装上的包");
+        let recorded = record(Some(&db), id).expect("装完要有安装记录");
+        assert!(archives_dir(id).exists(), "装完要有归档缓存");
+
+        // 「后台还在装」：占位与真实安装走同一条判据（`operations::begin`）。
+        let lease = super::super::operations::begin(id, "install", "1.0.0").expect("占位应当成功");
+        let refused = runtime
+            .block_on(async { remove(id, Some(&db)).await })
+            .expect_err("在途安装期间卸载必须被拒");
+        assert_eq!(refused.status, 409, "在途操作属于冲突（不是静默 200，也不是 404）");
+        assert!(
+            refused.message.contains("正在安装或更新"),
+            "错误要写清什么时候能再点：{}",
+            refused.message
+        );
+        assert!(task_plugin(id).is_some(), "被拒的卸载不能删掉已装的定时任务插件");
+        assert_eq!(
+            record(Some(&db), id).map(|item| item.version),
+            Some(recorded.version),
+            "被拒的卸载不能删安装记录（否则回滚点没了、插件还在）"
+        );
+        assert!(archives_dir(id).exists(), "被拒的卸载不能清归档缓存");
+
+        lease.finish(Ok(&Value::Null));
+        runtime
+            .block_on(async { remove(id, Some(&db)).await })
+            .expect("占位释放后卸载必须真生效，而不是把静默空操作换成 409");
+        assert!(task_plugin(id).is_none(), "卸载后 `task_plugins` 里那一行必须没了");
+        assert!(record(Some(&db), id).is_none(), "卸载后安装记录必须清掉");
+        assert!(!archives_dir(id).exists(), "卸载后归档缓存必须清掉");
+    }
+
+    // ── D3：定时任务脚本包的安装也 claim / 也报进度 ──────────────
+
+    /// 这类包不进宿主，以前既不 claim 也不生成 operation：并发上传同一个包是
+    /// 「谁最后写完谁赢」，`/api/plugins/progress` 里完全看不到这次安装。
+    #[test]
+    fn task_script_install_claims_and_reports_an_operation() {
+        std::env::set_var(REMOTE_INDEX_ENV, "off");
+        let _serial = task_script_lock();
+        let db = task_script_db();
+        let id = "usage-digest";
+        let entry = seed_task_pack_bytes(id, "用量日报", "1.0.0", USAGE_DIGEST_PACK);
+        let runtime = crate::test_support::runtime();
+
+        // ① 占位期间：进度里是 installing，第二次安装被挡（不再并排 upsert）。
+        let lease = super::super::operations::begin(id, "install", "1.0.0").expect("占位应当成功");
+        let during = operation_json(id);
+        assert_eq!(during["stage"], json!("installing"), "进度要能看到 installing：{during}");
+        assert_eq!(during["active"], json!(true), "占位期间 active 必须是 true：{during}");
+        assert_eq!(during["version"], json!("1.0.0"), "进度要报出这次装的版本：{during}");
+
+        let refused = runtime
+            .block_on(async { install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect_err("同一个包在途安装期间，第二次安装必须被拒");
+        assert_eq!(refused.status, 409, "并发安装属于冲突：{}", refused.message);
+        lease.finish(Ok(&Value::Null));
+
+        // ② 放行后：真装上，进度里落成 done（active=false）。
+        runtime
+            .block_on(async { install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await })
+            .expect("占位释放后必须能装上");
+        let after = operation_json(id);
+        assert_eq!(after["stage"], json!("done"), "装完要标 done：{after}");
+        assert_eq!(after["active"], json!(false), "装完 active 必须是 false：{after}");
+        assert_eq!(after["done"], json!(true), "装完 done 必须是 true：{after}");
+        assert_eq!(after["action"], json!("install"), "动作要记成 install：{after}");
+
+        runtime
+            .block_on(async { remove(id, Some(&db)).await })
+            .expect("收尾：装完的定时任务包要能卸掉");
     }
 }

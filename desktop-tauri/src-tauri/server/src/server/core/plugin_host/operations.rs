@@ -70,7 +70,7 @@ fn operation_id() -> String {
     format!("{}-{}-{}", std::process::id(), logging::now_ms(), OPERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed))
 }
 
-struct OperationGuard {
+pub struct OperationGuard {
     id: String,
     operation_id: String,
     guard: Option<task_state::RunGuard>,
@@ -78,7 +78,7 @@ struct OperationGuard {
 }
 
 impl OperationGuard {
-    fn finish(mut self, result: Result<&Value, &String>) {
+    pub fn finish(mut self, result: Result<&Value, &String>) {
         if let Some(guard) = self.guard.take() {
             finish_operation(&self.id, result, guard, self.policy);
         }
@@ -291,6 +291,42 @@ fn claim_operation(id: &str, policy: InstallPolicy) -> Result<task_state::RunGua
         Claim::Acquired(guard) => Ok(guard),
         Claim::Deferred(state) => Err(state.waiting_message()),
     }
+}
+
+/// 开始一次**不启宿主**的手动操作（定时任务脚本包的安装就是这一类）。
+///
+/// ── 为什么单独开这个口子 ──────────────────────────────────────
+/// 这类包不落 `plugins/`、也不进宿主（见 `store::install_task_entry`），所以用不上
+/// [`spawn_prepared`] / [`start_asset_with_wait`]。但它和宿主包共用同一条判据：
+/// **同一个包 id 同时只允许一个安装任务**。以前这类安装既不 claim 也不记
+/// operation，于是并发上传同一个包时谁最后写完谁赢，`/api/plugins/progress`
+/// 里也完全看不到这条安装。这里把 [`claim_operation`] 的租约（默认 60 秒间隔、
+/// 心跳续租）与 `Operation` 记录一起交给调用方，收尾统一走
+/// [`OperationGuard::finish`]，中途被丢弃时由 `Drop` 记成「中断」。
+pub fn begin(id: &str, action: &str, version: &str) -> Result<OperationGuard, String> {
+    let guard = claim_operation(id, InstallPolicy::Manual)?;
+    let operation = Operation {
+        id: id.to_string(),
+        operation_id: operation_id(),
+        action: action.to_string(),
+        stage: "installing".to_string(),
+        active: true,
+        version: version.to_string(),
+        updated_at: logging::now_ms(),
+        ..Default::default()
+    };
+    let operation_id = operation.operation_id.clone();
+    tasks()
+        .lock()
+        .map_err(|_| "插件任务状态不可用".to_string())?
+        .insert(id.to_string(), operation);
+    persist(id);
+    Ok(OperationGuard {
+        id: id.to_string(),
+        operation_id,
+        guard: Some(guard),
+        policy: InstallPolicy::Manual,
+    })
 }
 
 fn finish_operation(

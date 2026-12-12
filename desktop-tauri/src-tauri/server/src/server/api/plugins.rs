@@ -12,7 +12,10 @@ use crate::server::errors::management_error;
 use crate::server::http::{ok_json, parse_body};
 
 const MAX_PACK_BASE64_BYTES: usize = (MAX_PACK_BYTES + 2) / 3 * 4;
-// 仅插件上传路由使用：96 MiB ZIP 的 base64 为 128 MiB，另留有限的 JSON 开销。
+// 仅插件上传路由使用：上限由 `MAX_PACK_BYTES` 自己算 —— ZIP 按 base64 展开后的
+// 长度（每 3 字节 4 字符，向上取整）+ 有限的 JSON 开销。这里刻意不写死 MiB 数：
+// 上一版注释写的是「96 MiB」，而常量早已收紧到 24 MiB，手机端就是照那句注释
+// 做预检的（D8）。两个上限从此只会跟着常量一起变。
 pub(crate) const MAX_PACK_UPLOAD_BYTES: usize = MAX_PACK_BASE64_BYTES + 1024 * 1024;
 
 pub async fn startup() -> Response {
@@ -294,10 +297,30 @@ pub async fn install(
         if query.preview {
             return ok_json(json!({ "preview": preview }));
         }
+        // ── 定时任务脚本包也要占位（D3）────────────────────────────
+        // 这条分支原来直接 upsert：并发上传同一个包时谁最后写完谁赢，
+        // `/api/plugins/progress` 里也看不到这次安装。占位复用宿主包那套
+        // `operations::begin`（claim + 租约 + 进度记录），upsert 仍留在 blocking 池。
+        let task_id = prepared.id().to_string();
+        let task_version = prepared.version().to_string();
+        let lease = match plugin_host::operations::begin(&task_id, "install", &task_version) {
+            Ok(lease) => lease,
+            Err(error) => return management_error(409, format!("安装失败：{error}")),
+        };
         return match tokio::task::spawn_blocking(move || prepared.install()).await {
-            Ok(Ok(saved)) => ok_json(json!({ "kind": "task_script", "taskPlugin": saved })),
-            Ok(Err(error)) => management_error(400, format!("安装失败：{error}")),
-            Err(error) => management_error(500, format!("插件安装任务中断：{error}")),
+            Ok(Ok(saved)) => {
+                lease.finish(Ok(&Value::Null));
+                ok_json(json!({ "kind": "task_script", "taskPlugin": saved }))
+            }
+            Ok(Err(error)) => {
+                lease.finish(Err(&error));
+                management_error(400, format!("安装失败：{error}"))
+            }
+            Err(error) => {
+                let message = format!("插件安装任务中断：{error}");
+                lease.finish(Err(&message));
+                management_error(500, message)
+            }
         };
     }
     let prepared = match tokio::task::spawn_blocking(move || {

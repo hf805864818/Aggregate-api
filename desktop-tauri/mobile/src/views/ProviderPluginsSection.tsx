@@ -11,6 +11,7 @@ import {
   updateProviderPlugin,
   waitForProviderOperation,
   type ProviderAction,
+  type ProviderOperationWait,
   type ProviderPlugin,
 } from '../core/provider-plugins'
 import {
@@ -90,6 +91,23 @@ type BusyState = { id: string; kind: ProviderAction } | null
 
 function isAbort(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError'
+}
+
+/**
+ * 安装 / 更新没等到 `done` 时的统一说法。
+ *
+ * 轮询超时、整段时间没看到任务、进度读不到，都**不等于**「装好了」—— 上一版
+ * 一律弹「已安装 / 已更新」，用户回到列表才发现版本没变。这里只报「仍在装」，
+ * 目录由 `runAction` 末尾的 `load(undefined, true)` 再拉一次（静默重拉，不闪
+ * 整屏 loading）。任务结束时服务端已经给出原因（`failed`）就照抄它，不再套一层
+ * 「安装失败」。
+ */
+function reportSettledOperation(settled: ProviderOperationWait): void {
+  if (settled.state === 'failed' && settled.operation?.error) {
+    store.toast(settled.operation.error, 'danger')
+    return
+  }
+  store.toast(t('后台仍在安装，稍后刷新列表'), 'info')
 }
 
 function busyLabel(kind: ProviderAction): string {
@@ -263,12 +281,20 @@ export function ProviderPluginsSection({
     try {
       if (kind === 'install') {
         await installProviderPlugin(item.id, controller.signal)
-        await waitForProviderOperation(item.id, controller.signal)
-        store.toast(t('已安装 {name}', { name: item.name }), 'success')
+        const settled = await waitForProviderOperation(item.id, controller.signal)
+        if (settled.state === 'done') {
+          store.toast(t('已安装 {name}', { name: item.name }), 'success')
+        } else {
+          reportSettledOperation(settled)
+        }
       } else if (kind === 'update') {
         await updateProviderPlugin(item.id, controller.signal)
-        await waitForProviderOperation(item.id, controller.signal)
-        store.toast(t('已更新 {name}', { name: item.name }), 'success')
+        const settled = await waitForProviderOperation(item.id, controller.signal)
+        if (settled.state === 'done') {
+          store.toast(t('已更新 {name}', { name: item.name }), 'success')
+        } else {
+          reportSettledOperation(settled)
+        }
       } else if (kind === 'toggle') {
         await setProviderPluginEnabled(item.id, !item.enabled, controller.signal)
         store.toast(
@@ -325,7 +351,10 @@ export function ProviderPluginsSection({
           setFileStage(next)
         },
       })
-      store.toast(describeFileInstallResult(result), 'success')
+      store.toast(
+        describeFileInstallResult(result),
+        result.operationState === 'done' ? 'success' : 'info',
+      )
       await load(undefined, true)
     } catch (error) {
       if (isAbort(error)) return
