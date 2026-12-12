@@ -702,13 +702,16 @@ zip 一旦被重打包（同一份 `packs/` 被重新生成），登记过的 `s
 被拒（而且「摘要不符」是**故意**不回落内置的）。两边同引用、同生命周期才有的可复现，
 见 [§11.9](#119-归档地址也要钉不可变引用)。
 
-两条条目，都是「点得动、装得上、跑得起来」：
+六条条目，都是「点得动、装得上、跑得起来」：
 
 - `example-echo-live`：真模块，**装完能激活**（详见 [§7.1](#71-example-echo-live装上就能激活的那一个)）。
   它仍然不是功能插件（`chat: false`，只应 `init` 与 `ping`），但「装上 → 实例化 →
   INIT 握手 → 宿主调用拿回合法回包」这一段有端到端证据。
 - `key-expiry-watch`：`target: task-script` 的定时任务插件，装完在「定时任务」页配 cron
   真跑（详见 §12）。
+- `text-tools` / `usage-digest` / `channel-check` / `reminder-ping`：四个**纯本地**的
+  定时任务插件（不联网、不需要账号、不依赖桌面端），装完在手机上直接点按钮或按 cron
+  跑出结果（清单见 §12.5）。
 
 `example-hello` / `example-echo` 已从这份目录撤下（见 §7）：空 wasm 的包点安装必然在
 激活阶段失败并回滚，留在默认目录里就是两个坑。zip 与说明仍保留，供链路复验。
@@ -912,8 +915,22 @@ zip 用固定时间戳与固定成员顺序，因此**同一份源码打出来�
 
 ### 12.5 现有条目
 
-`key-expiry-watch`（凭据到期巡检）是第一个真正干活的插件：不联网、不需要上游账号，
-登记凭据到期日 → 按 cron 巡检 → 临期发系统通知。源码在
-`platform/plugin-store/plugins/key-expiry-watch/`，端到端证据是
-`core/plugin_host/store.rs` 里的 `task_script_pack_installs_from_the_store_and_really_runs`
-（安装 → 落表 → 沙箱真跑一次 → 卸载）。
+五个 `target: task-script` 插件，全部**不联网**（`permissions.domains = []`）、不需要
+上游账号、不依赖桌面端 —— 装上去就能在手机上点按钮或按 cron 跑出结果：
+
+| 插件 | 做什么 | 权限 | 端到端证据（`core/plugin_host/store.rs`） |
+| --- | --- | --- | --- |
+| `key-expiry-watch` 凭据到期巡检 | 登记凭据到期日 → 按 cron 巡检 → 临期发通知 | `notify` | `task_script_pack_installs_from_the_store_and_really_runs`（安装 → 落表 → 沙箱真跑 → 卸载） |
+| `text-tools` 文本工具箱 | 去重行 / 排序 / 统计字数行数 / 提取网址 / 提取邮箱，结果回显 + 最近 10 次历史 | 无 | `text_tools_pack_installs_from_the_store_and_really_dedupes`（去重 5 行 → 3 行、按数字排序、卸载） |
+| `usage-digest` 用量日报 | 登记额度与已用量 → 算剩余 / 日均 / 还能撑几天 → 每日日报，临超支发通知 | `notify` | `usage_digest_pack_installs_from_the_store_and_really_writes_the_report`（登记 → 90% 预警 → 定时日报 → 关掉通知仍出报并说明原因） |
+| `channel-check` 渠道配置体检 | 渠道清单逐条体检：必填项、Key 空/占位符/没贴全、地址格式、重复项 → 问题清单 | `notify` | 结构 / 三方一致由 `verify-task-plugin.py` 与 `validate.mjs` 覆盖；插件行为见 `plugins/channel-check/README.md` |
+| `reminder-ping` 定时提醒 | 事项 + 时间（一次性 / 每天）→ 到点推送；没有可用渠道时把原因显示出来 | `notify` | 同上（`no_channel_enabled` / `disabled_by_user` 语义见 `plugins/reminder-ping/README.md`） |
+
+`key-expiry-watch` 是第一个真正干活的插件；其余四个是「手机上要有插件、而且点得动」
+这一轮补的：全部只用宿主已有能力（`ctx.form / ctx.task / ctx.storage / ctx.notify /
+ctx.crypto / ctx.log`），没有一条假装能读宿主的用量统计或探测远端 —— 读不到的就说读不到。
+
+> 内置兜底：四个新包的 zip 已放进 `desktop-tauri/src-tauri/server/assets/plugin-store/packs/`，
+> 但 `core/plugin_host/bundled.rs` 的 `PACKS` 表还要各加一行（`include_bytes!`）才会被
+> 编进二进制；没加之前，远端目录（jsDelivr）装得上，而「离线 + 商店目录里没有这份文件」
+> 的那条兜底路径对新包不生效。

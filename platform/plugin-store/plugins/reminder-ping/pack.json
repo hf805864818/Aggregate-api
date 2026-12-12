@@ -1,0 +1,12 @@
+{
+  "id": "reminder-ping",
+  "name": "定时提醒",
+  "version": "1.0.0",
+  "category": "scheduled_task",
+  "target": "task-script",
+  "entry": "script.js",
+  "description": "填一件事和时间，到点通过系统通知推送。时间写「2026-12-20 09:00」是一次性，写「09:00」是每天。没有可用通知渠道时会把原因直接显示出来，不静默。",
+  "homepage": "https://github.com/hf805864818/Aggregate-api/tree/main/platform/plugin-store/plugins/reminder-ping",
+  "permissions": ["发送系统通知"],
+  "files": ["script.js", "README.md", "icon.svg"]
+}

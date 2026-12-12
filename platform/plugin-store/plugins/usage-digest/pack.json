@@ -1,0 +1,12 @@
+{
+  "id": "usage-digest",
+  "name": "用量日报",
+  "version": "1.0.0",
+  "category": "scheduled_task",
+  "target": "task-script",
+  "entry": "script.js",
+  "description": "手动登记额度与已用量，按周期算出剩余、日均与「还能撑几天」，定时输出一段可读日报并在临超支时提醒。纯本地计算：不联网、不读账号，也不需要宿主提供用量接口。",
+  "homepage": "https://github.com/hf805864818/Aggregate-api/tree/main/platform/plugin-store/plugins/usage-digest",
+  "permissions": ["发送系统通知"],
+  "files": ["script.js", "README.md", "icon.svg"]
+}

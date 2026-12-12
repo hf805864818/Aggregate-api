@@ -3724,6 +3724,54 @@ mod tests {
     // 走的是与 wasm 包同一条安装入口（`install` → `install_entry` → 分流），
     // 装完真的进 `task_plugins` 表，然后被 QuickJS 沙箱**真跑一次**并产出预期结果。
 
+    /// 三个「定时任务脚本包」用例共用的临时库。
+    ///
+    /// `task_plugins::store::install` 是进程级 `OnceLock`：装第二次不会生效，之后
+    /// 所有 upsert / get 都落到**第一次**装进去的那份库上。用例并行跑，如果各自开
+    /// 一份临时库，跑输的那个会骑在邻居的库上，邻居一结束临时目录就被删掉 —— 所以
+    /// 这里只开一份，并把临时目录守卫留在进程里（`TempDb` 的守卫负责删目录）。
+    fn task_script_db() -> crate::server::db::Db {
+        static DB: std::sync::OnceLock<crate::server::db::Db> = std::sync::OnceLock::new();
+        static GUARD: std::sync::OnceLock<crate::server::db::test_temp::TempDb> =
+            std::sync::OnceLock::new();
+        DB.get_or_init(|| {
+            let (db, guard) = crate::server::db::test_temp::TempDb::open("plugin-store-task-scripts");
+            let _ = GUARD.set(guard);
+            crate::server::core::task_plugins::store::install(Some(db.clone()));
+            db
+        })
+        .clone()
+    }
+
+    /// 共用同一张 `task_plugins` 表的三个用例串行跑：串行化的是写库，不是断言。
+    fn task_script_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 把仓库里真实发布的定时任务包种进商店目录，返回指向它的条目。
+    ///
+    /// 归档落在 `archives/<id>/<version>.zip`：这一段是按 id 分目录的，三个用例
+    /// 并行跑也不会互相覆盖（`index.json` 是全进程共用的一份，这里刻意不碰它）。
+    fn seed_task_pack_bytes(id: &str, name: &str, version: &str, bytes: &[u8]) -> CatalogEntry {
+        let entry = CatalogEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+            summary: format!("{name}（仓库里的真包）"),
+            readme: format!("# {name}"),
+            archive: format!("{ARCHIVES_DIR}/{id}/{version}.zip"),
+            sha256: sha256(bytes),
+            signature: None,
+            permissions: Vec::new(),
+            source: CatalogSource::Local,
+        };
+        let path = store_dir().join(&entry.archive);
+        std::fs::create_dir_all(path.parent().expect("归档要有父目录")).expect("建归档目录");
+        std::fs::write(&path, bytes).expect("写归档");
+        entry
+    }
+
     /// 仓库里真实发布的定时任务插件包（不是测试里现造的字节）。
     const TASK_SCRIPT_PACK: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3778,9 +3826,9 @@ mod tests {
         std::env::set_var(REMOTE_INDEX_ENV, "off");
         let entry = seed_task_pack();
 
-        let (db, _db_guard) = crate::server::db::test_temp::TempDb::open("plugin-store-task-script");
-        // 「定时任务」子系统读的是同一份库：生产里由 bootstrap 装配，测试里显式装上。
-        task_store::install(Some(db.clone()));
+        let _serial = task_script_lock();
+        // 三个「安装 → 真跑」用例共用同一个库（理由见 `task_script_db` 的注释）。
+        let db = task_script_db();
         let runtime = crate::test_support::runtime();
 
         // ① 走商店安装路径：目录条目 → 归档摘要 → 解包 → 验包 → 落进 `task_plugins` 表
@@ -3954,5 +4002,337 @@ mod tests {
             "卸载后 `task_plugins` 里不该还有这一行"
         );
         assert!(!installed_status("key-expiry-watch").installed, "卸载后要显示未安装");
+    }
+
+    // ── 「手机商店里每一条插件都真能用」的第二、第三条证据 ────────
+    //
+    // `text-tools` 与 `usage-digest` 是两条不依赖任何网络 / 账号 / 桌面端的本地插件：
+    // 装上之后，把用户会点的那颗按钮（或定时入口）在真沙箱里跑一遍，断言输出就是
+    // 预期的那段文本。插件的价值在「点了有结果」，不在「列表里显得已安装」。
+
+    /// 仓库里真实发布的文本工具箱包。
+    const TEXT_TOOLS_PACK: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../platform/plugin-store/packs/text-tools-1.0.0.zip"
+    ));
+
+    /// 仓库里真实发布的用量日报包。
+    const USAGE_DIGEST_PACK: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../platform/plugin-store/packs/usage-digest-1.0.0.zip"
+    ));
+
+    #[test]
+    fn text_tools_pack_installs_from_the_store_and_really_dedupes() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        use tokio::sync::Notify;
+
+        use crate::server::core::task_plugins::sandbox::{self, SandboxInput};
+        use crate::server::core::task_plugins::store as task_store;
+
+        // 远端目录会让这条用例变成「看 CI 能不能连 jsDelivr」：显式关掉。
+        std::env::set_var(REMOTE_INDEX_ENV, "off");
+        let _serial = task_script_lock();
+        let db = task_script_db();
+        let entry = seed_task_pack_bytes("text-tools", "文本工具箱", "1.0.0", TEXT_TOOLS_PACK);
+
+        // ① 走商店安装路径：目录条目 → 归档摘要 → 解包 → 验包 → 落进 `task_plugins` 表
+        let runtime = crate::test_support::runtime();
+        let version = runtime
+            .block_on(async {
+                install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await
+            })
+            .expect("文本工具箱必须能被商店装上");
+        assert_eq!(version, "1.0.0");
+
+        // ② 「定时任务」页读的就是这张表
+        let plugin = task_store::get_plugin("text-tools")
+            .expect("读定时任务插件表")
+            .expect("装完必须能在表里查到");
+        assert_eq!(plugin.name, "文本工具箱");
+        assert_eq!(plugin.actions.len(), 8, "八个按钮要跟着包一起解析出来");
+        assert_eq!(plugin.fields.len(), 5, "五个表单输入项");
+        assert_eq!(plugin.status_fields.len(), 4, "四个状态指标");
+        assert_eq!(plugin.default_cron, "0 8 * * *");
+        assert!(plugin.domains.is_empty(), "文本处理不联网，不该声明任何域名");
+        assert!(!plugin.declares_notify, "文本处理不需要系统通知权限");
+        assert!(plugin.script_body.contains("onSchedule"), "脚本正文必须被解出来");
+        assert!(installed_status("text-tools").installed, "装完必须显示已安装");
+
+        // ③ 真跑按钮「去重行」：输入 5 行、3 行不同 → 输出必须就是那 3 行
+        let mut form = BTreeMap::new();
+        form.insert("text".to_string(), json!("b\na\nb\nc\na"));
+        form.insert("sortMode".to_string(), json!("asc"));
+        form.insert("ignoreCase".to_string(), json!(true));
+        form.insert("maxLines".to_string(), json!(200));
+
+        let dedupe = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: plugin.clone(),
+                job_id: "job-text-tools".into(),
+                job_name: "文本工具箱".into(),
+                trigger: "action".into(),
+                action_id: Some("dedupe".into()),
+                form_values: form.clone(),
+                initial_storage: BTreeMap::new(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                preview_mode: false,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(dedupe.success, "「去重行」必须跑通：{:?}", dedupe.error);
+        assert_eq!(dedupe.level.as_deref(), Some("success"));
+        let message = dedupe.message.clone().unwrap_or_default();
+        assert!(
+            message.contains("输入 5 行 → 输出 3 行"),
+            "结果要写清进出各多少行：{message}"
+        );
+        assert!(message.contains("b\na\nc"), "去重结果必须是 b / a / c：{message}");
+        let status = dedupe.status_patch.clone().unwrap_or_default();
+        assert_eq!(status.get("lines").map(String::as_str), Some("3"), "状态：去重后行数");
+        assert_eq!(status.get("lastAction").map(String::as_str), Some("去重"));
+        assert!(dedupe.new_storage.contains_key("last"), "结果要留一份给「回看上次结果」");
+        assert!(
+            dedupe
+                .new_storage
+                .get("history")
+                .map(|history| history.contains("dedupe"))
+                .unwrap_or(false),
+            "每次处理都要记一条历史：{:?}",
+            dedupe.new_storage.get("history")
+        );
+
+        // ④ 真跑按钮「排序」：按数字大小，10 必须排在 2 后面（字典序会排错）
+        let mut numeric = form.clone();
+        numeric.insert("text".to_string(), json!("10\n2\n33\n1"));
+        numeric.insert("sortMode".to_string(), json!("numeric"));
+        let sorted = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: plugin.clone(),
+                job_id: "job-text-tools".into(),
+                job_name: "文本工具箱".into(),
+                trigger: "action".into(),
+                action_id: Some("sort".into()),
+                form_values: numeric,
+                initial_storage: BTreeMap::new(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                preview_mode: false,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(sorted.success, "「排序」必须跑通：{:?}", sorted.error);
+        let sorted_message = sorted.message.clone().unwrap_or_default();
+        assert!(
+            sorted_message.contains("1\n2\n10\n33"),
+            "按数字排序的结果不对：{sorted_message}"
+        );
+
+        // ⑤ 卸载：装得上也要卸得掉
+        runtime
+            .block_on(async { remove("text-tools", Some(&db)).await })
+            .expect("商店必须能卸载定时任务插件");
+        assert!(
+            task_store::get_plugin("text-tools").expect("读定时任务插件表").is_none(),
+            "卸载后 `task_plugins` 里不该还有这一行"
+        );
+        assert!(!installed_status("text-tools").installed, "卸载后要显示未安装");
+    }
+
+    #[test]
+    fn usage_digest_pack_installs_from_the_store_and_really_writes_the_report() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        use tokio::sync::Notify;
+
+        use crate::server::core::task_plugins::sandbox::{self, SandboxInput};
+        use crate::server::core::task_plugins::store as task_store;
+
+        std::env::set_var(REMOTE_INDEX_ENV, "off");
+        let _serial = task_script_lock();
+        let db = task_script_db();
+        let entry = seed_task_pack_bytes("usage-digest", "用量日报", "1.0.0", USAGE_DIGEST_PACK);
+
+        let runtime = crate::test_support::runtime();
+        let version = runtime
+            .block_on(async {
+                install_entry(&entry, String::new(), Some(&db), ApplyMode::RegistryOnly).await
+            })
+            .expect("用量日报必须能被商店装上");
+        assert_eq!(version, "1.0.0");
+
+        let plugin = task_store::get_plugin("usage-digest")
+            .expect("读定时任务插件表")
+            .expect("装完必须能在表里查到");
+        assert_eq!(plugin.name, "用量日报");
+        assert_eq!(plugin.fields.len(), 10, "十个表单输入项");
+        assert_eq!(plugin.actions.len(), 3, "保存 / 记一笔 / 开新周期");
+        assert_eq!(plugin.status_fields.len(), 5, "额度 / 已用 / 剩余 / 日均 / 还能撑");
+        assert_eq!(plugin.default_cron, "0 9 * * *");
+        assert!(plugin.domains.is_empty(), "纯本地账本不联网");
+        assert!(plugin.declares_notify, "临超支提醒要靠系统通知");
+        assert!(installed_status("usage-digest").installed, "装完必须显示已安装");
+
+        // ③ 登记一次用量（固定基准日，输出才可断言）
+        let mut form = BTreeMap::new();
+        form.insert("planName".to_string(), json!("主账号"));
+        form.insert("quota".to_string(), json!(1000000));
+        form.insert("unit".to_string(), json!("次"));
+        form.insert("used".to_string(), json!(250000));
+        form.insert("periodDays".to_string(), json!(30));
+        form.insert("startOn".to_string(), json!("2026-12-01"));
+        form.insert("warnPercent".to_string(), json!(80));
+        form.insert("asOf".to_string(), json!("2026-12-12"));
+
+        let record = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: plugin.clone(),
+                job_id: "job-usage-digest".into(),
+                job_name: "用量日报".into(),
+                trigger: "action".into(),
+                action_id: Some("record".into()),
+                form_values: form.clone(),
+                initial_storage: BTreeMap::new(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                preview_mode: false,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(record.success, "「保存当前用量」必须跑通：{:?}", record.error);
+        assert_eq!(record.level.as_deref(), Some("success"), "25% 远没到 80% 阈值");
+        let message = record.message.clone().unwrap_or_default();
+        assert!(
+            message.contains("已用 250,000 次（25.0%）"),
+            "日报要写清已用占比：{message}"
+        );
+        assert!(message.contains("剩余 750,000 次"), "日报要算剩余：{message}");
+        assert!(message.contains("36 天"), "按当前速度还能撑 36 天：{message}");
+        let status = record.status_patch.clone().unwrap_or_default();
+        assert_eq!(status.get("quota").map(String::as_str), Some("1,000,000"));
+        assert_eq!(status.get("used").map(String::as_str), Some("250,000"));
+        assert_eq!(status.get("left").map(String::as_str), Some("750,000"));
+        assert_eq!(status.get("daily").map(String::as_str), Some("20,833.3"));
+        assert_eq!(status.get("days").map(String::as_str), Some("36"));
+        let cycle = record.new_storage.get("cycle").expect("档案要落库").clone();
+        assert!(cycle.contains("\"used\":250000"), "档案里要有已用量：{cycle}");
+
+        // ④ 用量冲到 90%：等级必须升到 warning
+        let mut hot = form.clone();
+        hot.insert("used".to_string(), json!(900000));
+        hot.insert("asOf".to_string(), json!("2026-12-28"));
+        let warning = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: plugin.clone(),
+                job_id: "job-usage-digest".into(),
+                job_name: "用量日报".into(),
+                trigger: "action".into(),
+                action_id: Some("record".into()),
+                form_values: hot,
+                initial_storage: record.new_storage.clone(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                preview_mode: false,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(warning.success, "刷新用量必须跑通：{:?}", warning.error);
+        assert_eq!(warning.level.as_deref(), Some("warning"), "90% 已过 80% 阈值");
+        assert!(
+            warning.message.clone().unwrap_or_default().contains("（90.0%）"),
+            "日报要写清 90%：{:?}",
+            warning.message
+        );
+
+        // ⑤ 定时入口：试跑模式，通知只进日志（不依赖 CI 有没有通知渠道）
+        let mut schedule_form = BTreeMap::new();
+        schedule_form.insert("asOf".to_string(), json!("2026-12-28"));
+        let scheduled = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: plugin.clone(),
+                job_id: "job-usage-digest".into(),
+                job_name: "用量日报".into(),
+                trigger: "manual".into(),
+                action_id: None,
+                form_values: schedule_form.clone(),
+                initial_storage: warning.new_storage.clone(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                preview_mode: true,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(scheduled.success, "定时日报必须跑通：{:?}", scheduled.error);
+        assert_eq!(scheduled.level.as_deref(), Some("warning"));
+        let digest = scheduled.message.clone().unwrap_or_default();
+        assert!(digest.contains("用量日报 · 2026-12-28"), "标题要带基准日：{digest}");
+        assert!(digest.contains("主账号"), "标题要带套餐名：{digest}");
+        assert!(digest.contains("剩 2 天"), "12-01 起 30 天，12-28 还剩 2 天：{digest}");
+        assert!(digest.contains("已通过系统通知渠道推送这条日报"), "试跑也要如实报告通知结果：{digest}");
+        assert!(
+            scheduled.output.contains("试跑模拟系统通知"),
+            "临超支必须真的走到通知这一步：{}",
+            scheduled.output
+        );
+        let schedule_status = scheduled.status_patch.clone().unwrap_or_default();
+        assert_eq!(schedule_status.get("left").map(String::as_str), Some("100,000"));
+        assert_eq!(schedule_status.get("days").map(String::as_str), Some("3"));
+
+        // ⑥ 用户关掉通知权限：日报照常生成，但必须把「没推送」的原因说出来
+        let mut quiet = plugin.clone();
+        quiet.notify_allowed = false;
+        let quiet_run = runtime.block_on(async {
+            sandbox::execute(SandboxInput {
+                plugin: quiet,
+                job_id: "job-usage-digest".into(),
+                job_name: "用量日报".into(),
+                trigger: "manual".into(),
+                action_id: None,
+                form_values: schedule_form,
+                initial_storage: warning.new_storage.clone(),
+                proxy_id: String::new(),
+                timeout_seconds: 20,
+                preview_mode: false,
+                abort: Arc::new(AtomicBool::new(false)),
+                abort_notify: Arc::new(Notify::new()),
+            })
+            .await
+        });
+        assert!(quiet_run.success, "关掉通知不能让日报失败：{:?}", quiet_run.error);
+        assert_eq!(quiet_run.level.as_deref(), Some("warning"), "「已用 90%」这个事实不因为没发通知就消失");
+        assert!(
+            quiet_run
+                .message
+                .clone()
+                .unwrap_or_default()
+                .contains("通知权限被关掉了"),
+            "没推送的原因必须显示给用户：{:?}",
+            quiet_run.message
+        );
+
+        // ⑦ 卸载
+        runtime
+            .block_on(async { remove("usage-digest", Some(&db)).await })
+            .expect("商店必须能卸载定时任务插件");
+        assert!(
+            task_store::get_plugin("usage-digest").expect("读定时任务插件表").is_none(),
+            "卸载后 `task_plugins` 里不该还有这一行"
+        );
     }
 }

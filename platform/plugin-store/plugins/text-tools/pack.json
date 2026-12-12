@@ -1,0 +1,12 @@
+{
+  "id": "text-tools",
+  "name": "文本工具箱",
+  "version": "1.0.0",
+  "category": "scheduled_task",
+  "target": "task-script",
+  "entry": "script.js",
+  "description": "贴一段文本，一键去重行 / 排序 / 统计字数行数 / 提取网址 / 提取邮箱，结果回显并可回看最近 10 次历史。纯本地计算：不联网、不需要任何上游账号。",
+  "homepage": "https://github.com/hf805864818/Aggregate-api/tree/main/platform/plugin-store/plugins/text-tools",
+  "permissions": [],
+  "files": ["script.js", "README.md", "icon.svg"]
+}
