@@ -1,13 +1,14 @@
 //! 管理面板的访问控制：管理员注册、双令牌会话、失败锁定与 /v1 fail-closed。
 //!
 //! ── 令牌模型（照 OmniProxy 的短效 + 长效语义）────────────────
-//!   · access token：**短效**（2 小时），HttpOnly cookie（path=/），
-//!     只存进程内存 —— 泄露窗口小，过期即废；
-//!   · refresh token：**长效**（30 天），HttpOnly cookie（path=/api/panel，
-//!     缩小暴露面），库里只存 **sha256 哈希**；携带它到
-//!     `/api/panel/refresh` 轮换出新的 access + 新 refresh（同一会话链，
-//!     旧条目标记 rotated）。access 在进程重启后丢失没关系 —— 浏览器凭
-//!     refresh 静默换新，用户无感。
+//!   · access token：**短效**（2 小时），HttpOnly cookie（path=/），库里只存
+//!     **sha256 哈希**，启动时载回内存 —— 泄露窗口小，过期即废；
+//!   · refresh token：**长效**（30 天），与 access 装在同一枚 cookie 里
+//!     （`agent2api-panel=<access>.<refresh>`，path=/），库里只存 **sha256 哈希**；
+//!     携带它到 `/api/panel/refresh` 轮换出新的 access + 新 refresh（同一会话链，
+//!     旧条目标记 rotated）。
+//!   · **两把都在启动时由库载回**（`ServerState::bootstrap` 里那三行，四形态共享）：
+//!     进程重启不再等于「所有面板会话失效」，手机冷启动也不必重新登录。
 //!   · 撤销：登出按会话链整链撤销；**已轮换的旧 refresh 再次出现即视为
 //!     泄露**（重放检测），整条会话链作废，需要重新登录。
 //!
@@ -389,16 +390,31 @@ fn revoke_other_sessions(headers: &HeaderMap) {
 ///
 /// env_admin() 里明文已转成 bcrypt 哈希，落库的自然是哈希 —— 数据库的任何角落
 /// 都不会出现明文密码。没配 env 则什么都不做，走面板注册路径。
-/// 启动时（`attach_db` 之后）调用一次。
+/// 启动时（`attach_db` 之后）调用一次；重复调用**幂等**（唯一的写入走
+/// `seed_admin` 的 `ON CONFLICT DO NOTHING`，不会再写第二条）。
 pub fn sync_env_admin_to_store() {
     let Some((user, hash)) = env_admin() else {
         return;
     };
-    let Some(db) = db() else {
-        return;
-    };
+    if seed_admin(db(), user, hash) {
+        logging::log(
+            "[Security]",
+            "✅ 已用环境变量播种面板管理员（此后以库为准，改密码请用设置页）",
+        );
+    }
+}
+
+/// 把一条管理员记录**播种**进库（`kv` 的 `panelAdmin`）。
+///
+/// `ON CONFLICT DO NOTHING`：库里已经有管理员就什么都不写 —— 这既是「env 只播种
+/// 一次」的落点，也是**幂等**的落点：同一个 (user, hash) 连写两次，库里仍然只有
+/// 一条、内容不变；换一份 hash 再写同样写不进去（否则 env 的旧值会把用户在面板里
+/// 改过的密码盖回去）。
+/// 返回 `true` = 本次真的写进去了（首次播种），`false` = 已有记录 / 库不可用。
+fn seed_admin(store: Option<&Db>, user: &str, hash: &str) -> bool {
+    let Some(store) = store else { return false };
     let payload = serde_json::json!({ "username": user, "hash": hash });
-    let changed = db
+    store
         .with_mut(|conn| {
             conn.execute(
                 "INSERT INTO kv (key, value) VALUES (?1, ?2)
@@ -407,13 +423,8 @@ pub fn sync_env_admin_to_store() {
             )
         })
         .and_then(|result| result.ok())
-        .unwrap_or(0);
-    if changed > 0 {
-        logging::log(
-            "[Security]",
-            "✅ 已用环境变量播种面板管理员（此后以库为准，改密码请用设置页）",
-        );
-    }
+        .unwrap_or(0)
+        > 0
 }
 
 /// 校验账号密码。bcrypt 哈希兼容 `htpasswd -nBC` 的输出格式。
@@ -472,18 +483,28 @@ pub fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// 从**指定**库句柄读一个 kv 固定键（不存在 / 读失败返回 None）。
+///
+/// 单独留一个显式句柄的版本，是为了让「装载」这件事能对着一个句柄被测试：
+/// 空库、旧格式、被截断的 JSON 这三条降级路径都该跑得到，而它们不该因为
+/// 全局 `STORE_DB` 还没装就测不到。`kv_get` 与装载也从此共用同一段读法 ——
+/// 两处各写一遍 `query_row` 迟早会漂。
+fn kv_value(store: &Db, key: &str) -> Option<String> {
+    store
+        .with(|conn| {
+            conn.query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                rusqlite::params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .flatten()
+}
+
 /// 读一个 kv 固定键（altcha 密钥等零散状态用；不存在返回 None）。
 pub fn kv_get(key: &str) -> Option<String> {
-    let db = db()?;
-    db.with(|conn| {
-        conn.query_row(
-            "SELECT value FROM kv WHERE key = ?1",
-            rusqlite::params![key],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-    })
-    .flatten()
+    kv_value(db()?, key)
 }
 
 /// 写一个 kv 固定键（upsert）。调用方只传「RESERVED_KV_KEYS 里登记过的
@@ -540,14 +561,32 @@ pub fn clear_access_tokens() {
     persist_access_tokens(&mut table);
 }
 
+/// 库里那份 access 会话表（`None` = 没有库句柄 / 库里没有这份数据 / 数据不可解析）。
+///
+/// **过期条目在这里就丢掉**（`access_table_from` 的墙钟判据）：库可能是两天前
+/// 那份，把早已过期的记录装回内存只会让 `session_valid` 每次多 retain 几行。
+/// 与之相对，refresh 记录**不在这里筛**（见 `restored_refresh_tokens`）——
+/// 它的过期由 `rotate_session` / `has_live_refresh` 的 retain 统一处理，
+/// 而且轮换留下的一批已轮换记录必须留在表里才判得动重放。
+fn restored_access_tokens(store: Option<&Db>) -> Option<AccessTable> {
+    let payload = kv_value(store?, KV_ACCESS_KEY)?;
+    let records = serde_json::from_str::<Vec<AccessRecord>>(&payload).ok()?;
+    Some(access_table_from(records, now_ms()))
+}
+
 /// 启动时把库里的 access 会话载入内存（与 `load_refresh_tokens` 同时调用）。
+///
+/// **幂等**：这是「以库为准的整表替换」，不是追加 —— 同一进程里再调一次，得到的
+/// 仍是库里那一份，条目不会翻倍、也不会把已经载回的丢掉。四形态共享的
+/// `ServerState::bootstrap` 与 headless 入口（`bin/agent2api-server.rs`）各调一次
+/// 就靠这条性质，前者见那里的注释。
+/// 没有库句柄（`attach_db` 之前 / 库打不开）或 kv 里没有这份数据时，内存表
+/// **原样不动** —— 全新安装第一次启动走的就是这一支。
 pub fn load_access_tokens() {
-    let Some(loaded) = kv_get(KV_ACCESS_KEY) else { return };
-    let Ok(records) = serde_json::from_str::<Vec<AccessRecord>>(&loaded) else { return };
-    let table = access_table_from(records, now_ms());
+    let Some(restored) = restored_access_tokens(db()) else { return };
     match access_tokens().lock() {
-        Ok(mut current) => *current = table,
-        Err(poisoned) => *poisoned.into_inner() = table,
+        Ok(mut current) => *current = restored,
+        Err(poisoned) => *poisoned.into_inner() = restored,
     }
 }
 
@@ -580,28 +619,26 @@ fn persist_access_tokens(table: &mut AccessTable) {
     kv_put(KV_ACCESS_KEY, &payload);
 }
 
+/// 库里那份 refresh 记录（`None` = 没有库句柄 / 库里没有这份数据 / 数据不可解析）。
+///
+/// **过期条目照旧装进来**（与 access 那侧相反）：已过期和已轮换的记录由
+/// `rotate_session` / `has_live_refresh` 开头的 `retain` 统一清，重放判据要
+/// 看到「已轮换」的那条才判得动，在这里先筛掉等于把重放检测也筛掉了。
+fn restored_refresh_tokens(store: Option<&Db>) -> Option<Vec<RefreshRecord>> {
+    let payload = kv_value(store?, KV_TOKENS_KEY)?;
+    serde_json::from_str::<Vec<RefreshRecord>>(&payload).ok()
+}
+
 /// 启动时把库里的刷新令牌载入内存（`bootstrap` 完成后调用一次；
 /// 整库恢复后由 `db::backup::import_from_file` 再调一次完成重装）。
+///
+/// **幂等**：整表替换而非追加，连续调用两次的结果与一次相同（`Vec` 不会翻倍）。
+/// 没有库句柄或库里没有这份数据时内存表原样不动。
 pub fn load_refresh_tokens() {
-    let Some(loaded) = db().and_then(|db| {
-        db.with(|conn| {
-            conn.query_row(
-                "SELECT value FROM kv WHERE key = ?1",
-                rusqlite::params![KV_TOKENS_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-        })
-        .flatten()
-    }) else {
-        return;
-    };
-    let Ok(records) = serde_json::from_str::<Vec<RefreshRecord>>(&loaded) else {
-        return;
-    };
+    let Some(restored) = restored_refresh_tokens(db()) else { return };
     match refresh_tokens().lock() {
-        Ok(mut table) => *table = records,
-        Err(poisoned) => *poisoned.into_inner() = records,
+        Ok(mut table) => *table = restored,
+        Err(poisoned) => *poisoned.into_inner() = restored,
     }
 }
 
@@ -2098,6 +2135,275 @@ mod session_lifecycle_tests {
         // 两段各归各位：第一段撑 access，第二段撑轮换
         assert!(session_valid(&cookie_header(&cookie_value(&issued))));
         assert!(rotate_session(&cookie_header(&cookie_value(&issued))).is_some());
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    //! 「进程重启之后会话还在不在」—— iOS / Android 内嵌网关每次冷启动都会把
+    //! `ServerState::bootstrap` 重跑一遍，而库是同一份。载回若不走，故障现场就是
+    //! 「每次开 App 都要重新登录」+「refresh 续期必失败」+「管理面全 401」。
+    //!
+    //! 四条判据各钉一种失败面：载得回（`session_valid`）、换得动（`rotate_session`）、
+    //! 重复调用不涨（三个装载/播种函数都是幂等的）、降级路径（空库 / 坏数据 /
+    //! 没有库句柄）不 panic。
+    //!
+    //! 全局会话表由同一个测试进程里别的用例共享（它们签发完就地断言，例如
+    //! `one_cookie_carries_the_whole_session_and_clearing_targets_it`），所以这里的
+    //! 「重启」必须在一个临界区里走完、并把装载前已有的条目并回去：照字面清空共享表
+    //! 会让并发跑的用例随机变红，而那不是被测行为的问题。
+    //! 同理，`db::backup::restore` 里的 `access::clear_access_tokens()` 也会被并发的
+    //! 备份用例调到、把共享表整张清掉 —— 所以每条判据前都重跑一遍载回（幂等操作，
+    //! 重跑不改变结论），见 `with_restored_table`。
+
+    use super::*;
+    use crate::server::db::test_temp::TempDb;
+
+    /// 上一个进程签发的会话：只写进库里，内存表里从没有过。
+    struct Seeded {
+        access: String,
+        refresh: String,
+        session: String,
+    }
+
+    /// 按落库形状写一条 kv（`persist_*` 用的就是这一条 SQL）。
+    fn write_kv(store: &Db, key: &str, value: &str) {
+        store
+            .with_mut(|conn| {
+                conn.execute(
+                    "INSERT INTO kv (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![key, value],
+                )
+            })
+            .expect("临时库句柄应可用")
+            .expect("写入 kv 应成功");
+    }
+
+    /// 写一条 access + refresh（同一会话链），返回那两把裸令牌。
+    fn seed_session(store: &Db) -> Seeded {
+        let access = random_hex(32);
+        let refresh = random_hex(48);
+        let session = random_hex(16);
+        let now = now_ms();
+        let access_payload = serde_json::to_string(&vec![AccessRecord {
+            hash: sha256_hex(&access),
+            session: session.clone(),
+            expires_at: now + ACCESS_TTL.as_millis() as i64,
+        }])
+        .expect("access 记录应当可序列化");
+        let refresh_payload = serde_json::to_string(&vec![RefreshRecord {
+            hash: sha256_hex(&refresh),
+            session: session.clone(),
+            expires_at: now + REFRESH_TTL.as_millis() as i64,
+            rotated: false,
+            rotated_at: 0,
+        }])
+        .expect("refresh 记录应当可序列化");
+        write_kv(store, KV_ACCESS_KEY, &access_payload);
+        write_kv(store, KV_TOKENS_KEY, &refresh_payload);
+        Seeded { access, refresh, session }
+    }
+
+    /// 一枚会话 cookie 的上行头（与 `issue_cookie` 同形：access.refresh 两段）。
+    fn session_headers(access: &str, refresh: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_str(&format!(
+                "{ACCESS_COOKIE}={access}{TOKEN_SEP}{refresh}"
+            ))
+            .expect("cookie 头应当合法"),
+        );
+        headers
+    }
+
+    /// 模拟一次进程重启的装载：清空 → 装回库里那份 → 把装载前已有的条目并回去。
+    ///
+    /// 前两步与 `load_access_tokens` / `load_refresh_tokens` 的装载步骤逐字同形；
+    /// 第三步是本文件内共享全局表带来的测试适配（见模块头的说明），不影响判据：
+    /// 被测的那把令牌**只存在于库里**，它认不认得，取决于载回有没有把它装进来。
+    fn install_as_restart(access: AccessTable, refresh: Vec<RefreshRecord>) {
+        {
+            let mut table = match access_tokens().lock() {
+                Ok(table) => table,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let kept = std::mem::replace(&mut *table, access);
+            for (hash, entry) in kept {
+                table.entry(hash).or_insert(entry);
+            }
+        }
+        {
+            let mut table = match refresh_tokens().lock() {
+                Ok(table) => table,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let kept = std::mem::replace(&mut *table, refresh);
+            for record in kept {
+                if !table.iter().any(|existing| existing.hash == record.hash) {
+                    table.push(record);
+                }
+            }
+        }
+    }
+
+    /// 反复「从库载回 → 判一次」，直到判据成立（最多三轮）。
+    ///
+    /// 同一个测试进程里跑着的备份用例会经 `db::backup::restore` 调
+    /// `access::clear_access_tokens()`，那是把**共享**的 access 表整张清掉 ——
+    /// 与本用例要钉的行为无关，却会让「载回之后认不认得」随机变假。被测的正是
+    /// 「载回能把它恢复」，所以每轮都重跑一次载回；三轮仍不成立才判失败。
+    fn with_restored_table<T>(store: &Db, mut check: impl FnMut() -> Option<T>) -> Option<T> {
+        for _ in 0..3 {
+            let access = restored_access_tokens(Some(store)).expect("库里的 access 会话应当可解析");
+            let refresh =
+                restored_refresh_tokens(Some(store)).expect("库里的 refresh 记录应当可解析");
+            install_as_restart(access, refresh);
+            if let Some(value) = check() {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// 库里有一条会话 + 进程重启 → 载回之后**认得**它、**换得动**它。
+    ///
+    /// 旧实现（载回只在 headless 入口调）在这条上表现为：`session_valid` 为假、
+    /// `rotate_session` 返回 `None` —— 手机冷启动后的真实现场。
+    #[test]
+    fn a_stored_session_still_validates_and_rotates_after_a_restart() {
+        let (store, _guard) = TempDb::open("access-restart");
+        let seeded = seed_session(&store);
+        let access_hash = sha256_hex(&seeded.access);
+
+        // ① 重启后内存表是空的：这把会话只存在于库里
+        {
+            let table = match access_tokens().lock() {
+                Ok(table) => table,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            assert!(
+                !table.contains_key(&access_hash),
+                "用例前提：这把 access 只存在于库里（进程重启后内存表是空的）"
+            );
+        }
+
+        // ② 载回 —— 就是 `bootstrap` 里 `load_refresh_tokens` / `load_access_tokens` 那两行
+        let access = restored_access_tokens(Some(&store)).expect("库里的 access 会话应当可解析");
+        assert_eq!(
+            access[&access_hash].0, seeded.session,
+            "会话链 id 必须一起载回（登出/重放按链整条撤销靠它）"
+        );
+        let refresh = restored_refresh_tokens(Some(&store)).expect("库里的 refresh 记录应当可解析");
+        install_as_restart(access, refresh);
+
+        // ③ 管理面认得这把会话：没有这一步，手机重启后每个 /api/* 都是 401
+        let headers = session_headers(&seeded.access, &seeded.refresh);
+        assert!(
+            with_restored_table(&store, || session_valid(&headers).then_some(())).is_some(),
+            "载回之后 session_valid 必须为真（否则内嵌网关冷启动后管理面全 401）"
+        );
+        assert!(
+            with_restored_table(&store, || has_live_refresh(&headers).then_some(())).is_some(),
+            "库里的 refresh 载回后必须是一条活链（否则 401 之后无法续期，只能重新登录）"
+        );
+
+        // ④ 续期：refresh 换得出一组新令牌，且新的两把立刻可用
+        let renewed = with_restored_table(&store, || rotate_session(&headers))
+            .expect("载回的 refresh 必须能轮换");
+        let renewed_headers = session_headers(&renewed.access_token, &renewed.refresh_token);
+        assert!(session_valid(&renewed_headers), "轮换出来的新 access 必须立刻可用");
+        assert!(has_live_refresh(&renewed_headers), "轮换出来的新 refresh 必须接着能用");
+    }
+
+    /// 重复载回 = 同一份：条目数不变、同一条记录只出现一次。
+    ///
+    /// headless 入口在 `bootstrap` 之后又调了一遍这三个函数；追加载回会把同一条
+    /// 会话记两遍，`rotate_session` 的分支就会先在第一条上走完、第二条变成「同一把
+    /// 活 refresh 出现两次」。
+    #[test]
+    fn loading_twice_keeps_the_same_table() {
+        let (store, _guard) = TempDb::open("access-reload");
+        let seeded = seed_session(&store);
+        let refresh_hash = sha256_hex(&seeded.refresh);
+
+        let access_once = restored_access_tokens(Some(&store)).expect("第一遍");
+        let access_twice = restored_access_tokens(Some(&store)).expect("第二遍");
+        assert_eq!(access_once.len(), 1, "库里只有一条 access 会话");
+        assert_eq!(access_once.len(), access_twice.len(), "access 表重复载回不得翻倍");
+
+        let refresh_once = restored_refresh_tokens(Some(&store)).expect("第一遍");
+        let refresh_twice = restored_refresh_tokens(Some(&store)).expect("第二遍");
+        assert_eq!(refresh_once.len(), 1, "库里只有一条 refresh 记录");
+        assert_eq!(refresh_once.len(), refresh_twice.len(), "refresh 表重复载回不得翻倍");
+        assert_eq!(
+            refresh_twice
+                .iter()
+                .filter(|record| record.hash == refresh_hash)
+                .count(),
+            1,
+            "同一条 refresh 只能出现一次"
+        );
+    }
+
+    /// 管理员播种重复走两遍：库里仍然只有一条，内容不被覆盖。
+    #[test]
+    fn seeding_the_env_admin_twice_keeps_one_record() {
+        let (store, _guard) = TempDb::open("access-admin-seed");
+        let hash = bcrypt::hash("restore-test-secret", 4).expect("bcrypt 应可用");
+        assert!(seed_admin(Some(&store), "seed-admin", &hash), "首次播种应当写进库");
+        assert!(
+            !seed_admin(Some(&store), "seed-admin", &hash),
+            "同一份记录再播种一次不得再写一条"
+        );
+
+        let other = bcrypt::hash("another-secret", 4).expect("bcrypt 应可用");
+        assert!(
+            !seed_admin(Some(&store), "seed-admin", &other),
+            "库里已有管理员时不得覆盖（面板里改过的密码不许被 env 旧值盖回去）"
+        );
+
+        let stored = kv_value(&store, KV_ADMIN_KEY).expect("panelAdmin 应当在库里");
+        let parsed: serde_json::Value = serde_json::from_str(&stored).expect("应当是合法 JSON");
+        assert_eq!(parsed["username"], "seed-admin");
+        assert_eq!(parsed["hash"], hash.as_str(), "第二条写入不得改动已有记录");
+
+        let rows: i64 = store
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM kv WHERE key = ?1",
+                    rusqlite::params![KV_ADMIN_KEY],
+                    |row| row.get(0),
+                )
+            })
+            .expect("临时库句柄应可用")
+            .expect("计数应成功");
+        assert_eq!(rows, 1, "`panelAdmin` 恒为一条（INSERT … ON CONFLICT DO NOTHING）");
+    }
+
+    /// 空库 / 坏数据 / 没有库句柄：三个公开装载函数都是空操作，不 panic。
+    #[test]
+    fn an_empty_or_broken_store_never_panics() {
+        let (empty, _guard) = TempDb::open("access-empty");
+        assert!(restored_access_tokens(Some(&empty)).is_none(), "空库没有 access 会话");
+        assert!(restored_refresh_tokens(Some(&empty)).is_none(), "空库没有 refresh 记录");
+        // 空库上**首次**播种是成功的那一次（这本来就是 env 播种的用途），
+        // 带病情形是「库里已有记录还硬写」—— 那是下一句要钉的
+        assert!(seed_admin(Some(&empty), "seed-admin", "x"), "空库上首次播种应当成功");
+        assert!(!seed_admin(Some(&empty), "seed-admin", "x"), "第二次播种不得再写一条");
+
+        // 库句柄还没装（`attach_db` 之前、或库打不开）：三个公开入口都是空操作
+        load_access_tokens();
+        load_refresh_tokens();
+        sync_env_admin_to_store();
+
+        // 坏数据（升级前旧格式 / 被截断的 JSON）：按「没有」处理，不 panic
+        let (broken, _guard2) = TempDb::open("access-broken");
+        write_kv(&broken, KV_ACCESS_KEY, "{\"not\":\"a list\"}");
+        write_kv(&broken, KV_TOKENS_KEY, "[{\"hash\":1}");
+        assert!(restored_access_tokens(Some(&broken)).is_none());
+        assert!(restored_refresh_tokens(Some(&broken)).is_none());
     }
 }
 
