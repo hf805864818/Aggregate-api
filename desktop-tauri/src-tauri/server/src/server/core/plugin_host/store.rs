@@ -2784,8 +2784,8 @@ mod tests {
 
         assert_eq!(
             entries.len(),
-            2,
-            "内置目录只留「能装能跑」的两条：example-echo-live（真 wasm）+ key-expiry-watch（定时任务插件）"
+            6,
+            "内置目录只留「能装能跑」的条目：example-echo-live（真 wasm）+ key-expiry-watch 与四个纯本地"
         );
         let mut ids = BTreeSet::new();
         for entry in &entries {

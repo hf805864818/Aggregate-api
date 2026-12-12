@@ -930,7 +930,7 @@ zip 用固定时间戳与固定成员顺序，因此**同一份源码打出来�
 这一轮补的：全部只用宿主已有能力（`ctx.form / ctx.task / ctx.storage / ctx.notify /
 ctx.crypto / ctx.log`），没有一条假装能读宿主的用量统计或探测远端 —— 读不到的就说读不到。
 
-> 内置兜底：四个新包的 zip 已放进 `desktop-tauri/src-tauri/server/assets/plugin-store/packs/`，
-> 但 `core/plugin_host/bundled.rs` 的 `PACKS` 表还要各加一行（`include_bytes!`）才会被
-> 编进二进制；没加之前，远端目录（jsDelivr）装得上，而「离线 + 商店目录里没有这份文件」
-> 的那条兜底路径对新包不生效。
+> 内置兜底：四个新包的 zip 既放进了 `desktop-tauri/src-tauri/server/assets/plugin-store/packs/`，
+> 也在 `core/plugin_host/bundled.rs` 的 `PACKS` 表里各加了一行（`include_bytes!`）——
+> 「离线 + 商店目录里没有这份文件」那一跳因此对新包同样成立
+> （`builtin_entries_parse_like_a_real_catalog` 会逐条核对这件事）。
