@@ -110,7 +110,11 @@ const REMOTE_INDEX_ENV: &str = "AGENT2API_PLUGIN_STORE_REMOTE";
 /// 主程序版本滚动：新增一个插件不该要求用户升级网关。真正要钉住版本的用户
 /// 用 [`REMOTE_INDEX_ENV`] / `remote.json` 指到自己的 tag 或自建 registry。
 const DEFAULT_REMOTE_INDEX: &str =
-    "https://raw.githubusercontent.com/hf805864818/Aggregate-api/main/platform/plugin-store/index.json";
+    // 默认走 jsDelivr 的 GitHub 镜像：目标网络（中国大陆）对
+    // raw.githubusercontent.com 有 RST 阻断，本机实测也是 `(56) Recv failure`，
+    // 指过去等于「远端源永远不可用」。jsDelivr 的 cdn/fastly/gcore 三个入口实测 200。
+    // 需要自建源时用 AGENT2API_PLUGIN_STORE_REMOTE 或 `{store_dir}/remote.json` 覆盖。
+    "https://cdn.jsdelivr.net/gh/hf805864818/Aggregate-api@main/platform/plugin-store/index.json";
 /// 远端目录拉取的超时（毫秒）。商店页在等这一发，5 秒已经够宽。
 const REMOTE_TIMEOUT_MS: u64 = 5_000;
 /// 远端归档下载的超时（毫秒）：24 MiB 上限配慢链路，给足时间。
