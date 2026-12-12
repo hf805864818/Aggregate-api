@@ -304,6 +304,28 @@ async function requestApi<T>(
     }
   }
 
+  /**
+   * 403 `management_access_denied`：拿 `role=user` 的 Key 去调管理面写接口。
+   *
+   * 服务端（`http.rs` 的 `require_api_key`）只有在「没有管理面板会话」且
+   * 「Key 不是 admin」时才回这一条，把 `/api/*` 的写操作挡在门外 —— 而
+   * `/api/profiles` 读与 `/api/plugin-store/*` 读是白名单，不会落到这里。
+   *
+   * 以前这条 403 会被当成普通失败往外抛，界面显示服务端那句
+   * 「该 API Key 是只读角色（role=user）……」，用户看到的是「操作失败」，
+   * 不知道该做什么 —— 其实下一步很清楚：**去登录**（登录后同一个操作就能成）。
+   * 所以没有面板会话时直接转成「引导登录」的整页门禁，而不是一条错误提示。
+   *
+   * 两个边界：
+   *   · `quiet` 的请求不升级（与上面 401 同一口径）——那类请求的注释就写着
+   *     「这条读失败不该把界面顶成硬门禁」，`refreshProfiles` 正靠它；
+   *   · 已经有面板会话时不动：那说明是 Key 本身的角色不够（会话没生效或已过期
+   *     但还没被 401 发现），把人再送去登录只会绕回同一页。
+   */
+  if (response.status === 403 && !init.quiet && readErrorCode(payload) === 'management_access_denied') {
+    if (!hasPanelSession()) onAuthLost?.('login')
+  }
+
   const envelope = payload as { success?: boolean; data?: unknown; error?: unknown } | null
   const ok = response.status >= 200 && response.status < 300
   const failed = envelope?.success === false
@@ -322,6 +344,23 @@ function readErrorType(payload: unknown): string {
   if (error && typeof error === 'object' && 'type' in error) {
     const type = (error as { type?: unknown }).type
     return typeof type === 'string' ? type : ''
+  }
+  return ''
+}
+
+/**
+ * 读 `error.code`（服务端 `GatewayError::with_code(...)` 写的那一格）。
+ *
+ * 与 `error.type` 是两套东西：`type` 是按状态码分的大类
+ * （`errors.rs` 的 `error_type()`：401 → `authentication_error`、
+ * 其它 4xx → `invalid_request_error`），`code` 才是这一条的具体原因。
+ * `management_access_denied` 只出现在 `code` 里，按 `type` 判会永远判不到。
+ */
+function readErrorCode(payload: unknown): string {
+  const error = (payload as { error?: unknown } | null)?.error
+  if (error && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code
+    return typeof code === 'string' ? code : ''
   }
   return ''
 }

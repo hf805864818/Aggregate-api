@@ -247,9 +247,9 @@ export function AuthGateView({
   const [statusKnown, setStatusKnown] = useState(false)
   const [provider, setProvider] = useState<'altcha' | 'turnstile'>('altcha')
   const [turnstileReset, setTurnstileReset] = useState(0)
-  const [captchaState, setCaptchaState] = useState<'idle' | 'solving' | 'ready' | 'off' | 'failed'>(
-    'idle',
-  )
+  const [captchaState, setCaptchaState] = useState<
+    'idle' | 'solving' | 'ready' | 'off' | 'failed' | 'blocked'
+  >('idle')
   const [captcha, setCaptcha] = useState<string | null>(null)
   const [progress, setProgress] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -290,6 +290,26 @@ export function AuthGateView({
       if (status.captchaProvider === 'turnstile') {
         setProvider('turnstile')
         setTurnstileReset(v => v + 1)
+        /**
+         * 手机壳里 Turnstile 走不通 —— 不是网速问题，是两道硬门：
+         *
+         *   1. 服务端 `config/captcha.rs` 的 `validate()` 要求 Turnstile 配一份
+         *      主机名白名单，而 iOS / Android WebView 的 origin 是
+         *      `capacitor://localhost`（Android 是 `https://localhost`）—— 它既
+         *      不是宿主的真实域名，也不该被列进允许清单；
+         *   2. Cloudflare 侧按「渲染 Turnstile 的页面的 hostname」校验，
+         *      同样认不出 `capacitor://localhost`。
+         *
+         * 所以这里不渲染 `TurnstileFrame`，直接把状态置成 `blocked` 并给出
+         * 「手机上仅支持 ALTCHA」的说明。**不要**把它当成 failed：失败意味着
+         * 「再试一次可能行」，这里重试多少次都一样，只会让人一直转圈。
+         * 提交按钮因为 `captchaState !== 'ready'` 自动保持禁用，不会发出一次
+         * 注定被网关拒掉的登录。
+         */
+        if (packaged) {
+          setCaptchaState('blocked')
+          return
+        }
         return
       }
       if (status.captchaProvider && status.captchaProvider !== 'altcha') {
@@ -523,7 +543,21 @@ export function AuthGateView({
               />
 
               {captchaState !== 'off' ? (
-                provider === 'turnstile' ? (
+                captchaState === 'blocked' ? (
+                  <div
+                    className='fc-inner-block'
+                    style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}
+                  >
+                    <span style={{ color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+                      {t('手机上仅支持 ALTCHA')}
+                    </span>
+                    <span style={{ color: 'var(--fc-text-tertiary)' }}>
+                      {t(
+                        '当前网关开启了 Cloudflare Turnstile，手机 App 里无法完成校验。请联系管理员改用 ALTCHA，或在电脑浏览器里登录。',
+                      )}
+                    </span>
+                  </div>
+                ) : provider === 'turnstile' ? (
                   <TurnstileFrame
                     endpointUrl={url('/api/panel/turnstile')}
                     resetKey={turnstileReset}

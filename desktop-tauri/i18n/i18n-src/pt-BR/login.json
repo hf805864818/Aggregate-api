@@ -35,5 +35,7 @@
   "首次使用：创建一个管理员账号，用于登录此面板": "Primeiro uso: crie uma conta de administrador para entrar neste painel",
   "验证中…": "Verificando…",
   "验证失败，请重试": "Falha na verificação, tente novamente",
-  "验证成功": "Verificado"
+  "验证成功": "Verificado",
+  "手机上仅支持 ALTCHA": "No celular, apenas o ALTCHA é suportado",
+  "当前网关开启了 Cloudflare Turnstile，手机 App 里无法完成校验。请联系管理员改用 ALTCHA，或在电脑浏览器里登录。": "Este gateway usa o Cloudflare Turnstile, que não pode ser concluído dentro do app móvel. Peça ao administrador para mudar para ALTCHA ou entre por um navegador no computador."
 }

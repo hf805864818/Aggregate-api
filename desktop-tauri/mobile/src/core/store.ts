@@ -24,7 +24,16 @@ import {
   storeApiKey,
 } from './client'
 import { syncGateway } from './keepalive'
-import { fetchProfiles, type ProfileEntry } from './profiles'
+import {
+  PROFILE_BOOT_TIMEOUT_MS,
+  ensureLocalGateway,
+  isLocalGatewayBase,
+  localGatewayReasonText,
+  readLocalGatewayAutoStart,
+  readLocalGatewayStatus,
+  writeLocalGatewayAutoStart,
+} from './local-gateway'
+import { fetchProfiles, isLocalProfile, type ProfileEntry } from './profiles'
 import {
   beginInitialConnecting,
   isNetworkEverConnected,
@@ -35,6 +44,7 @@ import { getCachedMobileUpdate, type MobileUpdateInfo } from './updater'
 import { markSetupPending, openModePicker } from './onboarding'
 import {
   activeServer,
+  apiBase,
   isPackaged,
   listServers,
   removeServer,
@@ -105,6 +115,28 @@ export type PendingLocalProfile = {
   serverId: string
 }
 
+/**
+ * 冷启动自启本机网关的阶段。
+ *
+ *   idle     还没试过（App 刚起来 / 用户刚打开开关 / 刚点过「重试」）
+ *   running  正在拉起（等 `ensureLocalGateway` 到运行态，最多 `PROFILE_BOOT_TIMEOUT_MS`）
+ *   done     已经在跑，或本来就在跑
+ *   skipped  不该自启：开关关着 / 不是原生包 / 当前档案不是 local / 插件或库不可用
+ *   failed   该起但没起来 —— 只记 `lastError`，界面给一条「重试」，**不踢登录页**
+ *
+ * 状态只前进：一次 App 生命周期内自动尝试**只发生一次**（并发闸 + 阶段判定），
+ * 切页、重连、反复 `refresh()` 都不会重启网关 —— 重启一次就是一次 3065 断连。
+ */
+export type LocalGatewayAutoPhase = 'idle' | 'running' | 'done' | 'skipped' | 'failed'
+
+export type LocalGatewayAutoState = {
+  /** 用户偏好（设置页「App 启动时自动启动」），持久化在 localStorage，默认开 */
+  enabled: boolean
+  phase: LocalGatewayAutoPhase
+  /** 失败原因；`phase === 'failed'` 时上屏，其余情况为空串 */
+  lastError: string
+}
+
 export type AppState = {
   tab: TabId
   prevTab: TabId
@@ -142,6 +174,8 @@ export type AppState = {
   profileWizardPreset: 'local' | 'gateway' | null
   /** 登录后续跑的本机接入；非空时 AuthGateView 登录成功会自动把建档跑完。 */
   pendingLocalProfile: PendingLocalProfile | null
+  /** 冷启动自启本机网关的偏好与阶段（见 `LocalGatewayAutoState`） */
+  localGateway: LocalGatewayAutoState
   toasts: ToastItem[]
   revision: number
 }
@@ -242,6 +276,7 @@ let state: AppState = {
   profileWizardOpen: false,
   profileWizardPreset: null,
   pendingLocalProfile: null,
+  localGateway: { enabled: readLocalGatewayAutoStart(), phase: 'idle', lastError: '' },
   toasts: [],
   revision: 0,
 }
@@ -284,6 +319,89 @@ function syncKeepAliveGateway(base: string | null | undefined): void {
   if (!url || url === syncedGatewayBase) return
   syncedGatewayBase = url
   void syncGateway(url)
+}
+
+/* ─── 冷启动自启本机网关 ───────────────────────────────────── */
+
+/**
+ * 自动拉起本机网关的**并发闸**。
+ *
+ * 为什么需要它：`refresh()` 会在冷启动、切服务器、重连、手动刷新时反复进来，
+ * 而拉起网关是「一次 App 生命周期只做一次」的事 —— 每次都试一遍会让 3065 端口
+ * 反复停 / 起（KeepAlive 心跳、正在跑的请求全断），失败时还会刷一串重复的错误。
+ * 所以：同一时刻只跑一个 Promise，跑过一次（成功 / 失败 / 跳过）阶段就不再回
+ * `idle`，只有用户点「重试」才会把它打回 `idle` 再来一次。
+ */
+let localGatewayAutoRun: Promise<void> | null = null
+
+function patchLocalGateway(partial: Partial<LocalGatewayAutoState>): void {
+  patchState({ localGateway: { ...state.localGateway, ...partial } })
+}
+
+/**
+ * 现在该不该自启本机网关。
+ *
+ * 三条都要成立：
+ *   1. 偏好开着（设置页可关，默认开）；
+ *   2. 原生包 —— 网页 / PWA 没有本机网关这个进程，`isPackaged()` 为假；
+ *   3. 当前接入点是本机网关：地址就是 `http://127.0.0.1:3065`，或当前激活档案
+ *      `kind === 'local'`。
+ *
+ * 第 3 条为什么要看两个来源：冷启动时 `refreshProfiles()` 还没跑（它挂在第一次
+ * 成功的 `/api/session` 之后），`profiles` 是空的，拿不到 activeId —— 而
+ * `apiBase()` 此刻已经有值了。反过来说，档案是 local 但地址表还没写（向导里
+ * 刚建档）时靠档案判断。两者取或，冷启动与切换后都成立。
+ */
+function shouldAutoStartLocalGateway(): boolean {
+  if (!state.localGateway.enabled) return false
+  if (!isPackaged()) return false
+  if (isLocalGatewayBase(apiBase())) return true
+  const active = state.profiles.find(item => item.id === state.profilesActiveId)
+  return Boolean(active && isLocalProfile(active))
+}
+
+async function runLocalGatewayAutoStart(): Promise<void> {
+  patchLocalGateway({ phase: 'running', lastError: '' })
+  try {
+    // 先读一次状态把「压根没法跑」与「没跑起来」分开：
+    // 插件没注册 / native 库没链上时 start 必失败，那是安装包的问题，
+    // 设置页「本机网关」一节已经说得很清楚，不必再拿一条失败提示打扰用户。
+    const status = await readLocalGatewayStatus(true)
+    if (!status.supported || !status.available) {
+      patchLocalGateway({ phase: 'skipped', lastError: localGatewayReasonText(status.reason) })
+      return
+    }
+    // 已经在跑就直接返回（`ensureLocalGateway` 内部会读 running 短路，不重启）。
+    await ensureLocalGateway(PROFILE_BOOT_TIMEOUT_MS)
+    patchLocalGateway({ phase: 'done', lastError: '' })
+  } catch (error) {
+    // 失败**不抛、不踢登录页**：登录解决不了「3065 没人监听」。
+    // 只记原因，由提示条给一条「重试」。
+    patchLocalGateway({
+      phase: 'failed',
+      lastError: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
+/**
+ * App 启动时把本机网关拉起来的唯一入口（冷启动那一刀）。
+ *
+ * 调用点在 `refresh()` 的最前面 —— 必须早于首个 `/api/session`：客户端一旦先
+ * 拿着 `127.0.0.1:3065` 去打会话，而网关还没监听，得到的只是一条连接失败，
+ * 界面会说「无法连接网关」，用户会以为是登录 / 插件的问题。
+ */
+export function ensureLocalGatewayOnBoot(): Promise<void> {
+  if (localGatewayAutoRun) return localGatewayAutoRun
+  if (state.localGateway.phase !== 'idle') return Promise.resolve()
+  if (!shouldAutoStartLocalGateway()) {
+    patchLocalGateway({ phase: 'skipped', lastError: '' })
+    return Promise.resolve()
+  }
+  localGatewayAutoRun = runLocalGatewayAutoStart().finally(() => {
+    localGatewayAutoRun = null
+  })
+  return localGatewayAutoRun
 }
 
 /**
@@ -384,6 +502,35 @@ export const store = {
 
   setMobileUpdate(mobileUpdate: MobileUpdateInfo | null): void {
     patchState({ mobileUpdate })
+  },
+
+  /**
+   * 设置页「App 启动时自动启动」开关（持久化到 localStorage，默认开）。
+   *
+   * 关掉时把阶段推成 `skipped` 并清掉错误：提示条立刻消失，行为回到「只有
+   * 点『启动』才起」。打开时把阶段推回 `idle` 再走一次自启 —— 用户刚打开开关
+   * 就想看到它生效，不必等到下次冷启动。
+   */
+  setLocalGatewayAutoStart(enabled: boolean): void {
+    writeLocalGatewayAutoStart(enabled)
+    if (!enabled) {
+      patchLocalGateway({ enabled: false, phase: 'skipped', lastError: '' })
+      return
+    }
+    patchLocalGateway({ enabled: true, phase: 'idle', lastError: '' })
+    void ensureLocalGatewayOnBoot()
+  },
+
+  /**
+   * 提示条 / 设置页的「重试」。
+   *
+   * 只有它会允许再自动尝试一次：把阶段打回 `idle`，`ensureLocalGatewayOnBoot`
+   * 的并发闸与阶段判定才会重新放行。重试成功后 `phase` 回到 `done`，提示条消失。
+   */
+  retryLocalGatewayAutoStart(): void {
+    if (!state.localGateway.enabled) return
+    patchLocalGateway({ phase: 'idle', lastError: '' })
+    void ensureLocalGatewayOnBoot()
   },
 
   toast(text: string, tone: ToastItem['tone'] = 'info'): void {
@@ -642,6 +789,13 @@ export const store = {
       })
       return
     }
+    // ── 冷启动那一刀：先确认本机网关真在跑，再打 /api/session ────────────
+    // 网关没起来时这条会话请求只会得到连接失败，界面就成了「无法连接网关」。
+    // 这里 `await` 到有结论（跑起来 / 判定不该跑 / 失败并记原因）才往下走；
+    // 失败也不会抛（见 `runLocalGatewayAutoStart`），把它当成一次普通的连接
+    // 失败交给后面的 `/api/session` 去报，登录页不参与这件事。
+    // 一秒都不到就返回的三条短路：并发闸、阶段不是 idle、判据不成立。
+    await ensureLocalGatewayOnBoot()
     if (refreshAbort) {
       if (!force) return
       refreshAbort.abort()

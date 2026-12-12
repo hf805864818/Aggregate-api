@@ -8,8 +8,8 @@ import {
   stopLocalGateway,
   type LocalGatewayStatus,
 } from '../core/local-gateway'
-import { store } from '../core/store'
-import { ListGroup, ListItem, SectionHeader, TonalChip } from '../ui/components'
+import { store, useStore } from '../core/store'
+import { CommonSwitch, ListGroup, ListItem, SectionHeader, TonalChip } from '../ui/components'
 
 /** 启动请求被接受后按这个间隔读 status()；2.5s 一次，5s 内没起来就如实报超时。 */
 const START_POLL_MS = 2500
@@ -41,9 +41,16 @@ async function waitForGatewayRunning(initial: LocalGatewayStatus): Promise<Local
 /**
  * 设置页「本机网关」一节（Android / iOS，两端同一份插件契约）。
  *
- * ── 不自动启动 ──────────────────────────────────────────────
- * 只在用户点「启动」时调 `LocalGateway.start(...)`。理由很实在：跑起来就是常驻
- * 进程 + 3065 端口监听，用户没点过就开，等于替他做了个耗电决定。
+ * ── 冷启动默认自动启动，开关在这里 ───────────────────────────
+ * 以前只在用户点「启动」时调 `LocalGateway.start(...)`，理由是「跑起来就是常驻
+ * 进程 + 3065 端口监听，替用户做耗电决定不合适」。代价是杀 App 再打开之后网关
+ * 不回来：客户端连着 `127.0.0.1:3065` 而那个端口上没人监听，界面只说「无法
+ * 连接网关」，用户以为是登录不上或插件打不开 —— 而登录根本解决不了这件事。
+ *
+ * 现在的口径：**默认开**（`readLocalGatewayAutoStart()`，老用户升级上来也是开），
+ * 冷启动时由 `store.refresh()` 在首个 `/api/session` 之前拉起一次（并发闸见
+ * `ensureLocalGatewayOnBoot`）。这一节给出开关「App 启动时自动启动」，关掉之后
+ * 行为回到「只有点『启动』才起」—— 常驻进程这个决定仍然交回用户。
  *
  * ── available 是「编没编进去」，不是「跑没跑」 ────────────────
  * 为 false 时（老安装包 / 没打 jniLibs / iOS 的 IPA 没链上静态库）按钮直接禁用，
@@ -58,6 +65,7 @@ async function waitForGatewayRunning(initial: LocalGatewayStatus): Promise<Local
  * 两者混成一句会让用户查错方向，所以按 `status.reason` 分。
  */
 export function LocalGatewaySection() {
+  const { localGateway } = useStore()
   const [status, setStatus] = useState<LocalGatewayStatus | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -148,9 +156,40 @@ export function LocalGatewaySection() {
         />
         {status?.available ? (
           <ListItem
+            icon='bolt'
+            title={t('App 启动时自动启动')}
+            subtitle={t('打开 App 时自动把本机网关拉起来，避免冷启动后连不上。')}
+            trailing={
+              <CommonSwitch
+                checked={localGateway.enabled}
+                onChange={next => store.setLocalGatewayAutoStart(next)}
+              />
+            }
+          />
+        ) : null}
+        {/* 自启失败：提示条已经在上屏一条，这里给同一件事一个常驻入口 +
+            重试 —— 提示条可能在别的页面被盖住，设置页这一条是「我该去哪儿看」。 */}
+        {localGateway.phase === 'failed' ? (
+          <ListItem
+            icon='alert'
+            title={t('本机网关没起来')}
+            subtitle={localGateway.lastError}
+            trailing={
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={() => store.retryLocalGatewayAutoStart()}
+              >
+                {t('重试')}
+              </button>
+            }
+          />
+        ) : null}
+        {status?.available ? (
+          <ListItem
             icon='link'
             title={t('只监听本机')}
-            subtitle={t('网关只绑 127.0.0.1:3065，且不会自动启动。')}
+            subtitle={t('网关只绑 127.0.0.1:3065，不监听局域网。')}
           />
         ) : null}
         {status?.lastError ? (
