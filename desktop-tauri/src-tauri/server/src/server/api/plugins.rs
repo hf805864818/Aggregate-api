@@ -541,8 +541,88 @@ async fn start_operation(headers: HeaderMap, body: Bytes, action: &str) -> Respo
     let id = payload["id"].as_str().unwrap_or(&default_id);
     let current = plugin_host::host_target();
     let target = payload["target"].as_str().unwrap_or(&current);
-    match plugin_host::operations::start(id, action, target).await {
-        Ok(operation) => ok_json(json!({ "operation": operation })),
+    // ── 按 id 在**全部**目录层里解析安装来源（A）────────────────────
+    // 旧实现只查官网目录（`operations::start` 里的那一次 find），社区目录
+    // （`community-wasm.json`）里的条目因此得到「插件索引里没有这个包」—— 而它
+    // 明明来自社区商店。现在官方 → 社区 → 自定义源依次解析，命中哪层走哪层：
+    // 官方层走可信签名 + 官网下载；社区 / 自定义源走第三方管线（下载 → 校验 →
+    // 落盘，来源与权限照旧记进注册表）。
+    //
+    // `source` 可显式限定某一层（排查「到底哪层有这个 id」时有用）；不传就是全查。
+    // 闸门与官方完全同一条（上面这行 `write_denied` + `plugin_routes` 上的
+    // `plugin_write_gate`），社区 / 自定义源没有额外的 `trusted` 之类判据。
+    let only = payload["source"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let lookup = match plugin_host::catalog::resolve_install_entry(id, only).await {
+        Ok(lookup) => lookup,
+        Err(error) => return management_error(400, error),
+    };
+    let Some(entry) = lookup.hit else {
+        return management_error(
+            400,
+            plugin_host::catalog::missing_entry_message(id, &lookup.searched),
+        );
+    };
+    let source_kind = entry.source_kind();
+    if entry.is_official() {
+        return match plugin_host::operations::start_with_entry(
+            id,
+            action,
+            target,
+            entry.entry().clone(),
+        )
+        .await
+        {
+            Ok(operation) => ok_json(json!({ "operation": operation, "source": source_kind })),
+            Err(error) => management_error(400, error),
+        };
+    }
+    install_third_party(
+        id,
+        source_kind,
+        entry.source_id(),
+        entry.source_name(),
+        entry.entry(),
+    )
+    .await
+}
+
+/// 社区目录 / 自定义源的安装：走既有第三方管线（下载 → 校验 → 预览 → 落盘）。
+///
+/// 两步一次走完：`prepare` 拿 token 与 sha256，`confirm` 立刻提交。手机端目前
+/// 没有「安装前预览权限」这一屏（桌面端有），不自动确认就会把人卡在一张没人
+/// 给他看的确认页上；落盘前仍要过 sha256 比对，来源与权限清单照旧写进注册表。
+async fn install_third_party(
+    id: &str,
+    source_kind: &str,
+    source_id: Option<&str>,
+    source_name: Option<&str>,
+    entry: &Value,
+) -> Response {
+    let mut payload = json!({ "sourceKind": source_kind, "id": id });
+    if let Some(category) = entry["category"].as_str().filter(|value| !value.is_empty()) {
+        payload["category"] = json!(category);
+    }
+    if let Some(source_id) = source_id {
+        payload["sourceId"] = json!(source_id);
+    }
+    let prepared = match plugin_host::third_party::install::prepare(&payload).await {
+        Ok(prepared) => prepared,
+        Err(error) => return management_error(400, error),
+    };
+    let token = prepared["token"].as_str().unwrap_or("");
+    let sha256 = prepared["pack"]["sha256"].as_str().unwrap_or("");
+    match plugin_host::third_party::install::confirm(token, sha256).await {
+        Ok(mut result) => {
+            result["source"] = json!(source_kind);
+            // 自定义源要把源名带回去：界面上「装自哪个源」比「custom_source」有用。
+            if let Some(source_name) = source_name {
+                result["sourceName"] = json!(source_name);
+            }
+            ok_json(result)
+        }
         Err(error) => management_error(400, error),
     }
 }

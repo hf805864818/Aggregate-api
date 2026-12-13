@@ -12,6 +12,7 @@ import {
   fetchProviderCatalogSnapshot,
   installProviderPlugin,
   isInstallable,
+  isLatestReleaseInstall,
   refreshProviderCatalog,
   setProviderPluginEnabled,
   uninstallProviderPlugin,
@@ -775,7 +776,10 @@ export function ProviderPluginsSection({
                       {item.enabled ? t('插件已启用') : t('插件已停用')}
                     </TonalChip>
                   ) : isInstallable(item) ? (
-                    <span className='fc-plugin-row-installable'>{t('可安装')}</span>
+                    <span className='fc-plugin-row-installable'>
+                      {/* 官方条目只有仓库、没有目录版本时，装的是仓库最新版。 */}
+                      {isLatestReleaseInstall(item) ? t('可安装最新版') : t('可安装')}
+                    </span>
                   ) : (
                     // 目录里有这一条、但作者还没发这个平台的版本：能看不能装。
                     <span className='fc-plugin-row-installable'>{t('未发布')}</span>
@@ -917,16 +921,23 @@ export function ProviderPluginsSection({
               disabled={disabled}
               {...writeProps(() => void runAction('install', item))}
             >
-              {pending === 'install' ? t('安装中…') : t('安装')}
+              {/* 目录没有版本（官方条目普遍如此）时按钮说「安装最新版」：
+                  版本由服务端按仓库的 GitHub Release 解析，解析不出来会在下面
+                  的红块里说明是 GitHub 不可达还是没有本平台资产。 */}
+              {pending === 'install'
+                ? t('安装中…')
+                : isLatestReleaseInstall(item)
+                  ? t('安装最新版')
+                  : t('安装')}
             </button>
           ) : (
             <button
               type='button'
               className='fc-btn is-tonal is-sm is-pill'
               disabled
-              title={t('这个插件在目录里没有版本，暂时无法安装')}
+              title={item.reason || t('目录暂未提供可安装的版本')}
             >
-              {t('这个插件在目录里没有版本，暂时无法安装')}
+              {item.reason || t('目录暂未提供可安装的版本')}
             </button>
           )}
         </div>
@@ -1014,7 +1025,17 @@ export function ProviderPluginsSection({
         <ListItem
           icon='history'
           title={t('版本')}
-          subtitle={item.installedVersion ? `v${item.installedVersion}` : item.version ? `v${item.version}` : '—'}
+          subtitle={
+            item.installedVersion
+              ? `v${item.installedVersion}`
+              : item.version
+                ? `v${item.version}`
+                : // 目录没给版本、但可在安装时解析：别画成「—」（那是「不存在」），
+                  // 说清「装的时候才定版本」。
+                  isLatestReleaseInstall(item)
+                  ? t('最新版（安装时解析）')
+                  : '—'
+          }
         />
       </>
     )

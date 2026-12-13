@@ -497,85 +497,199 @@ fn validate_repo_pair(owner: &str, repo: &str) -> Result<String, String> {
     Ok(format!("{owner}/{repo}"))
 }
 
-pub async fn inspect_github_repo(input: &str) -> Result<Value, String> {
-    let repo = parse_github_repo(input)?;
-    let releases_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
-    let releases = net::fetch_public_json(&releases_url, 2 * 1024 * 1024, 25_000).await?;
-    let list = releases
-        .as_array()
-        .ok_or_else(|| "该仓库未发布可用的 Release".to_string())?;
-    let channels = settings::current().channels();
+/// 一个可安装的 Release：tag、语义化版本、本平台资产。
+#[derive(Clone, Debug)]
+pub struct GithubRelease {
+    pub tag: String,
+    pub version: String,
+    pub target: String,
+    /// 资产文件名（`<id>-<version>-<target>.zip`）。
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+    pub page: String,
+    pub notes: String,
+    pub prerelease: bool,
+}
+
+/// tag → 语义化版本：`v0.1.0` / `0.1.0` / `<id>-v0.1.0` 都认。
+///
+/// 剥前导 `v` 这一步**先于**原样返回：仓库标签普遍写作 `v0.2.0`，而
+/// [`compare_versions`] 本身能吃 `v` 前缀（见 `core::update::version::split_version`），
+/// 所以「能解析」不等于「已剥掉」—— 顺序反了会把 `v0.2.0` 当版本号带进
+/// `asset_name`（`<id>-v0.2.0-<target>.zip`），也对不上目录里 `0.2.0` 的口径。
+fn version_from_tag(tag: &str) -> Option<String> {
+    let trimmed = tag.trim();
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(rest) = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')) {
+        candidates.push(rest);
+    }
+    candidates.push(trimmed);
+    if let Some((_, rest)) = trimmed.rsplit_once('v') {
+        candidates.push(rest);
+    }
+    candidates
+        .into_iter()
+        .map(str::trim)
+        .find(|value| !value.is_empty() && compare_versions(value, value).is_some())
+        .map(str::to_string)
+}
+
+/// 从 `/repos/{repo}/releases` 的列表里抽出候选资产。
+///
+/// ── 两种模式（`id_filter`）──────────────────────────────────
+///   · `None`：不关心是哪个插件，取每个 Release 里第一个合规的插件包，版本从
+///     **tag** 推（「从 GitHub 仓库安装」那条路用一个插件自己的仓库，tag 就是版本）；
+///   · `Some(id)`：只认 `{id}-{version}-{target}.zip` 这种以包 id 开头的资产，
+///     版本从**资产名**推。官方插件构建仓库是**批量发布**（一个 `v3.6.2` 里躺着
+///     几十个插件包），tag 写的是整批的版本，拿它当插件版本会装错包、也会把
+///     别的插件的包当成这一个的包。
+///
+/// ── 为什么要有这一层（B）────────────────────────────────────
+/// 官网目录 `catalog.json` 的条目 `version` 全是 null，版本只存在于各自的 GitHub
+/// Releases 里。安装时按 `repository` 现查一次，比在每轮目录刷新里打几十发包
+/// （还要吃 GitHub 限速）现实得多。挑哪一版的逻辑抽成纯函数，测试直接喂假 JSON。
+fn release_candidates(list: &Value, id_filter: Option<&str>) -> Vec<GithubRelease> {
+    let Some(releases) = list.as_array() else { return Vec::new() };
     let wasm_suffix = format!("-{}.zip", wasm::manifest::TARGET);
     let task_suffix = format!("-{}.zip", task_types::TASK_SCRIPT_TARGET);
-
-    let mut chosen: Option<(&Value, &Value, &str)> = None;
-    let mut fallback: Option<(&Value, &Value, &str)> = None;
-    for release in list {
+    let mut out = Vec::new();
+    for release in releases {
         if release.get("draft").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         let Some(assets) = release.get("assets").and_then(Value::as_array) else { continue };
+        let tag = release.get("tag_name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let tag_version = if id_filter.is_none() { version_from_tag(&tag) } else { None };
         let picked = assets.iter().find_map(|asset| {
-            let name = asset.get("name").and_then(Value::as_str)?;
+            let name = asset.get("name").and_then(Value::as_str)?.trim();
             let size = asset.get("size").and_then(Value::as_u64)?;
-            if name.ends_with(&wasm_suffix) && size > 0 && size <= MAX_PACK_BYTES as u64 {
-                Some((asset, wasm::manifest::TARGET))
-            } else if name.ends_with(&task_suffix) && size > 0 && size <= MAX_TASK_ZIP_BYTES {
-                Some((asset, task_types::TASK_SCRIPT_TARGET))
+            let (target, suffix) = if name.ends_with(&wasm_suffix) {
+                (wasm::manifest::TARGET, wasm_suffix.as_str())
+            } else if name.ends_with(&task_suffix) {
+                (task_types::TASK_SCRIPT_TARGET, task_suffix.as_str())
             } else {
-                None
+                return None;
+            };
+            let max_bytes = if target == wasm::manifest::TARGET {
+                MAX_PACK_BYTES as u64
+            } else {
+                MAX_TASK_ZIP_BYTES
+            };
+            if size == 0 || size > max_bytes {
+                return None;
             }
+            let version = match id_filter {
+                Some(id) => {
+                    let rest = name.strip_prefix(id)?.strip_prefix('-')?;
+                    let version = rest.strip_suffix(suffix)?.trim();
+                    compare_versions(version, version).is_some().then(|| version.to_string())?
+                }
+                None => tag_version.clone()?,
+            };
+            let url = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())?;
+            Some((target, version, name.to_string(), url.to_string(), size, asset))
         });
-        let Some((zip_asset, target)) = picked else { continue };
-        if fallback.is_none() {
-            fallback = Some((release, zip_asset, target));
-        }
-        let prerelease = release.get("prerelease").and_then(Value::as_bool).unwrap_or(false);
-        if channels.accepts(prerelease) {
-            chosen = Some((release, zip_asset, target));
-            break;
+        let Some((target, version, name, url, size, asset)) = picked else { continue };
+        let sha256 = asset
+            .get("digest")
+            .and_then(Value::as_str)
+            .and_then(|value| value.strip_prefix("sha256:"))
+            .filter(|digest| valid_sha256(digest))
+            .map(|digest| digest.to_ascii_lowercase());
+        let prerelease = release.get("prerelease").and_then(Value::as_bool).unwrap_or(false)
+            || crate::server::core::update::is_prerelease_version(&version);
+        out.push(GithubRelease {
+            tag,
+            version,
+            target: target.to_string(),
+            name,
+            url,
+            size,
+            sha256,
+            page: release.get("html_url").and_then(Value::as_str).unwrap_or("").to_string(),
+            notes: release
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(4000)
+                .collect::<String>(),
+            prerelease,
+        });
+    }
+    out
+}
+
+/// 通道内版本最高的一个；一条都不在通道内时退回全部候选（正式通道用户不该被
+/// 「只发了 beta 的仓库」卡死，但也不能把 beta 当正式版装回去）。
+fn best_candidate(
+    items: Vec<GithubRelease>,
+    channels: crate::server::config::UpdateChannels,
+) -> Option<GithubRelease> {
+    let accepted: Vec<GithubRelease> = items
+        .iter()
+        .filter(|item| channels.accepts(item.prerelease))
+        .cloned()
+        .collect();
+    let pool = if accepted.is_empty() { items } else { accepted };
+    let mut best: Option<GithubRelease> = None;
+    for item in pool {
+        if best
+            .as_ref()
+            .is_none_or(|best| compare_versions(&item.version, &best.version) == Some(1))
+        {
+            best = Some(item);
         }
     }
-    let (release, zip_asset, target) = chosen
-        .or(fallback)
-        .ok_or_else(|| {
-            "该仓库的 Release 中没有找到合规的插件包（*-wasm32-unknown-unknown.zip 或 *-task-script.zip）"
-                .to_string()
-        })?;
-    let tag = release
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "Release 缺少标签名".to_string())?;
-    let download_url = zip_asset
-        .get("browser_download_url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Release 附件缺少下载地址".to_string())?;
-    net::validate_public_https_url(download_url)?;
-    let sha256 = zip_asset
-        .get("digest")
-        .and_then(Value::as_str)
-        .and_then(|value| value.strip_prefix("sha256:"))
-        .filter(|digest| valid_sha256(digest))
-        .map(|digest| digest.to_ascii_lowercase());
-    let size = zip_asset.get("size").and_then(Value::as_u64).unwrap_or(0);
-    let page = release
-        .get("html_url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    best
+}
 
+/// 「从 GitHub 仓库安装」用：不关心包 id，版本从 tag 推。
+pub fn pick_github_release(
+    list: &Value,
+    channels: crate::server::config::UpdateChannels,
+) -> Result<GithubRelease, String> {
+    best_candidate(release_candidates(list, None), channels).ok_or_else(|| {
+        "该仓库的 Release 中没有找到合规的插件包（*-wasm32-unknown-unknown.zip 或 *-task-script.zip）"
+            .to_string()
+    })
+}
+
+/// 按**包 id** 挑这个仓库里给它准备的那一份（B）。批量发布仓库里一个 tag 挂着
+/// 几十个插件的包，所以必须按 id 过滤资产、版本取资产名里的那一段。
+pub fn pick_plugin_release(
+    list: &Value,
+    id: &str,
+    channels: crate::server::config::UpdateChannels,
+) -> Result<GithubRelease, String> {
+    best_candidate(release_candidates(list, Some(id)), channels).ok_or_else(|| {
+        format!("该仓库的 Release 里没有 {id} 在本平台的安装包")
+    })
+}
+
+pub async fn inspect_github_repo(input: &str) -> Result<Value, String> {
+    let repo = parse_github_repo(input)?;
+    let releases_url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
+    let releases = net::fetch_public_json(&releases_url, 2 * 1024 * 1024, 45_000).await?;
+    let release = pick_github_release(&releases, settings::current().channels())?;
+    net::validate_public_https_url(&release.url)?;
     Ok(json!({
         "repository": repo,
-        "tag": tag,
-        "target": target,
-        "downloadUrl": download_url,
-        "size": size,
-        "sha256": sha256,
-        "page": page,
+        "tag": release.tag,
+        "version": release.version,
+        "target": release.target,
+        "downloadUrl": release.url,
+        "size": release.size,
+        "sha256": release.sha256,
+        "page": release.page,
         "homepage": format!("https://github.com/{repo}"),
-        "notes": release.get("body").and_then(Value::as_str).unwrap_or("").chars().take(4000).collect::<String>(),
-        "prerelease": release.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
+        "notes": release.notes,
+        "prerelease": release.prerelease,
     }))
 }
 
