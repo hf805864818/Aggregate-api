@@ -15,9 +15,12 @@ import { serverIdentity } from './servers'
  *   DELETE /api/plugin-store/{id}                    → { ok }
  *
  * ── `source` 与远端那几个可选字段 ──────────────────────────────
- * 目录条目带 `source`（`tag` / `branch` / `remote` / `local` / `builtin`），界面画
- * 来源角标。默认生产配置下就是 `tag`（版本目录）与 `branch`（主分支）两层远端 ——
- * 这两个取值曾经因为界面没翻而英文原值直出（D1），别再漏。
+ * 目录条目带 `source`（`tag` / `branch` / `remote` / `local` / `builtin` /
+ * `official`），界面画来源角标。默认生产配置下前两层远端是 `tag`（版本目录）与
+ * `branch`（主分支）—— 这两个取值曾经因为界面没翻而英文原值直出（D1），别再漏。
+ * `official` 是官方目录并进来的定时任务条目（`category: scheduled_task`）：版本在
+ * 各自 GitHub Releases 里，条目 `version` 为空时服务端附 `installMode:
+ * "latest_release"`（与提供商侧同款标记），安装走官方发布路径。
  * `remoteError` 是**可选的**一行提示，只在远端源这一跳失败时出现 —— 出现它
  * 不代表商店不可用（服务端已退回本地 / 内置 / 上次成功的缓存）。
  *   · `remotePartial` = 那一轮「有候选成功、也有候选失败」：列出的条目正是远端
@@ -71,7 +74,10 @@ export type PluginStoreItem = {
   installedVersion: string | null
   updateAvailable: boolean
   verified: boolean
-  /** 条目来自哪一层目录：`tag` / `branch` / `remote` / `local` / `builtin`（服务端 `CatalogSource`）。 */
+  /**
+   * 条目来自哪一层目录（服务端 `CatalogSource`）：`tag` / `branch` / `remote` /
+   * `local` / `builtin` / `official`。`official` = 官方目录并进来的定时任务条目。
+   */
   source: string
   permissions: PluginPermission[]
   /**

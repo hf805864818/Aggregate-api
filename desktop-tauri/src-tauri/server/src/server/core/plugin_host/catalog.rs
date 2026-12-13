@@ -757,6 +757,45 @@ pub(crate) fn release_platform_from(
     ))
 }
 
+/// [`release_platform_from`] 的定时任务版：资产目标必须是 `task-script`。
+///
+/// 官方目录的 `scheduled_task` 条目发的是任务脚本包
+/// （`<id>-<version>-task-script.zip`），不是 wasm 提供商包；
+/// `pick_plugin_release` 两种后缀都认，这里按目标收口 —— 认错了平台等于把
+/// wasm 包塞进 `task_plugins` 表，`looks_like_task_plugin_zip` 那一关会拦住它，
+/// 但报错会晚一跳、还浪费一次下载。
+pub(crate) fn release_task_platform_from(
+    id: &str,
+    entry: &Value,
+    releases: &Value,
+    channels: crate::server::config::UpdateChannels,
+) -> Result<(String, Value), String> {
+    if entry["repository"].as_str().is_none_or(str::is_empty) {
+        return Err("目录没有给出发布版本，也没有可用于解析的插件仓库".to_string());
+    }
+    let release = super::third_party::catalog::pick_plugin_release(releases, id, channels)?;
+    let task_target = crate::server::core::task_plugins::types::TASK_SCRIPT_TARGET;
+    if release.target != task_target {
+        return Err(format!(
+            "该仓库的 Release 里没有 {id} 的 {task_target} 安装包（只找到 {}）",
+            release.target
+        ));
+    }
+    Ok((
+        release.version.clone(),
+        json!({
+            "current": true,
+            "target": release.target,
+            "name": release.name,
+            "url": release.url,
+            "size": release.size,
+            "sha256": release.sha256,
+            // 官方包必须过可信签名校验；这一格决定下载后是否允许未签名包。
+            "requireSigned": true,
+        }),
+    ))
+}
+
 /// 按条目自带的 `repository` 现查一次 GitHub Releases（B）。
 ///
 /// 目录里 51 条全部 `version: null`，版本只在各自仓库的 Release 里。在这里现查
@@ -782,6 +821,35 @@ pub(crate) async fn resolve_release_platform(
         format!("解析 {repo} 的最新 Release 失败（GitHub 不可达或该仓库不支持）：{error}")
     })?;
     release_platform_from(id, entry, &releases, settings::current().channels())
+        .map_err(|error| format!("{error}（仓库 {repo}）"))
+}
+
+/// 按条目自带的 `repository` 现查一次 GitHub Releases，解析 `task-script` 平台。
+///
+/// 与 [`resolve_release_platform`] 同一套读取（2 MiB / 45 s / GitHub `/releases`
+/// 列表），只是平台目标不同：官方定时任务条目的安装包是任务脚本 zip。官方层
+/// 条目（`version: null`）装进 `task_plugins` 表前靠它解析出版本与资产。
+pub(crate) async fn resolve_task_release_platform(
+    id: &str,
+    entry: &Value,
+) -> Result<(String, Value), String> {
+    let repository = entry["repository"].as_str().map(str::trim).unwrap_or("");
+    if repository.is_empty() {
+        return Err("目录没有给出发布版本，也没有可用于解析的插件仓库".to_string());
+    }
+    let repo = super::third_party::catalog::parse_github_repo(repository)?;
+    // 100 条：批量发布仓库里每个插件自己的 release 会被后续批次挤到后面，窗口太小
+    // 就只能看到批次版本。体积上限与超时按第三方公网读取的同一档设置。
+    let releases = super::third_party::net::fetch_public_json(
+        &format!("https://api.github.com/repos/{repo}/releases?per_page=100"),
+        2 * 1024 * 1024,
+        45_000,
+    )
+    .await
+    .map_err(|error| {
+        format!("解析 {repo} 的最新 Release 失败（GitHub 不可达或该仓库不支持）：{error}")
+    })?;
+    release_task_platform_from(id, entry, &releases, settings::current().channels())
         .map_err(|error| format!("{error}（仓库 {repo}）"))
 }
 
@@ -1153,6 +1221,60 @@ mod tests {
             { "id": "src-b", "name": "备用源", "enabled": true, "plugins": [] },
             { "id": "src-off", "name": "停用源", "enabled": false, "plugins": [] },
         ])
+    }
+
+    // ── ⓪ 官方定时任务条目的 Release 解析（task-script 平台）────────
+
+    /// 官方 scheduled_task 条目的 Release 里挂的是任务脚本包；解析必须挑
+    /// `task-script` 资产而不是 wasm 资产。
+    #[test]
+    fn official_task_release_resolves_the_task_script_platform() {
+        let entry = json!({
+            "id": "task-daily",
+            "repository": "Agent2Builder/agent2api-task-plugins",
+        });
+        let releases = json!([
+            {
+                "tag_name": "v1.2.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "task-daily-1.2.0-wasm32-unknown-unknown.zip",
+                        "size": 4096,
+                        "browser_download_url": "https://github.com/Agent2Builder/agent2api-task-plugins/releases/download/v1.2.0/task-daily-1.2.0-wasm32-unknown-unknown.zip",
+                    },
+                    {
+                        "name": "task-daily-1.2.0-task-script.zip",
+                        "size": 2048,
+                        "browser_download_url": "https://github.com/Agent2Builder/agent2api-task-plugins/releases/download/v1.2.0/task-daily-1.2.0-task-script.zip",
+                        "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    },
+                ],
+            }
+        ]);
+        let (version, platform) = release_task_platform_from("task-daily", &entry, &releases, channels())
+            .expect("要解析出 task-script 资产");
+        assert_eq!(version, "1.2.0", "版本取资产名里的那一段，不是 tag");
+        assert_eq!(platform["target"], "task-script", "平台目标必须是 task-script");
+        assert_eq!(platform["url"], "https://github.com/Agent2Builder/agent2api-task-plugins/releases/download/v1.2.0/task-daily-1.2.0-task-script.zip");
+        assert_eq!(platform["sha256"], "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        assert_eq!(platform["requireSigned"], true, "官方包必须过可信签名校验");
+
+        // 只有 wasm 资产时：明确报错，而不是把 wasm 包当任务脚本装。
+        let wasm_only = json!([
+            {
+                "tag_name": "v1.2.0", "draft": false, "prerelease": false,
+                "assets": [{
+                    "name": "task-daily-1.2.0-wasm32-unknown-unknown.zip",
+                    "size": 4096,
+                    "browser_download_url": "https://github.com/Agent2Builder/agent2api-task-plugins/releases/download/v1.2.0/task-daily-1.2.0-wasm32-unknown-unknown.zip",
+                }],
+            }
+        ]);
+        let error = release_task_platform_from("task-daily", &entry, &wasm_only, channels())
+            .expect_err("没有 task-script 资产必须报错");
+        assert!(error.contains("task-script"), "报错要指出缺的是 task-script 平台：{error}");
     }
 
     // ── ① 社区条目必须从社区目录解析出来（A）────────────────────
