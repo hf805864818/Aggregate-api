@@ -1448,29 +1448,15 @@ fn apply_version(
         // 错误用 `ToSqlConversionFailure` 承载而不是自造类型：与上面「库比程序新」
         // 那处同一手法 —— 它的 `Display` 就是这句话的原文，`Db::open` 的
         // `format!("建表/升级 schema 失败: {error}")` 会把原话带到启动日志里。
-        _ => Err(rusqlite::Error::ToSqlConversionFailure(
-            format!(
-                "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。\
-                 新增版本时必须在 apply_version 里补一个分支——哪怕是空操作也要显式写出来。"
-            )
-            .into(),
-        )),
         // v55：请求日志与报表清理分离标记（上游 v3.6.9 的「版本 49」，按上游版本号顺延
         // 排到本仓库 55——47–54 已被本仓库占用，见 SCHEMA_VERSION 注释）。helper 先查
-        // PRAGMA 再加列。        55 => v55_upgrade_request_clear_flags(conn),
+        // PRAGMA 再加列。
+        55 => v55_upgrade_request_clear_flags(conn),
         // v56：request_daily 补 client_ip_stats 列（上游 v3.6.9 的「版本 50」）。
         56 => v56_upgrade_request_client_ip(conn),
         // v57：补齐 client_ip_stats 并升级 idx_requests_summary 覆盖索引（上游 v3.6.9 的
         // 「版本 51」，语句见 schema_v57_report_perf.sql）。
         57 => conn.execute_batch(include_str!("schema_v57_report_perf.sql")),
-        // 未知版本：**报错**（理由见上面的函数注释）。正常路径走不到这里 ——
-        // `migrate` 的循环上限就是 SCHEMA_VERSION；能走到说明「SCHEMA_VERSION
-        // 抬了、这一版的迁移臂没写」。那时必须让整个版本事务回滚、`user_version`
-        // 不推进，否则库会停在「版本号新、表结构旧」的错位状态，且没有任何
-        // 测试会变红。
-        //
-        // 错误用 `ToSqlConversionFailure` 承载而不是自造类型：与上面入库比照序函数。那处同一手法 —— 它的 `Display` 就是这句话的原文，`Db::open` 的
-        // `format!("建表/升级 schema 失败: {error}")` 会把原话带到启动日志里。
         _ => Err(rusqlite::Error::ToSqlConversionFailure(
             format!(
                 "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。
