@@ -378,7 +378,13 @@ fn start_asset_with_wait(
     policy: InstallPolicy,
 ) -> Result<(Operation, tokio::task::JoinHandle<Result<Value, String>>), String> {
     policy.validate(id, &asset)?;
-    crate::server::core::update::assert_downloadable(&asset.url).map_err(|error| error.message)?;
+    // 官方包只认官网受控下载路径；「目录没有版本、按仓库 Release 解析出来」的那条
+    // 资产在 GitHub 上，按第三方公网 HTTPS 那一套校验（禁私网 / 禁明文 / 限跳转）。
+    if crate::server::core::update::website::plugin_download_url(&asset.url) {
+        crate::server::core::update::assert_downloadable(&asset.url).map_err(|error| error.message)?;
+    } else {
+        super::third_party::net::validate_public_https_url(&asset.url)?;
+    }
     let guard = claim_operation(id, policy)?;
     let operation = Operation {
         id: id.to_string(),
@@ -407,12 +413,49 @@ fn start_asset_with_wait(
     Ok((operation, handle))
 }
 
+/// 下载插件包：官方包走官网受控路径，按仓库 Release 解析出来的资产走第三方公网读取。
+///
+/// ── 为什么允许后一种（B）──────────────────────────────────────
+/// 那条路径的资产直接来自 GitHub Releases（`browser_download_url`），构造不出官网
+/// 镜像地址；而它的真实性不由「下载域名」保证，由后面的可信签名校验保证 ——
+/// `start_cached` 一直按 `require_signed = true` 准备包，这一点一个字没动。
+/// 这里只把**地址校验**换成第三方那套（强制 HTTPS、禁私网、限大小、限跳转）。
+async fn download_asset(
+    asset: &update::PackAsset,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
+    if crate::server::core::update::website::plugin_download_url(&asset.url) {
+        return update::download(asset, progress).await;
+    }
+    if asset.size > packages::MAX_PACK_BYTES as u64 {
+        return Err(format!(
+            "插件包超过 {} MiB 上限",
+            packages::MAX_PACK_BYTES / (1024 * 1024)
+        ));
+    }
+    progress(0, asset.size);
+    let (bytes, _) = super::third_party::net::fetch_public_bytes(
+        &asset.url,
+        "application/octet-stream",
+        packages::MAX_PACK_BYTES,
+        90_000,
+    )
+    .await?;
+    progress(bytes.len() as u64, asset.size.max(bytes.len() as u64));
+    if let Some(expected) = asset.sha256.as_ref() {
+        if !super::install::sha256_hex(&bytes).eq_ignore_ascii_case(expected) {
+            return Err("下载到的插件包 SHA-256 与 Release 记录不一致，已拒绝使用".to_string());
+        }
+    }
+    Ok(bytes)
+}
+
 async fn run(
     id: &str,
     asset: &update::PackAsset,
     policy: InstallPolicy,
 ) -> Result<Value, String> {
-    let bytes = update::download(asset, |received, total| {
+    let bytes = download_asset(asset, |received, total| {
         mutate(id, |task| {
             task.received = received;
             task.total = total;
@@ -442,7 +485,23 @@ async fn run(
     activation::install(prepared, Some((policy, asset.clone()))).await
 }
 
-pub async fn start(id: &str, action: &str, target: &str) -> Result<Operation, String> {
+/// 用「已解析好的目录条目」开始一次安装 / 更新。
+///
+/// `entry` 来自 [`catalog::resolve_install_entry`]：调用方（`api::plugins`）先把 id
+/// 在**全部**已缓存目录里解析成具体条目，再把官方目录命中的那一条交到这里。
+///
+/// ── 为什么版本可以晚一步解析（B）───────────────────────────────
+/// 官网目录 `catalog.json` 现在 51 条全部 `version: null`（版本只在各自 GitHub
+/// Releases 里）。旧代码在这一格直接报「当前通道暂无可安装的版本」，手机端详情页
+/// 就永久显示「这个插件在目录里没有版本，暂时无法安装」。现在改成：目录没给版本
+/// 时按 `repository` 现查一次 releases，解析失败才报错，且报的是解析失败的原因
+/// （GitHub 不可达 / 没有本平台资产）。
+pub(crate) async fn start_with_entry(
+    id: &str,
+    action: &str,
+    target: &str,
+    entry: Value,
+) -> Result<Operation, String> {
     if target != super::host_target() && target != super::wasm::manifest::TARGET {
         return Err("只能安装当前网关平台的插件包".to_string());
     }
@@ -454,35 +513,58 @@ pub async fn start(id: &str, action: &str, target: &str) -> Result<Operation, St
     if action == "update" && pack.is_some_and(|pack| pack.support_state == super::PackSupportState::LegacyUnsupported) {
         return Err(super::support::LEGACY_REASON.to_string());
     }
-    let cached = catalog::snapshot();
-    let catalog = if cached["checked"] == true && cached["stale"] != true {
-        cached
-    } else {
-        catalog::refresh(true).await?
-    };
-    let entry = catalog["plugins"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["id"] == id))
-        .ok_or_else(|| format!("插件索引里没有这个包：{id}"))?;
-    if entry["error"] == true {
+    let version_in_entry = entry["version"].as_str().filter(|version| !version.is_empty());
+    // 目录明确报错**且给了版本**时才直接拒（典型的协议 / ABI 不兼容）。
+    // 没有版本的那一格不走这里 —— 见下面 `resolve_release_platform` 的说明。
+    if entry["error"] == true && version_in_entry.is_some() {
         return Err(entry["reason"]
             .as_str()
             .unwrap_or("插件更新检查失败")
             .to_string());
     }
-    let version = entry["version"]
-        .as_str()
-        .ok_or_else(|| "当前通道暂无可安装的版本".to_string())?;
+    let (version, platform) = match version_in_entry {
+        Some(version) => (
+            version.to_string(),
+            entry["platforms"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["target"] == super::wasm::manifest::TARGET))
+                .ok_or_else(|| "当前平台暂无安装包".to_string())?
+                .clone(),
+        ),
+        None => match catalog::resolve_release_platform(id, &entry).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // 目录自己也报过错时，它的原因（协议 / 附件格式 / 通道）比「解析不出来」
+                // 更具体，优先把它还给界面。
+                return Err(
+                    entry["reason"]
+                        .as_str()
+                        .filter(|reason| entry["error"] == true && !reason.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(error),
+                );
+            }
+        },
+    };
     if action == "update"
         && pack.is_some_and(|pack| {
-            crate::server::core::update::compare_versions(version, &pack.version) != Some(1)
+            crate::server::core::update::compare_versions(&version, &pack.version) != Some(1)
         })
     {
         return Err("已经是最新版本".to_string());
     }
-    let platform = entry["platforms"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["target"] == super::wasm::manifest::TARGET))
-        .ok_or_else(|| "当前平台暂无安装包".to_string())?;
-    start_cached(id, action, target, version, platform, false)
+    start_cached(id, action, target, &version, &platform, false)
+}
+
+pub async fn start(id: &str, action: &str, target: &str) -> Result<Operation, String> {
+    // 旧入口：只解析官方目录（社区 / 自定义源由 `api::plugins::start_operation` 分流
+    // 到第三方安装管线）。错误文案仍然写清查过哪几层，不再谎称「索引里没有」。
+    let lookup = catalog::resolve_install_entry(id, Some("official")).await?;
+    let entry = lookup
+        .hit
+        .map(|hit| hit.entry().clone())
+        .ok_or_else(|| {
+            catalog::missing_entry_message(id, &catalog::SearchedCatalogs::official_only())
+        })?;
+    start_with_entry(id, action, target, entry).await
 }

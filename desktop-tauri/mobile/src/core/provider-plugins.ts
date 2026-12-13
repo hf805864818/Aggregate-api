@@ -59,8 +59,17 @@ export type ProviderPluginSource =
 export type ProviderPlugin = {
   id: string
   name: string
-  /** 目录里的最新版本；目录没有发布版本时为空串（不可安装）。 */
+  /** 目录里的最新版本；目录没有发布版本时为空串。 */
   version: string
+  /**
+   * 目录这一条怎么装：
+   *   · `''`（缺省）—— 按目录给的那一版装，没有版本就装不了；
+   *   · `'latest_release'` —— 官方条目只有 `repository` 没有 `version` 时服务端给
+   *     的标记，安装时按该仓库的最新 Release 解析版本（见 `catalog.rs` 的
+   *     `mark_unversioned_official` / `resolve_release_platform`）。
+   * 界面据此把按钮画成「安装最新版」，而不是灰着说「没有版本」。
+   */
+  installMode: string
   /** 一句话说明（服务端字段叫 `description`，桌面端也这么显示）。 */
   summary: string
   source: ProviderPluginSource
@@ -239,6 +248,7 @@ function fromCatalogEntry(
     id,
     name: text(raw.name) || id,
     version: text(raw.version),
+    installMode: text(raw.installMode),
     summary: text(raw.description) || text(raw.summary),
     // 来源取「这一条是从哪层目录读出来的」，不信条目自带的 `sourceKind`：
     // 服务端把三层目录分开给，调用点已经知道答案，条目里的字段只是冗余。
@@ -289,6 +299,7 @@ function fromInstalledPack(raw: unknown): ProviderPlugin | null {
     id,
     name: text(raw.name) || id,
     version: '',
+    installMode: '',
     summary: text(raw.description),
     source: source.source,
     sourceName: source.sourceName,
@@ -760,7 +771,25 @@ export function findProviderPlugin(list: ProviderPlugin[], id: string): Provider
   return list.find(item => item.id === id) ?? null
 }
 
-/** 这个 id 是不是「目录里有、但没有发布版本」—— 这种条目只能看不能装。 */
+/**
+ * 这个 id 现在能不能装。
+ *
+ * ── 为什么不能只看 `version`（现象 2）──────────────────────────
+ * 官方目录 `catalog.json` 的条目 `version` 全是 null（版本在各自的 GitHub
+ * Releases 里），旧判据 `Boolean(item.version)` 于是把 OfficeAce 这类条目一律画成
+ * 「这个插件在目录里没有版本，暂时无法安装」——一条死路。服务端现在给这类条目打
+ * `installMode: 'latest_release'`（安装时按仓库最新 Release 解析版本），所以判据
+ * 变成「有版本，或者有可解析的 Release」。
+ */
 export function isInstallable(item: ProviderPlugin): boolean {
-  return Boolean(item.version) && !item.error
+  // 有具体版本的条目，目录报错就是真错（协议 / ABI / 附件格式不兼容），保持不可装。
+  if (item.version) return !item.error
+  // 没有版本、但有仓库可解析：目录这一条报错多半就是「这次没解析出发布版」，
+  // 安装时才会真的去问一次仓库，所以这里不拦。
+  return item.installMode === 'latest_release' && Boolean(item.repository)
+}
+
+/** 「安装」按钮的文案：有具体版本就装那一版，没有就装仓库最新版。 */
+export function isLatestReleaseInstall(item: ProviderPlugin): boolean {
+  return !item.version && item.installMode === 'latest_release'
 }
