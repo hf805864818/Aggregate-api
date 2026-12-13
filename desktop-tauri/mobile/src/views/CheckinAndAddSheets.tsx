@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   cancelDynamicLogin,
   createAccountDirect,
   fetchCheckinCenter,
   fetchLoginMethods,
+  fetchProviderSummary,
   runCheckin,
   setAutoCheckin,
   startDynamicLogin,
@@ -12,7 +13,13 @@ import {
   type DynamicLoginField,
   type DynamicLoginMethod,
   type DynamicLoginStart,
+  type ProviderSummary,
 } from '../core/api'
+import {
+  mergeProviderSummaries,
+  resolveSelectedProvider,
+  selectableProviders,
+} from '../core/add-account-providers'
 import { formatRelativeTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { openExternalUrl } from '../core/servers'
@@ -231,7 +238,21 @@ export function AddAccountSheet({
   onClose: () => void
 }) {
   const { session } = useStore()
-  const providers = (session?.accounts?.providers || []).filter(p => p.id && p.loginAvailable !== false)
+  /**
+   * 可选提供商 = 首屏那份摘要 ∪ 打开抽屉时现拉的一份（判据见
+   * `core/add-account-providers.ts`）。
+   *
+   * ── 为什么要两源合并 ──────────────────────────────────────
+   * `session.accounts.providers` 是 App 首屏读的：它可能早于插件加载完成，
+   * 那时刚装的家还没登记、或者 `loginAvailable` 还是 false。只认它的话，
+   * 用户装好插件、插件商店里显示「已启用」，这个下拉里却只有内置那几家
+   * （手机端实测故障）。现拉那一份才知道「插件已经 ready」。
+   */
+  const [liveProviders, setLiveProviders] = useState<ProviderSummary[] | null>(null)
+  const providers = useMemo(
+    () => selectableProviders(mergeProviderSummaries(session?.accounts?.providers, liveProviders)),
+    [session?.accounts?.providers, liveProviders],
+  )
 
   const [selectedProvider, setSelectedProvider] = useState(
     () => defaultProvider || providers[0]?.id || 'codebuddy',
@@ -272,6 +293,33 @@ export function AddAccountSheet({
   useEffect(() => () => {
     if (activeFlowRef.current) void cancelDynamicLogin(activeFlowRef.current)
   }, [])
+
+  /**
+   * 打开抽屉就现拉一份提供商摘要。
+   *
+   * 失败静默退回首屏那一份（`liveProviders` 保持 null，合并时被忽略）：
+   * 一次读不到不该把已经能选的列表清空。抽屉是低频操作，一次轻量 GET 值得。
+   */
+  useEffect(() => {
+    const controller = new AbortController()
+    fetchProviderSummary(controller.signal)
+      .then(list => setLiveProviders(list))
+      .catch(() => {
+        /* 读不到就退回 session 那一份 */
+      })
+    return () => controller.abort()
+  }, [])
+
+  /**
+   * 选中值跟随列表落地：列表是异步到的，`defaultProvider` 或首屏第一项都可能
+   * 不在最终列表里（插件刚装好、首屏那份过旧）。这时原样保留会让下面的
+   * `fetchLoginMethods` 打一个不存在的家，登录方式空着 —— 看起来就是
+   * 「这家提供商什么都没有」。回落规则见 `resolveSelectedProvider`。
+   */
+  useEffect(() => {
+    const next = resolveSelectedProvider(providers, selectedProvider)
+    if (next && next !== selectedProvider) setSelectedProvider(next)
+  }, [providers, selectedProvider])
 
   useEffect(() => {
     if (!selectedProvider) return
@@ -536,17 +584,11 @@ export function AddAccountSheet({
         {(() => {
           const providerList: PickerOption[] =
             providers.length > 0
-              ? providers.flatMap(p =>
-                  p.id
-                    ? [
-                        {
-                          value: p.id,
-                          label: providerDisplayName(p.id, p.label),
-                          subtitle: p.id,
-                        },
-                      ]
-                    : [],
-                )
+              ? providers.map(p => ({
+                  value: p.id,
+                  label: providerDisplayName(p.id, p.label),
+                  subtitle: p.id,
+                }))
               : [
                   { value: 'codebuddy', label: 'CodeBuddy' },
                   { value: 'qoder', label: 'Qoder' },

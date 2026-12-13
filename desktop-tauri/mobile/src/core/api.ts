@@ -126,6 +126,25 @@ export function fetchAccounts(signal?: AbortSignal): Promise<{
   return apiCall('/api/accounts', { signal })
 }
 
+/**
+ * 现拉一份提供商摘要（`GET /api/accounts?view=index` 的 `providers`）。
+ *
+ * ── 为什么不复用 `/api/session` ───────────────────────────────
+ * 那条会把账号、模型目录、图标一起重算，而「添加账号」只想知道「此刻有哪些家
+ * 能选」。`view=index` 是服务端给账号页首屏用的轻量视图（账号按索引投影），
+ * 同样带 `providers`，代价小得多。
+ *
+ * ── 为什么需要这一发 ────────────────────────────────────────
+ * 首屏那份 `session.accounts.providers` 可能早于插件加载完成：那时刚装的家还
+ * 没登记，或者 `loginAvailable` 还是 false。只看它，用户装好插件、插件已启用，
+ * 下拉里却只有内置那几家（手机端实测就是这个现象）。打开抽屉时现拉一次，
+ * 才能拿到「插件已经 ready」的现状。
+ */
+export function fetchProviderSummary(signal?: AbortSignal): Promise<ProviderSummary[]> {
+  return apiCall<{ providers?: ProviderSummary[] }>('/api/accounts?view=index', { signal })
+    .then(payload => (Array.isArray(payload?.providers) ? payload.providers : []))
+}
+
 export function fetchAccount(id: string, signal?: AbortSignal): Promise<Account> {
   return apiCall(`/api/accounts/${encodeURIComponent(id)}`, { signal })
 }
