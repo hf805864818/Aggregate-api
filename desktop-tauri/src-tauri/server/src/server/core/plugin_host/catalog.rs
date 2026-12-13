@@ -140,6 +140,25 @@ fn snapshot_from_state(channels: crate::server::config::UpdateChannels, state: &
     result
 }
 
+/// 冷启动重试的底：缓存空且从未成功过时，两轮之间至少隔这么久。
+///
+/// 不设这个底，「空缓存就立刻跑」会在上游不可用时变成每 10 秒打一次 CDN
+/// （`spawn` 的循环间隔）。60 秒够把「网关刚起来、网还没通」那种几秒级抖动
+/// 抹平，又不至于让界面等一个完整的 20 分钟间隔。
+const COLD_START_MIN_GAP_MS: i64 = 60_000;
+
+/// 这一份缓存里到底有没有目录条目。
+///
+/// 只认 `plugins` 数组：`value` 存在但 `plugins` 为空（刷新成功、官网真的
+/// 一条都没有）也算「空」—— 对界面来说这两种没有区别。
+fn cache_is_empty(state: &task_state::TaskState) -> bool {
+    state
+        .value
+        .as_ref()
+        .and_then(|value| value["plugins"].as_array())
+        .is_none_or(|items| items.is_empty())
+}
+
 pub(crate) fn claim_refresh(
     manual: bool,
 ) -> Result<(String, crate::server::config::UpdateChannels, Claim), String> {
@@ -147,8 +166,22 @@ pub(crate) fn claim_refresh(
     let channels = settings.channels();
     let channel_key = key_for(channels);
     let interval = settings.interval * 60_000;
-    let backoff = if manual { ManualBackoff::Bypass } else { ManualBackoff::Respect };
-    let claim = task_state::claim(&channel_key, interval, manual, backoff, 0)?;
+    // ── 空缓存 + 从未成功过 → 这一轮立刻跑（C2）────────────────────
+    // 刚装好 / 刚升级的机器上这个键还没有值，而 `next_run_at` 可能已经落在
+    // 未来：上一轮失败留下的冷却，或者 `reschedule()` 把排期推到了下一个
+    // 间隔。那时后台循环每 10 秒拿一次 `Deferred` 空转，界面看到的就是
+    // 「目录一直是空的」。这里把它当成手动触发（跳过普通排期与失败冷却），
+    // 但**留 60 秒底** —— 上游真挂了仍然要退避，不能拿空缓存当免死金牌。
+    let cold = !manual
+        && task_state::read(&channel_key)
+            .is_ok_and(|state| state.last_success_at == 0 && cache_is_empty(&state));
+    let backoff = if manual || cold {
+        ManualBackoff::Bypass
+    } else {
+        ManualBackoff::Respect
+    };
+    let min_gap = if cold { COLD_START_MIN_GAP_MS } else { 0 };
+    let claim = task_state::claim(&channel_key, interval, manual || cold, backoff, min_gap)?;
     Ok((channel_key, channels, claim))
 }
 
@@ -706,12 +739,17 @@ pub fn spawn() {
             let settings = settings::current();
             let state = task_state::read(&key()).unwrap_or_default();
             let network_enabled = settings.auto_check;
-            if network_enabled && !state.running() && logging::now_ms() >= state.due_at() {
+            // 冷启动（缓存空 + 从未成功过）不受排期挡：上一轮失败留下的冷却会把
+            // `due_at()` 推到未来，而这时界面上一行目录都还没有。真正的节流由
+            // `claim_refresh` 里的 60 秒底负责。
+            let cold = state.last_success_at == 0 && cache_is_empty(&state);
+            if network_enabled && !state.running() && (cold || logging::now_ms() >= state.due_at()) {
                 if let Err(error) = refresh(false).await {
                     logging::verbose("[Plugin]", &format!("插件自动检查：{error}"));
                 }
-                super::third_party::catalog::refresh_all(false).await;
             }
+            // 社区 / 自定义源目录不在这一轮里了：它们有自己的排期键与循环
+            // （`third_party::catalog::spawn`），官网目录是否到期不该决定它们跑不跑。
             tokio::select! {
                 _ = signal().notified() => {},
                 _ = tokio::time::sleep(Duration::from_secs(10)) => {},

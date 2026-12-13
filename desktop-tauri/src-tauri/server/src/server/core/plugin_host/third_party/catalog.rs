@@ -1,6 +1,7 @@
 //! 社区发现（#agent2api-plugin）与用户自定义源目录拉取、缓存、GitHub 单仓库探测和更新检查。
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use base64::Engine;
 use futures::{stream, StreamExt};
@@ -381,9 +382,78 @@ pub async fn refresh_custom_source(source: &CustomPluginSource, manual: bool) ->
 }
 
 pub async fn refresh_all(manual: bool) {
-    let _ = refresh_community_wasm(manual).await;
+    let _ = refresh_all_report(manual).await;
+}
+
+/// 社区目录 + 全部启用的自定义源各刷一轮，回**计数与逐条错误**。
+///
+/// `refresh_all` 只关心「跑过」，立刻刷新接口要的是「拉到了几条、哪条没拉到」：
+/// 手机端空列表上那个「立即刷新」按完得能说一句「官方 51 个 / 社区 5 个」，
+/// 失败时也要把原因带回界面，而不是一律「刷新完成」。
+pub async fn refresh_all_report(manual: bool) -> Value {
+    let mut errors: Vec<Value> = Vec::new();
+    let mut source_count = 0i64;
+    let mut custom_plugins = 0i64;
+    if let Err(error) = refresh_community_wasm(manual).await {
+        errors.push(json!(error));
+    }
     for source in sources::list().into_iter().filter(|item| item.enabled) {
-        let _ = refresh_custom_source(&source, manual).await;
+        match refresh_custom_source(&source, manual).await {
+            Ok(snapshot) => {
+                source_count += 1;
+                custom_plugins += snapshot["plugins"].as_array().map_or(0, |items| items.len()) as i64;
+            }
+            Err(error) => errors.push(json!(format!("{}：{}", source.name, error))),
+        }
+    }
+    let community = community_snapshot()["plugins"]
+        .as_array()
+        .map_or(0, |items| items.len()) as i64;
+    json!({
+        "community": community,
+        "sources": source_count,
+        "customPlugins": custom_plugins,
+        "errors": errors,
+    })
+}
+
+/// 启动时先把社区 / 自定义源目录补一轮，之后各自按排期自转。
+///
+/// ── 为什么与官网目录拆成两条循环 ──────────────────────────────
+/// 官网目录与社区目录是两条独立排期（各自的 `task_state` 键）。过去社区那只在
+/// 官网那一轮跑完**之后**顺带调用（`catalog::spawn` 的循环里），于是「官网缓存在、
+/// 社区还没拉过」的机器（升级上来的、或官网刚失败过一轮的）社区栏永远是空的 ——
+/// 手机端看到的就是「官方 51 条、社区 5 条，列表里一条都没有」这一类现象。
+/// 拆开之后两条各判各的到期，互不牵连。
+///
+/// 这个任务在 `bootstrap::spawn` 里排在宿主握手**之前**：宿主起不来、或者握手
+/// 卡住几秒，都不影响客户端拿到社区目录。
+pub fn spawn() {
+    crate::spawn_task(async move {
+        loop {
+            refresh_due().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+}
+
+/// 只跑「到期」的那几条。
+///
+/// 先判一次而不是直接 `refresh_all`：`task_state::claim` 每次都会读改写整份状态，
+/// 未到期也照样写一次库 —— 10 秒一轮的循环不该有这种常驻写。
+async fn refresh_due() {
+    let due = |key: &str| -> bool {
+        task_state::read(key)
+            .map(|state| !state.running() && logging::now_ms() >= state.due_at())
+            .unwrap_or(false)
+    };
+    if due(COMMUNITY_KEY) {
+        let _ = refresh_community_wasm(false).await;
+    }
+    for source in sources::list().into_iter().filter(|item| item.enabled) {
+        if due(&custom_source_key(&source.id)) {
+            let _ = refresh_custom_source(&source, false).await;
+        }
     }
 }
 

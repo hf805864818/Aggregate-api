@@ -710,11 +710,21 @@ fn plugin_kind(id: &str) -> ProviderKind {
 /// 组件是没道理的。
 pub fn spawn(store: AccountStore) {
     super::startup::initialize();
+    // ── 目录刷新排在宿主握手之前（C1）──────────────────────────────
+    // 官网目录与社区目录都不是编进安装包的：它们是运行时拉取后落进
+    // `task_state` 的缓存，`GET /api/plugins?scope=store` 读的就是那份缓存。
+    // 手机端「刚装好、从未刷过」时打开商店，等的正是这一段。
+    //
+    // 上一版把 `catalog::spawn()` 放在 `start(store).await` **之后**：宿主要起
+    // 子进程、要等一次握手，慢的时候好几秒，失败还会直接把整个任务带出去 ——
+    // 目录刷新于是被一个「可选组件」挡住了。这两条排期与宿主无关（只碰
+    // `task_state` 与出站 HTTP），先调度它们没有任何代价。
+    super::catalog::spawn();
+    super::third_party::catalog::spawn();
     crate::spawn_task(async move {
         let _guard = super::operations::mutation_guard().await;
         let _ = start(store.clone()).await;
         super::startup::finish_boot();
         super::wasm::tasks::spawn(store);
-        super::catalog::spawn();
     });
 }

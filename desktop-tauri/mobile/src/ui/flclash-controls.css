@@ -1225,6 +1225,23 @@
   gap: 6px;
 }
 
+/* 「立即刷新」在跑时的转圈。
+ *
+ * 不用 `animate-spin`：手机端产物里没有那条 Tailwind 工具类（CSS 只来自
+ * ui-kit + 这两个手写文件），写了也不会转。这里复用同文件里已有的 `fcSpin`，
+ * 颜色走 `currentColor` —— 按钮是 tonal 还是 primary 都跟着变；
+ * 上边框留空即可转出缺口，不需要额外的令牌。
+ */
+.fc-plugin-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  animation: fcSpin 0.75s linear infinite;
+  flex: none;
+}
+
 /* ─── 插件商店 → 插件源（自定义源管理）─────────────────────────
  * 这一层盖在商店之上：商店本身是 z-index 60 的整屏覆盖层，源管理要在它**上面**
  * （关掉它回到商店，不是回到桌面），所以给 70。

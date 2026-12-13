@@ -464,6 +464,58 @@ fn cached_updates() -> Value {
     result
 }
 
+/// POST /api/plugins/catalog/refresh —— 立刻把官网 / 社区 / 自定义源目录拉一轮。
+///
+/// ── 为什么需要一条「立刻刷新」────────────────────────────────
+/// 官方与社区目录**不是编进安装包的**：`bootstrap::spawn` 起来后由
+/// `catalog::spawn` / `third_party::catalog::spawn` 在后台按间隔拉一次，结果落在
+/// `task_state` 里；`GET /api/plugins?scope=store` 读的就是那份缓存。手机端
+/// 「刚装好、从未刷过」时打开商店，这一轮后台刷新往往还在跑（宿主握手也要几秒），
+/// 而 `GET /api/plugins/update` 对只读身份**只读缓存、不出网**（D4）—— 于是界面
+/// 没有任何办法自己把目录拉下来，只能一直显示空列表。
+///
+/// 这条写接口就是那个「拉一下」的触发点：`refresh(true)` 走手动排期（跳过普通
+/// 间隔，失败冷却仍按 `ManualBackoff::Bypass` 越过——用户点了就是现在真打一次），
+/// 社区与自定义源同理。返回的是**计数**而不是目录本体：调用方拿到条数后重拉一次
+/// `scope=store`，列表与「上次刷新」时间就都跟着更新了。
+///
+/// 挂在 `plugin_routes()` 里，由 `plugin_write_gate` 自动罩住；**不**进
+/// `USER_READ_PATHS`（只读 Key 不能借这个入口让宿主持续出网）。
+pub async fn refresh_catalog(headers: HeaderMap) -> Response {
+    if let Some(response) = write_denied(&headers) { return response; }
+    let (official, third_party) = tokio::join!(
+        plugin_host::catalog::refresh(true),
+        plugin_host::third_party::catalog::refresh_all_report(true),
+    );
+    ok_json(catalog_refresh_report(official, third_party))
+}
+
+/// 两路刷新结果 → 计数信封 `{official, community, sources, customPlugins, errors}`。
+///
+/// 抽成纯函数是为了能单测形状而不打公网：`refresh_catalog` 只负责「跑一轮 +
+/// 把它交出去」。
+fn catalog_refresh_report(official: Result<Value, String>, third_party: Value) -> Value {
+    let mut errors: Vec<Value> = Vec::new();
+    let official_count = match official {
+        Ok(snapshot) => snapshot["plugins"].as_array().map_or(0, |items| items.len()),
+        Err(error) => {
+            errors.push(json!(error));
+            0
+        }
+    };
+    if let Some(items) = third_party["errors"].as_array() {
+        errors.extend(items.iter().cloned());
+    }
+    let count_of = |key: &str| third_party[key].as_u64().unwrap_or(0);
+    json!({
+        "official": official_count,
+        "community": count_of("community"),
+        "sources": count_of("sources"),
+        "customPlugins": count_of("customPlugins"),
+        "errors": errors,
+    })
+}
+
 pub async fn run_update(headers: HeaderMap, body: Bytes) -> Response {
     start_operation(headers, body, "update").await
 }
@@ -567,4 +619,69 @@ fn pack_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
         return Err(pack_size_error());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod catalog_refresh_tests {
+    //! 立刻刷新目录的写闸门与返回形状。
+    //!
+    //! 两件事分别钉住：**谁能触发**（写身份，只读 Key 不行）与**回了什么**
+    //! （计数 + 逐条错误）。都不打公网：闸门是纯判据，报告是纯函数。
+
+    use super::*;
+
+    /// 手机端「立即刷新」是写接口：没有写身份必须 403。
+    ///
+    /// 判据与安装 / 更新同一条（`plugin_store::write_gate`）—— 目录刷新会让
+    /// 宿主发一串出站请求，落到 `role=user` 的只读 Key 手上就等于给了一条
+    /// 「拿只读 Key 也能让宿主持续出网」的入口。
+    #[test]
+    fn refreshing_the_catalog_requires_a_write_identity() {
+        let anonymous = HeaderMap::new();
+        let denied = write_denied(&anonymous).expect("匿名请求必须被写闸门拒绝");
+        assert_eq!(denied.status().as_u16(), 403, "匿名刷新目录必须 403");
+        assert!(
+            super::super::plugin_store::write_gate(&anonymous).is_err(),
+            "写闸门自身也必须拒绝匿名请求，而不是只有处理器那层拒绝"
+        );
+    }
+
+    /// 刷新结果只回计数与错误，不回目录本体。
+    ///
+    /// 两路刷新各失败一路时，计数归零的那一路仍要是数字（`0`）而不是 `null`：
+    /// 手机端拿它拼 toast（「官方 N 个 / 社区 M 个」），`null` 会被读成 NaN。
+    #[test]
+    fn refreshing_returns_counts() {
+        let official = json!({
+            "plugins": [{ "id": "a" }, { "id": "b" }, { "id": "c" }],
+            "checked": true,
+        });
+        let third_party = json!({
+            "community": 5,
+            "sources": 2,
+            "customPlugins": 7,
+            "errors": [],
+        });
+        let report = catalog_refresh_report(Ok(official), third_party);
+        assert_eq!(report["official"], 3, "官网目录条数应照抄快照里的 plugins");
+        assert_eq!(report["community"], 5);
+        assert_eq!(report["sources"], 2);
+        assert_eq!(report["customPlugins"], 7);
+        assert!(
+            report["errors"].as_array().is_some_and(|items| items.is_empty()),
+            "没有失败时 errors 必须是空数组，不能是 null"
+        );
+
+        // 官网失败：计数按 0 报，原因进 errors；社区那边的错误不丢。
+        let failed = catalog_refresh_report(
+            Err("官网插件目录暂不可用".to_string()),
+            json!({ "community": 0, "sources": 1, "customPlugins": 0, "errors": ["源 A：超时"] }),
+        );
+        assert_eq!(failed["official"], 0);
+        assert_eq!(failed["community"], 0);
+        let errors = failed["errors"].as_array().expect("errors 必须是数组");
+        assert_eq!(errors.len(), 2, "两路各报一条错误：{errors:?}");
+        assert!(errors.iter().any(|item| item.as_str() == Some("官网插件目录暂不可用")));
+        assert!(errors.iter().any(|item| item.as_str() == Some("源 A：超时")));
+    }
 }

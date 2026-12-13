@@ -530,6 +530,8 @@ export function describeProviderActionError(
 
 const PLUGINS_PATH = '/api/plugins'
 const PROGRESS_PATH = '/api/plugins/progress'
+/** 目录「立即刷新」（写接口，服务端会真的出网拉三路目录）。 */
+const CATALOG_REFRESH_PATH = '/api/plugins/catalog/refresh'
 
 /**
  * `icons=url` 让服务端把内联 `data:image/...` 换成站内静态链接
@@ -540,13 +542,82 @@ function listPath(scope: 'store' | 'installed'): string {
   return `${PLUGINS_PATH}?scope=${scope}&icons=url`
 }
 
-/** 读目录 + 已装清单，合并成一张列表。空列表是合法结果（没有任何插件）。 */
-export async function fetchProviderPlugins(signal?: AbortSignal): Promise<ProviderPlugin[]> {
+/** 目录快照：条目本体 + 服务端那一轮的「上次刷新」与「正在刷新」。 */
+export type ProviderCatalogSnapshot = {
+  plugins: ProviderPlugin[]
+  /** 官网 / 社区目录上次成功刷新的时间（毫秒）；都没成功过为 0。 */
+  lastCheckedAt: number
+  /** 服务端此刻是否正在跑一轮目录刷新（后台排期或别人的手动触发）。 */
+  checking: boolean
+}
+
+/**
+ * 从 `scope=store` 的两层目录里取「上次刷新」与「正在刷新」。
+ *
+ * `catalog.checkedAt` 是官网目录上次成功的时间，社区那份在同一位置。两个取较大值：
+ * 只要有一层拉成功过，空列表上就该显示一个「我们确实试过」的时间，而不是一片空白。
+ */
+function readCatalogMeta(storeRaw: unknown): { lastCheckedAt: number; checking: boolean } {
+  const store = isObject(storeRaw) ? storeRaw : {}
+  const catalog = isObject(store.catalog) ? store.catalog : {}
+  const community = isObject(store.communityWasmCatalog) ? store.communityWasmCatalog : {}
+  return {
+    lastCheckedAt: Math.max(count(catalog.checkedAt), count(community.checkedAt)),
+    checking: flag(catalog.checking) || flag(community.checking),
+  }
+}
+
+/**
+ * 读目录 + 已装清单，合并成一张列表，外加目录自己的刷新状态。
+ *
+ * 空列表有两种原因，界面必须能分开：**真的没有插件**，与**这一轮还没拉下来**
+ * （网关刚起来、后台排期还没跑到）。后者要靠 `lastCheckedAt` / `checking` 说清，
+ * 否则用户只看到「目录是空的」，不知道是等一等还是点一下刷新。
+ */
+export async function fetchProviderCatalogSnapshot(signal?: AbortSignal): Promise<ProviderCatalogSnapshot> {
   const [store, installed] = await Promise.all([
     apiCall<unknown>(listPath('store'), { signal }),
     apiCall<unknown>(listPath('installed'), { signal }),
   ])
-  return mergeProviderPlugins(store, installed)
+  return { plugins: mergeProviderPlugins(store, installed), ...readCatalogMeta(store) }
+}
+
+/** 读目录 + 已装清单，合并成一张列表。空列表是合法结果（没有任何插件）。 */
+export async function fetchProviderPlugins(signal?: AbortSignal): Promise<ProviderPlugin[]> {
+  return (await fetchProviderCatalogSnapshot(signal)).plugins
+}
+
+/** 「立即刷新」的结果：三路目录各拉到几条，失败的逐条原因。 */
+export type ProviderCatalogRefresh = {
+  official: number
+  community: number
+  /** 刷过的自定义源个数（0 表示没配置自定义源）。 */
+  sources: number
+  errors: string[]
+}
+
+/**
+ * 立刻让网关把三路目录拉一轮（`POST /api/plugins/catalog/refresh`）。
+ *
+ * ── 为什么手机端非要这一发 ──────────────────────────────────
+ * 官方 / 社区目录是网关**运行时**拉取后缓存的，不是编进安装包的；而
+ * `GET /api/plugins/update` 对只读身份只读缓存、不出网（网关侧 D4）。于是
+ * 「刚装好、后台那一轮还没跑完」时，界面自己重拉多少次都还是空 —— 必须有一个
+ * 明确要求网关去拉的写动作。写身份由服务端判（管理员会话 / `role=admin` Key），
+ * 这里不重复实现第二套判据。
+ */
+export async function refreshProviderCatalog(signal?: AbortSignal): Promise<ProviderCatalogRefresh> {
+  const payload = await apiCall<unknown>(CATALOG_REFRESH_PATH, { method: 'POST', body: {}, signal })
+  const container = isObject(payload) ? payload : {}
+  const errors = Array.isArray(container.errors)
+    ? container.errors.map(entry => text(entry)).filter(Boolean)
+    : []
+  return {
+    official: count(container.official),
+    community: count(container.community),
+    sources: count(container.sources),
+    errors,
+  }
 }
 
 /** 读任务进度（安装 / 更新是后台任务，POST 只负责启动）。 */

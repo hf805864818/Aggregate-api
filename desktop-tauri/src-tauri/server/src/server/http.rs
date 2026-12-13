@@ -287,6 +287,10 @@ fn plugin_routes() -> Router<ServerState> {
         // 商店页：查仓库里有什么可装 / 从仓库直接装（不要求已装过包）。
         // 「安装」同样能 spawn 任意二进制，敏感度与 /api/plugins/install 同级。
         .route("/api/plugins/release", get(api::plugins::release))
+        // 目录「立即刷新」：官网 / 社区 / 自定义源各拉一轮，回计数。
+        // 手机端空列表上那个按钮打的就是这条 —— 一次会让宿主发一串出站请求，
+        // 所以是写接口（由本 Router 的 `plugin_write_gate` 罩住）。
+        .route("/api/plugins/catalog/refresh", post(api::plugins::refresh_catalog))
         .route("/api/plugins/install-from-release", post(api::plugins::install_from_release))
         .route(
             "/api/plugins/sources",
@@ -2975,6 +2979,8 @@ mod user_key_read_tests {
     fn user_key_cannot_read_plugin_internals() {
         for path in [
             "/api/plugins/release",
+            // 目录「立即刷新」是 POST；GET 也不该从豁免里漏进来。
+            "/api/plugins/catalog/refresh",
             "/api/plugins/desktop-launch/pending",
             "/api/plugins/desktop-import/chatglm/status",
         ] {
@@ -2997,6 +3003,8 @@ mod user_key_read_tests {
             "/api/plugins/install-from-release",
             "/api/plugins/install",
             "/api/plugins/update",
+            // 目录「立即刷新」同样是写：只读 Key 不能借它让宿主持续出网（D4）。
+            "/api/plugins/catalog/refresh",
             "/api/plugins/enable",
             "/api/plugins/uninstall",
             "/api/plugins/reload",
@@ -3042,6 +3050,7 @@ mod plugin_write_gate_tests {
                 .route("/api/plugins/permissions", patch(stub))
                 .route("/api/plugins/sources", post(stub).patch(stub).delete(stub))
                 .route("/api/plugins/sources/refresh", post(stub))
+                .route("/api/plugins/catalog/refresh", post(stub))
                 .route("/api/plugins/progress", get(stub)),
         )
     }
@@ -3080,6 +3089,7 @@ mod plugin_write_gate_tests {
                 (Method::PATCH, "/api/plugins/sources"),
                 (Method::DELETE, "/api/plugins/sources"),
                 (Method::POST, "/api/plugins/sources/refresh"),
+                (Method::POST, "/api/plugins/catalog/refresh"),
                 (Method::PATCH, "/api/plugins/capacity"),
                 (Method::PATCH, "/api/plugins/permissions"),
                 (Method::PATCH, "/api/plugins/provider-settings"),
