@@ -660,6 +660,27 @@ pub fn pick_github_release(
     })
 }
 
+/// [`pick_plugin_release`] 的按目标过滤版：官方定时任务条目只要 `task-script`
+/// 资产。
+///
+/// 批量发布仓库同一个 tag 里 wasm 包与任务脚本包混着挂；通用版对 assets 做
+/// `find_map`（谁排前面认谁），任务脚本解析必须显式按目标过滤，否则同一仓库里
+/// 排在前面的 wasm 包会把任务包顶掉 —— 实测 `official_task_release_resolves_
+/// the_task_script_platform` 第一个假目录就踩中了这个坑。
+pub fn pick_plugin_release_for_target(
+    list: &Value,
+    id: &str,
+    channels: crate::server::config::UpdateChannels,
+    target: &str,
+) -> Result<GithubRelease, String> {
+    let matched: Vec<GithubRelease> = release_candidates(list, Some(id))
+        .into_iter()
+        .filter(|item| item.target == target)
+        .collect();
+    best_candidate(matched, channels)
+        .ok_or_else(|| format!("该仓库的 Release 里没有 {id} 的 {target} 安装包"))
+}
+
 /// 按**包 id** 挑这个仓库里给它准备的那一份（B）。批量发布仓库里一个 tag 挂着
 /// 几十个插件的包，所以必须按 id 过滤资产、版本取资产名里的那一段。
 pub fn pick_plugin_release(
