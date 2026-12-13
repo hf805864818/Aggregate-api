@@ -461,6 +461,34 @@ export function normalizeOperations(raw: unknown): ProviderOperation[] {
 
 /* ─── 错误文案 ─────────────────────────────────────────── */
 
+/**
+ * 服务端「直连与插件镜像均不可用」的稳定标记。
+ *
+ * 与 Rust 侧 `third_party::net::MIRROR_EXHAUSTED_MARKER` 是同一个字面量：服务端在
+ * 所有候选（直连 + 各镜像前缀）都失败时，会把「插件镜像」和配置方式写进错误文案。
+ * 手机端不解析整句话（那种解析改一次服务端文案就断），只认这个标记。
+ */
+const MIRROR_EXHAUSTED_MARKER = '插件镜像'
+
+/** 这条服务端错误是不是「镜像通道也失败了」。 */
+export function isMirrorExhausted(detail: string): boolean {
+  return detail.includes(MIRROR_EXHAUSTED_MARKER)
+}
+
+/**
+ * 后台任务失败（`operation.error`）→ 顶部 toast 文案。
+ *
+ * 安装是后台任务，失败原因从 `/api/plugins/progress` 的 `error` 字段回来，走不到
+ * `describeProviderActionError`。镜像全挂时换成一句**能指导下一步**的话：
+ * 用户在国内网络装官方插件失败，真正能改的东西在桌面端的插件镜像配置里，
+ * 「下载失败」四个字帮不上忙。其余情况照抄服务端原文。
+ */
+export function describeProviderInstallFailureText(detail: string): string {
+  const text = detail.trim()
+  if (!isMirrorExhausted(text)) return text
+  return t('插件下载失败：直连与插件镜像都不可用，可在桌面端配置插件镜像后重试')
+}
+
 /** 服务端原文压成一行摘要（红条标题用），全文仍放在 `failure.detail`。 */
 const REASON_LIMIT = 96
 
@@ -496,6 +524,18 @@ export function describeProviderActionError(
   const reason = reasonOf(failure.detail)
   switch (action) {
     case 'install':
+      // 服务端说的是「直连与 N 个插件镜像都不通，去桌面端配镜像」——这句话本身
+      // 就带着下一步，别用「安装失败：<压成一行>」把指路压没。
+      if (isMirrorExhausted(failure.detail)) {
+        return {
+          ...failure,
+          kind: 'action-failed',
+          messageKey: '安装「{name}」失败：插件镜像也不可用，可在桌面端配置插件镜像后重试',
+          message: t('安装「{name}」失败：插件镜像也不可用，可在桌面端配置插件镜像后重试', {
+            name: label,
+          }),
+        }
+      }
       return {
         ...failure,
         kind: 'action-failed',

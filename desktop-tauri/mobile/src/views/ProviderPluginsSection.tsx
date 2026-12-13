@@ -2,7 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent, CSSProperties } from 'react'
 import { t } from '../core/i18n'
 import {
+  countProviderSources,
+  filterProviderPlugins,
+  type ProviderSourceFilter,
+} from '../core/provider-plugin-filter'
+import {
   describeProviderActionError,
+  describeProviderInstallFailureText,
   fetchProviderCatalogSnapshot,
   installProviderPlugin,
   isInstallable,
@@ -25,7 +31,7 @@ import {
 } from '../core/plugins-file-install'
 import { describePluginStoreError, type PluginStoreFailure } from '../core/plugin-store'
 import { store } from '../core/store'
-import { EmptyBlock, ListGroup, ListItem, TonalChip } from '../ui/components'
+import { EmptyBlock, ListGroup, ListItem, SegmentedControl, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { PluginsSourcesSheet } from './PluginsSourcesSheet'
 
@@ -115,7 +121,9 @@ function isAbort(error: unknown): boolean {
  */
 function reportSettledOperation(settled: ProviderOperationWait): void {
   if (settled.state === 'failed' && settled.operation?.error) {
-    store.toast(settled.operation.error, 'danger')
+    // 服务端原文照抄，但「镜像通道也挂了」要换成能指导下一步的说法
+    // （`describeProviderInstallFailureText` 里那句「可在桌面端配置插件镜像」）。
+    store.toast(describeProviderInstallFailureText(settled.operation.error), 'danger')
     return
   }
   store.toast(t('后台仍在安装，稍后刷新列表'), 'info')
@@ -158,6 +166,45 @@ function categoryLabel(category: string): string {
   return ''
 }
 
+/**
+ * 分段筛选的**本次打开期间**记忆。
+ *
+ * 组件自己的 `useState` 能扛住「点进详情 → 返回」（详情是同一个组件的另一条渲染
+ * 分支，状态本来就活着），但扛不住「切到别的页签再切回来」—— 那时外层会重新挂载，
+ * 状态回到默认值，用户刚选的「社区」白选了。模块级变量活到这一轮页面会话结束，
+ * 正好是「本次打开期间」；不用 localStorage，因为下次打开本来就该从「全部」开始。
+ */
+let rememberedSourceFilter: ProviderSourceFilter = 'all'
+
+/**
+ * 某个分段空结果时的空态文案。
+ *
+ * 三层空态是**三件事**：目录一条都没有（总空态，说明还没拉到）、这一层目录里没有
+ * 条目（社区源为空）、筛选结果为空（别的来源有，只是这个桶没有）。复用总空态会让
+ * 人以为「插件全没了」，所以每格各写一句。
+ */
+function filterEmptyCopy(filter: ProviderSourceFilter): { title: string; description: string } {
+  switch (filter) {
+    case 'official':
+      return {
+        title: t('官方源里还没有插件'),
+        description: t('官方目录当前没有可安装的提供商插件，刷新一次目录再看看'),
+      }
+    case 'community':
+      return {
+        title: t('社区源里还没有插件'),
+        description: t('社区目录里还没有提供商插件，可以在桌面端提交作品后再刷新'),
+      }
+    case 'custom':
+      return {
+        title: t('自定义源里还没有插件'),
+        description: t('还没有添加自定义插件源，或已有源里没有提供商插件'),
+      }
+    default:
+      return { title: t('提供商插件目录还是空的'), description: '' }
+  }
+}
+
 export function ProviderPluginsSection({
   reloadToken,
   resetToken,
@@ -192,6 +239,17 @@ export function ProviderPluginsSection({
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState<PluginStoreFailure | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  /**
+   * 来源筛选：全部 / 官方 / 社区 / 自定义（默认「全部」）。
+   *
+   * 只筛**目录这一层已经给出的** `source` —— 它是 `mergeProviderPlugins` 合并时按
+   * 「这一条从哪层目录读出来 / 安装记录写的是哪儿」定的，服务端不需要再答一遍。
+   */
+  const [sourceFilter, setSourceFilter] = useState<ProviderSourceFilter>(rememberedSourceFilter)
+  const changeSourceFilter = useCallback((next: ProviderSourceFilter) => {
+    rememberedSourceFilter = next
+    setSourceFilter(next)
+  }, [])
   const [busy, setBusy] = useState<BusyState>(null)
   const [actionError, setActionError] = useState<PluginStoreFailure | null>(null)
   const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
@@ -247,6 +305,11 @@ export function ProviderPluginsSection({
     () => (selectedId ? items.find(item => item.id === selectedId) ?? null : null),
     [items, selectedId],
   )
+
+  /** 分段条数（官方 / 社区 / 自定义 + 全部）。 */
+  const sourceCounts = useMemo(() => countProviderSources(items), [items])
+  /** 当前分段要画的条目。详情不受影响：详情按 id 在**全量** `items` 里找。 */
+  const visibleItems = useMemo(() => filterProviderPlugins(items, sourceFilter), [items, sourceFilter])
 
   /** 目录加载。`silent` 用于动作完成后的重拉：不把整屏切回 loading。 */
   const load = useCallback(async (signal?: AbortSignal, silent = false) => {
@@ -487,7 +550,32 @@ export function ProviderPluginsSection({
     void runFileInstall(file)
   }
 
-  /* ─── 渲染：入口行 + 文件安装状态 ─────────────────────── */
+  /* ─── 渲染：来源分段筛选 + 入口行 + 文件安装状态 ─────── */
+
+  /**
+   * `全部 | 官方 51 | 社区 n | 自定义 n`。
+   *
+   * 条数直接写在分段标签上：这是用户唯一一眼能看出「我想要的插件到底在不在这一层」
+   * 的地方 —— 点进去才发现是空列表最费时间。目录为空时整行不画（没有可筛的东西，
+   * 画四个「0」只是噪音）。
+   */
+  const renderSourceFilter = () => {
+    if (items.length === 0) return null
+    return (
+      <div className='fc-plugin-source-switch'>
+        <SegmentedControl<ProviderSourceFilter>
+          options={[
+            { id: 'all', label: t('全部 {count}', { count: sourceCounts.all }) },
+            { id: 'official', label: t('官方 {count}', { count: sourceCounts.official }) },
+            { id: 'community', label: t('社区 {count}', { count: sourceCounts.community }) },
+            { id: 'custom', label: t('自定义 {count}', { count: sourceCounts.custom }) },
+          ]}
+          value={sourceFilter}
+          onChange={changeSourceFilter}
+        />
+      </div>
+    )
+  }
 
   const renderEntry = () => (
     <>
@@ -625,9 +713,29 @@ export function ProviderPluginsSection({
         />
       )
     }
+    // 目录里有东西、只是当前这一格没有：给这一格自己的空态，并留一个「看全部」出口。
+    if (visibleItems.length === 0) {
+      const copy = filterEmptyCopy(sourceFilter)
+      return (
+        <EmptyBlock
+          icon='cube'
+          title={copy.title}
+          description={copy.description || undefined}
+          action={
+            <button
+              type='button'
+              className='fc-btn is-tonal is-sm is-pill'
+              onClick={() => changeSourceFilter('all')}
+            >
+              {t('查看全部 {count}', { count: sourceCounts.all })}
+            </button>
+          }
+        />
+      )
+    }
     return (
       <ListGroup>
-        {items.map(item => {
+        {visibleItems.map(item => {
           const pending = busy && busy.id === item.id ? busy.kind : null
           return (
             <button
@@ -926,6 +1034,7 @@ export function ProviderPluginsSection({
       ) : (
         <>
           {renderEntry()}
+          {renderSourceFilter()}
           {renderList()}
         </>
       )}

@@ -11,6 +11,7 @@
     "build:ios": "npm run build:native && cap sync ios",
     "watch": "vite build --watch",
     "typecheck": "tsc --noEmit",
+    "test:unit": "node --test test/provider-plugin-filter.test.mjs",
     "dev": "vite",
     "apk": "npm run build:apk && cd android && gradlew.bat assembleRelease"
   },
