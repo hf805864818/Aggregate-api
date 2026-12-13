@@ -660,6 +660,87 @@ pub fn pick_github_release(
     })
 }
 
+/// 按**包 id + 目标平台**挑安装包。
+///
+/// 与 [`pick_plugin_release`] 同一套判据（draft 剔除、size 上限、id 前缀推导
+/// 版本、通道接受预发布），区别只在**资产匹配阶段**：只认 `target` 那一种后缀。
+/// `release_candidates` 对每个 release 的 assets 做 `find_map`（谁排前面认谁），
+/// 批量仓库里同一 release 混挂 wasm 与 task-script 包时，排在前面的 wasm 会把
+/// 任务包顶掉 —— 生成端按目标过滤是唯一靠得住的位置（生成后过滤拿到的是
+/// 已经被 find_map 截断的候选集，必然为空）。
+pub fn pick_plugin_release_for_target(
+    list: &Value,
+    id: &str,
+    target: &str,
+    channels: crate::server::config::UpdateChannels,
+) -> Result<GithubRelease, String> {
+    let suffix = format!("-{target}.zip");
+    let max_bytes = if target == wasm::manifest::TARGET {
+        MAX_PACK_BYTES as u64
+    } else {
+        MAX_TASK_ZIP_BYTES
+    };
+    let Some(releases) = list.as_array() else {
+        return Err(format!("该仓库的 Release 里没有 {id} 的 {target} 安装包"));
+    };
+    let mut candidates = Vec::new();
+    for release in releases {
+        if release.get("draft").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(assets) = release.get("assets").and_then(Value::as_array) else { continue };
+        let tag = release.get("tag_name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let asset = assets.iter().find(|asset| {
+            let Some(name) = asset.get("name").and_then(Value::as_str) else { return false };
+            let Some(size) = asset.get("size").and_then(Value::as_u64) else { return false };
+            name.trim().ends_with(&suffix) && size > 0 && size <= max_bytes
+        });
+        let Some(asset) = asset else { continue };
+        let name = asset["name"].as_str().unwrap_or("").trim().to_string();
+        let Some(rest) = name.strip_prefix(id).and_then(|rest| rest.strip_prefix('-')) else { continue };
+        let Some(version) = rest.strip_suffix(&suffix).map(str::trim) else { continue };
+        if compare_versions(version, version).is_none() {
+            continue;
+        }
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        let sha256 = asset
+            .get("digest")
+            .and_then(Value::as_str)
+            .and_then(|value| value.strip_prefix("sha256:"))
+            .filter(|digest| valid_sha256(digest))
+            .map(|digest| digest.to_ascii_lowercase());
+        let prerelease = release.get("prerelease").and_then(Value::as_bool).unwrap_or(false)
+            || crate::server::core::update::is_prerelease_version(&version);
+        candidates.push(GithubRelease {
+            tag,
+            version: version.to_string(),
+            target: target.to_string(),
+            name,
+            url: url.to_string(),
+            size: asset["size"].as_u64().unwrap_or(0),
+            sha256,
+            page: release.get("html_url").and_then(Value::as_str).unwrap_or("").to_string(),
+            notes: release
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(4000)
+                .collect::<String>(),
+            prerelease,
+        });
+    }
+    best_candidate(candidates, channels)
+        .ok_or_else(|| format!("该仓库的 Release 里没有 {id} 的 {target} 安装包"))
+}
+
 /// 按**包 id** 挑这个仓库里给它准备的那一份（B）。批量发布仓库里一个 tag 挂着
 /// 几十个插件的包，所以必须按 id 过滤资产、版本取资产名里的那一段。
 pub fn pick_plugin_release(
