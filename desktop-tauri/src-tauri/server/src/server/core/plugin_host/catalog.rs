@@ -774,13 +774,14 @@ pub(crate) fn release_task_platform_from(
         return Err("目录没有给出发布版本，也没有可用于解析的插件仓库".to_string());
     }
     let task_target = crate::server::core::task_plugins::types::TASK_SCRIPT_TARGET;
-    // 必须按目标过滤：批量发布仓库同一 tag 里 wasm 包与任务脚本包混着挂，
-    // 通用版 pick_plugin_release 的 find_map 会把排在前面的 wasm 包认走。
+    // 生成端按目标过滤：批量发布仓库同一 tag 里 wasm 包与任务脚本包混着挂，
+    // `release_candidates` 的 find_map 会把排在前面的 wasm 包认走，生成后过滤
+    // 拿到的必然是空集 —— 必须在资产匹配那一段就只认 task-script 后缀。
     let release = super::third_party::catalog::pick_plugin_release_for_target(
         releases,
         id,
-        channels,
         task_target,
+        channels,
     )?;
     if release.target != task_target {
         return Err(format!(
