@@ -580,6 +580,26 @@ export function ProviderPluginsSection({
           value={sourceFilter}
           onChange={changeSourceFilter}
         />
+        {/*
+          官方目录 51 条里只有 provider 类别进这一栏：3 条 scheduled_task 并进了
+          「定时任务插件」页签的商店目录（`/api/plugin-store` 的 official 层），
+          8 条 local_collector 是本机采集器包，手机端没有它的消费方（服务端
+          `is_provider_store_item` 两边同口径过滤）。用户拿官网目录对条数时，
+          「官方 40 ≠ 51」会被当成漏了条目 —— 一行小字把减法说清。
+        */}
+        {sourceCounts.official > 0 ? (
+          <div
+            className='fc-plugin-note'
+            style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6 }}
+          >
+            <GlyphIcon name='globe' size={13} />
+            <span>
+              {t('官方 {count} = 目录 51 条里除 3 条定时任务、8 条本机采集器', {
+                count: sourceCounts.official,
+              })}
+            </span>
+          </div>
+        ) : null}
       </div>
     )
   }

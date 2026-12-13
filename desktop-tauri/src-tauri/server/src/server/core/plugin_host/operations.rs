@@ -425,22 +425,39 @@ fn start_asset_with_wait(
 /// 调用点 `run()` 传的闭包只捕获 `&str`，本来就满足；这里只是把要求写进类型。
 async fn download_asset(
     asset: &update::PackAsset,
+    progress: impl FnMut(u64, u64) + Send,
+) -> Result<Vec<u8>, String> {
+    download_asset_with_limit(asset, packages::MAX_PACK_BYTES as u64, progress).await
+}
+
+/// 官方定时任务包的下载：与 [`download_asset`] 同一条判据，体积上限换成任务
+/// 脚本包的 2 MiB（与 `third_party::catalog::MAX_TASK_ZIP_BYTES` 同值）。
+pub(crate) async fn download_task_asset(
+    asset: &update::PackAsset,
+    progress: impl FnMut(u64, u64) + Send,
+) -> Result<Vec<u8>, String> {
+    download_asset_with_limit(asset, 2 * 1024 * 1024, progress).await
+}
+
+async fn download_asset_with_limit(
+    asset: &update::PackAsset,
+    max_bytes: u64,
     mut progress: impl FnMut(u64, u64) + Send,
 ) -> Result<Vec<u8>, String> {
     if crate::server::core::update::website::plugin_download_url(&asset.url) {
         return update::download(asset, progress).await;
     }
-    if asset.size > packages::MAX_PACK_BYTES as u64 {
+    if asset.size > max_bytes {
         return Err(format!(
             "插件包超过 {} MiB 上限",
-            packages::MAX_PACK_BYTES / (1024 * 1024)
+            max_bytes / (1024 * 1024)
         ));
     }
     progress(0, asset.size);
     let (bytes, _) = super::third_party::net::fetch_public_bytes(
         &asset.url,
         "application/octet-stream",
-        packages::MAX_PACK_BYTES,
+        max_bytes as usize,
         90_000,
     )
     .await?;

@@ -930,6 +930,40 @@ zip 用固定时间戳与固定成员顺序，因此**同一份源码打出来�
 这一轮补的：全部只用宿主已有能力（`ctx.form / ctx.task / ctx.storage / ctx.notify /
 ctx.crypto / ctx.log`），没有一条假装能读宿主的用量统计或探测远端 —— 读不到的就说读不到。
 
+### 12.6 官方目录的定时任务条目（official 层）
+
+商店目录除了上面四层（tag ∪ main 远端 + 本地 `index.json` + 内置兜底），还会把**官方
+插件目录**（`catalog.json`，见 `core/plugin_host/catalog.rs`）里 `category =
+scheduled_task` 的条目并进来，来源标 `official`。手机端「定时任务插件」页签读的
+`/api/plugin-store/catalog` 因此能看到官方条目，不用再「官网有、商店里没有」。
+
+要点：
+
+* **只合 scheduled_task**：官方目录 51 条里，agent / web 是提供商插件（走
+  `/api/plugins*` 那条线，服务端 `api::plugins_list::is_provider_store_item` 按
+  `category` 过滤，两边口径一致），`local_collector` 是本机采集器包（商店目录没有
+  它的消费方）。这两类都不进商店目录。
+* **版本在 Release 里**：官方条目一律 `version: null`，目录条目把版本收成空串并附
+  `installMode: "latest_release"`（与提供商侧 `mark_unversioned_official` 同款标记）；
+  界面把安装按钮画成「安装最新版」。
+* **安装走官方发布路径**：`store::install_official_task_entry` 按 id 回官方目录
+  （`catalog::resolve_install_entry` 的 official 层），目录没给版本时按
+  `repository` 现查 GitHub Releases 挑 `task-script` 资产
+  （`catalog::resolve_task_release_platform`），下载复用 `operations::download_asset`
+  的判据（官网地址走 `update::download`，GitHub 资产按第三方公网口径：强制 HTTPS、
+  禁私网、2 MiB 上限），sha256 与 Release 记录核对，然后与商店任务包同一条落盘链路
+  （`looks_like_task_plugin_zip` → `prepare_zip_bytes` → upsert `task_plugins` 表）。
+* **签名是硬要求**：官方 wasm 包要求可信签名，官方任务脚本包同一口径 —— 包内没有
+  可验证的 ed25519 官方签名（`pack.json.signature`，见 §12.2）就整单拒绝。
+* **形态不符就停**：下载到的包若不是任务脚本插件包（缺 `pack.json` 的
+  `task-script` / `scheduled_task` 声明，也没有 `@agent2api-task-plugin` 脚本头部），
+  安装直接报错停下，不做任何「凑合装上」的降级。
+* **回滚与卸载**：安装归档照旧缓存进 `archives/{id}/{version}.zip`、安装记录写
+  `plugin_store_installs`（`source = official`），回滚按包体形状分流到任务包路径
+  （`store::rollback_task_entry`）；卸载删 `task_plugins` 表那一行，与商店自建任务
+  包同一动作。
+
+
 > 内置兜底：四个新包的 zip 既放进了 `desktop-tauri/src-tauri/server/assets/plugin-store/packs/`，
 > 也在 `core/plugin_host/bundled.rs` 的 `PACKS` 表里各加了一行（`include_bytes!`）——
 > 「离线 + 商店目录里没有这份文件」那一跳因此对新包同样成立

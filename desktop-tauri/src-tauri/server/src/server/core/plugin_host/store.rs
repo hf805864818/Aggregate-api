@@ -53,14 +53,19 @@
 //! ── 远端源：tag ∪ main 并集 + 一分钟负缓存 ─────────────────
 //! 只有本地目录时，手机端永远看不到任何插件（`{config_dir}` 落在应用沙箱里，
 //! 用户不会预先放一份 `index.json`），商店等于没做完。所以 [`catalog`] 合并
-//! **四层**，优先级从高到低：
+//! **五层**，优先级从高到低：
 //!
 //!   1. **tag 目录**：`https://…@v{crate_version}/…/index.json`，按版本不可变；
 //!   2. **main 目录**：`https://…@main/…/index.json`，随时可以改；
 //!      （[`REMOTE_INDEX_ENV`] 或 `{store_dir}/remote.json` 可以把这两层整体
 //!      覆盖成单个地址，那一档的来源记 `remote`；）
 //!   3. **本地**：`{store_dir}/index.json`；
-//!   4. **内置**：仅当**本地文件不存在**且**远端一条都没拿到**时兜底。
+//!   4. **内置**：仅当**本地文件不存在**且**远端一条都没拿到**时兜底；
+//!   5. **官方定时任务**：官方目录（`catalog::snapshot()`）里
+//!      `category = scheduled_task` 的条目并进目录（来源记 `official`）——
+//!      手机端「定时任务插件」页签因此能看到官方条目；安装走官方 Release
+//!      解析（见 [`install_official_task_entry`]）。同 id 冲突时上面的层赢
+//!      （official 条目版本恒为空串）。
 //!
 //! ── 为什么 tag 与 main 是并集，而不是「首个成功即停」 ────────
 //! 两条默认候选都在 jsDelivr 上（目标网络对 raw.githubusercontent.com 有 RST
@@ -76,7 +81,7 @@
 //!
 //! 同一个 `id` 两份目录都有时取**版本号更高**的一条（语义化版本比较；相等时按
 //! tag > main > 本地 > 内置）。`source` 如实标来源（`tag` / `branch` /
-//! `local` / `builtin`，覆盖成单个地址时是 `remote`）供界面画来源角标。
+//! `local` / `builtin` / `official`，覆盖成单个地址时是 `remote`）供界面画来源角标。
 //!
 //! ── 归档也钉到 tag ──────────────────────────────────────────
 //! 目录在 tag、归档在 `@main` 是**时间炸弹**：main 上的 zip 被重打包之后，装包
@@ -344,6 +349,12 @@ pub(crate) enum CatalogSource {
     Remote,
     Local,
     Builtin,
+    /// 官方目录（`catalog::snapshot()`）合并进来的定时任务条目
+    /// （`category: scheduled_task`）。这一层不是商店 `index.json` 的候选源：
+    /// 条目的版本与归档在安装时才按官方 Release 解析出来（见
+    /// [`install_official_task_entry`]），所以这里条目的 `archive` / `sha256`
+    /// 恒为空串，`read_archive` 不适用于这一层。
+    Official,
 }
 
 impl CatalogSource {
@@ -354,6 +365,7 @@ impl CatalogSource {
             Self::Remote => "remote",
             Self::Local => "local",
             Self::Builtin => "builtin",
+            Self::Official => "official",
         }
     }
 }
@@ -998,6 +1010,120 @@ async fn remote_layers() -> RemoteLayers {
     RemoteLayers { layers, error, url, partial }
 }
 
+// ─── 官方定时任务条目（official 层）─────────────────────────
+
+/// 官方目录里「定时任务插件」的类别值（与官网 `catalog.json` 同字面量）。
+const OFFICIAL_TASK_CATEGORY: &str = "scheduled_task";
+
+/// 官方定时任务包的体积上限：与 `third_party::catalog` / `task_plugins::store_remote`
+/// 的 2 MiB 同值（任务脚本包比 wasm 提供商包小得多）。
+const OFFICIAL_TASK_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// 从官方目录快照里挑出 `category = scheduled_task` 的条目，归一化成商店条目。
+///
+/// ── 只合 scheduled_task，不合其它类别 ────────────────────────
+/// 官方目录 51 条里 agent / web 是提供商插件（手机端「提供商插件」页签读
+/// `/api/plugins*`，服务端 `api::plugins_list` 的 `is_provider_store_item` 已经
+/// 按 `category` 过滤过一次，两边口径一致）；`local_collector` 是本机采集器包，
+/// 商店目录（`/api/plugin-store/*`）没有它的消费方。这两类合进来只会列出
+/// 装不上的条目，所以这里按类别收口。
+///
+/// ── `version: null` 怎么处理 ──────────────────────────────────
+/// 官方条目的版本只在各自 GitHub Releases 里，目录一律 `version: null`。这里把
+/// 版本收成空串（与 [`item_json`] 的空串口径一致），并让 [`item_json`] /
+/// [`detail_body`] 给这类条目附 `installMode: "latest_release"`（与提供商侧
+/// `mark_unversioned_official` 同款标记），界面据此把按钮画成「安装最新版」；
+/// 安装时走 [`install_official_task_entry`] 按仓库现查 Release。
+///
+/// 可解析性判据：`version` 非空**或** `repository` 非空 —— 两样都没有的条目在
+/// 安装时无论如何解析不出资产，不合并（记一条日志）。
+///
+/// 纯函数：输入是官方目录快照，测试可以直接喂假目录（不打公网）。
+fn official_task_entries_from(snapshot: &Value) -> Vec<CatalogEntry> {
+    let Some(items) = snapshot.get("plugins").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("category").and_then(Value::as_str) != Some(OFFICIAL_TASK_CATEGORY) {
+            continue;
+        }
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        // 包 id 的字符集与 `entry_from_value` 同判据：先把明显不合法的挡在目录层。
+        if id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            logging::log(
+                "PluginStore",
+                &format!("官方目录条目 id「{id}」不合法（只允许小写字母/数字/连字符），已跳过"),
+            );
+            continue;
+        }
+        let version = item
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let repository = item
+            .get("repository")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if version.is_empty() && repository.is_empty() {
+            logging::log(
+                "PluginStore",
+                &format!("官方目录条目「{id}」既没有版本也没有仓库地址，无法解析安装包，已跳过"),
+            );
+            continue;
+        }
+        out.push(CatalogEntry {
+            id: id.to_string(),
+            name: item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(id)
+                .to_string(),
+            summary: item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            version,
+            readme: String::new(),
+            archive: String::new(),
+            sha256: String::new(),
+            signature: None,
+            permissions: Vec::new(),
+            source: CatalogSource::Official,
+        });
+    }
+    out
+}
+
+/// 读官方目录缓存，挑出定时任务条目。
+///
+/// 官方目录由后台刷新（`catalog::spawn`）维护：这里只读缓存，**不**触发网络 ——
+/// 目录接口要保持「远端挂了也照常出列表」的口径。缓存还没就绪时这一层为空，
+/// 目录刷新完成后条目自然出现；安装那一跳（`resolve_install_entry`）才会按需
+/// 现刷一次目录。
+fn official_task_entries() -> Vec<CatalogEntry> {
+    official_task_entries_from(&super::catalog::snapshot())
+}
+
 /// 合并各层目录：同 `id` 保留**版本更高**的一条。
 ///
 /// ── 为什么不是「参数里先出现的赢」 ───────────────────────────
@@ -1093,7 +1219,7 @@ pub(crate) struct CatalogSnapshot {
     pub local_error: Option<String>,
 }
 
-/// 读整个目录：**tag → main → 本地 → 内置**，同 `id` 取版本更高的那条。
+/// 读整个目录：**tag → main → 本地 → 内置 → 官方定时任务**，同 `id` 取版本更高的那条。
 ///
 /// 各层的缺席口径见 [`remote_layers`] / [`local_layer`] / [`builtin_catalog`]：
 ///   · 本地 `index.json` 不存在 → 用内置兜底（手机端第一次打开商店靠这一档）；
@@ -1127,6 +1253,10 @@ pub(crate) async fn catalog() -> CatalogSnapshot {
     let mut layers = remote.layers;
     layers.push((CatalogSource::Local, local.unwrap_or_default()));
     layers.push((CatalogSource::Builtin, builtin));
+    // official 层垫底：官方目录里的 scheduled_task 条目并进商店目录（手机端
+    // 「定时任务插件」页签因此能看到官方条目）。同 id 冲突时商店目录的条目
+    // 赢（official 条目版本恒为空串，`version_is_newer` 判不出更高）。
+    layers.push((CatalogSource::Official, official_task_entries()));
     let entries = merge_layers(&layers);
     CatalogSnapshot {
         entries,
@@ -1355,7 +1485,7 @@ fn item_json(
     let status = status_of(packs, tasks, &entry.id);
     let has_update = status.installed && update_available(&entry.version, &status.version);
     let (permissions, unverified) = permissions_for(entry, &status, tasks);
-    json!({
+    let mut item = json!({
         "id": entry.id,
         "name": entry.name,
         "version": entry.version,
@@ -1366,9 +1496,10 @@ fn item_json(
         "installedVersion": status.version,
         "updateAvailable": has_update,
         "verified": status.verified,
-        // 条目来自哪一层目录：`tag` / `branch` / `remote` / `local` / `builtin`
-        // （见 `CatalogSource`）。界面据此画来源角标，排障时也能一眼看出
-        // 「这条是远端 tag 目录、main 目录、本机 index.json 还是内置目录来的」。
+        // 条目来自哪一层目录：`tag` / `branch` / `remote` / `local` / `builtin` /
+        // `official`（见 `CatalogSource`）。界面据此画来源角标，排障时也能一眼
+        // 看出「这条是远端 tag 目录、main 目录、本机 index.json、内置目录还是
+        // 官方目录合并来的」。
         "source": entry.source.as_str(),
         // 已安装时来自包内清单，未安装时退目录条目；`permissionsUnverified` 见
         // [`installed_permissions`] 的说明。
@@ -1377,7 +1508,14 @@ fn item_json(
         // 有回滚点才让界面把「回滚」点亮（D9）：判据 = 安装记录里
         // `previous_version` 非空。未安装的条目一律没有回滚点。
         "canRollback": status.installed && rollback.has(&entry.id),
-    })
+    });
+    // 官方条目的版本在 GitHub Releases 里，目录条目一律空版本：按提供商侧
+    // `mark_unversioned_official` 同款口径给 `installMode: "latest_release"`，
+    // 界面把安装按钮画成「安装最新版」。其余层的条目不带这个字段（形状不变）。
+    if entry.source == CatalogSource::Official && entry.version.trim().is_empty() {
+        item["installMode"] = json!("latest_release");
+    }
+    item
 }
 
 /// `GET /api/plugin-store/catalog` 的 data：`{ items: [...] }`（可带远端 / 本地提示）。
@@ -1445,7 +1583,7 @@ fn detail_body(
     let status = status_of(packs, tasks, &entry.id);
     let has_update = status.installed && update_available(&entry.version, &status.version);
     let (permissions, unverified) = permissions_for(entry, &status, tasks);
-    json!({
+    let mut body = json!({
         "id": entry.id,
         "name": entry.name,
         "version": entry.version,
@@ -1462,7 +1600,13 @@ fn detail_body(
         "permissionsUnverified": unverified,
         // 与目录接口同口径（D9）：没有回滚点时按钮该是灰的，而不是点了撞 409。
         "canRollback": status.installed && rollback.has(&entry.id),
-    })
+    });
+    // 与 [`item_json`] 同口径：官方条目（official 层）空版本时给
+    // `installMode: "latest_release"`，详情页不必回查列表也能画对按钮。
+    if entry.source == CatalogSource::Official && entry.version.trim().is_empty() {
+        body["installMode"] = json!("latest_release");
+    }
+    body
 }
 
 // ─── 安装记录（`plugin_store_installs`）─────────────────────
@@ -1917,7 +2061,8 @@ async fn install_entry(
     // 这一种形态，把第二种形态塞进去会让那层的校验语义变模糊；`install_entry`
     // 是唯一同时握着「目录条目 + 已验过 sha256 的归档字节」的地方。
     if crate::server::core::task_plugins::store_remote::looks_like_task_plugin_zip(&bytes) {
-        return install_task_entry(entry, previous, rollback_digest, db, &bytes).await;
+        let require_signed = entry.signature.is_some();
+        return install_task_entry(entry, previous, rollback_digest, db, &bytes, require_signed).await;
     }
     let require_signed = entry.signature.is_some();
     let prepared = prepare_bytes(&entry.id, &entry.version, &bytes, require_signed)?;
@@ -1971,6 +2116,7 @@ async fn install_task_entry(
     rollback_digest: String,
     db: Option<&Db>,
     bytes: &[u8],
+    require_signed: bool,
 ) -> Result<String, StoreError> {
     // ── 先占位，再干活 ──────────────────────────────────────────
     // 判据与 wasm 路径同一份（`operations::begin` → `claim_operation`）：同一个包
@@ -1979,7 +2125,7 @@ async fn install_task_entry(
     let lease = super::operations::begin(&entry.id, "install", &entry.version).map_err(|error| {
         StoreError::conflict(format!("定时任务插件安装未能开始：{error}"))
     })?;
-    let result = install_task_entry_claimed(entry, previous, rollback_digest, db, bytes).await;
+    let result = install_task_entry_claimed(entry, previous, rollback_digest, db, bytes, require_signed).await;
     // 成功与失败都要收尾：不收尾时 `active` 一直挂着，之后该 id 的卸载 / 重装
     // 都会被判成「正在安装」。
     match &result {
@@ -1990,12 +2136,17 @@ async fn install_task_entry(
 }
 
 /// [`install_task_entry`] 的实体；占位已由调用方拿好。
+///
+/// `require_signed` 是**目录条目断言**的落点：商店目录为条目声明了签名
+/// （`entry.signature.is_some()`）或来源是官方目录层时为真，包内没有可验证的
+/// 签名就整单拒绝。
 async fn install_task_entry_claimed(
     entry: &CatalogEntry,
     previous: String,
     rollback_digest: String,
     db: Option<&Db>,
     bytes: &[u8],
+    require_signed: bool,
 ) -> Result<String, StoreError> {
     let prepared = crate::server::core::task_plugins::store_remote::prepare_zip_bytes(
         bytes,
@@ -2011,7 +2162,7 @@ async fn install_task_entry_claimed(
     })?;
 
     // 目录声明了签名就要求包内有可验证的签名 —— 与 wasm 路径同一判据。
-    if entry.signature.is_some() && !prepared.signed() {
+    if require_signed && !prepared.signed() {
         return Err(StoreError::invalid(format!(
             "目录为「{}」声明了签名，但包内没有可验证的签名（签名覆盖 \
              id / version / sha256(script.js)）。已拒绝安装，磁盘上没有写入任何文件。",
@@ -2064,22 +2215,32 @@ pub(crate) async fn install(
     mode: ApplyMode,
 ) -> Result<String, StoreError> {
     let entry = find(id).await.ok_or_else(|| StoreError::not_found(format!("插件商店里没有这个插件：{id}")))?;
-    if let Some(version) = requested_version.map(str::trim).filter(|v| !v.is_empty()) {
-        if version != entry.version {
-            return Err(StoreError::conflict(format!(
-                "目录里只有 {} 的 {} 版本，不能安装 {version}。请刷新目录后重试。",
-                entry.id, entry.version
-            )));
+    // 官方条目的版本在安装时才解析（目录条目是空版本）：请求里的 version 断言
+    // 对不上目录条目，跳过它 —— 官方条目永远装「仓库最新 Release」。
+    let official = entry.source == CatalogSource::Official;
+    if !official {
+        if let Some(version) = requested_version.map(str::trim).filter(|v| !v.is_empty()) {
+            if version != entry.version {
+                return Err(StoreError::conflict(format!(
+                    "目录里只有 {} 的 {} 版本，不能安装 {version}。请刷新目录后重试。",
+                    entry.id, entry.version
+                )));
+            }
         }
     }
     let status = installed_status(id);
-    if status.installed && status.version == entry.version {
+    if status.installed && !official && status.version == entry.version {
         return Err(StoreError::conflict(format!(
             "已安装 {} 的 {} 版本；要换版本请用更新（升级）或先卸载。",
             entry.id, entry.version
         )));
     }
     let previous = if status.installed { status.version.clone() } else { String::new() };
+    // 官方目录层（official）的条目不走商店归档：按官方发布路径现查 GitHub
+    // Releases 下载，再按 task-script 落 `task_plugins` 表。
+    if official {
+        return install_official_task_entry(&entry, previous, db).await;
+    }
     install_entry(&entry, previous, db, mode).await
 }
 
@@ -2092,6 +2253,18 @@ pub(crate) async fn update(id: &str, db: Option<&Db>, mode: ApplyMode) -> Result
             "还没有安装 {}：请先安装，再谈更新。",
             entry.id
         )));
+    }
+    // 官方条目的目录版本恒为空串，`update_available` 判不了：按官方发布路径
+    // 现查最新 Release，严格更新才装（与 wasm 口径一致）。
+    if entry.source == CatalogSource::Official {
+        let (version, bytes) = official_task_install_bytes(&entry.id).await?;
+        if !update_available(&version, &status.version) {
+            return Err(StoreError::conflict(format!(
+                "已是最新版本（{}）：官方仓库里没有比它更新的 Release。",
+                status.version
+            )));
+        }
+        return install_official_task_bytes(&entry, &version, bytes, status.version.clone(), db).await;
     }
     if !update_available(&entry.version, &status.version) {
         return Err(StoreError::conflict(format!(
@@ -2159,6 +2332,14 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
             )));
         }
     }
+    // ── 定时任务脚本包的回滚 ─────────────────────────────────
+    // wasm 校验器（`packages::prepare`）吃不下 task-script 包：商店装任务包走
+    // `task_plugins::store_remote`（见 [`install_entry`] 的分流）。回滚归档同样
+    // 按包体形状分流，判据与安装一致；摘要基准（安装记录 / 目录条目）在上一跳
+    // 已经核过，签名要求沿用同一条规则。
+    if crate::server::core::task_plugins::store_remote::looks_like_task_plugin_zip(&bytes) {
+        return rollback_task_entry(id, &target, &bytes, &entry, db).await;
+    }
     // 是否需要验签：目录里登记着回滚目标版本、且它声明了签名 → 按更强的那个
     // 要求验签（S3-03，既有用例）；有摘要基准 → 字节已经对上，未签名包照装
     // （这正是本版要恢复的能力）；一个基准都没有 → 只能要求签名。
@@ -2223,6 +2404,209 @@ pub(crate) async fn rollback(id: &str, db: Option<&Db>, mode: ApplyMode) -> Resu
         },
     );
     Ok(target)
+}
+
+/// 回滚一个「定时任务脚本」包：用回滚点归档按任务包路径重装。
+///
+/// 与 [`rollback`] 的 wasm 分支共用摘要基准校验（调用方已做）；这里只负责把
+/// 归档交给 [`install_task_entry`]（占位 → 校验 → 缓存 → upsert → 记录）。
+/// `previous` 传空串：回滚消费掉回滚点，不再产生新的回滚点 —— 与 wasm 分支
+/// 末尾清空 `previous_version` 的语义一致。
+async fn rollback_task_entry(
+    id: &str,
+    target: &str,
+    bytes: &[u8],
+    entry: &Option<CatalogEntry>,
+    db: Option<&Db>,
+) -> Result<String, StoreError> {
+    let current = entry.as_ref().filter(|entry| entry.id == id);
+    let synthetic = CatalogEntry {
+        id: id.to_string(),
+        name: current.map(|entry| entry.name.clone()).unwrap_or_else(|| id.to_string()),
+        version: target.to_string(),
+        summary: current.map(|entry| entry.summary.clone()).unwrap_or_default(),
+        readme: current.map(|entry| entry.readme.clone()).unwrap_or_default(),
+        archive: String::new(),
+        sha256: String::new(),
+        signature: current.and_then(|entry| entry.signature.clone()),
+        permissions: current.map(|entry| entry.permissions.clone()).unwrap_or_default(),
+        // 来源按「当前目录里这条条目」如实记录；目录里已经没有它时退 `local`
+        // （与 wasm 分支的 `source` 兜底同一口径）。
+        source: current.map(|entry| entry.source).unwrap_or(CatalogSource::Local),
+    };
+    let require_signed = synthetic.signature.is_some();
+    let digest = super::install::sha256_hex(bytes);
+    install_task_entry(&synthetic, String::new(), digest, db, bytes, require_signed).await
+}
+
+// ─── 官方条目的安装（official 层）────────────────────────────
+
+/// 官方定时任务条目的安装解析：目录条目 → 官方目录 Value → Release 资产 → 字节。
+///
+/// ── 为什么不直接装 [`CatalogEntry`] ──────────────────────────
+/// official 层条目的版本与资产只在安装时解析（`version: null`，见
+/// [`official_task_entries_from`]）：先按 id 回官方目录（[`super::catalog`]
+/// `resolve_install_entry` 的 official 层，缓存没就绪时按需刷一次），再按
+/// `repository` 现查 GitHub Releases 挑 `task-script` 资产，最后按第三方公网
+/// 口径下载并校验 sha256 —— 与官方 wasm 包「`resolve_install_entry` /
+/// `resolve_release_platform` / `download_asset`」那条链同构，只是平台目标换成
+/// 任务脚本。
+///
+/// ── 包形态不符就停下 ────────────────────────────────────────
+/// 下载到的归档必须长得像任务脚本包（`looks_like_task_plugin_zip`），且必须带
+/// 可验证的官方签名 —— 官方 wasm 包要求可信签名，任务脚本包同一口径。任何一跳
+/// 不满足都直接报错，不做「凑合装上」的降级。
+async fn official_task_install_bytes(id: &str) -> Result<(String, Vec<u8>), StoreError> {
+    let lookup = super::catalog::resolve_install_entry(id, Some("official"))
+        .await
+        .map_err(StoreError::invalid)?;
+    let Some(hit) = lookup.hit else {
+        return Err(StoreError::not_found(format!(
+            "官方目录里没有这个定时任务插件：{id}（已查 {}）",
+            lookup.searched.label()
+        )));
+    };
+    if !hit.is_official() {
+        return Err(StoreError::invalid(format!(
+            "「{id}」不是官方目录条目，不能走官方发布路径安装"
+        )));
+    }
+    let official_entry = hit.entry();
+    if official_entry["category"].as_str() != Some(OFFICIAL_TASK_CATEGORY) {
+        return Err(StoreError::invalid(format!(
+            "官方条目「{id}」的类别不是 {OFFICIAL_TASK_CATEGORY}，不能装进定时任务插件"
+        )));
+    }
+    let version_in_entry = official_entry["version"]
+        .as_str()
+        .map(str::trim)
+        .filter(|version| !version.is_empty());
+    let (version, platform) = match version_in_entry {
+        Some(version) => {
+            let platform = official_entry["platforms"]
+                .as_array()
+                .and_then(|items| {
+                    items.iter().find(|item| {
+                        item["target"].as_str()
+                            == Some(crate::server::core::task_plugins::types::TASK_SCRIPT_TARGET)
+                    })
+                })
+                .ok_or_else(|| {
+                    StoreError::invalid(format!(
+                        "官方条目「{id}」没有 {} 平台的安装包",
+                        crate::server::core::task_plugins::types::TASK_SCRIPT_TARGET
+                    ))
+                })?
+                .clone();
+            (version.to_string(), platform)
+        }
+        None => super::catalog::resolve_task_release_platform(id, official_entry)
+            .await
+            .map_err(StoreError::invalid)?,
+    };
+    let url = platform["url"].as_str().unwrap_or("").trim().to_string();
+    if url.is_empty() {
+        return Err(StoreError::invalid(format!(
+            "官方条目「{id}」的安装包缺少下载地址"
+        )));
+    }
+    let expected_sha = platform["sha256"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    // 与 wasm 官方包同一条下载判据：官网受控地址走 `update::download`（镜像兜底），
+    // GitHub Release 资产按第三方公网口径（强制 HTTPS、禁私网、限大小）。
+    let bytes = if crate::server::core::update::website::plugin_download_url(&url) {
+        let asset = super::update::PackAsset {
+            version: version.clone(),
+            name: String::new(),
+            url: url.clone(),
+            size: platform["size"].as_u64().unwrap_or(0),
+            page: String::new(),
+            require_signed: true,
+            sha256: expected_sha.clone(),
+        };
+        super::operations::download_task_asset(&asset, |_received, _total| {})
+            .await
+            .map_err(StoreError::invalid)?
+    } else {
+        super::third_party::net::validate_public_https_url(&url).map_err(StoreError::invalid)?;
+        let (bytes, _) = super::third_party::net::fetch_public_bytes(
+            &url,
+            "application/octet-stream",
+            OFFICIAL_TASK_MAX_BYTES,
+            90_000,
+        )
+        .await
+        .map_err(StoreError::invalid)?;
+        bytes
+    };
+    if let Some(expected) = expected_sha.as_deref() {
+        let actual = super::install::sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(StoreError::invalid(format!(
+                "官方定时任务包（{id} {version}）的 SHA-256 与目录 / Release 记录不一致，已拒绝安装"
+            )));
+        }
+    }
+    if !crate::server::core::task_plugins::store_remote::looks_like_task_plugin_zip(&bytes) {
+        // 官方包形态与现有 task-script 约定不符：按约定停下报告，不做降级。
+        return Err(StoreError::invalid(format!(
+            "官方下载到的包（{id} {version}）不是定时任务脚本插件包（缺少 pack.json 的 \
+             task-script / scheduled_task 声明，也没有 @agent2api-task-plugin 脚本头部）。\
+             官方包形态与 task-script 约定不符，已停止安装：请核对该插件仓库的发布产物。"
+        )));
+    }
+    Ok((version, bytes))
+}
+
+/// 装（或更新）一个官方定时任务条目。
+///
+/// 与 [`install_task_entry`] 的差异只有三处：字节来自官方 Release 解析（上面
+/// [`official_task_install_bytes`]），版本以解析结果为准（目录条目是空版本），
+/// 官方签名是硬要求（`require_signed = true`）。回滚点摘要沿用同一语义：
+/// 首装记本次、更新记上一版。
+async fn install_official_task_entry(
+    entry: &CatalogEntry,
+    previous: String,
+    db: Option<&Db>,
+) -> Result<String, StoreError> {
+    let (version, bytes) = official_task_install_bytes(&entry.id).await?;
+    install_official_task_bytes(entry, &version, bytes, previous, db).await
+}
+
+/// [`install_official_task_entry`] 的实体：版本与字节已解析好。
+async fn install_official_task_bytes(
+    entry: &CatalogEntry,
+    version: &str,
+    bytes: Vec<u8>,
+    previous: String,
+    db: Option<&Db>,
+) -> Result<String, StoreError> {
+    let previous = previous.trim().to_string();
+    let rollback_digest = if previous.is_empty() {
+        super::install::sha256_hex(&bytes)
+    } else {
+        previous_archive_digest(db, &entry.id, &previous).unwrap_or_default()
+    };
+    // 目录条目的版本是空串（official 层），占位与 id / version 断言要用解析
+    // 出来的版本；复用任务包安装入口：占位（`operations::begin`）→ 校验（含
+    // id / version 断言、官方签名）→ 缓存归档 → upsert `task_plugins` → 记安装
+    // 记录（source = official）。
+    let store_entry = CatalogEntry {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        version: version.to_string(),
+        summary: entry.summary.clone(),
+        readme: entry.readme.clone(),
+        archive: String::new(),
+        sha256: String::new(),
+        signature: None,
+        permissions: entry.permissions.clone(),
+        source: CatalogSource::Official,
+    };
+    install_task_entry(&store_entry, previous, rollback_digest, db, &bytes, true).await
 }
 
 /// `DELETE /api/plugin-store/{id}`：卸载并清掉记录与归档缓存。
@@ -3378,6 +3762,66 @@ mod tests {
             permissions: Vec::new(),
             source,
         }
+    }
+
+    // ── 官方目录的 scheduled_task 条目合并进商店目录（本轮新能力）──────
+
+    /// 假官方目录：覆盖 agent / scheduled_task / local_collector 三类 + 一条
+    /// 既没版本也没仓库的坏条目，断言只合 scheduled_task。
+    #[test]
+    fn official_scheduled_task_entries_are_merged_into_the_task_catalog() {
+        let snapshot = json!({
+            "plugins": [
+                {
+                    "id": "agent-echo", "name": "Echo", "category": "agent",
+                    "version": serde_json::Value::Null,
+                    "repository": "Agent2Builder/agent2api-providers-releases",
+                },
+                {
+                    "id": "task-daily", "name": "每日签到", "category": "scheduled_task",
+                    "description": "每天自动签到", "version": serde_json::Value::Null,
+                    "repository": "Agent2Builder/agent2api-task-plugins",
+                },
+                {
+                    "id": "task-report", "name": "用量日报", "category": "scheduled_task",
+                    "description": "汇总用量并发通知", "version": serde_json::Value::Null,
+                    "repository": "Agent2Builder/agent2api-task-plugins",
+                },
+                {
+                    "id": "collector-cpu", "name": "CPU 采集", "category": "local_collector",
+                    "version": serde_json::Value::Null,
+                    "repository": "Agent2Builder/agent2api-local-collectors",
+                },
+                {
+                    "id": "task-broken", "name": "坏条目", "category": "scheduled_task",
+                    "version": serde_json::Value::Null, "repository": "",
+                },
+            ]
+        });
+        let official = official_task_entries_from(&snapshot);
+        // 只合 scheduled_task：agent 与 local_collector 不进商店目录，坏条目被跳过。
+        let ids: Vec<&str> = official.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["task-daily", "task-report"], "只合 scheduled_task 且跳过坏条目：{ids:?}");
+        assert!(
+            official.iter().all(|entry| entry.source == CatalogSource::Official),
+            "合并进来的条目要标 official"
+        );
+        // version: null 收成空串；可安装形态交给 item_json 的 installMode 标记。
+        assert!(official.iter().all(|entry| entry.version.is_empty()));
+
+        // 合并：official 层与商店目录层并集；同 id 时商店目录条目（有版本）赢。
+        let store_entry = merge_entry("task-daily", "1.0.0", CatalogSource::Local);
+        let merged = merge_layers(&[
+            (CatalogSource::Local, vec![store_entry]),
+            (CatalogSource::Official, official),
+        ]);
+        let daily = merged.iter().find(|entry| entry.id == "task-daily").expect("task-daily 要在合并结果里");
+        assert_eq!(daily.source, CatalogSource::Local, "同 id 时商店目录（有版本）赢");
+        let report = merged.iter().find(|entry| entry.id == "task-report").expect("task-report 要在合并结果里");
+        assert_eq!(report.source, CatalogSource::Official, "官方独有的条目标 official");
+        assert!(!merged.iter().any(|entry| entry.id == "collector-cpu"), "local_collector 不合进商店目录");
+        assert!(!merged.iter().any(|entry| entry.id == "agent-echo"), "agent 类别不合进商店目录");
+        assert!(!merged.iter().any(|entry| entry.id == "task-broken"), "解析不出资产的坏条目不合进商店目录");
     }
 
     #[test]

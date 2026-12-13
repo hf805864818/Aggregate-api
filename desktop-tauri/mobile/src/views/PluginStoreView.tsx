@@ -116,10 +116,12 @@ function busyLabel(kind: ActionKind): string {
 /**
  * `source` 是服务端给的枚举串，已知值翻成文案，未知值原样显示。
  *
- * 取值见服务端 `CatalogSource`（`plugin_host/store.rs`）**五个**：`tag` / `branch` /
- * `remote` / `local` / `builtin`。`tag` 与 `branch` 是**默认生产配置**下的两层远端
- * 来源（版本 tag 目录 ∪ main 分支目录），旧版这里没认它们，于是列表上直接露出
- * 英文原值 `tag` / `branch`（D1）。
+ * 取值见服务端 `CatalogSource`（`plugin_host/store.rs`）**六个**：`tag` / `branch` /
+ * `remote` / `local` / `builtin` / `official`。`tag` 与 `branch` 是**默认生产配置**
+ * 下的两层远端来源（版本 tag 目录 ∪ main 分支目录），旧版这里没认它们，于是列表上
+ * 直接露出英文原值 `tag` / `branch`（D1）。`official` 是官方目录并进来的定时任务
+ * 条目（`category: scheduled_task`），角标要画「官方」—— 官方条目装的是仓库最新
+ * Release，来源不写清用户会以为它和 `index.json` 里那几条一样来自自建目录。
  */
 function sourceLabel(source: string): string {
   if (!source) return ''
@@ -128,6 +130,7 @@ function sourceLabel(source: string): string {
   if (source === 'remote') return t('远端源')
   if (source === 'builtin') return t('内置')
   if (source === 'local') return t('本地')
+  if (source === 'official') return t('官方')
   if (source === 'registry' || source === 'store') return t('插件源')
   return source
 }
