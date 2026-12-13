@@ -82,14 +82,14 @@ fn routing_aliases_preserve_specialized_endpoints_and_key_scopes() {
 
                 let admin = "alias-regression-admin";
                 let scoped = "alias-regression-scoped";
-                h.key(admin, &[], &[]);
-                h.key(scoped, &[provider], &["chat-alias", "chat-pool"]);
-                h.key("alias-only", &[provider], &["chat-alias"]);
-                h.key("group-only", &[provider], &["chat-pool"]);
-                h.key("wrong-provider", &["custom-alias-embed"], &["chat-alias", "chat-pool"]);
-                h.key("image-no-provider", &[provider], &["gpt-image-2"]);
-                h.key("bound-group", &[provider], &[]);
-                h.key("wrong-bound-group", &[provider], &[]);
+                h.key(admin, &[], &[], "admin");
+                h.key(scoped, &[provider], &["chat-alias", "chat-pool"], "admin");
+                h.key("alias-only", &[provider], &["chat-alias"], "admin");
+                h.key("group-only", &[provider], &["chat-pool"], "admin");
+                h.key("wrong-provider", &["custom-alias-embed"], &["chat-alias", "chat-pool"], "admin");
+                h.key("image-no-provider", &[provider], &["gpt-image-2"], "admin");
+                h.key("bound-group", &[provider], &[], "admin");
+                h.key("wrong-bound-group", &[provider], &[], "admin");
                 let mut keys = config::current().raw()["apiKeys"].as_array().unwrap().clone();
                 for key in &mut keys {
                     match key["id"].as_str() {
