@@ -155,6 +155,7 @@ Tanto o administrador quanto a chave de gateway podem ser predefinidos por vari�
 | `AGENT2API_LOG_FILE` | Caminho do arquivo de log; padrão `{diretório de dados}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1` ativa o log de debug |
 | `AGENT2API_BUN_PATH` | Caminho absoluto de um executável Bun local (1.2.0+) para plugins de script de terceiros; tem prioridade sobre as configurações da interface |
+| `AGENT2API_PLUGIN_MIRROR` | Prefixos de espelho para downloads de plugins (separados por vírgula, usados só depois que a URL direta falha; vazio = somente direto). Veja [espelhos de download de plugins](./plugin-mirror.md) |
 
 No Linux coloque-as em `/etc/agent2api/agent2api.env`; no Windows edite a chave de registro do serviço `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment` (o `install-service.ps1` grava as configurações básicas e, nas execuções seguintes, preserva as existentes, alterando apenas as opções informadas explicitamente como parâmetros).
 

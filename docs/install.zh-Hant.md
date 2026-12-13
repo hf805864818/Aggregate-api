@@ -165,6 +165,7 @@ http://<伺服器IP>:3065/
 | `AGENT2API_LOG_FILE` | 日誌檔路徑，預設 `{資料目錄}/logs/server.log` |
 | `AGENT2API_VERBOSE` | 設 `1` 開啟 debug 日誌 |
 | `AGENT2API_BUN_PATH` | 指定本機 Bun 執行檔絕對路徑（需 1.2.0+），用於執行第三方相容腳本外掛，優先級高於介面設定 |
+| `AGENT2API_PLUGIN_MIRROR` | 外掛包下載的鏡像前綴（逗號分隔，僅在直連失敗後使用；留空＝只用直連）。詳見 [外掛下載鏡像](./plugin-mirror.md) |
 
 Linux 寫在 `/etc/agent2api/agent2api.env`；Windows 改服務登錄檔的
 `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment`（`install-service.ps1`

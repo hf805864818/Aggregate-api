@@ -1184,6 +1184,14 @@
   padding: 4px 0 10px;
 }
 
+/* 四段带条数（「官方 51」）比两段挤得多：字号收到 12px、数字用等宽对齐，
+ * 免得「全部 58 / 官方 51 / 社区 4 / 自定义 3」在 360px 宽的机器上互相截断。 */
+.fc-plugin-source-switch .fc-segmented-btn {
+  font-size: 12px;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
 .fc-plugin-icon {
   width: 30px;
   height: 30px;

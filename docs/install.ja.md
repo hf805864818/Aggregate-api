@@ -155,6 +155,7 @@ http://<サーバーIP>:3065/
 | `AGENT2API_LOG_FILE` | ログファイルのパス。既定は `{データディレクトリ}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1` で debug ログを有効化 |
 | `AGENT2API_BUN_PATH` | サードパーティ互換スクリプトプラグイン用のローカル Bun 実行ファイル絶対パス（1.2.0 以上）。UI 設定より優先 |
+| `AGENT2API_PLUGIN_MIRROR` | プラグインパッケージ取得のミラー接頭辞（カンマ区切り、直接接続が失敗した場合のみ使用。空なら直接接続のみ）。詳細は [プラグイン取得ミラー](./plugin-mirror.md) |
 
 Linux では `/etc/agent2api/agent2api.env` に、Windows ではサービスのレジストリキー `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment` に記述します（`install-service.ps1` が基本項目を書き込み、再実行時は既存の設定を保持し、引数で明示した項目だけを変更します）。
 
