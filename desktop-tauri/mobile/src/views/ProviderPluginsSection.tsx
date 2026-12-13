@@ -476,6 +476,10 @@ export function ProviderPluginsSection({
       }
       setConfirmUninstall(null)
       await load(undefined, true)
+      // 装 / 启停 / 卸载之后必须重读一次会话： 「添加账号 → 选择提供商」那份
+      // 摘要来自 `/api/session` 的 `accounts.providers`，不重读的话新装的家一直
+      // 不在下拉里（要到下次冷启动才出现）——手机端实测就是这个现象。
+      void store.refresh(true)
     } catch (error) {
       if (isAbort(error)) return
       // 失败要说清「哪一步、哪个插件、为什么」：网关把「激活失败并回滚」也报 400，
@@ -523,6 +527,8 @@ export function ProviderPluginsSection({
         result.operationState === 'done' ? 'success' : 'info',
       )
       await load(undefined, true)
+      // 从文件装的包同样要重读会话，理由见 `runAction` 里那一处。
+      void store.refresh(true)
     } catch (error) {
       if (isAbort(error)) return
       // 阶段以最后一次回调为准：`installPluginFromFile` 抛的错可能是网络层的，
