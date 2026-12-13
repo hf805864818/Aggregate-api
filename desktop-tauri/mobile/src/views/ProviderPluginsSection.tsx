@@ -3,9 +3,10 @@ import type { ChangeEvent, CSSProperties } from 'react'
 import { t } from '../core/i18n'
 import {
   describeProviderActionError,
-  fetchProviderPlugins,
+  fetchProviderCatalogSnapshot,
   installProviderPlugin,
   isInstallable,
+  refreshProviderCatalog,
   setProviderPluginEnabled,
   uninstallProviderPlugin,
   updateProviderPlugin,
@@ -14,6 +15,7 @@ import {
   type ProviderOperationWait,
   type ProviderPlugin,
 } from '../core/provider-plugins'
+import { formatDateTime } from '../core/format'
 import {
   describeFileInstallResult,
   describePluginFileError,
@@ -88,6 +90,15 @@ function fileStageLabel(stage: PluginFileStage): string {
 }
 
 type BusyState = { id: string; kind: ProviderAction } | null
+
+/**
+ * 空列表的自动重试间隔。
+ *
+ * 网关刚起来时后台那一轮目录刷新往往还没跑完（宿主要握手、CDN 要回包），
+ * 首次进来空着并不等于「真的没有插件」。8 秒后再读一次缓存，正好盖住这段
+ * 冷启动窗口：既不让用户一直对着空屏，也不至于把网关当轮询打。
+ */
+const EMPTY_RETRY_DELAY_MS = 8_000
 
 function isAbort(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError'
@@ -189,6 +200,26 @@ export function ProviderPluginsSection({
   /** 文件安装当前停在哪一步；`null` 表示没在装。 */
   const [fileStage, setFileStage] = useState<PluginFileStage | null>(null)
   const [fileError, setFileError] = useState<PluginFileFailure | null>(null)
+  /** 目录「立即刷新」在不在跑（服务端出网那一发，与列表 loading 分开）。 */
+  const [refreshing, setRefreshing] = useState(false)
+  /**
+   * 目录上次成功刷新的时间（毫秒），来自 `scope=store` 的 `catalog.checkedAt`。
+   *
+   * 空列表上必须能回答「是没拉到，还是真没有」：显示这个时间，用户才好判断
+   * 是等一等还是点「立即刷新」。0 表示从来没成功刷过。
+   */
+  const [catalogCheckedAt, setCatalogCheckedAt] = useState(0)
+  /** 空列表的 8 秒自动重试跑过没有（只自动重试一次，别变成轮询）。 */
+  const [emptyRetryDone, setEmptyRetryDone] = useState(false)
+  /** 8 秒等待窗口内：界面显示「正在从官方目录拉取…」。 */
+  const [emptyRetryPending, setEmptyRetryPending] = useState(false)
+  /**
+   * 自动重试后仍然空着，是否已经自动帮用户点过一次「立即刷新」。
+   *
+   * 只自动点一次：写身份不具备时（只读 Key）这一发必然 403，反复重试只会刷一片
+   * 红条；具备时这一发通常就够了。之后交给用户手动点。
+   */
+  const autoRefreshTriedRef = useRef(false)
   /**
    * 文件选择器是隐藏的原生 input（不是 Capacitor 插件）：iOS WKWebView 与
    * Android WebView 都原生支持 `<input type="file">`，点一下弹系统选择器。
@@ -222,9 +253,10 @@ export function ProviderPluginsSection({
     if (!silent) setLoading(true)
     setListError(null)
     try {
-      const list = await fetchProviderPlugins(signal)
+      const snapshot = await fetchProviderCatalogSnapshot(signal)
       if (signal?.aborted) return
-      setItems(list)
+      setItems(snapshot.plugins)
+      setCatalogCheckedAt(snapshot.lastCheckedAt)
     } catch (error) {
       if (isAbort(error)) return
       // 目录级失败不带动作前缀：这里本来就没有「安装哪个插件」这回事，
@@ -235,11 +267,82 @@ export function ProviderPluginsSection({
     }
   }, [])
 
+  /**
+   * 立刻让网关把三路目录拉一轮，然后重拉列表。
+   *
+   * 写身份由服务端判（管理员会话 / `role=admin` 的 Key）：403 的文案已经说清了
+   * 「用管理员账号登录」，这里照抄，不自己再编一句。
+   */
+  const refreshCatalog = useCallback(async () => {
+    if (refreshing) return
+    setRefreshing(true)
+    try {
+      const result = await refreshProviderCatalog()
+      store.toast(
+        t('目录已刷新：官方 {official} 个 / 社区 {community} 个', {
+          official: result.official,
+          community: result.community,
+        }),
+        result.errors.length > 0 ? 'info' : 'success',
+      )
+      if (result.errors.length > 0) {
+        store.toast(t('刷新目录失败：{reason}', { reason: result.errors[0] }), 'danger')
+      }
+    } catch (error) {
+      if (isAbort(error)) return
+      store.toast(describePluginStoreError(error).message, 'danger')
+    } finally {
+      setRefreshing(false)
+      await load(undefined, true)
+    }
+  }, [load, refreshing])
+
   useEffect(() => {
     const controller = new AbortController()
     void load(controller.signal)
     return () => controller.abort()
   }, [load, reloadToken])
+
+  /**
+   * 首次进来就是空的：8 秒后自动再读一次缓存。
+   *
+   * 目录由网关后台排期拉取（`catalog::spawn` / `third_party::catalog::spawn`），
+   * 手机端连上来的那一刻那一轮很可能还在跑 —— 第一次读到的空列表不代表没有
+   * 插件。这一条只重试一次，期间界面上写「正在从官方目录拉取…」，让用户知道
+   * 该等，而不是以为插件商店坏了。
+   */
+  useEffect(() => {
+    if (loading || listError || items.length > 0 || emptyRetryDone) return
+    setEmptyRetryPending(true)
+    const timer = setTimeout(() => {
+      setEmptyRetryPending(false)
+      setEmptyRetryDone(true)
+      void load(undefined, true)
+    }, EMPTY_RETRY_DELAY_MS)
+    return () => {
+      clearTimeout(timer)
+      setEmptyRetryPending(false)
+    }
+  }, [emptyRetryDone, items.length, listError, loading, load])
+
+  /**
+   * 自动重试之后仍然是空的，而且当前身份**可写**：替用户点一次「立即刷新」。
+   *
+   * 只点一次。不可写时（只读 Key）这一发必然 403，重试只会刷一片红条 —— 那种
+   * 情况交给空态里的「去登录」，由用户自己决定要不要换身份。
+   */
+  useEffect(() => {
+    if (loading || listError || items.length > 0) return
+    if (!emptyRetryDone || locked || autoRefreshTriedRef.current) return
+    autoRefreshTriedRef.current = true
+    void refreshCatalog()
+  }, [emptyRetryDone, items.length, listError, loading, locked, refreshCatalog])
+
+  /** 外层刷新按钮（`reloadToken`）重新给一次自动重试的机会。 */
+  useEffect(() => {
+    autoRefreshTriedRef.current = false
+    setEmptyRetryDone(false)
+  }, [reloadToken])
 
   /** 外层按了返回：清掉选中项，退回列表。 */
   useEffect(() => {
@@ -477,20 +580,47 @@ export function ProviderPluginsSection({
       return <EmptyBlock icon='cube' title={t('读取提供商插件目录…')} />
     }
     if (items.length === 0) {
+      // 空列表有三种解释，界面必须分开说：不可写（得换身份）、正在拉（等一会儿）、
+      // 可写但这一轮还没拉下来（点一下）。上一版统一写「目录还是空的」+「刷新」，
+      // 而那个「刷新」只是重读缓存 —— 缓存本来就是空的，点了还是空。
+      const lastChecked = catalogCheckedAt > 0
+        ? t('上次刷新：{time}', { time: formatDateTime(catalogCheckedAt) })
+        : ''
+      const hint = locked
+        ? t('需要管理员会话或管理员 Key 才能刷新目录')
+        : emptyRetryPending || refreshing
+          ? t('正在从官方目录拉取…')
+          : t('官方目录由网关运行时拉取，点「立即刷新」马上拉一次')
       return (
         <EmptyBlock
           icon='cube'
-          title={t('提供商插件目录还是空的')}
-          description={t('官方 / 社区 / 自定义源里都还没有可安装的提供商插件')}
+          title={t('还没有拉到插件目录')}
+          description={lastChecked ? `${hint} · ${lastChecked}` : hint}
           action={
-            <button
-              type='button'
-              className='fc-btn is-tonal is-sm is-pill'
-              disabled={loading}
-              onClick={() => void load()}
-            >
-              {t('刷新')}
-            </button>
+            locked ? (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={onGoLogin}
+              >
+                {t('去登录')}
+              </button>
+            ) : (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                disabled={refreshing}
+                onClick={() => void refreshCatalog()}
+              >
+                {refreshing ? (
+                  <span className='fc-plugin-spinner' aria-hidden='true' />
+                ) : (
+                  <GlyphIcon name='refresh' size={14} />
+                )}
+                {refreshing ? t('刷新中…') : t('立即刷新')}
+              </button>
+            )
           }
         />
       )
