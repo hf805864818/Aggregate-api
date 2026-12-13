@@ -7,9 +7,11 @@ export type TokenUnit = 'unit' | 'wan' | 'yi'
 export type KeyStatusFilter = 'all' | 'enabled' | 'disabled' | 'limited'
 /** 网关 Key 的显式角色；schema v50 起落盘字段，缺省 user（老 Key 迁移为 admin）。 */
 export type KeyRole = 'user' | 'admin'
+export type ListMode = 'allow' | 'deny'
 
 export const MAX_KEY_CONCURRENT = 10_000
 export const CONCURRENCY_PRESETS: readonly (number | null)[] = [null, 1, 3, 5, 10]
+export const EXPIRY_PRESET_DAYS: readonly (number | null)[] = [null, 1, 7, 30]
 
 export type KeyUsageLimit = {
   metric: UsageLimitMetric
@@ -44,10 +46,18 @@ export type KeyEntry = {
   createdAt?: number
   /** 显式角色；后端老 Key 迁移为 admin，新 Key 默认 user */
   role?: KeyRole
+  /** 到期时间（毫秒级时间戳）；null = 永久有效 */
+  expiresAt?: number | null
+  /** 服务端判定的过期状态 */
+  expired?: boolean
   allowedProviders?: string[]
   allowedAccounts?: string[]
   allowedRoutingGroups?: string[]
   allowedModels?: string[]
+  providerListMode?: ListMode
+  accountListMode?: ListMode
+  routingGroupListMode?: ListMode
+  modelListMode?: ListMode
   /** 同一时刻最多并发请求数；null 或 0 = 不限制 */
   maxConcurrent?: number | null
   /** 当前运行中的并发请求数 */
@@ -94,6 +104,11 @@ export type KeysBridge = {
     allowedAccounts: string[]
     allowedRoutingGroups: string[]
     allowedModels: string[]
+    providerListMode?: ListMode
+    accountListMode?: ListMode
+    routingGroupListMode?: ListMode
+    modelListMode?: ListMode
+    expiresAt?: number | null
     maxConcurrent?: number | null
     usageLimit?: KeyUsageLimit | null
   }): Promise<KeysPayload | null | undefined>
@@ -107,6 +122,11 @@ export type KeysBridge = {
       allowedAccounts?: string[]
       allowedRoutingGroups?: string[]
       allowedModels?: string[]
+      providerListMode?: ListMode
+      accountListMode?: ListMode
+      routingGroupListMode?: ListMode
+      modelListMode?: ListMode
+      expiresAt?: number | null
       maxConcurrent?: number | null
       usageLimit?: KeyUsageLimit | null
     },
@@ -116,11 +136,12 @@ export type KeysBridge = {
 }
 
 export type Align = 'left' | 'center' | 'right'
-export type ColumnDecl = { key: string; label: string; align?: Align }
+export type ColumnDecl = { key: string; label: string; align?: Align; legacyAlign?: Align }
 
 export type ColSettingsHandle = {
   apply<C extends { key: string }>(columns: C[]): (C & { align: Align })[]
   config(): unknown
+  headerAlign?(): Align
 }
 
 export type SharedWindow = {
@@ -175,6 +196,34 @@ export function escapeHtml(value: string): string {
 
 export function providerLabel(id: string): string {
   return t(shared().wbProviders?.labelOf?.(id) || id)
+}
+
+export function normalizeListMode(value: unknown): ListMode {
+  return String(value ?? '').trim().toLowerCase() === 'deny' ? 'deny' : 'allow'
+}
+
+export function isKeyExpired(k: KeyEntry): boolean {
+  if (k.expired === true) return true
+  return Boolean(k.expiresAt && Number.isFinite(k.expiresAt) && k.expiresAt > 0 && k.expiresAt <= Date.now())
+}
+
+export function formatDateTimeLocalInput(ms?: number | null): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return ''
+  const date = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+export function parseDateTimeLocalInput(
+  raw: string,
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { ok: true, value: null }
+  const ms = new Date(trimmed).getTime()
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return { ok: false, error: t('请输入有效的到期时间') }
+  }
+  return { ok: true, value: Math.round(ms) }
 }
 
 export function stringList(value: unknown): string[] {

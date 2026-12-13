@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-android"
-version = "3.6.4-oem.1"
+version = "3.6.9-oem.1"
 description = "Agent2API Android 本机模式 —— 内嵌网关的 JNI cdylib（libagent2api_server.so）"
 authors = ["Agent2API"]
 # 与仓库其它 crate（desktop-tauri/src-tauri、server/）一致。

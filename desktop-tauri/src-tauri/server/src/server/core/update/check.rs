@@ -102,7 +102,13 @@ impl UpdateManager {
     }
 
     pub fn invalidate_channel(&self) {
-        self.lock().latest = None;
+        {
+            let mut guard = self.lock();
+            guard.latest = None;
+            if guard.task.as_ref().is_some_and(|task| !task.active) {
+                guard.task = None;
+            }
+        }
         if let Err(error) = task_state::store_value(&self.check_key(), json!({ "invalidated": true })) {
             logging::log("[Update]", &format!("更新通道缓存失效失败：{error}"));
         }
@@ -195,7 +201,27 @@ impl UpdateManager {
             Ok(release) => {
                 // 第二道闸门（D-02）：即便 `fetch_release` 的出口被将来的改动
                 // 绕过，进内存缓存的那一份也必须是 OEM 版本 —— 容器内更新只读它。
+                // 上游 v3.6.9 的「缓存直写 + 任务校验」由此改造：缓存赋值交给
+                // `store_latest`（否则上游版本会绕过 OEM 更新源闸门），任务校验保留。
                 let release = self.store_latest(release);
+                {
+                    let mut guard = self.lock();
+                    if let Some(task) = guard.task.as_ref() {
+                        if !task.active {
+                            let still_matches = release.as_ref().is_some_and(|rel| {
+                                ["asset", "serverBundle"].iter().any(|key| {
+                                    rel.get(*key)
+                                        .and_then(|item| item.get("url"))
+                                        .and_then(Value::as_str)
+                                        == Some(task.source_url.as_str())
+                                })
+                            });
+                            if !still_matches {
+                                guard.task = None;
+                            }
+                        }
+                    }
+                }
                 let result = self.build_check_result(current_version);
                 let has_update = result.get("hasUpdate").and_then(Value::as_bool) == Some(true);
                 let latest_version = result
