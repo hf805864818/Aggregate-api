@@ -1456,7 +1456,7 @@ fn apply_version(
         56 => v56_upgrade_request_client_ip(conn),
         // v57：补齐 client_ip_stats 并升级 idx_requests_summary 覆盖索引（上游 v3.6.9 的
         // 「版本 51」，语句见 schema_v57_report_perf.sql）。
-        57 => conn.execute_batch(include_str!("schema_v57_report_perf.sql")),
+        57 => v57_upgrade_report_perf(conn),
         _ => Err(rusqlite::Error::ToSqlConversionFailure(
             format!(
                 "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。
