@@ -1080,7 +1080,14 @@ impl ProviderAdapter for RpcAdapter {
             // 管理请求断开仍由主机任务完成/取消；可信凭据不是可伪造的 JSON 字段。
             crate::spawn_task(async move {
                 host.call_wasm_sms(&call, &action, payload, NETWORK_TIMEOUT).await
-                    .map_err(|error| rpc_error(provider, error, proto::methods::gateway::ADMIN_ACTION))
+                    // 通道常量是 `admin.action`，但这条错误属于**短信登录交互**
+                    //（login.sms.send / login.sms.verify）。`rpc_error` 按
+                    // `login.*` 识别登录交互链路：未归类的业务失败回 400 而不是
+                    // 网关级 502（A2A-SMS-502-FIX）——「获取验证码」报
+                    // 「网关服务暂不可用（HTTP 502）」会把用户引向完全错误的排障方向。
+                    // `operation_failure` 对未知方法回通用「提供商操作失败」标签，
+                    // 错误原文照抄，不受影响。
+                    .map_err(|error| rpc_error(provider, error, "login.sms.interaction"))
             }).await.map_err(|_| GatewayError::with_status(503, "短信登录调用中断"))?
         })
     }

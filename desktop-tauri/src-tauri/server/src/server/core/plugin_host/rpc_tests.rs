@@ -135,7 +135,9 @@ fn login_interaction_business_failure_is_not_reported_as_gateway_502() {
         message: "上游拒绝发送短信：手机号不存在".into(),
         code: Some("upstream_rejected".into()),
     };
-    let failure = rpc_error("leo", error, "admin.action");
+    // 真实链路：sms_action 把通道常量 admin.action 换成 login.sms.interaction
+    // 交给 rpc_error（见 rpc.rs sms_action 的说明），短信链路据此进 400 兜底。
+    let failure = rpc_error("leo", error, "login.sms.interaction");
     assert_eq!(failure.status_code, 400);
     assert!(failure.message.contains("上游拒绝发送短信"));
     assert_eq!(failure.code.as_deref(), Some("upstream_rejected"));
