@@ -179,7 +179,7 @@ fn sms_upstream_http_error_passthrough_keeps_plugin_status() {
     // 带 `error.status` 的 provider_http 信封：control_error 原样透传插件给的
     // HTTP 状态（如上游 403），不进兜底分支 —— 这条行为不应被新改动破坏。
     let error = proto::WireError::with_code(
-        "上游接口返回 403".into(),
+        String::from("上游接口返回 403"),
         format!("provider_http:{}", serde_json::json!({ "status": 403 })),
     );
     let failure = rpc_error("leo", error, "admin.action");
