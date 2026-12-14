@@ -1424,13 +1424,16 @@ fn stored_api_keys_column(db: &crate::server::db::Db) -> String {
 }
 
 #[test]
-fn v50_to_v51_adds_daily_client_ip_stats_and_covers_stats_cleared_and_heatmap_queries() {
+fn v55_to_v57_adds_daily_client_ip_stats_and_covers_stats_cleared_and_heatmap_queries() {
     let conn = Connection::open_in_memory().unwrap();
     let mut cleaned = 0;
-    for v in 1..=50 {
+    // 本仓库版本号顺延：上游的 v49 / v50 / v51 落为这里的 55 / 56 / 57
+    // （见 SCHEMA_VERSION 注释）。stats_cleared 由 55 号臂加入，因此先建到
+    // 55 再造数据、再升到 57，断言语义与上游测试逐条对应。
+    for v in 1..=55 {
         apply_version(&conn, v, &mut cleaned).unwrap();
     }
-    conn.pragma_update(None, "user_version", 50).unwrap();
+    conn.pragma_update(None, "user_version", 55).unwrap();
 
     conn.execute(
         "INSERT INTO request_daily (date, requests, successful, tokens) VALUES ('2026-12-12', 1, 1, 100)",
