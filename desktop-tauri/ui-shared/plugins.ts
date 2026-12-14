@@ -84,6 +84,12 @@ export type StorePlugin = {
   category?: 'agent' | 'web' | 'scheduled_task' | 'local_collector' | string
   providers?: Array<{ id: string; label?: string }>
   requireSigned?: boolean
+  /**
+   * 服务端对「目录没给版本」条目的标记（`plugin_host/catalog.rs::mark_unversioned_official`）：
+   * `latest_release` = 安装时按仓库最新 Release 解析版本。官方目录 51 条全是这种形态，
+   * 计数与「可安装」判定都必须认它，否则桌面会把官方目录整层显示成 0 / 未发布。
+   */
+  installMode?: string | null
 }
 
 export type CommunityWasmCatalogState = {

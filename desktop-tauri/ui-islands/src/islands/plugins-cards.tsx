@@ -139,7 +139,12 @@ export const StorePluginCard = React.memo(function StorePluginCard({
   onDetails: (item: StorePlugin) => void
 }) {
   const platform = item.platforms.find(platform => platform.target === 'wasm32-unknown-unknown')
-  const installable = Boolean(item.version && platform && !item.error)
+  // 与手机端 `isInstallable` 同口径（判据在 `ui-shared/plugins-installable.ts`）：
+  // 有版本，或 `latest_release` 条目（安装时按仓库最新 Release 解析版本）都可装；
+  // 不再把 40 条官方无版本条目画成死按钮。
+  const latestRelease = item.installMode === 'latest_release' && Boolean(item.repository) && item.error !== true
+  const installable = Boolean(item.error !== true
+    && ((item.version && platform) || (!item.version && latestRelease)))
   const isOfficial = !item.sourceKind || item.sourceKind === 'official'
   const resolvedSelection = React.useMemo<PluginCardSelection | undefined>(() => {
     if (selection) return selection
@@ -160,11 +165,11 @@ export const StorePluginCard = React.memo(function StorePluginCard({
     status='missing' selection={resolvedSelection} onDetails={handleDetails}
     badges={<>{item.prerelease ? <BetaBadge /> : null}
       {item.stars && item.stars > 0 ? <Badge variant='outline' shape='tag' className='font-normal tabular-nums'>★ {item.stars}</Badge> : null}
-      {!item.version ? <Badge variant='outline' shape='tag'>{t('暂未发布')}</Badge> : null}</>}
+      {!item.version && !latestRelease ? <Badge variant='outline' shape='tag'>{t('暂未发布')}</Badge> : null}</>}
     actions={<PluginInstallButton size={viewMode === 'list' ? 'xs' : 'sm'} t={t} disabled={disabled || operation?.active === true || !installable} onClick={handleInstall} />}
     footerAction={item.version ? <Button variant='link' size='xs' onClick={handleNotes}>{t('更新日志')}</Button> : null}
     feedback={<>
-      {item.version && !platform ? <p className='m-0 text-[12px] text-warning'>{t('当前平台暂无包')}</p> : null}
+      {item.version && !platform && !latestRelease ? <p className='m-0 text-[12px] text-warning'>{t('当前平台暂无包')}</p> : null}
       {item.error ? <div className='text-[12px] text-destructive'>{summarizeNetworkError(item.reason, t).summary}</div> : null}
       {operation?.active ? <OperationProgress operation={operation} /> : null}
     </>} />
