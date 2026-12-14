@@ -333,9 +333,10 @@ pub async fn panel_setup(
     };
     match access::setup_admin(&username, &hash) {
         Ok(true) => {
+            let client_ip = crate::server::trusted_proxies::resolve_client_ip(addr, &headers);
             logging::log(
                 "[Security]",
-                &format!("✅ 管理员「{username}」注册完成（{}）", addr.ip()),
+                &format!("✅ 管理员「{username}」注册完成（{client_ip}）"),
             );
             issue_response(access::IssuedSession::new_session(), tokens_in_body(&headers, &query))
         }

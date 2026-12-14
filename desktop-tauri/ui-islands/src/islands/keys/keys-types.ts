@@ -132,6 +132,7 @@ export type KeysBridge = {
     },
   ): Promise<KeysPayload | null | undefined>
   deleteKey(id: string): Promise<KeysPayload | null | undefined>
+  cloneKey?(id: string): Promise<KeysPayload | null | undefined>
   resetKeyUsage?(id: string): Promise<KeysPayload | null | undefined>
 }
 
