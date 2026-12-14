@@ -556,7 +556,13 @@ pub fn is_reserved(key: &str) -> bool {
 /// `is_stream` / `decode_tokens` / `decode_ms` / `decode_status` / `duration_ms` /
 /// `first_response_ms`，保持纯索引扫描、避免在共享连接锁内逐行回表。
 /// 语句放在 `schema_summary_speed_index.sql`，`include_str!` 进来整段执行（幂等）。
-pub const SCHEMA_VERSION: i64 = 54;
+/// ── 版本 55：请求日志与报表清理分离标记（上游 v3.6.9 的「版本 49」按序延后）──
+/// `requests` 增加 `log_cleared` 与 `stats_cleared` 两列（默认 0）。
+/// ── 版本 56：报表覆盖索引补齐与按天客户端 IP 汇总列（上游 v3.6.9 的「版本 50」）──
+/// `request_daily` 增加 `client_ip_stats` 列（默认 `'[]'`）。
+/// ── 版本 57：`request_daily` 补齐 `client_ip_stats` 并升级 `idx_requests_summary`
+/// 覆盖索引（上游 v3.6.9 的「版本 51」，语句见 `schema_v57_report_perf.sql`）──
+pub const SCHEMA_VERSION: i64 = 57;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1442,10 +1448,19 @@ fn apply_version(
         // 错误用 `ToSqlConversionFailure` 承载而不是自造类型：与上面「库比程序新」
         // 那处同一手法 —— 它的 `Display` 就是这句话的原文，`Db::open` 的
         // `format!("建表/升级 schema 失败: {error}")` 会把原话带到启动日志里。
+        // v55：请求日志与报表清理分离标记（上游 v3.6.9 的「版本 49」，按上游版本号顺延
+        // 排到本仓库 55——47–54 已被本仓库占用，见 SCHEMA_VERSION 注释）。helper 先查
+        // PRAGMA 再加列。
+        55 => v55_upgrade_request_clear_flags(conn),
+        // v56：request_daily 补 client_ip_stats 列（上游 v3.6.9 的「版本 50」）。
+        56 => v56_upgrade_request_client_ip(conn),
+        // v57：补齐 client_ip_stats 并升级 idx_requests_summary 覆盖索引（上游 v3.6.9 的
+        // 「版本 51」，语句见 schema_v57_report_perf.sql）。
+        57 => v57_upgrade_report_perf(conn),
         _ => Err(rusqlite::Error::ToSqlConversionFailure(
             format!(
-                "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。\
-                 新增版本时必须在 apply_version 里补一个分支——哪怕是空操作也要显式写出来。"
+                "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。
+ 新增版本时必须在 apply_version 里补一个分支——哪怕是空操作也要显式写出。"
             )
             .into(),
         )),
@@ -1607,6 +1622,61 @@ fn v49_upgrade_install_archive_digest(conn: &Connection) -> rusqlite::Result<()>
         return Ok(());
     }
     conn.execute_batch(V49_SCHEMA)
+}
+
+/// 版本 57：为 `request_daily` 补齐 `client_ip_stats` 列并升级 `idx_requests_summary` 覆盖索引。
+fn v57_upgrade_report_perf(conn: &Connection) -> rusqlite::Result<()> {
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('request_daily') WHERE name = 'client_ip_stats'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute_batch(
+            "ALTER TABLE request_daily ADD COLUMN client_ip_stats TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    conn.execute_batch(include_str!("schema_v57_report_perf.sql"))
+}
+
+/// 版本 50：为 `requests` 补齐 `client_ip` 列，记录直连客户端 IP（用于日志与报表排查）。
+fn v56_upgrade_request_client_ip(conn: &Connection) -> rusqlite::Result<()> {
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'client_ip'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN client_ip TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 49：为 `requests` 增加 `log_cleared` 与 `stats_cleared` 列，支持请求日志与报表独立清理。
+fn v55_upgrade_request_clear_flags(conn: &Connection) -> rusqlite::Result<()> {
+    let has_log_cleared: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'log_cleared'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_log_cleared == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN log_cleared INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    let has_stats_cleared: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'stats_cleared'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_stats_cleared == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN stats_cleared INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
 }
 
 /// 版本 46：为 `requests` 补齐上下游 request id 两列（请求日志的请求 ID 列与详情）。

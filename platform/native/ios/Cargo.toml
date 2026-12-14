@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-ios"
-version = "3.6.4-oem.1"
+version = "3.6.9-oem.1"
 description = "Agent2API iOS 本机模式 —— 内嵌网关的 staticlib（libagent2api_server.a）"
 authors = ["Agent2API"]
 # 与仓库其它 crate（desktop-tauri/src-tauri、server/、platform/native/android）一致。

@@ -534,8 +534,10 @@ pub(crate) async fn start_with_entry(
         return Err(super::support::LEGACY_REASON.to_string());
     }
     let version_in_entry = entry["version"].as_str().filter(|version| !version.is_empty());
-    // 目录明确报错**且给了版本**时才直接拒（典型的协议 / ABI 不兼容）。
-    // 没有版本的那一格不走这里 —— 见下面 `resolve_release_platform` 的说明。
+    // 目录明确报错**且给了版本号**时才直接拒（典型的协议 / ABI 不兼容）。
+    // 没有版本的那一样不走这里 —— 见下面 `resolve_release_platform` 的说明。
+    // OEM 三层安装：entry 由调用方（api::plugins / resolve_install_entry）解析传入，
+    // 上游 v3.6.9 在这里补的目录 TTL 刷新由调用方的 catalog::refresh 覆盖，不重复做。
     if entry["error"] == true && version_in_entry.is_some() {
         return Err(entry["reason"]
             .as_str()
