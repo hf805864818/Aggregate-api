@@ -1151,6 +1151,8 @@ pub fn clone_entry(id: &str) -> Result<ApiKeyEntry, String> {
         key: new_key,
         enabled: source.enabled,
         created_at,
+        // 克隆继承源 Key 的角色（上游 v3.6.10 测试补调用点参数，不改结构体契约）。
+        role: source.role,
         expires_at: source.expires_at,
         allowed_providers: source.allowed_providers,
         allowed_accounts: source.allowed_accounts,
@@ -1302,6 +1304,7 @@ mod clone_name_tests {
             key: format!("sk-a2a-{name}"),
             enabled: true,
             created_at: 0,
+            role: KeyRole::User,
             expires_at: None,
             allowed_providers: Vec::new(),
             allowed_accounts: Vec::new(),
