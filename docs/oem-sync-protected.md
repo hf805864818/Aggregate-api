@@ -1,0 +1,36 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# OEM 同步保护登记（oem-sync-protected）
+
+> 本文件登记**本仓库相对上游的局部修复**：这些修复在上游不存在（或上游行为与
+> 我们相反），上游同步（merge `upstream-sync` → main）时如果无脑取 theirs，会把
+> 修复冲掉、bug 复发。同步解冲突前先读这份表；命中下列文件的冲突，**必须保留
+> ours 的对应区域**，再把上游新增内容三方合并进来。
+>
+> 与 `docs/UPSTREAM-MAP.md` 的分工：那边记「我们改过哪些文件、同步到哪个上游
+> 版本」，这边记「哪些改动是**带语义的修复、不许被同步覆盖**」。一个文件可以
+> 同时出现在两边。
+>
+> 判据：文件里带 `A2A-` 前缀的标记注释（如 `A2A-KEYBOARD-ZOOM-FIX`）的代码块
+> 都是本表登记的受保护区域；同步后可全仓 grep `A2A-KEYBOARD-ZOOM-FIX` 一遍，
+> 标记丢了就说明被冲掉了。
+
+## 登记表
+
+| # | 文件 | 受保护区域 | 修复内容（为什么 ours） | 上游若覆盖会发生什么 | 同步时怎么处理 |
+|---|---|---|---|---|---|
+| 1 | `desktop-tauri/ui/m.html` | `<head>` 里的 viewport `<meta>`（标记 `A2A-KEYBOARD-ZOOM-FIX`） | viewport 加 `maximum-scale=1, user-scalable=no`：iOS 键盘弹起时 WebKit 对 font-size < 16px 的输入框自动放大整页（全局正文 14px），fixed 底栏被顶出屏幕、只能退后台复位；锁死缩放比后页面不再放大，键盘腾位由 `@capacitor/keyboard` 的 `resize: body`（`capacitor.config.ts` plugins.Keyboard）+ 页面 `keyboard-open` 类负责，不依赖缩放 | iPhone 真机 App / PWA 键盘弹起即整页放大、底栏消失，划后台才恢复（上游官方版本同样存在此 bug，用户实测确认） | 冲突时保留 `maximum-scale=1, user-scalable=no`；上游若改 viewport 其他键（如新增 `interactive-widget`），合到同一行 meta 里，不得删这两个键 |
+| 2 | `desktop-tauri/mobile/apk.html` | 同上，同一段 viewport `<meta>` | 同 #1（APK / iOS IPA 共用这份壳页；Capacitor `webDir: android-www` 由 `apk.html` 改名成 `index.html`，见 `mobile/vite.config.ts` 的 `apkBundle()`） | 同 #1，iOS IPA 里必现 | 同 #1 |
+| 3 | `desktop-tauri/mobile/capacitor.config.ts` | `plugins.Keyboard.resize: 'body'`（未加标记，属既有配置） | 键盘弹起压缩 body 高度给输入区腾位；与 #1/#2 的缩放锁死配套。若上游将来引入自己的 Keyboard 配置，需对比语义后三方合并 | `resize` 改成 `none` 时输入框会被键盘盖住；改成其他模式时底栏显隐逻辑（`mobile/src/core/store.ts` 的 `keyboardWillShow/Hide` 监听）可能失配 | 保留 `resize: 'body'`，除非上游同步后实测三种模式在真机上的表现并重新登记 |
+
+## 同步操作清单（每次上游合并后过一遍）
+
+1. `grep -rn "A2A-KEYBOARD-ZOOM-FIX" desktop-tauri/` —— 上表 #1/#2 的标记齐全；
+2. `grep -n "maximum-scale" desktop-tauri/ui/m.html desktop-tauri/mobile/apk.html` —— 两个文件各命中一行，且含 `maximum-scale=1, user-scalable=no`；
+3. `capacitor.config.ts` 的 `plugins.Keyboard.resize` 仍为 `'body'`；
+4. 真机回归：iPhone 上任一输入框聚焦 → 页面不放大、底部导航不消失（或隐藏后随键盘收起恢复）→ 输入框未被键盘遮挡。
+
+## 关联改动面（非保护项，仅备忘）
+
+- 键盘显隐状态机：`desktop-tauri/mobile/src/core/store.ts`（`keyboardWillShow/DidShow/WillHide/DidHide` 窗口事件 + `visualViewport` 高度兜底，`keyboard-open` / `dock-prehide` 两个根类）。
+- 底栏与键盘态样式：`desktop-tauri/mobile/src/ui/flclash.css`（`.keyboard-open .fc-dock-wrap { display:none }`、`.fc-dock-wrap` 的 `bottom: calc(var(--fc-safe-bottom) + 12px)`）。
+- 这些文件上游也在改（见 `UPSTREAM-MAP.md` S2 移动端清单），同步按普通三方合并即可；只有上表三处是「ours 必赢」。

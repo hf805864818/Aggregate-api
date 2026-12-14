@@ -47,6 +47,8 @@
 
 **README 语言落点：根 `README.md` 是英文**（GitHub 默认展示），简体中文在 `docs/README.zh-CN.md`，其余四份为 `docs/README.{zh-Hant,ja,ko,pt-BR}.md`。中文仍是文案源语言，改支持矩阵等内容时六份同步，别把中文写回根目录。
 
+**OEM 同步保护**：本仓库相对上游的局部修复（哪些文件的哪些区域在合并上游时「ours 必赢」）统一登记在 `docs/oem-sync-protected.md`；执行上游同步 / 解冲突前先读它，新增这类修复时记得回去登记（代码里同步加 `A2A-<主题>-FIX` 标记注释）。
+
 ## 插件协议变更联动更新
 
 凡是对三类插件（**提供商插件（Agent / 网页）**、**定时任务插件**、**用量采集插件**）的协议、清单字段（`pack.json` / `wasm.json` / `@agent2api-task-plugin`）、宿主能力（`requires` / `origins` / `allowed_roots` / `ctx`）、SDK 契约、体积/资源上限或第三方分发收录规则（`#agent2api-plugin` / 自定义插件源 `schemaVersion`）做了调整，**必须同步更新以下四处，不得只改代码不改文档与 Skill**：
