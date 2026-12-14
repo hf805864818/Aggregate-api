@@ -255,7 +255,9 @@ export function AuthGateView({
   const [busy, setBusy] = useState(false)
   const [oauthGoogle, setOauthGoogle] = useState(false)
   const [oauthGithub, setOauthGithub] = useState(false)
-  const [oauthBusy, setOauthBusy] = useState<'google' | 'github' | null>(null)
+  const [oauthOidc, setOauthOidc] = useState(false)
+  const [oauthOidcName, setOauthOidcName] = useState('')
+  const [oauthBusy, setOauthBusy] = useState<'google' | 'github' | 'oidc' | null>(null)
   const [error, setError] = useState('')
   const genRef = useRef(0)
   const statusKnownRef = useRef(false)
@@ -280,6 +282,8 @@ export function AuthGateView({
       setStatusKnown(true)
       setOauthGoogle(status.oauth?.google === true)
       setOauthGithub(status.oauth?.github === true)
+      setOauthOidc(status.oauth?.oidc === true)
+      setOauthOidcName(typeof status.oauth?.oidcName === 'string' ? status.oauth.oidcName : '')
       if (status.captchaError) {
         throw new Error(status.captchaError)
       }
@@ -433,7 +437,7 @@ export function AuthGateView({
     await finishLogin()
   }
 
-  const handleOauthLogin = async (oauthProvider: 'google' | 'github') => {
+  const handleOauthLogin = async (oauthProvider: 'google' | 'github' | 'oidc') => {
     if (busy || oauthBusy) return
     setError('')
     if (!isPackaged()) {
@@ -631,7 +635,7 @@ export function AuthGateView({
             {busy ? '正在验证…' : mode === 'key' ? '确认并继续' : setup ? '创建并登录' : '登录'}
           </button>
 
-          {mode === 'login' && !setup && (oauthGoogle || oauthGithub) ? (
+          {mode === 'login' && !setup && (oauthGoogle || oauthGithub || oauthOidc) ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
               <div style={{ textAlign: 'center', fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
                 或使用第三方账号登录
@@ -654,6 +658,20 @@ export function AuthGateView({
                   onClick={() => void handleOauthLogin('github')}
                 >
                   {oauthBusy === 'github' ? '等待 GitHub 授权…' : '使用 GitHub 账号登录'}
+                </button>
+              ) : null}
+              {oauthOidc ? (
+                <button
+                  type='button'
+                  className='fc-btn'
+                  disabled={busy || oauthBusy !== null}
+                  onClick={() => void handleOauthLogin('oidc')}
+                >
+                  {oauthBusy === 'oidc'
+                    ? '等待 OIDC 授权…'
+                    : oauthOidcName && oauthOidcName !== 'OIDC'
+                      ? `使用 ${oauthOidcName} 登录`
+                      : '使用 OIDC 账号登录'}
                 </button>
               ) : null}
             </div>

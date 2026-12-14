@@ -1017,6 +1017,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/model-access/keys", get(api::model_access::list_keys))
         .route("/api/keys", get(api::keys_api::list_keys).post(api::keys_api::create_key))
         .route("/api/keys/{id}", patch(api::keys_api::update_key).delete(api::keys_api::delete_key))
+        .route("/api/keys/{id}/clone", post(api::keys_api::clone_key))
         .route("/api/keys/{id}/reset-usage", post(api::keys_api::reset_key_usage))
         // ── 提供商插件包（一级菜单「提供商插件」）──
         // 各家 provider 的转发与账号实现都在用户安装的插件里。这些管理接口
@@ -1936,7 +1937,8 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .copied()
     {
-        let ip = crate::server::request_stats::normalize_client_ip(addr);
+        let ip = crate::server::trusted_proxies::resolve_client_ip(addr, request.headers())
+            .to_string();
         request
             .extensions_mut()
             .insert(crate::server::request_stats::RequestClientIp(ip));
@@ -2061,13 +2063,17 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         // A2A-PLATFORM S-01：没有创建任何网关 Key 时，管理面只放行**回环**来源。
         // 原行为是"无 Key 就全放行"，叠加面板面 CORS 后任意网页可读写本机管理面。
         // 扩展缺失（单测 / 未启用 ConnectInfo）时保持旧行为，避免误伤。
-        // A2A-PLATFORM S-06：来源判定复用可信代理逻辑（同机反代下 peer 恒为 127.0.0.1）。
+        // A2A-PLATFORM S-06 注：登录锁定的来源解析仍走可信代理逻辑；本分支的
+        // 「来自本机」判定只看 TCP peer（见下），XFF 不参与。
         let peer = request
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|info| info.0);
         if let Some(addr) = peer {
-            if !crate::server::access::client_origin(addr, request.headers()).is_loopback() {
+            // 对端回环判定：以 TCP peer 为准，XFF 不参与 —— X-Forwarded-For 是
+            // 客户端可写的声明头，经可信反代解析出的 IP 不是「来自本机」的物理
+            // 证据；本机事实只有 ConnectInfo 对端地址（伪造不了）。
+            if !addr.ip().is_loopback() {
                 return errors::management_error(
                     401,
                     "尚未创建网关 Key，且请求不来自本机；请先在网关上创建 Key 后重试",
@@ -2863,6 +2869,67 @@ mod body_limit_tests {
                     let body = json_body(resp).await;
                     assert_eq!(body["error"]["code"], 404);
                     assert_eq!(body["error"]["status"], "NOT_FOUND");
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn require_api_key_extracts_client_ip_only_for_trusted_proxies() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::require_api_key_extracts_client_ip_only_for_trusted_proxies"
+            ),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    use axum::extract::ConnectInfo;
+                    use std::net::SocketAddr;
+
+                    std::env::set_var(
+                        crate::server::trusted_proxies::ENV_TRUSTED_PROXIES,
+                        "127.0.0.1/32,10.0.0.0/8",
+                    );
+                    crate::server::config::init(None);
+                    let app = Router::new()
+                        .route(
+                            "/api/probe-ip",
+                            get(|ip: Option<axum::extract::Extension<crate::server::request_stats::RequestClientIp>>| async move {
+                                ip.map(|axum::extract::Extension(val)| val.0).unwrap_or_default()
+                            }),
+                        )
+                        .layer(middleware::from_fn(require_api_key));
+
+                    // 可信反代（127.0.0.1）+ X-Forwarded-For -> 剥离可信链取真实客户端 IP
+                    let mut req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/probe-ip")
+                        .header("x-forwarded-for", "1.2.3.4, 203.0.113.5, 10.0.0.2")
+                        .body(Body::empty())
+                        .unwrap();
+                    req.extensions_mut()
+                        .insert(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
+                    let resp = app.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+                    assert_eq!(std::str::from_utf8(&body).unwrap(), "203.0.113.5");
+
+                    // 不可信对端（203.0.113.99）带 X-Forwarded-For。
+                    // ours 在上游之上加了 S-01 防护：无 Key 且非回环 peer 一律拒绝，
+                    // 故本段在 ours 下期望 401 而非上游的 200 —— S-01 优先于 IP 提取。
+                    // 「不可信 peer 的 XFF 被忽略、保留直连 IP」的提取断言由第一段
+                    // （回环 peer，剥离可信链后取 203.0.113.5）完整覆盖。
+                    let mut untrusted = Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/probe-ip")
+                        .header("x-forwarded-for", "8.8.8.8")
+                        .body(Body::empty())
+                        .unwrap();
+                    untrusted
+                        .extensions_mut()
+                        .insert(ConnectInfo("203.0.113.99:54321".parse::<SocketAddr>().unwrap()));
+                    let resp = app.oneshot(untrusted).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
                 });
             },
         );
