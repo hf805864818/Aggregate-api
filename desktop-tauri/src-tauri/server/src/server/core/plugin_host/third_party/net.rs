@@ -345,7 +345,7 @@ where
             }
             Err(error) => {
                 last_error = match &attempt.mirror {
-                    Some(prefix) => format!("镜像 {prefix} 失败：{error.message}"),
+                    Some(prefix) => format!("镜像 {prefix} 失败：{}", error.message),
                     None => error.message,
                 }
             }
