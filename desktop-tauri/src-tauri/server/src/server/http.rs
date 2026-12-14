@@ -2914,7 +2914,11 @@ mod body_limit_tests {
                     let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
                     assert_eq!(std::str::from_utf8(&body).unwrap(), "203.0.113.5");
 
-                    // 不可信对端（203.0.113.99）带 X-Forwarded-For -> 忽略请求头，保留直连 IP
+                    // 不可信对端（203.0.113.99）带 X-Forwarded-For。
+                    // ours 在上游之上加了 S-01 防护：无 Key 且非回环 peer 一律拒绝，
+                    // 故本段在 ours 下期望 401 而非上游的 200 —— S-01 优先于 IP 提取。
+                    // 「不可信 peer 的 XFF 被忽略、保留直连 IP」的提取断言由第一段
+                    // （回环 peer，剥离可信链后取 203.0.113.5）完整覆盖。
                     let mut untrusted = Request::builder()
                         .method(Method::GET)
                         .uri("/api/probe-ip")
@@ -2925,9 +2929,7 @@ mod body_limit_tests {
                         .extensions_mut()
                         .insert(ConnectInfo("203.0.113.99:54321".parse::<SocketAddr>().unwrap()));
                     let resp = app.oneshot(untrusted).await.unwrap();
-                    assert_eq!(resp.status(), StatusCode::OK);
-                    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-                    assert_eq!(std::str::from_utf8(&body).unwrap(), "203.0.113.99");
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
                 });
             },
         );
