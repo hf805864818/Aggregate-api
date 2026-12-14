@@ -18,20 +18,29 @@ import {
  * `PluginUpdate` 一一对应（见 `ui-shared/plugins.ts`）。
  *
  * ── 服务端契约（`desktop-tauri/src-tauri/server/src/server/api/`）─────────
- *   GET  /api/plugins?scope=store&icons=url      → 目录三层：官方 / 社区 / 自定义源
- *   GET  /api/plugins?scope=installed&icons=url  → 已装包（packs）+ 更新（updates）+ 操作（operations）
+ *   GET  /api/plugins?scope=store&icons=url      → 目录三层：官方 / 社区 / 自定义源 + scripts 推荐目录
+ *   GET  /api/plugins?scope=installed&icons=url  → 已装包（packs）+ 更新（updates）+ 操作（operations）+ 已装脚本（scripts.packages）
  *   GET  /api/plugins/progress                   → 安装 / 更新任务进度（`operations`）
  *   POST /api/plugins/install-from-release       { id }            → { operation }
  *   POST /api/plugins/update                     { id }            → { operation }
  *   POST /api/plugins/enable                     { id, enabled }  → 结果
  *   POST /api/plugins/uninstall                  { id }            → 结果
+ *   POST /api/plugins/scripts/install            { source, version, trusted } → { operation }（Magpie 脚本）
+ *   POST /api/plugins/scripts/change             { id, action: enable|remove, enabled? } → { operation }（Magpie 脚本启停 / 卸载）
  *
  * ── 为什么目录要读两发 ──────────────────────────────────────────
- * `scope=store` 只给目录（`catalog` / `communityWasmCatalog` / `customSources`），
- * **不带**已装状态与更新信息；`scope=installed` 反过来只保留「已装过的」目录条目。
- * 界面上「能不能装」看目录、「装没装 / 有没有新版本 / 是否启用」看已装清单 ——
+ * `scope=store` 只给目录（`catalog` / `communityWasmCatalog` / `customSources` /
+ * `scripts`），**不带**已装状态与更新信息；`scope=installed` 反过来只保留「已装过的」
+ * 目录条目与已装脚本包（`scripts.packages`）。
+ * 界面上「能不能装」看目录、「装没装 / 是否启用」看已装清单 ——
  * 两条信息缺一条，列表就会把已装插件画成「可安装」，或者把可更新的画成最新。
  * 所以这里并发两发再按 id 合并，不让界面自己拼。
+ *
+ * ── Magpie 脚本插件 ─────────────────────────────────────────────
+ * `scope=store` 的 `scripts.recommendations`（`script::snapshot_store`）是上游脚本
+ * 生态的推荐目录（OpenCode / Pi / Magpie 提供商脚本，桌面端「Magpie 插件」栏同源），
+ * 条目形状见 `script/catalog/types.rs::Entry::public()`。归一化成同一张列表，
+ * `source` 标 `magpie`；安装 / 启停 / 卸载走 `/api/plugins/scripts/*`。
  *
  * ── 为什么不在前端判 `role=user` ────────────────────────────────
  * 读已经由网关放行（`http.rs::user_key_may_access` 对 `/api/plugins*` 的 GET 放行，
@@ -47,10 +56,13 @@ import {
  * 取值直接对齐服务端 `PackInstallSource`（`core/plugin_host/install.rs`）与目录的
  * `sourceKind`（`ui-shared/plugins.ts::StorePlugin`）—— 两个枚举本来就同名同义，
  * 合并成一个前端类型，避免界面里出现两套「来源」概念。
+ * `magpie` 是手机端的扩展值：Magpie 脚本插件（`scope=store` 的 `scripts` 层 +
+ * `scope=installed` 的 `scripts.packages`），服务端 wasm 包来源枚举里没有它。
  */
 export type ProviderPluginSource =
   | 'official'
   | 'community_wasm'
+  | 'magpie'
   | 'custom_source'
   | 'github_repo'
   | 'local'
@@ -108,6 +120,19 @@ export type ProviderPlugin = {
   supportState: string
   /** 不可用的原因（归属冲突 / 兼容性），空串表示没有。 */
   unavailableReason: string
+  /**
+   * Magpie 档位：`official` / `recommended` / `third-party`（`Entry.publisher`）。
+   * 仅 `source === 'magpie'` 时有值；其它来源为空串。
+   */
+  publisher: string
+  /**
+   * 安装时要提交的来源串（`/api/plugins/scripts/install` 的 `source`，即桌面
+   * `item.source || item.name`）：npm 包名 / `github:owner/repo` / `magpie:包名`。
+   * 仅 Magpie 条目有值；已装脚本用重装来源（`reinstallSource` 同款语义）。
+   */
+  installSource: string
+  /** 安装时要提交的版本（`item.selector ?? item.version`；空串 = 后端取最新）。 */
+  installVersion: string
 }
 
 /** `GET /api/plugins/progress` 的一条任务（服务端 `operations::Operation`）。 */
@@ -276,6 +301,9 @@ function fromCatalogEntry(
     installedAt: 0,
     supportState: '',
     unavailableReason: '',
+    publisher: '',
+    installSource: '',
+    installVersion: '',
   }
 }
 
@@ -325,6 +353,285 @@ function fromInstalledPack(raw: unknown): ProviderPlugin | null {
     installedAt: count(raw.installedAt),
     supportState: text(raw.supportState),
     unavailableReason: text(raw.unavailableReason),
+    publisher: '',
+    installSource: '',
+    installVersion: '',
+  }
+}
+
+/* ─── Magpie 脚本插件（scope=store 的 scripts 层 + scope=installed 的 scripts.packages）─ */
+
+/**
+ * 已装脚本包的来源（`script/storage.rs::PackageSource`，tag = "kind" 小写）。
+ * `github` 携带 `repository` / `ref`，`magpie` 与 npm 类来源只认包名。
+ */
+type ScriptPackSource =
+  | { kind: 'local'; path: string }
+  | { kind: 'magpie' }
+  | { kind: 'github'; repository: string; ref: string }
+  | { kind: string; repository?: string; ref?: string; path?: string }
+
+/** 读已装包的来源标签联合，形状不对时返回 null（调用方按「npm 来源」兜底）。 */
+function readScriptPackSource(raw: unknown): ScriptPackSource | null {
+  if (!isObject(raw)) return null
+  const kind = text(raw.kind)
+  if (!kind) return null
+  if (kind === 'local') return { kind: 'local', path: text(raw.path) }
+  if (kind === 'github') return { kind: 'github', repository: text(raw.repository), ref: text(raw.ref) }
+  if (kind === 'magpie') return { kind: 'magpie' }
+  return { kind, repository: text(raw.repository), ref: text(raw.ref), path: text(raw.path) }
+}
+
+/** `summary` 是按 locale 的字典（`Entry.summary: BTreeMap<String,String>`），挑一份。 */
+function scriptSummary(raw: unknown): string {
+  if (!isObject(raw)) return ''
+  const preferred = ['zh-CN', 'zh', 'en']
+  for (const key of preferred) {
+    const value = text(raw[key])
+    if (value) return value
+  }
+  for (const value of Object.values(raw)) {
+    const picked = text(value)
+    if (picked) return picked
+  }
+  return ''
+}
+
+/**
+ * 安装要提交的来源串。与桌面 `plugins-script-display.ts::reinstallSource` 同语义：
+ * `magpie:` 走官方分发索引的 latest、`github:` 带原来的分支 / 标签、npm 直接包名。
+ */
+function scriptReinstallSource(packName: string, raw: unknown): string {
+  if (!isObject(raw)) return text(packName) || ''
+  const kind = text(raw.kind)
+  if (kind === 'local') return `file:${text(raw.path)}`
+  if (kind === 'github') return `github:${text(raw.repository)}`
+  if (kind === 'magpie') return `magpie:${text(packName) || text(raw.file) || ''}`
+  return text(packName) || text(raw.file) || ''
+}
+
+/**
+ * 推荐目录条目（`Entry::public()`）→ 列表条目。
+ *
+ * 只收桌面同口径的条目（`scriptRecommendations`）：`kind === 'provider'` 且
+ * 已验证或带提供商；其余（纯签到脚本等）不进「提供商插件」列表。
+ */
+function fromScriptRecommendation(raw: unknown): ProviderPlugin | null {
+  if (!isObject(raw)) return null
+  const kind = text(raw.kind)
+  if (kind && kind !== 'provider') return null
+  const providers = Array.isArray(raw.providers)
+    ? raw.providers.map(entry => text(entry)).filter(Boolean).map(id => ({ id, label: id }))
+    : []
+  const providerVerified = flag(raw.providerVerified)
+  if (!providerVerified && providers.length === 0) return null
+  const name = text(raw.name)
+  const installSource = text(raw.source) || name
+  if (!installSource) return null
+  const installable = raw.installable !== false
+  const unavailableReason = text(raw.unavailableReason)
+  const repository = text(raw.repository)
+  return {
+    id: `magpie:${installSource}`,
+    name: text(raw.label) || name || installSource,
+    version: text(raw.version),
+    installMode: 'script',
+    summary: scriptSummary(raw.summary),
+    source: 'magpie',
+    sourceName: '',
+    sourceId: '',
+    installed: false,
+    installedVersion: '',
+    enabled: false,
+    updateAvailable: false,
+    latestVersion: '',
+    verified: providerVerified,
+    icon: text(raw.icon),
+    category: 'agent',
+    homepage: '',
+    repository: repository ? `https://github.com/${repository}` : text(raw.repositoryUrl),
+    notes: '',
+    prerelease: false,
+    // `installable === false` 的目录条目画成「暂不可安装」：复用 `error` 通道，
+    // `isInstallable` 对 magpie 条目以 `error` / `unavailableReason` 判不可装。
+    error: installable === false,
+    reason: unavailableReason,
+    providers,
+    permissions: [],
+    installedAt: 0,
+    supportState: '',
+    unavailableReason,
+    publisher: text(raw.publisher) || 'third-party',
+    installSource,
+    installVersion: text(raw.selector) || text(raw.version),
+  }
+}
+
+/** 已装脚本包（`script::build_installed_items`）→ 列表条目（未匹配到目录的兜底形状）。 */
+function fromScriptPackage(raw: unknown): ProviderPlugin | null {
+  if (!isObject(raw)) return null
+  const id = text(raw.id)
+  if (!id) return null
+  const source = readScriptPackSource(raw.source)
+  const repository = isObject(raw.repository) ? '' : text(raw.repository)
+  const repositoryUrl = text(raw.repositoryUrl) || (repository ? `https://github.com/${repository}` : '')
+  const providers = Array.isArray(raw.providers)
+    ? raw.providers
+        .map(entry => {
+          if (!isObject(entry)) return null
+          const providerId = text(entry.id)
+          if (!providerId) return null
+          return { id: providerId, label: text(entry.label) || providerId }
+        })
+        .filter((entry): entry is { id: string; label: string } => entry !== null)
+    : []
+  const metadataSummary = scriptSummary(raw.summary)
+  const packName = text(raw.name) || id
+  return {
+    id,
+    name: text(raw.displayName) || text(raw.label) || packName,
+    version: '',
+    installMode: 'script',
+    summary: metadataSummary,
+    source: 'magpie',
+    sourceName: '',
+    sourceId: '',
+    installed: true,
+    installedVersion: text(raw.version),
+    enabled: flag(raw.enabled),
+    updateAvailable: false,
+    latestVersion: '',
+    verified: text(raw.publisher) === 'official' || text(raw.publisher) === 'recommended',
+    icon: text(raw.icon),
+    category: 'agent',
+    homepage: '',
+    repository: repositoryUrl,
+    notes: '',
+    prerelease: false,
+    error: Boolean(text(raw.error)),
+    reason: text(raw.error),
+    providers,
+    permissions: [],
+    installedAt: count(raw.installedAt),
+    supportState: '',
+    unavailableReason: text(raw.error),
+    publisher: text(raw.publisher) || 'third-party',
+    installSource: source
+      ? source.kind === 'local'
+        ? `file:${source.path}`
+        : source.kind === 'github'
+          ? `github:${text((source as { repository?: string }).repository)}`
+          : source.kind === 'magpie'
+            ? `magpie:${packName}`
+            : packName
+      : packName,
+    installVersion:
+      source && source.kind === 'github' ? text((source as { ref?: string }).ref) : '',
+  }
+}
+
+/**
+ * 已装脚本包 ↔ 推荐目录条目匹配（与桌面 `isRecommendationInstalled` 同口径）：
+ * npm 名字相等且不是本地安装；GitHub 按仓库小写比对；magpie 分发只看档位。
+ */
+function scriptRecommendationMatchesPackage(
+  recommendation: { name: string; source: string; repository: string; publisher: string },
+  packSource: unknown,
+  packName: string,
+  packRepository: string,
+): boolean {
+  if (packName !== recommendation.name) return false
+  const kind = isObject(packSource) ? text(packSource.kind) : ''
+  if (kind === 'local') return false
+  if (kind === 'github') {
+    return Boolean(
+      recommendation.repository &&
+      packRepository.toLowerCase() === recommendation.repository.toLowerCase(),
+    )
+  }
+  if (kind === 'magpie') return recommendation.publisher !== 'third-party'
+  return !recommendation.source.startsWith('github:')
+}
+
+/** 合并 Magpie 脚本层：目录条目先落位，已装包再按桌面口径回填已装状态。 */
+function mergeScriptPlugins(
+  storeRaw: unknown,
+  installedRaw: unknown,
+  byId: Map<string, ProviderPlugin>,
+  put: (item: ProviderPlugin) => void,
+): void {
+  const store = isObject(storeRaw) ? storeRaw : {}
+  const scripts = isObject(store.scripts) ? store.scripts : {}
+  const installed = isObject(installedRaw) ? installedRaw : {}
+  const installedScripts = isObject(installed.scripts) ? installed.scripts : {}
+  const packs = Array.isArray(installedScripts.packages) ? installedScripts.packages : []
+  // 已装包连同原始 `source` 一起留住：匹配（`kind` 分支）要用原始标签联合。
+  const parsedPacks: Array<{ item: ProviderPlugin; source: unknown; name: string; repository: string }> = []
+  for (const raw of packs) {
+    const pack = fromScriptPackage(raw)
+    if (pack) {
+      parsedPacks.push({
+        item: pack,
+        source: isObject(raw) ? raw.source : null,
+        name: pack.installSource && !pack.installSource.startsWith('github:') ? pack.installSource : pack.name,
+        repository: pack.repository.replace(/^https:\/\/github\.com\//i, ''),
+      })
+    }
+  }
+  const recommendations = Array.isArray(scripts.recommendations) ? scripts.recommendations : []
+  const matchedPackIds = new Set<string>()
+  for (const raw of recommendations) {
+    const item = fromScriptRecommendation(raw)
+    if (!item) continue
+    const recName = item.installSource && !item.installSource.startsWith('github:') ? item.installSource : item.name
+    const recRepository = item.repository.replace(/^https:\/\/github\.com\//i, '')
+    const pack = parsedPacks.find(
+      candidate =>
+        !matchedPackIds.has(candidate.item.id) &&
+        scriptRecommendationMatchesPackage(
+          { name: recName, source: item.installSource, repository: recRepository, publisher: item.publisher },
+          candidate.source,
+          candidate.name,
+          candidate.repository,
+        ),
+    )
+    if (pack) {
+      matchedPackIds.add(pack.item.id)
+      // 以已装包为权威：版本 / 启用 / 安装时间；目录条目补名字与介绍。
+      put({
+        ...item,
+        name: item.name || pack.item.name,
+        summary: item.summary || pack.item.summary,
+        repository: item.repository || pack.item.repository,
+        installed: true,
+        installedVersion: pack.item.installedVersion,
+        enabled: pack.item.enabled,
+        verified: pack.item.verified || item.verified,
+        icon: pack.item.icon || item.icon,
+        providers: pack.item.providers.length ? pack.item.providers : item.providers,
+        installedAt: pack.item.installedAt,
+      })
+      continue
+    }
+    if (!byId.has(item.id)) put(item)
+  }
+  // 目录里没有的已装脚本（目录条目下架 / 第三方自装）补一条，保证「已装就能管理」。
+  for (const pack of parsedPacks) {
+    if (!matchedPackIds.has(pack.item.id) && !byId.has(pack.item.id)) put(pack.item)
+  }
+  /* 更新：`scripts.updates`（`script::updates::snapshot`，`{ updates: [...] }`）。 */
+  const updatesRaw = installedScripts.updates
+  const updates = Array.isArray(updatesRaw)
+    ? updatesRaw
+    : isObject(updatesRaw) && Array.isArray(updatesRaw.updates)
+      ? updatesRaw.updates
+      : []
+  for (const raw of updates) {
+    if (!isObject(raw)) continue
+    const item = byId.get(text(raw.id))
+    if (!item) continue
+    if (!flag(raw.available)) continue
+    byId.set(item.id, { ...item, updateAvailable: true, latestVersion: text(raw.latest) })
   }
 }
 
@@ -385,6 +692,9 @@ export function mergeProviderPlugins(storeRaw: unknown, installedRaw: unknown): 
       if (item && !byId.has(item.id)) put(item)
     }
   }
+
+  /* ①b Magpie 脚本层：`store.scripts.recommendations` + `installed.scripts.packages`。 */
+  mergeScriptPlugins(store, installedRaw, byId, put)
 
   /* ② 已装清单：覆盖版本 / 启用 / 签名 / 能力；目录里没有的（本地装的）补一条 */
   const installed = isObject(installedRaw) ? installedRaw : {}
@@ -701,6 +1011,57 @@ export async function uninstallProviderPlugin(id: string, signal?: AbortSignal):
   await apiCall<unknown>('/api/plugins/uninstall', { method: 'POST', body: { id }, signal })
 }
 
+/* ─── Magpie 脚本插件动作（/api/plugins/scripts/*）────────────── */
+
+/** 这条是不是 Magpie 脚本插件（动作要走 `/api/plugins/scripts/*`）。 */
+export function isScriptPlugin(item: ProviderPlugin): boolean {
+  return item.source === 'magpie'
+}
+
+/**
+ * 安装 / 更新（按原来源重装）一个脚本插件。
+ *
+ * 请求形状与桌面 `plugins-scripts.tsx::confirmInstall` 一致：`source` 是安装来源串
+ * （npm 包名 / `github:owner/repo` / `magpie:包名`），`version` 留空让后端取最新；
+ * `trusted` 与 `checkinAllowed` 是桌面同一份语义（旧网关还读后者）。服务端同步校验
+ * 并返回 `{ operation }`（后台在装），手机端拿到响应即算提交成功，随后重拉目录。
+ */
+export async function installScriptPlugin(item: ProviderPlugin, signal?: AbortSignal): Promise<void> {
+  const source = item.installSource || item.name
+  const body: Record<string, unknown> = {
+    name: source,
+    source,
+    version: item.installVersion,
+    trusted: true,
+    checkinAllowed: true,
+  }
+  // 带 `id` = 按原来源更新 / 重装已装包（桌面 `reinstallRequest` 语义）。
+  if (item.installed && !item.id.startsWith('magpie:')) body.id = item.id
+  await apiCall<unknown>('/api/plugins/scripts/install', { method: 'POST', body, signal })
+}
+
+/** 启用 / 停用脚本插件（`action: enable` + `enabled`，与桌面同一形状）。 */
+export async function setScriptPluginEnabled(
+  id: string,
+  enabled: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  await apiCall<unknown>('/api/plugins/scripts/change', {
+    method: 'POST',
+    body: { id, action: 'enable', enabled },
+    signal,
+  })
+}
+
+/** 卸载脚本插件（`action: remove`；账号数据由服务端保留）。 */
+export async function uninstallScriptPlugin(id: string, signal?: AbortSignal): Promise<void> {
+  await apiCall<unknown>('/api/plugins/scripts/change', {
+    method: 'POST',
+    body: { id, action: 'remove' },
+    signal,
+  })
+}
+
 function isAbort(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError'
 }
@@ -822,6 +1183,9 @@ export function findProviderPlugin(list: ProviderPlugin[], id: string): Provider
  * 变成「有版本，或者有可解析的 Release」。
  */
 export function isInstallable(item: ProviderPlugin): boolean {
+  // Magpie 脚本条目：目录给 `installable`（false → `error`/`unavailableReason`），
+  // 不走 wasm 的版本 / Release 逻辑；已装条目按原来源可随时重装。
+  if (item.source === 'magpie') return !item.error && !item.unavailableReason
   // 有具体版本的条目，目录报错就是真错（协议 / ABI / 附件格式不兼容），保持不可装。
   if (item.version) return !item.error
   // 没有版本、但有仓库可解析：目录这一条报错多半就是「这次没解析出发布版」，

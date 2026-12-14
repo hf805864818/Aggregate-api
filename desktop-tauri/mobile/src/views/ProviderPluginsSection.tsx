@@ -11,11 +11,15 @@ import {
   describeProviderInstallFailureText,
   fetchProviderCatalogSnapshot,
   installProviderPlugin,
+  installScriptPlugin,
   isInstallable,
   isLatestReleaseInstall,
+  isScriptPlugin,
   refreshProviderCatalog,
   setProviderPluginEnabled,
+  setScriptPluginEnabled,
   uninstallProviderPlugin,
+  uninstallScriptPlugin,
   updateProviderPlugin,
   waitForProviderOperation,
   type ProviderAction,
@@ -143,13 +147,18 @@ function busyLabel(kind: ProviderAction): string {
   }
 }
 
-/** 来源角标文案：官方 / 社区 / 自定义源名 / 本地 / GitHub。 */
+/** 来源角标文案：官方 / 社区 / Magpie（按档位）/ 自定义源名 / 本地 / GitHub。 */
 function sourceLabel(item: ProviderPlugin): string {
   switch (item.source) {
     case 'official':
       return t('官方')
     case 'community_wasm':
       return t('社区')
+    case 'magpie':
+      // 桌面「Magpie 插件」栏同款三档文案（`scriptSourceLabel`）。
+      if (item.publisher === 'official') return t('Magpie 官方')
+      if (item.publisher === 'recommended') return t('Magpie 推荐')
+      return t('Magpie 社区')
     case 'custom_source':
       // 自定义源有名字就显示源名（用户自己配的，比「自定义」有用），否则退回通用词。
       return item.sourceName || t('自定义')
@@ -196,6 +205,11 @@ function filterEmptyCopy(filter: ProviderSourceFilter): { title: string; descrip
         title: t('社区源里还没有插件'),
         description: t('社区目录里还没有提供商插件，可以在桌面端提交作品后再刷新'),
       }
+    case 'magpie':
+      return {
+        title: t('Magpie 目录里还没有插件'),
+        description: t('Magpie 推荐目录还没有可安装的脚本插件，刷新一次目录再看看'),
+      }
     case 'custom':
       return {
         title: t('自定义源里还没有插件'),
@@ -241,7 +255,7 @@ export function ProviderPluginsSection({
   const [listError, setListError] = useState<PluginStoreFailure | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   /**
-   * 来源筛选：全部 / 官方 / 社区 / 自定义（默认「全部」）。
+   * 来源筛选：全部 / 官方 / 社区 / Magpie / 自定义（默认「全部」）。
    *
    * 只筛**目录这一层已经给出的** `source` —— 它是 `mergeProviderPlugins` 合并时按
    * 「这一条从哪层目录读出来 / 安装记录写的是哪儿」定的，服务端不需要再答一遍。
@@ -446,7 +460,16 @@ export function ProviderPluginsSection({
     const controller = new AbortController()
     actionControllerRef.current = controller
     try {
-      if (kind === 'install') {
+      // Magpie 脚本插件的安装 / 更新 / 启停 / 卸载走 `/api/plugins/scripts/*`：
+      // 服务端同步校验并在后台安装，响应即算提交成功；进度由桌面 SSE / 重拉目录
+      // 观察，手机端不轮询 wasm 那条 `/api/plugins/progress`（那是另一套任务表）。
+      if (kind === 'install' && isScriptPlugin(item)) {
+        await installScriptPlugin(item, controller.signal)
+        store.toast(t('已在后台安装 {name}，稍后刷新列表', { name: item.name }), 'info')
+      } else if (kind === 'update' && isScriptPlugin(item)) {
+        await installScriptPlugin(item, controller.signal)
+        store.toast(t('已在后台更新 {name}，稍后刷新列表', { name: item.name }), 'info')
+      } else if (kind === 'install') {
         await installProviderPlugin(item.id, controller.signal)
         const settled = await waitForProviderOperation(item.id, controller.signal)
         if (settled.state === 'done') {
@@ -463,7 +486,11 @@ export function ProviderPluginsSection({
           reportSettledOperation(settled)
         }
       } else if (kind === 'toggle') {
-        await setProviderPluginEnabled(item.id, !item.enabled, controller.signal)
+        if (isScriptPlugin(item)) {
+          await setScriptPluginEnabled(item.id, !item.enabled, controller.signal)
+        } else {
+          await setProviderPluginEnabled(item.id, !item.enabled, controller.signal)
+        }
         store.toast(
           item.enabled
             ? t('已停用 {name}', { name: item.name })
@@ -471,7 +498,11 @@ export function ProviderPluginsSection({
           'success',
         )
       } else {
-        await uninstallProviderPlugin(item.id, controller.signal)
+        if (isScriptPlugin(item)) {
+          await uninstallScriptPlugin(item.id, controller.signal)
+        } else {
+          await uninstallProviderPlugin(item.id, controller.signal)
+        }
         store.toast(t('已卸载 {name}', { name: item.name }), 'success')
       }
       setConfirmUninstall(null)
@@ -560,11 +591,11 @@ export function ProviderPluginsSection({
   /* ─── 渲染：来源分段筛选 + 入口行 + 文件安装状态 ─────── */
 
   /**
-   * `全部 | 官方 51 | 社区 n | 自定义 n`。
+   * `全部 | 官方 n | 社区 n | Magpie n | 自定义 n`。
    *
    * 条数直接写在分段标签上：这是用户唯一一眼能看出「我想要的插件到底在不在这一层」
    * 的地方 —— 点进去才发现是空列表最费时间。目录为空时整行不画（没有可筛的东西，
-   * 画四个「0」只是噪音）。
+   * 画一排「0」只是噪音）。Magpie 桶与桌面「Magpie 插件」栏同源（539 条推荐目录）。
    */
   const renderSourceFilter = () => {
     if (items.length === 0) return null
@@ -575,6 +606,7 @@ export function ProviderPluginsSection({
             { id: 'all', label: t('全部 {count}', { count: sourceCounts.all }) },
             { id: 'official', label: t('官方 {count}', { count: sourceCounts.official }) },
             { id: 'community', label: t('社区 {count}', { count: sourceCounts.community }) },
+            { id: 'magpie', label: t('Magpie {count}', { count: sourceCounts.magpie }) },
             { id: 'custom', label: t('自定义 {count}', { count: sourceCounts.custom }) },
           ]}
           value={sourceFilter}
@@ -807,8 +839,11 @@ export function ProviderPluginsSection({
                       {isLatestReleaseInstall(item) ? t('可安装最新版') : t('可安装')}
                     </span>
                   ) : (
-                    // 目录里有这一条、但作者还没发这个平台的版本：能看不能装。
-                    <span className='fc-plugin-row-installable'>{t('未发布')}</span>
+                    // 目录里有这一条、但装不了：Magpie 目录的 `installable:false`
+                    // 有明确原因，别的来源多半是「作者还没发这个平台的版本」。
+                    <span className='fc-plugin-row-installable'>
+                      {isScriptPlugin(item) ? t('暂不可安装') : t('未发布')}
+                    </span>
                   )}
                 </span>
                 <GlyphIcon name='chevron-right' size={15} />
