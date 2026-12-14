@@ -509,6 +509,20 @@ pub(super) fn rpc_error(provider: &str, error: proto::WireError, method: &str) -
         Some("forbidden" | "account_origin_authorization_required") => 403,
         Some("account_origin_proxy_unsupported") => 409,
         Some("bad_params") => 400,
+        // 兜底分类（A2A-SMS-502-FIX）。
+        //
+        // ── 这里曾经只回笼统 502 ────────────────────────────────────
+        // 插件回包没带 `error.status`（errors.rs decode 只给出纯 `code`）时，
+        // 除上面点名的几族外一律落 502。短信验证码登录是重灾区：插件把上游
+        // 发码失败原样折成 `code` 错误（上游 HTTP 403 / 风控拒绝 / 手机号
+        // 格式不对），网关侧全报成「HTTP 502」——手机端 `client.ts` 的
+        // `isGatewayProxyError` 把它当「网关服务暂不可用」，连接横幅被拽红，
+        // 用户以为网关坏了，实际是插件上游业务失败。
+        // 处置：登录交互链路（`login.*`，含 `login.sms.send` / `login.sms.verify`）
+        // 的未归类业务失败按 400 回 —— 参数或上游拒绝，重试同一输入不会变好，
+        // 不该标成网关故障；错误原文照抄，插件自带的 `code` 保留给界面判读。
+        // 非 login 方法的未知 code 仍回 502 —— 网关侧真正的内部错误应可重试。
+        _ if method.starts_with("login.") => 400,
         _ => 502,
     };
     let message = if method == proto::methods::gateway::CONVERSATION {

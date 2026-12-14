@@ -4,7 +4,8 @@ import type { ScriptPackage, ScriptRecommendation } from '../../../ui-shared/plu
 import { applicablePluginItems, missingPluginItems, pluginBatchItems } from '../../../ui-shared/plugins-batch-items'
 import { isRecommendationInstalled, scriptRecommendations } from '../../../ui-shared/plugins-script-display'
 import type { PluginTranslate } from '../../../ui-shared/plugins-store'
-import { buildUnifiedRows, indexScriptPackages } from './plugins-rows'
+import { buildUnifiedRows, indexScriptPackages, storeInstallable } from './plugins-rows'
+import { catalogEntryUnpublished } from '../../../ui-shared/plugins-installable'
 import type { PackSummary, PluginOperation, PluginUpdate, PluginsPayload, StorePlugin } from './plugins-types'
 
 const EMPTY_PACKS: PackSummary[] = []
@@ -77,19 +78,21 @@ export function usePluginsCatalogModel({
   const unpublishedCount = React.useMemo(
     () => (!storeLoaded && payload?.scope === 'installed' && typeof payload.unpublishedStoreCount === 'number'
       ? payload.unpublishedStoreCount
-      : store.filter(item => !installedIds.has(item.id) && !item.version).length),
+      // 与 `buildUnifiedRows` 的放行口径一致：`latest_release` 条目不算「未发布」，
+      // 否则官方目录 40 条无版本条目会把「未发布」撑成一个误导性的大数。
+      : store.filter(item => !installedIds.has(item.id) && catalogEntryUnpublished(item)).length),
     [storeLoaded, payload?.scope, payload?.unpublishedStoreCount, store, installedIds],
   )
   const storePlugins = React.useMemo(
-    () => store.filter(item => !installedIds.has(item.id) && Boolean(item.version)),
+    () => store.filter(item => !installedIds.has(item.id) && storeInstallable(item)),
     [store, installedIds],
   )
   const communityWasmPlugins = React.useMemo(
-    () => communityWasmAll.filter(item => !installedIds.has(item.id) && Boolean(item.version)),
+    () => communityWasmAll.filter(item => !installedIds.has(item.id) && storeInstallable(item)),
     [communityWasmAll, installedIds],
   )
   const customSourcePlugins = React.useMemo(
-    () => customSourceAll.filter(item => !installedIds.has(item.id) && Boolean(item.version)),
+    () => customSourceAll.filter(item => !installedIds.has(item.id) && storeInstallable(item)),
     [customSourceAll, installedIds],
   )
 

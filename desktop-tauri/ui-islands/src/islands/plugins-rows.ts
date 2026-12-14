@@ -10,6 +10,28 @@ import type { PluginRailKey } from './plugins-rail'
 import { packLoadFailed, pluginDescription, pluginName } from './plugins-shared'
 import type { PluginSortKey } from './plugins-toolbar'
 import type { HostState, PackSummary, PluginUpdate, StorePlugin } from './plugins-types'
+import { catalogEntryInstallable, catalogEntryUnpublished } from '../../../ui-shared/plugins-installable'
+
+/**
+ * 目录里这一条**没装也进列表**吗。
+ *
+ * 官方目录（`catalog.json`）现在 51 条的 `version` 全是 null —— 版本只存在于
+ * 各自的 GitHub Releases，服务端给这类条目打 `installMode: "latest_release"`
+ * （`plugin_host/catalog.rs::mark_unversioned_official`），安装时按仓库最新
+ * Release 解析版本。旧判据 `Boolean(item.version)` 会把 40 条官方提供商插件
+ * 全部拦在商店列表外（计数也归进「未发布」），而手机端
+ * （`mobile/core/provider-plugins.ts::isInstallable`）早已按同款标记放行 ——
+ * 两端口径由此漂移：同一份数据，桌面显示「官方 0」，手机显示「官方 40」。
+ * 这里取更合理的一端（`installMode === 'latest_release'` 即可装），让桌面跟上；
+ * 判据本体在 `ui-shared/plugins-installable.ts`，两端共用一份。
+ */
+export function storeInstallable(item: StorePlugin): boolean {
+  return catalogEntryInstallable(item)
+}
+
+function isUnpublished(item: StorePlugin): boolean {
+  return catalogEntryUnpublished(item)
+}
 
 export type UnifiedBucket =
   | 'community'
@@ -94,6 +116,18 @@ function scriptBucket(item: ScriptPackage | ScriptRecommendation): UnifiedBucket
   return 'magpie-third-party'
 }
 
+/**
+ * 目录里这一条**没装也进列表**吗。
+ *
+ * 官方目录（`catalog.json`）现在 51 条的 `version` 全是 null —— 版本只存在于
+ * 各自的 GitHub Releases，服务端给这类条目打 `installMode: "latest_release"`
+ * （`plugin_host/catalog.rs::mark_unversioned_official`），安装时按仓库最新
+ * Release 解析版本。旧判据 `Boolean(item.version)` 会把 40 条官方提供商插件
+ * 全部拦在商店列表外（计数也归进「未发布」），而手机端
+ * （`mobile/core/provider-plugins.ts::isInstallable`）早已按同款标记放行 ——
+ * 两端口径由此漂移：同一份数据，桌面显示「官方 0」，手机显示「官方 40」。
+ * 这里取更合理的一端（`installMode === 'latest_release'` 即可装），让桌面跟上。
+ */
 function allSummaryTexts(summary?: Record<string, string> | null): string[] {
   if (!summary || typeof summary !== 'object') return []
   return Object.values(summary).filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
