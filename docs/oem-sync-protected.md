@@ -21,13 +21,15 @@
 | 1 | `desktop-tauri/ui/m.html` | `<head>` 里的 viewport `<meta>`（标记 `A2A-KEYBOARD-ZOOM-FIX`） | viewport 加 `maximum-scale=1, user-scalable=no`：iOS 键盘弹起时 WebKit 对 font-size < 16px 的输入框自动放大整页（全局正文 14px），fixed 底栏被顶出屏幕、只能退后台复位；锁死缩放比后页面不再放大，键盘腾位由 `@capacitor/keyboard` 的 `resize: body`（`capacitor.config.ts` plugins.Keyboard）+ 页面 `keyboard-open` 类负责，不依赖缩放 | iPhone 真机 App / PWA 键盘弹起即整页放大、底栏消失，划后台才恢复（上游官方版本同样存在此 bug，用户实测确认） | 冲突时保留 `maximum-scale=1, user-scalable=no`；上游若改 viewport 其他键（如新增 `interactive-widget`），合到同一行 meta 里，不得删这两个键 |
 | 2 | `desktop-tauri/mobile/apk.html` | 同上，同一段 viewport `<meta>` | 同 #1（APK / iOS IPA 共用这份壳页；Capacitor `webDir: android-www` 由 `apk.html` 改名成 `index.html`，见 `mobile/vite.config.ts` 的 `apkBundle()`） | 同 #1，iOS IPA 里必现 | 同 #1 |
 | 3 | `desktop-tauri/mobile/capacitor.config.ts` | `plugins.Keyboard.resize: 'body'`（未加标记，属既有配置） | 键盘弹起压缩 body 高度给输入区腾位；与 #1/#2 的缩放锁死配套。若上游将来引入自己的 Keyboard 配置，需对比语义后三方合并 | `resize` 改成 `none` 时输入框会被键盘盖住；改成其他模式时底栏显隐逻辑（`mobile/src/core/store.ts` 的 `keyboardWillShow/Hide` 监听）可能失配 | 保留 `resize: 'body'`，除非上游同步后实测三种模式在真机上的表现并重新登记 |
+| 4 | `desktop-tauri/mobile/src/core/store.ts` + `desktop-tauri/mobile/src/ui/flclash-controls.css` | store.ts 的 `updateKeyboardHeight` / `setKeyboardOpen`（标记 `A2A-KEYBOARD-OVERLAP-FIX`）与 flclash-controls.css 的 `.keyboard-open .fc-sheet-panel` 规则块（同一标记） | 键盘遮挡 bottom-sheet 抽屉修复：`resize: 'body'` 只压缩 body，而 `.fc-sheet-backdrop` 是 `fixed inset:0`、面板贴视口底，键盘弹起时面板底部（footer「登录并添加」、最后几个输入框）落在键盘下面。修复 = 键盘状态机把键盘高度写入 CSS 变量 `--fc-keyboard-height`（visualViewport 收缩量 + body 压缩量双来源），CSS 侧在 `.keyboard-open` 下把 `.fc-sheet-panel` 整体 `margin-bottom` 抬到键盘上方并同步压缩 `max-height`。命中所有共用 BottomSheet 样式的抽屉（添加账号 / Key 编辑 / 签到计划等） | 键盘弹起后抽屉底部按钮与输入框重新被键盘遮挡（iPhone 真机实测确认，上游官方版本同样存在） | 冲突时保留两处带 `A2A-KEYBOARD-OVERLAP-FIX` 标记的区域；上游若重构 BottomSheet 样式或键盘状态机，语义合并后再删标记 |
 
 ## 同步操作清单（每次上游合并后过一遍）
 
 1. `grep -rn "A2A-KEYBOARD-ZOOM-FIX" desktop-tauri/` —— 上表 #1/#2 的标记齐全；
 2. `grep -n "maximum-scale" desktop-tauri/ui/m.html desktop-tauri/mobile/apk.html` —— 两个文件各命中一行，且含 `maximum-scale=1, user-scalable=no`；
 3. `capacitor.config.ts` 的 `plugins.Keyboard.resize` 仍为 `'body'`；
-4. 真机回归：iPhone 上任一输入框聚焦 → 页面不放大、底部导航不消失（或隐藏后随键盘收起恢复）→ 输入框未被键盘遮挡。
+4. `grep -rn "A2A-KEYBOARD-OVERLAP-FIX" desktop-tauri/mobile/` —— 上表 #4 两处标记齐全（store.ts 键盘高度状态机 + flclash-controls.css 面板抬升规则）；
+5. 真机回归：iPhone 上任一输入框聚焦 → 页面不放大、底部导航不消失（或隐藏后随键盘收起恢复）→ 输入框未被键盘遮挡；再开「添加账号」抽屉聚焦输入框 → 抽屉整体抬到键盘上方、「登录并添加」可点、最后几个输入框可见可输入（#4）。
 
 ## 关联改动面（非保护项，仅备忘）
 
