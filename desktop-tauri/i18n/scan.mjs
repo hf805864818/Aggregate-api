@@ -84,7 +84,7 @@ const DOMAIN_RULES = [
   // 「Agent」页：本机 AI 客户端的配置接管（客户端清单 / 配置编辑 / 写入预览）
   { domain: 'agent', files: ['AgentPage.tsx'], prefixes: ['agent-'] },
   // 「工具服务」页：网络搜索 / 视觉分析（服务列表 / 详情 / 上游配置 / 本机接入）
-  { domain: 'tools', files: ['ToolsPage.tsx', 'ToolsImageGeneration.tsx'], prefixes: ['tools-'] },
+  { domain: 'tools', files: ['ToolsPage.tsx', 'ToolsImageGeneration.tsx', 'ToolsView.tsx', 'ToolsDetail.tsx', 'ToolsPanels.tsx', 'ToolsDialogs.tsx', 'ToolsUi.tsx', 'ToolsSection.tsx'], prefixes: ['tools-'] },
   // 「设置 → 版本信息」面板（桌面端 system-info-pane.tsx 与手机端
   // SystemInfoSheet.tsx 共用同一批文案：版本 / 环境 / 路径 / 开关）。
   // 归 settings 域 —— 它读的就是设置页的分类之一，文案与设置页其它面板同类。

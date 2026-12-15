@@ -102,6 +102,8 @@ export type SheetState =
   | { kind: 'prompt-rules' }
   // 数据管理（设置 → 数据）：云同步 / 整库备份恢复 / 数据保留 / 数据存储（G-22 + S-12）
   | { kind: 'data-settings' }
+  // MCP & Skills（设置 → 工具服务）：整屏覆盖层，列表 → 详情两级都在 ToolsView 内部。
+  | { kind: 'mcp-skills' }
   | null
 
 export type ToastItem = {

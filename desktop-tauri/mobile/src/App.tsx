@@ -38,6 +38,7 @@ import { PluginStoreView } from './views/PluginStoreView'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
+import { ToolsView } from './views/ToolsView'
 import { MobileClaimVerificationNotice } from './views/MobileClaimVerificationNotice'
 import { MobileTaskCaptchaNotice } from './views/MobileTaskCaptchaNotice'
 
@@ -94,6 +95,9 @@ function ActiveSheetHost() {
     case 'plugin-store':
       // 整屏覆盖层，不走 BottomSheet：商店是列表 → 详情两级，抽屉高度压不住。
       return <PluginStoreView onClose={close} />
+    case 'mcp-skills':
+      // 整屏覆盖层（同商店）：MCP & Skills 列表 → 详情 / 各配置面板。
+      return <ToolsView onClose={close} />
     case 'pricing':
       return (
         <PricingSheet

@@ -48,6 +48,7 @@ import { GatewaySection } from './GatewaySection'
 import { KeepAliveSection } from './KeepAliveSection'
 import { LocalGatewaySection } from './LocalGatewaySection'
 import { PluginStoreSection } from './PluginStoreSection'
+import { ToolsSection } from './ToolsSection'
 import { ProfileSettingsSection } from './ProfileSettingsSection'
 
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeMode; label: string }> = [
@@ -559,6 +560,8 @@ export function SettingsView() {
       <KeepAliveSection />
 
       <PluginStoreSection />
+
+      <ToolsSection />
 
       {/*
         插件设置：手机端只留「看一眼 + 改两个开关」。
