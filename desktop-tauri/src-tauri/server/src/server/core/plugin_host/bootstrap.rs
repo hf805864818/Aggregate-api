@@ -443,6 +443,10 @@ pub async fn start(store: AccountStore) -> Option<Arc<Host>> {
         first.map(|(_, host)| host)
     };
     let (first, scripts) = tokio::join!(packs, super::script::start(store.clone()));
+    // 脚本生态目录与已装包无关（见 `script::warm_catalog_on_boot`）：全新安装时
+    // `script::start` 提前返回，目录只能等第一次商店读取或 6h 定时任务。这里与
+    // provider `catalog::spawn` 同待遇，启动即后台拉一轮（尊重 TTL / 失败冷却）。
+    super::script::warm_catalog_on_boot();
     if first.is_some() {
         crate::server::core::providers::adapter::restore_cached_catalogs();
         if crate::server::core::checkin_schedules::extend_plugin_providers_once() {

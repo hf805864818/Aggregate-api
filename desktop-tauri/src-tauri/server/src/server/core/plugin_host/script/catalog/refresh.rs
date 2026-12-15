@@ -69,15 +69,27 @@ pub(super) fn wake(force: bool) {
     });
 }
 
-pub(super) fn ensure_loaded() {
-    if !crate::server::config::scheduled_settings().magpie_plugin_check.enabled {
-        return;
+/// 「现在要不要拉一轮目录」的判定（供 `ensure_loaded` 与单测共用）。
+///
+/// 判据（可观测）：
+///   · `enabled`：设置页「定时任务 → Magpie 插件检查」开关关了 → 永不自动拉；
+///   · `empty`：缓存里 market 与 github 都没有条目（首次启动 / 缓存损坏）；
+///   · `stale`：距上次成功拉取超过 `CATALOG_TTL_MS`（含从未拉过 `market_at == 0`）。
+/// 冷却判定：有失败记录时等 `market_retry`；从未拉过且冷却为 0（全新安装）立刻拉。
+fn should_wake(cache: &cache::Cache, now: i64, enabled: bool) -> bool {
+    if !enabled {
+        return false;
     }
+    let empty = cache.market.is_empty() && cache.github.is_empty();
+    let stale = cache.market_at == 0 || now.saturating_sub(cache.market_at) >= CATALOG_TTL_MS;
+    (empty || stale) && (cache.market_retry <= now || empty && cache.market_retry == 0)
+}
+
+pub(super) fn ensure_loaded() {
     let previous = cache::snapshot();
     let now = crate::server::logging::now_ms();
-    let empty = previous.market.is_empty() && previous.github.is_empty();
-    let stale = previous.market_at == 0 || now.saturating_sub(previous.market_at) >= CATALOG_TTL_MS;
-    if (empty || stale) && (previous.market_retry <= now || empty && previous.market_retry == 0) {
+    let enabled = crate::server::config::scheduled_settings().magpie_plugin_check.enabled;
+    if should_wake(&previous, now, enabled) {
         wake(false);
     }
 }
@@ -198,4 +210,54 @@ async fn refresh_inner(force: bool) -> Result<(usize, usize, Option<String>), St
     cache::persist();
     super::super::icons::wake(false);
     Ok((market_count, github_count, warning))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 空缓存（全新安装）：market/github 都没有条目。
+    fn empty_cache(market_at: i64, market_retry: i64) -> cache::Cache {
+        cache::Cache {
+            market_at,
+            market_retry,
+            ..cache::Cache::default()
+        }
+    }
+
+    /// 非空缓存：market 里有条目（empty = false，判定只看时间）。
+    fn cache(market_at: i64, market_retry: i64) -> cache::Cache {
+        let mut cache = empty_cache(market_at, market_retry);
+        cache.market.push(super::super::types::Entry::default());
+        cache
+    }
+
+    /// 手机端实测的回归场景（Magpie 桶恒为 0）：
+    /// 缓存空 + 一次 `scope=store` 读 → 必须触发 wake（后台拉目录）。
+    #[test]
+    fn empty_script_catalog_triggers_refresh_on_store_read() {
+        // 全新安装：market_at == 0、market/github 都空、没有失败冷却 → 拉。
+        assert!(should_wake(&empty_cache(0, 0), 10_000, true));
+    }
+
+    #[test]
+    fn disabled_schedule_never_wakes() {
+        // 设置里关了 Magpie 插件检查 → 不拉（即使缓存是空的）。
+        assert!(!should_wake(&empty_cache(0, 0), 10_000, false));
+    }
+
+    #[test]
+    fn fresh_cache_does_not_wake() {
+        // 6 小时 TTL 内拉成功过 → 不重复拉。
+        assert!(!should_wake(&cache(10_000, 0), 10_000 + 1_000, true));
+        assert!(should_wake(&cache(10_000, 0), 10_000 + CATALOG_TTL_MS, true));
+    }
+
+    #[test]
+    fn failure_cooldown_defers_then_recovers() {
+        // 拉失败过：冷却期内不拉（避免风暴），到期后恢复。
+        let retried_at = 10_000 + 5 * 60_000;
+        assert!(!should_wake(&empty_cache(0, retried_at), 10_000 + 1_000, true));
+        assert!(should_wake(&empty_cache(0, retried_at), retried_at, true));
+    }
 }
