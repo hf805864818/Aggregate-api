@@ -6,6 +6,7 @@ import { ConnectionBanner } from './ui/ConnectionBanner'
 import { ProfileHintBanner } from './ui/ProfileHintBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
+import { AccountsBatchSheet } from './views/AccountsBatchSheet'
 import { AddAccountSheet } from './views/CheckinAndAddSheets'
 import { AccountsView } from './views/AccountsView'
 import { AuthGateView, ServerSetupView } from './views/AuthView'
@@ -28,6 +29,7 @@ import {
   ServersSheet,
 } from './views/SettingsSheets'
 import { ClientIdentificationSheet } from './views/ClientIdentificationSheet'
+import { PromptRulesSheet } from './views/PromptRulesSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PluginStoreView } from './views/PluginStoreView'
@@ -51,6 +53,14 @@ function ActiveSheetHost() {
       return <AddAccountSheet defaultProvider={sheet.defaultProvider} onClose={close} />
     case 'account-detail':
       return <AccountDetailSheet account={sheet.account} onClose={close} />
+    case 'accounts-batch':
+      return (
+        <AccountsBatchSheet
+          accounts={sheet.accounts}
+          allAccounts={sheet.allAccounts}
+          onClose={close}
+        />
+      )
     case 'model-test':
       return <ModelTestSheet model={sheet.model} onClose={close} />
     case 'model-mappings':
@@ -67,6 +77,8 @@ function ActiveSheetHost() {
       return <UsageScheduleSheet onClose={close} />
     case 'client-identification':
       return <ClientIdentificationSheet onClose={close} />
+    case 'prompt-rules':
+      return <PromptRulesSheet onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':

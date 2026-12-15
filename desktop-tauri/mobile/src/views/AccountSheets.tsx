@@ -26,6 +26,7 @@ import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { accountTitle, isAccountBalancePaused, isAccountRateLimited } from './AccountsView'
 import { MobileAccountCaptchaCard } from './MobileAccountCaptchaCard'
+import { MobileAccountCredentials } from './MobileAccountCredentials'
 import {
   normalizeUsageScheduleMode,
   usageQueryOf,
@@ -869,6 +870,11 @@ export function AccountDetailSheet({
           ) : null}
         </CommonCard>
       ) : null}
+
+      <MobileAccountCredentials
+        account={account}
+        onAccountUpdated={next => setAccount(next)}
+      />
 
       <ListGroup>
         <ListItem
