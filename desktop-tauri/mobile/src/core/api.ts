@@ -9,6 +9,11 @@ import type {
   RevealCredentialsPayload,
   RevealCredentialsResponse,
 } from './account-credentials'
+import type {
+  LimiterGroup,
+  LimiterRule,
+  LimiterSnapshot,
+} from './account-limiter'
 
 /* ─── 会话与账号 ─────────────────────────────────────────── */
 
@@ -80,6 +85,12 @@ export type Account = {
   maxRpm?: number
   rpmWaitSeconds?: number
   usageQuery?: Partial<UsageQuerySettings>
+  /** 限制器（服务端公开形态恒为数组；字段模型与桌面 accounts-limiter-types.ts 一致）。 */
+  limiterGroups?: LimiterGroup[]
+  /** 旧版限制规则（兼容字段，新界面读写 limiterGroups）。 */
+  limiters?: LimiterRule[]
+  /** 服务端快照注入的「当前是否被限制」标记。 */
+  listLimited?: boolean
   /** 桌面端专用账号：明文凭证不可通过 reveal-credentials 查看（界面隐藏入口）。 */
   desktop?: boolean
   /** 自定义账号：是否已有 API Key（原值永不回显）。 */
@@ -211,9 +222,18 @@ export function updateAccountPatch(
     balanceQuery?: Record<string, string | null>
     zcodePlan?: string
     baseUrl?: string | null
+    limiterGroups?: LimiterGroup[]
   },
 ): Promise<AccountUpdateResult> {
   return apiCall<AccountUpdateResult>(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch })
+}
+
+/** 更新账号限制器条件组（PATCH /api/accounts/{id} { limiterGroups }）。 */
+export function updateAccountLimiterGroups(
+  id: string,
+  limiterGroups: LimiterGroup[],
+): Promise<AccountUpdateResult> {
+  return updateAccountPatch(id, { limiterGroups })
 }
 
 export function deleteAccount(id: string): Promise<unknown> {
@@ -263,8 +283,8 @@ export type BatchAccountsPayload = {
   rpmWaitSeconds?: number
   codexServiceTier?: string
   usageQuery?: UsageQuerySettings
-  limiterGroups?: unknown[]
-  limiters?: unknown[]
+  limiterGroups?: LimiterGroup[]
+  limiters?: LimiterRule[]
   limiterMode?: BatchLimiterMode
 }
 
@@ -328,9 +348,11 @@ export type UsageRow = UsageQueryRow & {
   }>
 }
 
-export type UsageSnapshot = {
+export type UsageSnapshot = LimiterSnapshot & {
   at?: number
   results?: UsageRow[]
+  resultsRev?: string
+  resultsUnchanged?: boolean
 }
 
 export function fetchUsageSnapshot(signal?: AbortSignal, ids?: string[]): Promise<UsageSnapshot> {

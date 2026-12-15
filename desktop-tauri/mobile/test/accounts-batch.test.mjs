@@ -53,10 +53,10 @@ test('accounts_batch_actions_match_desktop', () => {
   )
   const remove = BATCH_ACTIONS.find(item => item.id === 'remove')
   assert.equal(remove.danger, true)
-  // 限制器依赖 G-15 手机端数据模型：按钮保留但显式标注暂缺，不造假数据
+  // G-15 已接入限制器数据模型：批量动作可用，不再标注暂缺
   const limiters = BATCH_ACTIONS.find(item => item.id === 'limiters')
-  assert.equal(limiters.unavailable, true)
-  assert.ok(limiters.unavailableReason)
+  assert.equal(Boolean(limiters.unavailable), false)
+  assert.equal(limiters.label, '限制器')
 })
 
 test('accounts_batch_payload_only_carries_action_fields', () => {
@@ -202,11 +202,79 @@ test('accounts_batch_usage_query_draft', () => {
 
 test('accounts_batch_non_batch_actions_are_rejected_by_batch_builder', () => {
   const form = initialBatchFormState()
-  for (const action of ['refresh', 'warmup', 'limiters']) {
+  for (const action of ['refresh', 'warmup']) {
     form.action = action
     const built = buildBatchPayload(['a'], form)
     assert.match(built.error, /该动作不走批量接口/)
   }
+})
+
+test('accounts_batch_limiters_payload_and_targets', () => {
+  const localGroup = {
+    enabled: true,
+    action: 'skip',
+    target: 'models',
+    conditions: [{
+      join: 'or', sourceId: 'local', models: [], metric: 'tokens', comparison: 'gte',
+      threshold: 500000, window: { reset: 'daily', utcOffsetMinutes: null },
+    }],
+  }
+  const balanceGroup = {
+    enabled: true,
+    action: 'skip',
+    target: 'account',
+    conditions: [{ join: 'or', sourceId: 'account', models: [], metric: 'remaining', comparison: 'lt', threshold: 5 }],
+  }
+  const form = initialBatchFormState()
+  form.action = 'limiters'
+
+  // append / replace 需要 limiterGroups
+  form.limiterMode = 'append'
+  form.limiterGroups = [localGroup]
+  assert.deepEqual(buildBatchPayload(['a', 'b', 'a'], form).payload, {
+    action: 'limiters',
+    ids: ['a', 'b'],
+    limiterMode: 'append',
+    limiterGroups: [localGroup],
+  })
+  form.limiterMode = 'replace'
+  assert.deepEqual(buildBatchPayload(['a'], form).payload, {
+    action: 'limiters',
+    ids: ['a'],
+    limiterMode: 'replace',
+    limiterGroups: [localGroup],
+  })
+  form.limiterGroups = []
+  assert.match(buildBatchPayload(['a'], form).error, /请至少添加一条限制规则；清空请使用清空操作/)
+
+  // enable / disable / clear 只带 limiterMode，不带 limiterGroups
+  for (const mode of ['enable', 'disable', 'clear']) {
+    form.limiterMode = mode
+    form.limiterGroups = []
+    assert.deepEqual(buildBatchPayload(['a', 'b'], form).payload, {
+      action: 'limiters',
+      ids: ['a', 'b'],
+      limiterMode: mode,
+    })
+  }
+
+  // 目标集合：仅本地 Token 条件时全部选中账号生效；带余额条件时跳过不支持余额查询的账号
+  const accounts = [
+    account('wb'),
+    account('cmd', { provider: 'commandcode' }),
+    account('manual', { provider: 'custom-1' }),
+  ]
+  const allTargets = resolveBatchTargets('limiters', accounts, {}, { mode: 'append', groups: [localGroup] })
+  assert.deepEqual(allTargets.targets.map(item => item.id), ['wb', 'cmd', 'manual'])
+  assert.equal(allTargets.skipped.length, 0)
+  const balanceTargets = resolveBatchTargets('limiters', accounts, {}, { mode: 'replace', groups: [balanceGroup] })
+  assert.deepEqual(balanceTargets.targets.map(item => item.id), ['wb'])
+  assert.deepEqual(balanceTargets.skipped.map(item => item.account.id), ['cmd', 'manual'])
+  assert.match(balanceTargets.skipped[0].reason, /该提供商不支持余额查询/)
+  // 不开规则编辑的模式不按余额查询能力过滤
+  const clearTargets = resolveBatchTargets('limiters', accounts, {}, { mode: 'clear', groups: [] })
+  assert.equal(clearTargets.targets.length, 3)
+  assert.equal(clearTargets.skipped.length, 0)
 })
 
 test('accounts_batch_targets_and_skips', () => {

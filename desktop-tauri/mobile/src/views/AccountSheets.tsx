@@ -21,12 +21,14 @@ import { formatDateTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { usageDisplayOf } from '../core/usage'
 import { store } from '../core/store'
-import { BottomSheet, CommonCard, CommonSwitch, ListGroup, ListItem, SegmentedControl } from '../ui/components'
+import { groupsOf, limiterBadgeOf, limiterChanges, type LimiterGroup, type LimiterSnapshot } from '../core/account-limiter'
+import { BottomSheet, CommonCard, CommonSwitch, ListGroup, ListItem, SegmentedControl, TonalChip } from '../ui/components'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { accountTitle, isAccountBalancePaused, isAccountRateLimited } from './AccountsView'
 import { MobileAccountCaptchaCard } from './MobileAccountCaptchaCard'
 import { MobileAccountCredentials } from './MobileAccountCredentials'
+import { LimiterSection } from './AccountLimiter'
 import {
   normalizeUsageScheduleMode,
   usageQueryOf,
@@ -100,6 +102,11 @@ export function AccountDetailSheet({
   const [providerExtraBodyText, setProviderExtraBodyText] = useState('')
   const [providerExtraBodyMode, setProviderExtraBodyMode] = useState<ExtraBodyMode>('default')
   const [providerPayloadOpen, setProviderPayloadOpen] = useState(false)
+  const [limiterSnapshot, setLimiterSnapshot] = useState<LimiterSnapshot>({})
+  const [limiterDraft, setLimiterDraft] = useState<LimiterGroup[]>(() => groupsOf(initialAccount))
+  const [limiterOpen, setLimiterOpen] = useState(false)
+  const [limiterConfirm, setLimiterConfirm] = useState<'save' | 'clear' | null>(null)
+  const [limiterRefreshing, setLimiterRefreshing] = useState(false)
   const [breakerNow, setBreakerNow] = useState(() => Date.now())
   const breakerUntil = Number(account.breakerUntil) || 0
   const breakerRemaining = breakerUntil > breakerNow
@@ -121,6 +128,7 @@ export function AccountDetailSheet({
     fetchAccount(initialAccount.id, controller.signal)
       .then(fresh => {
         setAccount(fresh)
+        setLimiterDraft(groupsOf(fresh))
         setNameInput(accountTitle(fresh))
         setConcInput(String(Number(fresh.maxConcurrent) || 0))
         setRpmInput(String(Number(fresh.maxRpm) || 0))
@@ -142,6 +150,7 @@ export function AccountDetailSheet({
       .then(snapshot => {
         const row = snapshot.results?.find(item => item.id === initialAccount.id) || null
         setUsage(current => current ?? row)
+        setLimiterSnapshot(snapshot)
       })
       .catch(() => {})
     if (String(initialAccount.provider || '').startsWith('custom-')) {
@@ -197,6 +206,7 @@ export function AccountDetailSheet({
       const fresh = await fetchAccount(account.id).catch(() => null)
       if (fresh) {
         setAccount(fresh)
+        setLimiterDraft(groupsOf(fresh))
         setConcInput(String(Number(fresh.maxConcurrent) || 0))
         setRpmInput(String(Number(fresh.maxRpm) || 0))
         setRpmWaitInput(
@@ -219,6 +229,47 @@ export function AccountDetailSheet({
       store.toast(err instanceof Error ? err.message : '操作失败', 'danger')
     } finally {
       setBusyAction('')
+    }
+  }
+
+  const limiterPatch = limiterChanges(account, limiterDraft)
+  const limiterBadge = limiterBadgeOf(account, limiterSnapshot)
+
+  const saveLimiterRules = () => {
+    const patch = limiterChanges(account, limiterDraft)
+    setLimiterConfirm(null)
+    if (!patch) return
+    void runAction('limiter-save', async () => {
+      await updateAccountPatch(account.id, patch)
+      store.toast(t('已更新限制规则'), 'success')
+      const snap = await fetchUsageSnapshot(undefined, [account.id]).catch(() => null)
+      if (snap) setLimiterSnapshot(snap)
+    })
+  }
+
+  const clearLimiterRules = () => {
+    setLimiterConfirm(null)
+    void runAction('limiter-clear', async () => {
+      await updateAccountPatch(account.id, { limiterGroups: [] })
+      store.toast(t('已清空限制规则'), 'success')
+      const snap = await fetchUsageSnapshot(undefined, [account.id]).catch(() => null)
+      if (snap) setLimiterSnapshot(snap)
+    })
+  }
+
+  const refreshLimiterReadings = async () => {
+    if (limiterRefreshing) return
+    setLimiterRefreshing(true)
+    try {
+      const res = await fetchAccountUsage(account.id)
+      const row = res.results?.[0] || null
+      if (row) setUsage(row)
+      const snap = await fetchUsageSnapshot(undefined, [account.id])
+      setLimiterSnapshot(snap)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : '查询余额失败', 'danger')
+    } finally {
+      setLimiterRefreshing(false)
     }
   }
 
@@ -415,6 +466,136 @@ export function AccountDetailSheet({
           </div>
         </CommonCard>
       ) : null}
+
+      <CommonCard>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 13.5, fontWeight: 700 }}>{t('限制器')}</span>
+              {limiterBadge ? (
+                <span title={limiterBadge.title}>
+                  <TonalChip tone='warning'>{limiterBadge.label}</TonalChip>
+                </span>
+              ) : limiterDraft.length > 0 ? (
+                <TonalChip>{t('已配置 {n} 个条件组', { n: limiterDraft.length })}</TonalChip>
+              ) : null}
+            </div>
+            {limiterDraft.length === 0 ? (
+              <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
+                {t('还没有条件组：账号照常参与转发，不设置额度保护。')}
+              </div>
+            ) : limiterBadge ? (
+              <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
+                {t('已配置 {n} 个条件组', { n: limiterDraft.length })}
+              </div>
+            ) : null}
+          </div>
+          <button
+            type='button'
+            className='fc-btn is-sm is-pill'
+            onClick={() => setLimiterOpen(open => !open)}
+          >
+            {limiterOpen ? t('收起') : t('展开')}
+          </button>
+        </div>
+
+        {limiterOpen ? (
+          <>
+            <LimiterSection
+              account={account}
+              provider={account.provider}
+              draft={limiterDraft}
+              onChange={next => {
+                setLimiterDraft(next)
+                setLimiterConfirm(null)
+              }}
+              snapshot={limiterSnapshot}
+              allowBalance
+              context='account'
+              onRefresh={() => void refreshLimiterReadings()}
+              refreshing={limiterRefreshing}
+            />
+
+            {limiterConfirm === 'save' ? (
+              <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('确定保存限制规则的修改？')}</div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type='button'
+                    className='fc-btn is-sm'
+                    style={{ flex: 1 }}
+                    onClick={() => setLimiterConfirm(null)}
+                  >
+                    {t('取消')}
+                  </button>
+                  <button
+                    type='button'
+                    className='fc-btn is-sm is-primary'
+                    style={{ flex: 1.4 }}
+                    disabled={Boolean(busyAction)}
+                    onClick={saveLimiterRules}
+                  >
+                    {t('确认保存')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {limiterConfirm === 'clear' ? (
+              <div
+                className='fc-inner-block'
+                style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+              >
+                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--fc-danger)' }}>
+                  {t('确定清空该账号的全部限制规则？')}
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type='button'
+                    className='fc-btn is-sm'
+                    style={{ flex: 1 }}
+                    onClick={() => setLimiterConfirm(null)}
+                  >
+                    {t('取消')}
+                  </button>
+                  <button
+                    type='button'
+                    className='fc-btn is-sm is-danger'
+                    style={{ flex: 1.4 }}
+                    disabled={Boolean(busyAction)}
+                    onClick={clearLimiterRules}
+                  >
+                    {t('确认清空')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type='button'
+                className='fc-btn is-primary'
+                style={{ flex: 1.4 }}
+                disabled={!limiterPatch || Boolean(busyAction)}
+                onClick={() => {
+                  if (limiterChanges(account, limiterDraft)) setLimiterConfirm('save')
+                }}
+              >
+                {busyAction === 'limiter-save' ? t('保存中…') : t('保存限制规则')}
+              </button>
+              <button
+                type='button'
+                className='fc-btn is-danger'
+                style={{ flex: 1 }}
+                disabled={limiterDraft.length === 0 || Boolean(busyAction)}
+                onClick={() => setLimiterConfirm('clear')}
+              >
+                {t('清空全部规则')}
+              </button>
+            </div>
+          </>
+        ) : null}
+      </CommonCard>
 
       <CommonCard>
         <div style={{ fontSize: 13.5, fontWeight: 700 }}>备注名与网络代理</div>

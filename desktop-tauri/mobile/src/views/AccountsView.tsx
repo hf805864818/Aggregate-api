@@ -14,6 +14,7 @@ import {
 } from '../core/api'
 import { formatRelativeTime, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
+import { limiterBadgeOf, type LimiterSnapshot } from '../core/account-limiter'
 import { serverIdentity } from '../core/servers'
 import { usageDisplayOf } from '../core/usage'
 import { store, useStore } from '../core/store'
@@ -85,6 +86,7 @@ export function AccountsView() {
     () => session?.accounts?.currentAccountIds || {},
   )
   const [usageMap, setUsageMap] = useState<Record<string, UsageRow>>({})
+  const [limiterSnapshot, setLimiterSnapshot] = useState<LimiterSnapshot>({})
   const [keyword, setKeyword] = useState('')
   const [filters, setFilters] = useState<AccountFilters>(DEFAULT_ACCOUNT_FILTERS)
   const [filterOpen, setFilterOpen] = useState(false)
@@ -237,6 +239,7 @@ export function AccountsView() {
           if (row.id) next[row.id] = row
         }
         setUsageMap(next)
+        setLimiterSnapshot(snap)
       })
       .catch(() => {})
     return () => controller.abort()
@@ -260,7 +263,9 @@ export function AccountsView() {
     return accounts.filter(acc => {
       if (filters.status === 'enabled' && acc.enabled === false) return false
       if (filters.status === 'disabled' && acc.enabled !== false) return false
-      if (filters.status === 'limited' && !isAccountRateLimited(acc)) return false
+      if (filters.status === 'limited' && !(isAccountRateLimited(acc) || Boolean(limiterBadgeOf(acc, limiterSnapshot)))) {
+        return false
+      }
       if (filters.status === 'relogin' && !acc.needsRelogin) return false
       if (filters.providers.length > 0 && !filters.providers.includes((acc.provider || '').toLowerCase())) {
         return false
@@ -278,7 +283,7 @@ export function AccountsView() {
         acc.id.toLowerCase().includes(q)
       )
     })
-  }, [accounts, counts, keyword, filters])
+  }, [accounts, counts, keyword, filters, limiterSnapshot])
 
   const grouped = useMemo(() => {
     const map = new Map<string, Account[]>()
@@ -588,6 +593,7 @@ export function AccountsView() {
               const enabled = acc.enabled !== false
               const selected = selectedIds.has(acc.id)
               const limited = isAccountRateLimited(acc)
+              const limiterBadge = limiterBadgeOf(acc, limiterSnapshot)
               const isPrimary =
                 currentId === acc.id ||
                 (acc.provider ? currentByProvider[acc.provider] === acc.id : false)
@@ -703,6 +709,11 @@ export function AccountsView() {
                       if (enabled) return <TonalChip tone='success'>就绪</TonalChip>
                       return <TonalChip>已停用</TonalChip>
                     })()}
+                    {limiterBadge ? (
+                      <span title={limiterBadge.title}>
+                        <TonalChip tone='warning'>{limiterBadge.label}</TonalChip>
+                      </span>
+                    ) : null}
                     {usageText ? <TonalChip tone={usageTone}>{usageText}</TonalChip> : null}
                     {expiresAt ? (
                       <TonalChip>令牌 {formatRelativeTime(expiresAt)}</TonalChip>
