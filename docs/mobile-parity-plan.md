@@ -2,7 +2,8 @@
 
 > 基线：`main@5d8920e4`。桌面端 = `desktop-tauri/ui-islands/src/islands/*` + `desktop-tauri/ui-shared/*`（Tauri 管理面板）；手机端 = `desktop-tauri/mobile/src/*`（Capacitor App）。
 > 桌面侧边栏导航清单取自 `desktop-tauri/ui/sidebar-layout.js`（MENUS：对话 / 报表 / 账号 / 签到中心 / 路由 / 模型管理 / Agent 配置 / MCP & Skills / 网络代理 / 网关 Key / 文档 / 请求日志 / 日志 / 定时任务 / 自动维护 / 插件 / 设置）；手机端导航取自 `mobile/src/core/store.ts:57-70`（`dashboard | checkin | scheduled | accounts | chat | models | routing | keys | settings`，默认显示 `dashboard, checkin, accounts, chat, settings`，`store.ts:60`）。
-> 优先级：P1 核心运维 / P2 常用 / P3 低频。规模：S ≤1 人日 / M 2-5 人日 / L >5 人日。依赖：「新 UI」「新 API」「两者」。
+> 优先级：P1 核心运维 / P2 常用 / P3 低频。
+> 修订：2026-12-16 第二轮补充审计新增 31 项（S-01..S-14 + N-01..N-17），并对 G-20/G-23/G-21/G-24/G-17 等做修订，见 §六；完整审计明细见 `docs/mobile-parity-audit-settings.md` / `docs/mobile-parity-audit-pages.md`。规模：S ≤1 人日 / M 2-5 人日 / L >5 人日。依赖：「新 UI」「新 API」「两者」。
 > 已知在办（本文不重复立项）：网关设置页（`feat/mobile-gateway-settings` 开发中）、Magpie 本机网关目录拉取（`fix/magpie-local-refresh` 修复中）。
 
 ---
@@ -258,3 +259,144 @@
 | /api/system-info | system-info-pane | **未接**（G-24） |
 | /api/sidebar-layout | sidebar-pane | 桌面专属；手机用本地 navTabs（store.ts:73） |
 | Agent 检测/配置通道（desktop-connection/Tauri） | agent-* | 桌面专属；手机仅可做服务器侧（G-02） |
+
+
+---
+
+## 六、2026-12-16 第二轮补充审计（新增 31 项 + 9 条修订）
+
+> 触发：用户反馈手机「设置 → 网关」比桌面少很多功能，且缺最重要的「系统提示词」板块；要求全面复查还有哪些板块未在手机端开发。
+> 方法：两个只读审计代理并行复核 main 快照（`_parity_src/Aggregate-api-main`）：逐页提取桌面 `t('…')` / `PanelHead` / `DialogTitle` 与手机视图对照，并比对服务端路由表。**NOT RUN**：未启动应用实测。
+> 完整审计原文（含全部 file:line 证据）：
+> - 设置页 → `docs/mobile-parity-audit-settings.md`
+> - 非设置页 → `docs/mobile-parity-audit-pages.md`
+
+### 6.1 结论摘要
+
+- **新增 31 项**：设置页 **S-01 ~ S-14**（14 项）+ 非设置页 **N-01 ~ N-17**（17 项）；全部依赖「新 UI」，**服务端 API 均已存在**，无缺失后端。
+- **既有 G 项修订 9 条**（详见 §6.6）：G-20 深化（系统提示词完整面板，规模 S→M，**优先级提为 P1**）、G-23 关闭（客户端识别已完整实现）、G-21 缩窄为「captcha 设置」、G-24 改「部分接入」、G-17 改「部分实现」、G-16 描述过粗、G-10 已有面扩大、G-09 边界已确认（独立 maintenance 子系统，HTTP API 齐全）、G-14 special panels 可纯 HTTP 实现。
+- 手机端其实已具备、原计划误判为「无」的项：客户端识别（`ClientIdentificationSheet.tsx:75`）、用量计划（`UsageScheduleSheet.tsx:111`，与桌面共用 `ui-shared/usage-query-settings` 同一 schema）、调试模式（`LogsSheet` `SettingsSheets.tsx:754,786-800`）、CORS / 开发者角色兼容 / 隐私总开关 / 关键词替换总开关（`ForwardingConfigSheet`）。
+- 手机端「已有底层封装但没渲染 UI」：`fetchForwardingBundle()` 已取 `keepaliveStrip` / `reasoningCollapse`，`saveCompatSwitch('reasoning-collapse' | 'keepalive-strip')` 已封装，`ForwardingConfigSheet` 未渲染 → S-07（P2/S，补一行开关即可）。
+
+### 6.2 桌面「设置 → 网关」逐项对照（本次用户反馈的直接答案）
+
+桌面网关分类渲染于 `ui-islands/src/islands/settings-page.tsx:1857-1864`（`NetworkAccessPanel` → `ClientIdentificationPanel` → `UsageSchedulePanel` → `GatewayPane`）；`GatewayPane` 定义在 `settings-page.tsx:945-1139`。
+
+| 桌面项 | 桌面 file:line | 服务端 API | 手机现状 | 判定 |
+|---|---|---|---|---|
+| 网络访问（允许其他设备访问网关 / 同时开放网页管理面板 / API 地址 / 网页管理地址） | `settings-page.tsx:1858`；`settings-network-access.tsx:31-92` | 读 `GET /api/system-info`；**写是 Tauri 命令 `changeLanAccess`（无 HTTP 端点）** | `GatewaySection.tsx:63-88` 只读展示 + 地址展示 | 桌面专属写操作，N/A（只读已有） |
+| 客户端识别 | `settings-page.tsx:1861`；`ui-shared/client-identification-panel.tsx:53` | `GET/PUT /api/client-identification`、`POST .../preview` | `ClientIdentificationSheet.tsx:75`（完整） | ✅ 已有（G-23 关闭） |
+| 用量计划（余额自动查询调度） | `settings-page.tsx:1862`；`settings-usage-schedule.tsx:806` | `GET/PUT /api/usage-schedule` | `UsageScheduleSheet.tsx:111`（同一套三档预设/高级参数/禁用策略） | ✅ 已有 |
+| 排队等待（次数/秒数） | `settings-page.tsx:948-969` | `GET/PUT /api/queue` | 无 | **S-01（P3/S）** |
+| 请求超时 4 项：connect / headers / stream-idle / body | `settings-page.tsx:861-886,971` | `GET/PUT /api/timeouts` | 只有 connect + streamIdle；缺 headers（默认 300s）与 body（默认 300s）；手机空值兜底 15/120 与服务端 30/300 不一致 | **S-02（P2/S）** |
+| 心跳保活（开关+秒数，1–300s） | `settings-page.tsx:890-943,973` | `GET/PUT /api/stream-keepalive` | 无（手机 `KeepAliveSection` 是**连接守护**，不是这个） | **S-03（P2/S）** |
+| 图片压缩（开关 + maxEdge 256–8192 / quality 40–95 / threshold 0–10240KB） | `settings-page.tsx:975-1010` | `GET/PUT /api/image-compress` | 无 | **S-04（P2/S）** |
+| models.dev 模型元数据（开关/状态/刷新） | `settings-page.tsx:1012-1036` | `GET/PUT /api/models/metadata`、`POST .../refresh` | 无 | **S-05（P3/S）** |
+| 网页工具调用模拟 | `settings-page.tsx:1038`；`settings-web-tools.tsx:14-68` | `GET/PUT /api/web-tool-emulation` | 无 | **S-06（P3/S）** |
+| 开发者角色兼容 | `settings-page.tsx:1040-1053` | `GET/PUT /api/compat/developer-role` | `ForwardingConfigSheet` 已有开关 | ✅ 已有 |
+| 第三方模型回答完自动折叠过程 | `settings-page.tsx:1075-1108` | `GET/PUT /api/reasoning-collapse` | 底层已封装 `saveCompatSwitch('reasoning-collapse')`，未渲染 UI | **S-07（P2/S）** |
+| **系统提示词（PromptSettingsPanel）** | `settings-page.tsx:1110`；`ui-shared/settings-prompt-panel.tsx:17`（8 文件组件） | `GET/PUT /api/prompt/rules`、`POST /api/prompt/rules/preview`、`GET/PUT /api/prompt` | **无（mobile 全仓无 `/api/prompt` 引用）** | **G-20 深化：P1 / M**（详见 §6.3） |
+| 调试模式 | `settings-page.tsx:1112-1134` | `GET/PUT /api/debug` | `LogsSheet` 已有「调试日志模式」开关 | ✅ 已有 |
+| 安全 → 隐私脱敏规则编辑器 | `settings-page.tsx:1145`；`settings-privacy.tsx:42-265` | `GET/PUT /api/privacy`、`POST /api/privacy/test` | 仅 `enabled` + `ephemeralPlaceholders` 两开关 | **S-08（P2/M）** |
+| 安全 → 关键词替换规则编辑器 | `settings-page.tsx:1146`；`settings-sanitize.tsx:13-193` | `GET/PUT /api/sanitize` | 仅总开关 | **S-09（P2/M）** |
+| 安全 → CORS | `settings-page.tsx:1148-1181` | `GET/PUT /api/cors` | `ForwardingConfigSheet` 已有 | ✅ 已有 |
+
+### 6.3 系统提示词专题（G-20 深化，P1 / M）
+
+**是什么**：网关在转发前按「规则」重写发往上游的 `system` 提示词——规则按 provider / client / model / upstream_model 匹配，自上而下第一条命中生效；未命中走 `fallback`；另有「网关自带提示词」按提供商覆盖官方模板三段（identity / stable / dynamic）。
+
+**桌面组件（8 文件，`desktop-tauri/ui-shared/`）**：
+- `settings-prompt-panel.tsx:17` 主面板（规则列表 / 兜底 / 测试器 / 网关段 / 降级条；全量提交带 revision）
+- `settings-prompt-rule.tsx:14-162` 规则行 + 条件行
+- `settings-prompt-body.tsx:7,74` 正文编辑对话框 + 网关三段编辑对话框
+- `settings-prompt-create.tsx:8` 新建规则对话框（`blankRule`）
+- `settings-prompt-tester.tsx:7` 命中测试器
+- `settings-prompt-gateway.tsx:7` 网关自带提示词分区
+- `settings-prompt-types.ts:44-154` 类型 + `configPayload()` 等纯函数
+- `settings-prompt-api.ts:19-24` 桌面桥 → `PromptApi`（`load/save/preview/saveGateway`）
+- （旧 `islands/settings-prompt-editor.tsx` 已不被设置页引用；原 G-20 写的名字来自它）
+
+**服务端 API（已存在，`http.rs:1240-1245`）**：
+| 方法与路径 | 请求/响应要点 |
+|---|---|
+| `GET /api/prompt/rules` | `PromptView`：`config{rules[],fallback}`、`revision`、`providers[]`（含 gatewayNote/gatewayChars/gatewayBlocks）、`clients[]`、`models[]`、`upstreamModels[]`、`maxRules=200`、`maxConditions=32`、`maxValues=100`、`maxTextBytes=1MiB`、`configError`、`degradeActive`、`degradeUntilText`、`gateway`、`gatewayText` |
+| `PUT /api/prompt/rules` | `{config:{rules,fallback}, revision}`，严格 camelCase + `deny_unknown_fields`（多传视图字段 → 400）。Rule：`id,name,enabled,logic,conditions[{id,field,op,values}],mode,file,text`；Content：`mode,file,text`。**409** = 别处已改（「系统提示词已在其他位置修改，请刷新后再保存；当前草稿未丢失」） |
+| `POST /api/prompt/rules/preview` | `{config, sample:{provider,client,model,upstreamModel?}}` → `{ruleId,index,name,mode,upstreamModel}`（无命中 ruleId/index/name=null，mode=fallback.mode） |
+| `GET /api/prompt` | 旧全局形态（promptMode/File/Text/Providers/Gateway/GatewayText/degrade*） |
+| `PUT /api/prompt` | 部分更新：`promptGateway`（逐提供商开关 `bool\|null`）、`promptGatewayText`（`{identity,stable,dynamic}\|null`）、`clearDegrade`；已启用 rules 时写非空 `promptProviders` → 409 |
+
+**规则模型**：`mode = passthrough | custom | append`；`field = provider | client | model | upstream_model`；`op = is | is_not | contains | not_contains | glob | regex`（provider/client 只允许 is/is_not）；`logic = all | any`；值 `values: string[]`；规则 `enabled`；上限 200 规则 / 32 条件 / 100 值 / 1MiB 文本。
+
+**手机端实现要点（建议）**：
+1. 新增 `mobile/src/core/api-prompt.ts`，直接复用 `ui-shared/settings-prompt-types.ts` 的类型与纯函数；提交前必须用 `configPayload(config)` 剥离视图字段（`effectiveText/source/lines/fileError`），否则服务端 400。
+2. 保存用全量 PUT + `revision`；409 保留草稿 + 提示刷新/重试；成功后以响应 `adopt`。
+3. 入口：`SettingsView.tsx`「监控与转发」新增一行「系统提示词」（或放 `GatewaySection` 网关分组）；`store.ts` `SheetState` 加 `{kind:'prompt-rules'}`，`App.tsx` sheet switch 加分支。
+4. 两级抽屉：`PromptRulesSheet`（一级）→ 规则新建/编辑、正文编辑、网关三段编辑（二级）；Android 返回键逐层退出。
+5. 手机无 `<datalist>`：model/upstream_model 候选用 PickerSheet 或「选择 + 手动输入」；provider/client 从 `view.providers`/`view.clients` 多选。
+6. 其余语义照桌面：捕获徽标（已接管/透传）、正文来源优先级 text > file > 内置默认、命中测试用当前草稿（未保存也可测）、网关自带提示词缺省开启且三段可部分覆盖/恢复官方原文、降级条「立即解除」(`clearDegrade:true`)、`configError` 警告、非管理员 401/403 走只读锁定态。
+
+**验收要点**：4 字段 × 允许操作符 + all/any + 上下移「第一条命中」与 `/preview` 一致；带 revision 保存且 409 不丢草稿；正文来源优先级与 sourceLabel；网关三段覆盖/恢复；降级解除；360px 深浅色 + 返回键两级退出。
+
+### 6.4 设置页新增差距（S 系列，14 项）
+
+| ID | 分类 | 差距 | 优先级 | 规模 | 依赖 |
+|---|---|---|---|---|---|
+| S-01 | 网关 | 排队等待（`queueMaxWaits` 0–10 默认 2 / `queueWaitSeconds` 0–120 默认 0）；`GET/PUT /api/queue` | P3 | S | 新 UI |
+| S-02 | 网关 | 请求超时补全：缺 `headersTimeoutSeconds`、`bodyTimeoutSeconds`；空值兜底 15/120 与服务端 30/300 不一致；`GET/PUT /api/timeouts` | P2 | S | 新 UI |
+| S-03 | 网关 | 下游流式心跳保活（开关 + 1–300s，默认 15）；`GET/PUT /api/stream-keepalive` | P2 | S | 新 UI |
+| S-04 | 网关 | 图片压缩（开关 + maxEdge/quality/threshold）；`GET/PUT /api/image-compress` | P2 | S | 新 UI |
+| S-05 | 网关 | models.dev 模型元数据（开关/状态/刷新）；`GET/PUT /api/models/metadata`、`POST .../refresh` | P3 | S | 新 UI |
+| S-06 | 网关 | 网页工具调用模拟；`GET/PUT /api/web-tool-emulation` | P3 | S | 新 UI |
+| S-07 | 网关 | 第三方模型回答完自动折叠过程（补渲染已有开关）；`GET/PUT /api/reasoning-collapse` | P2 | S | 新 UI |
+| S-08 | 安全 | 隐私脱敏完整规则编辑器（reversible/action/secrets/personal/14 类 categories/kindActions/words/allowlist/customRules/providerMode/409/revision/预览测试）；`GET/PUT /api/privacy`、`POST /api/privacy/test` | P2 | M | 新 UI |
+| S-09 | 安全 | 关键词替换规则编辑器（200 条 CRUD/排序/matchType literal\|regex/roles/pattern/replacement/repeat/应用范围/恢复内置）；`GET/PUT /api/sanitize` | P2 | M | 新 UI |
+| S-10 | 显示 | 品牌设置（displayName + Logo ≤2MiB + 恢复默认）；`GET/PUT /api/branding` | P3 | S | 新 UI |
+| S-11 | 显示 | 账号列表偏好（积分合计只统计筛选结果 / 隐藏账号名）——本地偏好 | P3 | S | 新 UI |
+| S-12 | 数据 | 数据存储明细（路径/可用性/6 项计数）补全；`GET /api/storage` | P3 | S | 新 UI |
+| S-13 | 账户 | 管理员用户名展示 + 忘记密码重置管理员说明；`GET /api/panel/account` | P3 | S | 新 UI |
+| S-14 | 关于与更新 | 反馈/官网/GitHub/交流群静态入口（可选） | P3 | S | 新 UI |
+
+### 6.5 非设置页新增差距（N 系列，17 项）
+
+| ID | 页面 | 功能 | 优先级 | 规模 | 依赖 |
+|---|---|---|---|---|---|
+| N-01 | 账号 | 自定义提供商分组与排序（分组/色标/归属顺序/组内自动消耗规则/列表分组筛选折叠）；`/api/accounts/provider-groups` | P2 | M | 新 UI |
+| N-02 | 账号 | 批量操作（代理/并发/速率/查询设置/限制器/刷新 Token/启停/预热/删除）；`/api/accounts/batch*` | **P1** | M | 新 UI |
+| N-03 | 账号 | 账号凭证查看与凭证/套餐编辑（密码确认查看、API Key、无鉴权、查询凭证、人机验证令牌池）；`/api/accounts/{id}/reveal-credentials` | **P1** | M | 新 UI |
+| N-04 | 账号 | 账号设置其余字段（失败后允许换号、Codex 推理档位、请求标识 UA、共享连接、查询超时/重试） | P2 | M | 新 UI |
+| N-05 | 账号 | 列表视图能力（连接数、今日消耗列、列显隐/列宽、分页大小、拖拽排序队列） | P3 | S | 新 UI |
+| N-06 | 账号 | 未显示账号抽屉与已下线账号移除 | P3 | S | 新 UI |
+| N-07 | 账号 | 出站代理表单增强（自定义地址、轮询换 IP、EasyClash、读取系统代理、测试出口） | P2 | M | 新 UI |
+| N-08 | 账号 | 添加账号初始设置（转发行为/查询/限制器/网络）+ cc-switch 导入 + 自定义提供商高级配置 | P2 | M | 新 UI |
+| N-09 | 模型管理 | 获取上游模型目录（逐提供商/指定账号来源/清理失效/导入选中） | P2 | M | 新 UI |
+| N-10 | 模型管理 | 提供商栏与自定义提供商/自定义模型管理 | P2 | M | 新 UI |
+| N-11 | 模型管理 | 模型测试增强（多账号/并行轮次/结果明细/图片历史/管理员 Key） | P2 | M | 新 UI |
+| N-12 | 网关 Key | Key 的模型范围白/黑名单编辑 | P2 | S | 新 UI |
+| N-13 | 请求日志 | 中止在途请求 | P2 | S | 新 UI |
+| N-14 | 日志 | 按筛选导出日志文件 + 按筛选清空 | P3 | S | 新 UI |
+| N-15 | 文档 | 提供商能力适配表（`/api/plugins?scope=docs`） | P3 | S | 新 UI |
+| N-16 | 插件 | 插件设置写能力补齐（运行容量/检查计划/出网代理——手机现只读「需在桌面端修改」） | P2 | S | 新 UI |
+| N-17 | 签到中心 | 定时补签独立管理与活动窗口重试设置/预览 | P3 | S | 新 UI |
+
+> 另：原 G 项细项共 142 条（S-01..S-142，见 `docs/mobile-parity-audit-pages.md`），把 G-01/02/03/04/05/06/07/08/09/10/11/12/14/16/17/18/19 拆成可逐项验收的条目。
+
+### 6.6 对已有 G 项的修订
+
+| G 项 | 原描述 | 修订 |
+|---|---|---|
+| G-20 | 提示词规则编辑器（settings-prompt-editor）P2/S 抽屉表单 | **深化为 §6.3 完整系统提示词（PromptSettingsPanel 8 文件）；规模 S→M；优先级 → P1**（用户点名最重要） |
+| G-23 | 客户端识别 P3/S 缺失 | **关闭：已实现**（`ClientIdentificationSheet.tsx:75`、`api-gateway.ts:44-47`、`GatewaySection.tsx:89-95`） |
+| G-21 | 网络访问限制 + captcha P2/S | **缩窄为「captcha 设置」**（`GET/PUT /api/captcha`；桌面归在账户分类 `settings-page.tsx:1342`）；网络访问写是 Tauri 命令、无 HTTP 端点，手机只读是正确形态 |
+| G-24 | 版本信息未接 | **改「部分接入」**：`api-gateway.ts:24-38` 已拉 `/api/system-info`，仅用 `deployment.*`；缺口为完整 system-info 只读页 + 一键复制 |
+| G-17 | 账号导出/导入缺失 | **改「部分实现」**：zcode-switch/凭证粘贴/批量导入已有；缺 `GET /api/accounts/export`、`POST /api/accounts/export-files`、`POST /api/accounts/import` 与 cc-switch 导入 |
+| G-16 | 账号用量窗口等「无」 | 描述过粗：并发/RPM、自动余额查询、自定义请求头/体已实现；真正缺的见 S-122..S-129 |
+| G-10 | 插件 collectors/bun/gallery/pack admin | 手机已有面更大（`ProviderPluginsSection` 50KB / `PluginStoreView` 50KB / `PluginsSourcesSheet` / `plugins-file-install`）；剩余见 N-16 + S-85..S-97 |
+| G-09 | 自动维护「需先确认边界」 | 已确认：独立 maintenance 子系统（6 类任务），HTTP API 齐全（`/api/maintenance`、`/records/{id}`、`/run/{id}`、`/warmup/config`、`/warmup/manual`） |
+| G-14 | 路由分组/etc | special panels 可纯 HTTP：`/api/models/compact-routes`、`/api/models/title-routes`、`/api/vision-compatibility` |
+
+### 6.7 更新后的分期建议
+
+- **P1 一期（原 5 项 + 新增 3 项 = 8 项）**：原 G-06 请求日志增强、G-13 路由回放/执行追踪、G-15 账号 limiter、G-22 设置-数据、G-17 账号导出导入（部分实现，补导出/导入）+ **G-20 系统提示词（M）** + **N-02 账号批量操作（M）** + **N-03 账号凭证查看/编辑（M）**。
+- **P2 二期（原 10 项 + 新增 16 项 = 26 项）**：原 G-01/02/03/04/10/11/14/16/19/20（G-20 已升 P1）+ 新 S-02/03/04/07/08/09 + N-01/04/07/08/09/10/11/12/13/16。
+- **P3 三期（原 10 项 + 新增 13 项）**：原 G-05/07/08/09/12/18/21/24/25 等 + 新 S-01/05/06/10/11/12/13/14 + N-05/06/14/15/17。
+- **合计**：原 25 项（G-23 关闭后 24 项）+ 新增 31 项 = **55 项有效差距**。
