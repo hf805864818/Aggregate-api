@@ -24,6 +24,7 @@ import {
   TonalIconButton,
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
+import { FingerprintBadge } from './models-fingerprint'
 
 const PAGE_SIZE = 50
 
@@ -264,20 +265,36 @@ export function ModelsView() {
         }}
       >
         <span>{t('共 {n} 个模型', { n: filteredModels.length })}</span>
-        <button
-          type='button'
-          style={{
-            border: 'none',
-            background: 'transparent',
-            color: 'var(--fc-primary)',
-            fontWeight: 600,
-            cursor: 'pointer',
-            padding: 0,
-          }}
-          onClick={() => store.openSheet({ kind: 'model-mappings' })}
-        >
-          {t('别名映射 ({n})', { n: manage?.mappings?.length || 0 })} →
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <button
+            type='button'
+            style={{
+              border: 'none',
+              background: 'transparent',
+              color: 'var(--fc-primary)',
+              fontWeight: 600,
+              cursor: 'pointer',
+              padding: 0,
+            }}
+            onClick={() => store.openSheet({ kind: 'model-fingerprint', models })}
+          >
+            {t('模型指纹')} →
+          </button>
+          <button
+            type='button'
+            style={{
+              border: 'none',
+              background: 'transparent',
+              color: 'var(--fc-primary)',
+              fontWeight: 600,
+              cursor: 'pointer',
+              padding: 0,
+            }}
+            onClick={() => store.openSheet({ kind: 'model-mappings' })}
+          >
+            {t('别名映射 ({n})', { n: manage?.mappings?.length || 0 })} →
+          </button>
+        </div>
       </div>
     </>
   )
@@ -347,9 +364,16 @@ export function ModelsView() {
                     >
                       {id}
                     </div>
-                    <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
-                      {providerDisplayName(m.provider, m.providerLabel)}
-                      {m.aliases?.length ? ` · ${t('别名')} ${m.aliases.join(', ')}` : ''}
+                    <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', marginTop: 2, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span>
+                        {providerDisplayName(m.provider, m.providerLabel)}
+                        {m.aliases?.length ? ` · ${t('别名')} ${m.aliases.join(', ')}` : ''}
+                      </span>
+                      <FingerprintBadge
+                        provider={m.provider || ''}
+                        modelId={id}
+                        onClick={() => store.openSheet({ kind: 'model-fingerprint', model: m, models })}
+                      />
                     </div>
                   </div>
                 </div>
@@ -401,6 +425,14 @@ export function ModelsView() {
                   >
                     <GlyphIcon name='copy' size={13} />
                     <span>{t('复制')}</span>
+                  </button>
+                  <button
+                    type='button'
+                    className='fc-btn is-sm is-pill'
+                    onClick={() => store.openSheet({ kind: 'model-fingerprint', model: m, models })}
+                  >
+                    <GlyphIcon name='shield' size={13} />
+                    <span>{t('指纹')}</span>
                   </button>
                   <button
                     type='button'

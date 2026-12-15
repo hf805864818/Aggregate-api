@@ -15,6 +15,7 @@ import { CheckinView } from './views/CheckinView'
 import { DashboardView } from './views/DashboardView'
 import { KeyEditorSheet, ModelMappingSheet, ModelTestSheet } from './views/ForwardingSheets'
 import { KeysView } from './views/KeysView'
+import { ModelFingerprintSheet } from './views/models-fingerprint'
 import { ModelsView } from './views/ModelsView'
 import { NavCustomizerSheet } from './views/NavCustomizerSheet'
 import { ProfileOnboardingView } from './views/ProfileOnboardingView'
@@ -63,6 +64,8 @@ function ActiveSheetHost() {
       )
     case 'model-test':
       return <ModelTestSheet model={sheet.model} onClose={close} />
+    case 'model-fingerprint':
+      return <ModelFingerprintSheet initialModel={sheet.model} models={sheet.models} onClose={close} />
     case 'model-mappings':
       return <ModelMappingSheet onClose={close} />
     case 'key-editor':

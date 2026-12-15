@@ -80,6 +80,7 @@ export type SheetState =
   // 供「全部启用中的账号将被禁用/删除」的兜底提醒判断存活账号（与桌面 confirmOperation 同口径）。
   | { kind: 'accounts-batch'; accounts: Account[]; allAccounts: Account[] }
   | { kind: 'model-test'; model: ManageModel }
+  | { kind: 'model-fingerprint'; model?: ManageModel; models?: ManageModel[] }
   | { kind: 'model-mappings' }
   | { kind: 'key-editor'; item?: GatewayKey }
   | { kind: 'requests' }
