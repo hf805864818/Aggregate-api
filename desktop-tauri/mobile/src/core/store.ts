@@ -79,6 +79,8 @@ export type SheetState =
   // 账号批量操作面板：accounts 是本次选中的账号；allAccounts 是当前已加载的账号列表，
   // 供「全部启用中的账号将被禁用/删除」的兜底提醒判断存活账号（与桌面 confirmOperation 同口径）。
   | { kind: 'accounts-batch'; accounts: Account[]; allAccounts: Account[] }
+  | { kind: 'accounts-groups' }
+  | { kind: 'accounts-group-settings'; provider: string; label?: string }
   // 账号导出 / 导入 / cc-switch 导入（设置 → 应用更新与数据安全）：单抽屉内分三段。
   | { kind: 'accounts-transfer' }
   | { kind: 'model-test'; model: ManageModel }

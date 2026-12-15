@@ -1,10 +1,11 @@
-﻿import { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   clearAccountRateLimits,
   deleteAccount,
   fetchAccount,
   fetchAccountUsage,
   fetchCustomProviders,
+  fetchUserAgentPresets,
   fetchUsageSnapshot,
   fetchProxyPool,
   promoteAccount,
@@ -29,13 +30,24 @@ import { accountTitle, isAccountBalancePaused, isAccountRateLimited } from './Ac
 import { MobileAccountCaptchaCard } from './MobileAccountCaptchaCard'
 import { MobileAccountCredentials } from './MobileAccountCredentials'
 import { LimiterSection } from './AccountLimiter'
+import { AccountProxySheet, accountProxySummary, proxyErrorText } from './accounts-proxy-form'
+import { accountProxySource, readProxyDraft, supportsProxyRotate } from '../core/accounts-proxy'
 import {
+  CODEX_SERVICE_TIER_OPTIONS,
+  accountUserAgentEditable,
+  buildForwardingPatch,
+  codexServiceTierLabel,
+  forwardingDraftOf,
+  isCodexProvider,
+  normalizeCodexServiceTier,
   normalizeUsageScheduleMode,
+  readUsageDraft,
+  readUsageChanges,
   usageQueryOf,
-  USAGE_QUERY_MAX_SECONDS,
-  USAGE_QUERY_MIN_SECONDS,
+  type CodexServiceTier,
   type UsageScheduleMode,
-} from '../../../ui-shared/usage-query-settings'
+} from '../core/accounts-settings'
+import { CUSTOM_PROTOCOL_OPTIONS } from '../core/preset-providers'
 import {
   formatExtraBodyDraft,
   headersRecordToRows,
@@ -102,6 +114,23 @@ export function AccountDetailSheet({
   const [providerExtraBodyText, setProviderExtraBodyText] = useState('')
   const [providerExtraBodyMode, setProviderExtraBodyMode] = useState<ExtraBodyMode>('default')
   const [providerPayloadOpen, setProviderPayloadOpen] = useState(false)
+  const initialForwarding = forwardingDraftOf(initialAccount)
+  const [allowRouteSkip, setAllowRouteSkip] = useState(initialForwarding.allowRouteSkip)
+  const [codexTier, setCodexTier] = useState<CodexServiceTier>(() =>
+    normalizeCodexServiceTier(initialAccount.codexServiceTier),
+  )
+  const [codexPickerOpen, setCodexPickerOpen] = useState(false)
+  const [userAgentInput, setUserAgentInput] = useState(initialForwarding.userAgent)
+  const [uaPresets, setUaPresets] = useState<Array<{ id: string; name: string; ua: string }>>([])
+  const [uaPickerOpen, setUaPickerOpen] = useState(false)
+  const [usageRetriesInput, setUsageRetriesInput] = useState(() => String(initialUsageQuery.retries))
+  const [usageTimeoutInput, setUsageTimeoutInput] = useState(() => String(initialUsageQuery.timeoutSeconds))
+  const [proxySheetOpen, setProxySheetOpen] = useState(false)
+  const [providerProtocol, setProviderProtocol] = useState('')
+  const [providerBaseUrl, setProviderBaseUrl] = useState('')
+  const [providerProtocolPickerOpen, setProviderProtocolPickerOpen] = useState(false)
+  const uaEditable = accountUserAgentEditable(account, store.getState().session?.accounts?.providers)
+  const codexAccount = isCodexProvider(account.provider)
   const [limiterSnapshot, setLimiterSnapshot] = useState<LimiterSnapshot>({})
   const [limiterDraft, setLimiterDraft] = useState<LimiterGroup[]>(() => groupsOf(initialAccount))
   const [limiterOpen, setLimiterOpen] = useState(false)
@@ -141,7 +170,16 @@ export function AccountDetailSheet({
         setUsageIntervalInput(sp.value)
         setUsageIntervalUnit(sp.unit)
         setUsageScheduleMode(normalizeUsageScheduleMode(uq.scheduleMode))
+        setUsageRetriesInput(String(uq.retries))
+        setUsageTimeoutInput(String(uq.timeoutSeconds))
+        const fwd = forwardingDraftOf(fresh)
+        setAllowRouteSkip(fwd.allowRouteSkip)
+        setCodexTier(normalizeCodexServiceTier(fwd.codexServiceTier))
+        setUserAgentInput(fwd.userAgent)
       })
+      .catch(() => {})
+    fetchUserAgentPresets(controller.signal)
+      .then(list => setUaPresets(list))
       .catch(() => {})
     fetchProxyPool(controller.signal)
       .then(pool => setProxies((pool.items || []).filter(p => p.enabled !== false)))
@@ -164,6 +202,8 @@ export function AccountDetailSheet({
           setProviderHeaders(rows)
           setProviderExtraBodyText(bodyText)
           setProviderExtraBodyMode(normalizeExtraBodyMode(hit.extraBodyMode))
+          setProviderProtocol(hit.protocol || 'chat_completions')
+          setProviderBaseUrl(hit.baseUrl || '')
           if (rows.length > 0 || bodyText.trim()) setProviderPayloadOpen(true)
         })
         .catch(() => {})
@@ -218,6 +258,12 @@ export function AccountDetailSheet({
         setUsageIntervalInput(sp.value)
         setUsageIntervalUnit(sp.unit)
         setUsageScheduleMode(normalizeUsageScheduleMode(uq.scheduleMode))
+        setUsageRetriesInput(String(uq.retries))
+        setUsageTimeoutInput(String(uq.timeoutSeconds))
+        const fwd = forwardingDraftOf(fresh)
+        setAllowRouteSkip(fwd.allowRouteSkip)
+        setCodexTier(normalizeCodexServiceTier(fwd.codexServiceTier))
+        setUserAgentInput(fwd.userAgent)
       }
       void store.refresh(true)
     } catch (err) {
@@ -286,6 +332,10 @@ export function AccountDetailSheet({
           ? (account.proxy.config?.proxyId || account.proxy.id || 'custom')
           : 'custom'
   const usageDisplay = usage ? usageDisplayOf(usage) : null
+  const sharedAccountCount = Math.max(
+    1,
+    (store.getState().session?.accounts?.accounts || []).filter(item => item.provider === account.provider).length,
+  )
   const usageColor = usageDisplay?.tone === 'danger'
     ? 'var(--fc-danger)'
     : usageDisplay?.tone === 'warning'
@@ -624,52 +674,42 @@ export function AccountDetailSheet({
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
           <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
-            出站网络代理
+            {t('出站网络代理')}
           </span>
           <PickerTrigger
-            valueLabel={
-              currentProxyId === 'system'
-                ? '系统代理'
-                : currentProxyId === 'direct'
-                  ? '直连'
-                  : proxies.find(p => p.id === currentProxyId)?.name
-                    || account.proxy?.label
-                    || (() => {
-                      const hit = proxies.find(p => p.id === currentProxyId)
-                      return hit ? `${hit.protocol}://${hit.host}:${hit.port}` : currentProxyId
-                    })()
-            }
+            valueLabel={accountProxySummary(account)}
             disabled={busyAction === 'proxy'}
-            onClick={() => setProxyPickerOpen(true)}
-            ariaLabel='出站网络代理'
+            onClick={() => setProxySheetOpen(true)}
+            ariaLabel={t('出站网络代理')}
           />
-          <PickerSheet
-            open={proxyPickerOpen}
-            title='出站网络代理'
-            value={currentProxyId}
-            options={[
-              { value: 'system', label: '系统代理' },
-              { value: 'direct', label: '直连' },
-              ...proxies.map<PickerOption>(p => ({
-                value: p.id,
-                label: p.name || `${p.protocol}://${p.host}:${p.port}`,
-                subtitle: p.name ? `${p.protocol}://${p.host}:${p.port}` : undefined,
-              })),
-            ]}
-            onSelect={val => {
-              const proxyPayload =
-                val === 'system'
-                  ? null
-                  : val === 'direct'
-                    ? { source: 'direct' }
-                    : { source: 'pool', proxyId: val }
-              void runAction('proxy', async () => {
-                await updateAccountPatch(account.id, { proxy: proxyPayload })
-                store.toast('已更新账号出站代理', 'success')
-              })
-            }}
-            onClose={() => setProxyPickerOpen(false)}
-          />
+          {account.proxy?.error ? (
+            <div style={{ fontSize: 11.5, color: 'var(--fc-danger)', lineHeight: 1.45 }}>
+              {t('当前代理不可用：{error}（不会自动改为直连）', { error: account.proxy.error })}
+            </div>
+          ) : null}
+          {proxySheetOpen ? (
+            <AccountProxySheet
+              account={account}
+              allowRotate={supportsProxyRotate(
+                customProvider,
+                account.baseUrl || undefined,
+                accountProxySource(account),
+              )}
+              onClose={() => setProxySheetOpen(false)}
+              onSave={async draft => {
+                const parsed = readProxyDraft(draft)
+                if (!parsed.ok) {
+                  store.toast(proxyErrorText(parsed.error), 'danger')
+                  return
+                }
+                await runAction('proxy', async () => {
+                  await updateAccountPatch(account.id, { proxy: parsed.value })
+                  store.toast('已更新账号出站代理', 'success')
+                })
+                setProxySheetOpen(false)
+              }}
+            />
+          ) : null}
         </div>
       </CommonCard>
 
@@ -775,6 +815,128 @@ export function AccountDetailSheet({
       </CommonCard>
 
       <CommonCard>
+        <div>
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('转发行为')}</div>
+          <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
+            {t('仅作用于当前账号的转发容错与请求标识')}
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('失败后允许换号')}</div>
+            <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
+              {t('关闭后，该账号转发失败时返回本次错误，不再顺延其他账号。禁用、无凭证和限制器等保护仍生效。')}
+            </div>
+          </div>
+          <CommonSwitch
+            checked={allowRouteSkip}
+            disabled={Boolean(busyAction)}
+            onChange={setAllowRouteSkip}
+          />
+        </div>
+        {codexAccount ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+              {t('Codex 推理速度档位')}
+            </span>
+            <PickerTrigger
+              valueLabel={t(codexServiceTierLabel(codexTier))}
+              disabled={Boolean(busyAction)}
+              onClick={() => setCodexPickerOpen(true)}
+              ariaLabel={t('Codex 推理速度档位')}
+            />
+            <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
+              {t('覆盖该账号的转发速度与切号默认档位（Fast 约 2×、Ultrafast 约 6× 消耗）。')}
+            </div>
+            <PickerSheet
+              open={codexPickerOpen}
+              title={t('Codex 推理速度档位')}
+              options={CODEX_SERVICE_TIER_OPTIONS.map(option => ({
+                value: option.value,
+                label: t(option.label),
+              }))}
+              value={codexTier}
+              onSelect={value => {
+                setCodexTier(normalizeCodexServiceTier(value))
+                setCodexPickerOpen(false)
+              }}
+              onClose={() => setCodexPickerOpen(false)}
+            />
+          </div>
+        ) : null}
+        {uaEditable ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+              {t('请求标识')} · User-Agent
+            </span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                type='text'
+                className='fc-input fc-mono'
+                value={userAgentInput}
+                disabled={Boolean(busyAction)}
+                placeholder={t('留空使用提供商默认值')}
+                onChange={e => setUserAgentInput(e.target.value)}
+              />
+              <button
+                type='button'
+                className='fc-btn is-sm is-pill'
+                disabled={!uaPresets.length || Boolean(busyAction)}
+                onClick={() => setUaPickerOpen(true)}
+              >
+                {uaPresets.find(item => item.ua === userAgentInput.trim())?.name || t('预置')}
+              </button>
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
+              {t('用于当前账号的对话、余额查询、模型拉取、模型测试、签到及凭证刷新等上游请求。留空使用提供商默认值；可选预置或直接填写。')}
+            </div>
+            <PickerSheet
+              open={uaPickerOpen}
+              title={t('选择预置客户端')}
+              searchable
+              options={uaPresets.map(item => ({ value: item.ua, label: item.name, subtitle: item.ua }))}
+              value={userAgentInput.trim()}
+              onSelect={ua => {
+                setUserAgentInput(ua)
+                setUaPickerOpen(false)
+              }}
+              onClose={() => setUaPickerOpen(false)}
+            />
+          </div>
+        ) : (
+          <div className='fc-inner-block' style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+            {t('该提供商使用固定客户端请求标识，暂不支持自定义 User-Agent。')}
+          </div>
+        )}
+        <button
+          type='button'
+          className='fc-btn is-primary'
+          disabled={Boolean(busyAction)}
+          onClick={() => {
+            const patch = buildForwardingPatch(
+              account,
+              {
+                allowRouteSkip,
+                codexServiceTier: codexTier,
+                userAgent: userAgentInput,
+              },
+              { uaEditable },
+            )
+            if (!Object.keys(patch).length) {
+              store.toast(t('转发行为没有改动'), 'info')
+              return
+            }
+            void runAction('forwarding', async () => {
+              await updateAccountPatch(account.id, patch)
+              store.toast(t('已更新转发行为'), 'success')
+            })
+          }}
+        >
+          {busyAction === 'forwarding' ? t('保存中…') : t('保存转发行为')}
+        </button>
+      </CommonCard>
+
+      <CommonCard>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
           <div>
             <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('自动余额查询')}</div>
@@ -861,38 +1023,69 @@ export function AccountDetailSheet({
           </>
         ) : null}
 
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+              {t('整轮查询时限（秒）')}
+            </span>
+            <input
+              type='number'
+              min={15}
+              max={180}
+              step={1}
+              className='fc-input'
+              value={usageTimeoutInput}
+              onChange={e => setUsageTimeoutInput(e.target.value)}
+            />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+              {t('失败重试次数')}
+            </span>
+            <input
+              type='number'
+              min={0}
+              max={10}
+              step={1}
+              className='fc-input'
+              value={usageRetriesInput}
+              onChange={e => setUsageRetriesInput(e.target.value)}
+            />
+          </div>
+        </div>
+        <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
+          {t('整轮查询时限默认 60 秒，包含重试等待；失败重试只重试临时故障，凭证错误不重试。')}
+        </div>
+
         <button
           type='button'
           className='fc-btn is-primary'
           disabled={Boolean(busyAction)}
           onClick={() => {
-            const current = usageQueryOf(account)
-            const rawNum = Number(usageIntervalInput)
-            const seconds = usageAutoEnabled
-              ? Math.round(rawNum * USAGE_UNIT_SECONDS[usageIntervalUnit])
-              : current.interval
-            if (usageAutoEnabled) {
-              if (!Number.isFinite(rawNum) || rawNum <= 0) {
-                store.toast(t('请填写查询间隔'), 'danger')
-                return
-              }
-              if (seconds < USAGE_QUERY_MIN_SECONDS || seconds > USAGE_QUERY_MAX_SECONDS) {
-                store.toast(t('查询间隔必须是 {min} 秒 ~ 24 小时', { min: USAGE_QUERY_MIN_SECONDS }), 'danger')
-                return
-              }
+            const draft = {
+              enabled: usageAutoEnabled,
+              intervalInput: usageIntervalInput,
+              unit: usageIntervalUnit,
+              retriesInput: usageRetriesInput,
+              timeoutInput: usageTimeoutInput,
+              scheduleMode: usageScheduleMode,
+            }
+            const parsed = readUsageDraft(draft)
+            if (parsed.error) {
+              store.toast(t(parsed.error, { max: 10, min: 30 }), 'danger')
+              return
+            }
+            const changes = readUsageChanges(account, draft)
+            if (!changes) {
+              store.toast(t('查询设置没有改动'), 'info')
+              return
+            }
+            if ('error' in changes) {
+              store.toast(t(changes.error, { max: 10, min: 30 }), 'danger')
+              return
             }
             void runAction('usageQuery', async () => {
-              await updateAccountPatch(account.id, {
-                usageQuery: {
-                  enabled: usageAutoEnabled,
-                  interval: seconds,
-                  retries: current.retries,
-                  timeoutSeconds: current.timeoutSeconds,
-                  scheduleMode: usageAutoEnabled
-                    ? usageScheduleMode
-                    : normalizeUsageScheduleMode(current.scheduleMode),
-                },
-              })
+              await updateAccountPatch(account.id, changes.patch)
               store.toast(t('已更新自动查询设置'), 'success')
             })
           }}
@@ -903,6 +1096,98 @@ export function AccountDetailSheet({
 
       {customProvider?.id ? (
         <CommonCard>
+          <div>
+            <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('连接设置（提供商共享）')}</div>
+            <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
+              {t('「{name}」名下 {count} 个账号共用这些连接设置。修改协议或 Base URL 可能中断正在进行的请求。', {
+                name: customProvider.name || customProvider.id,
+                count: sharedAccountCount,
+              })}
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+              {t('默认协议')}
+            </span>
+            <PickerTrigger
+              valueLabel={
+                CUSTOM_PROTOCOL_OPTIONS.find(item => item.value === providerProtocol)?.label
+                || providerProtocol
+                || 'OpenAI - Chat Completions'
+              }
+              disabled={Boolean(busyAction)}
+              onClick={() => setProviderProtocolPickerOpen(true)}
+              ariaLabel={t('默认协议')}
+            />
+            <PickerSheet
+              open={providerProtocolPickerOpen}
+              title={t('默认协议')}
+              options={CUSTOM_PROTOCOL_OPTIONS.map(item => ({ value: item.value, label: item.label }))}
+              value={providerProtocol || 'chat_completions'}
+              onSelect={value => {
+                setProviderProtocol(value)
+                setProviderProtocolPickerOpen(false)
+              }}
+              onClose={() => setProviderProtocolPickerOpen(false)}
+            />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>Base URL</span>
+            <input
+              type='url'
+              className='fc-input fc-mono'
+              value={providerBaseUrl}
+              disabled={Boolean(busyAction)}
+              onChange={e => setProviderBaseUrl(e.target.value)}
+              placeholder='https://api.example.com/v1'
+            />
+          </div>
+          <button
+            type='button'
+            className='fc-btn is-tonal'
+            disabled={Boolean(busyAction)}
+            onClick={() => {
+              const nextBase = providerBaseUrl.trim()
+              const nextProtocol = providerProtocol || 'chat_completions'
+              if (!nextBase) {
+                store.toast(t('请填写 Base URL'), 'danger')
+                return
+              }
+              if (
+                nextBase === (customProvider.baseUrl || '')
+                && nextProtocol === (customProvider.protocol || 'chat_completions')
+              ) {
+                store.toast(t('连接设置没有改动'), 'info')
+                return
+              }
+              const confirmed = typeof window !== 'undefined' && typeof window.confirm === 'function'
+                ? window.confirm(
+                  t('保存提供商共用配置？「{name}」名下 {count} 个账号共用这些连接设置。修改协议或 Base URL 可能中断正在进行的请求。', {
+                    name: customProvider.name || customProvider.id || '',
+                    count: sharedAccountCount,
+                  }),
+                )
+                : true
+              if (!confirmed) return
+              const providerId = customProvider.id || ''
+              void runAction('providerConnection', async () => {
+                const saved = await updateCustomProvider({
+                  id: providerId,
+                  protocol: nextProtocol,
+                  baseUrl: nextBase,
+                })
+                if (saved.provider) {
+                  setCustomProvider(saved.provider)
+                  setProviderProtocol(saved.provider.protocol || nextProtocol)
+                  setProviderBaseUrl(saved.provider.baseUrl || nextBase)
+                }
+                store.toast(t('已保存提供商连接设置'), 'success')
+              })
+            }}
+          >
+            {busyAction === 'providerConnection' ? t('保存中…') : t('保存连接设置')}
+          </button>
+
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
             <div>
               <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('自定义请求头与请求体')}</div>

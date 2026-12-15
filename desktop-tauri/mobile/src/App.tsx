@@ -7,6 +7,7 @@ import { ProfileHintBanner } from './ui/ProfileHintBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
 import { AccountsBatchSheet } from './views/AccountsBatchSheet'
+import { AccountsGroupSettingsSheet, AccountsGroupsSheet } from './views/accounts-groups'
 import { AccountsTransferSheet } from './views/accounts-transfer-sheet'
 import { AddAccountSheet } from './views/CheckinAndAddSheets'
 import { AccountsView } from './views/AccountsView'
@@ -62,6 +63,16 @@ function ActiveSheetHost() {
         <AccountsBatchSheet
           accounts={sheet.accounts}
           allAccounts={sheet.allAccounts}
+          onClose={close}
+        />
+      )
+    case 'accounts-groups':
+      return <AccountsGroupsSheet onClose={close} />
+    case 'accounts-group-settings':
+      return (
+        <AccountsGroupSettingsSheet
+          provider={sheet.provider}
+          label={sheet.label}
           onClose={close}
         />
       )

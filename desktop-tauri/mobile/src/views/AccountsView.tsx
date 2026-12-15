@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import {
+  fetchAccountSorting,
   fetchAccounts,
   fetchCustomProviders,
+  fetchProviderGroups,
   fetchUsageSnapshot,
   queryAccounts,
   refreshExpiringAccounts,
@@ -12,6 +14,19 @@ import {
   type AccountStatusFilter,
   type UsageRow,
 } from '../core/api'
+import {
+  ALL_GROUP_FILTER,
+  COLLAPSED_STORAGE_KEY,
+  UNGROUPED_FILTER,
+  groupAccountsForView,
+  groupProviderCounts,
+  normalizeGroupFilter,
+  parseCollapsedProviders,
+  providerGroupColorHex,
+  toggleCollapsedProvider,
+  type AccountSorting,
+  type ProviderGroupsSettings,
+} from '../core/accounts-groups'
 import { formatRelativeTime, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
 import { limiterBadgeOf, type LimiterSnapshot } from '../core/account-limiter'
@@ -96,6 +111,16 @@ export function AccountsView() {
   const [loadingMore, setLoadingMore] = useState(false)
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [providerGroups, setProviderGroups] = useState<ProviderGroupsSettings>({ groups: [], assignments: {} })
+  const [sorting, setSorting] = useState<AccountSorting | null>(null)
+  const [groupFilter, setGroupFilter] = useState<string>(ALL_GROUP_FILTER)
+  const [collapsed, setCollapsed] = useState<string[]>(() => {
+    try {
+      return parseCollapsedProviders(window.localStorage.getItem(COLLAPSED_STORAGE_KEY))
+    } catch {
+      return []
+    }
+  })
   const longPressTimer = useRef<number | null>(null)
   const longPressStart = useRef<{ x: number; y: number } | null>(null)
   const longPressFired = useRef(false)
@@ -133,12 +158,21 @@ export function AccountsView() {
     const id = serverIdentity()
     if (!server?.base) return
     try {
-      const [qRes, customRes] = await Promise.all([
+      const [qRes, customRes, groupRes, sortingRes] = await Promise.all([
         queryAccounts(queryPayload(0), signal).catch(() => null),
         fetchCustomProviders(signal).catch(() => null),
+        fetchProviderGroups(signal).catch(() => null),
+        fetchAccountSorting(signal).catch(() => null),
       ])
       const baseRes = qRes?.accounts ? null : await fetchAccounts(signal).catch(() => null)
       if (serverIdentity() !== id) return
+      if (groupRes) {
+        setProviderGroups({
+          groups: Array.isArray(groupRes.groups) ? groupRes.groups : [],
+          assignments: groupRes.assignments && typeof groupRes.assignments === 'object' ? groupRes.assignments : {},
+        })
+      }
+      if (sortingRes) setSorting(sortingRes)
       if (qRes?.providers) syncProviderLabels(qRes.providers)
       if (baseRes?.providers) syncProviderLabels(baseRes.providers)
       if (session?.accounts?.providers) syncProviderLabels(session.accounts.providers)
@@ -285,16 +319,51 @@ export function AccountsView() {
     })
   }, [accounts, counts, keyword, filters, limiterSnapshot])
 
-  const grouped = useMemo(() => {
-    const map = new Map<string, Account[]>()
-    for (const acc of filtered) {
-      const key = (acc.provider || 'other').toLowerCase()
-      const list = map.get(key) || []
-      list.push(acc)
-      map.set(key, list)
+  const grouped = useMemo(
+    () => groupAccountsForView(filtered, { sorting, groups: providerGroups, groupFilter }),
+    [filtered, sorting, providerGroups, groupFilter],
+  )
+
+  useEffect(() => {
+    const normalized = normalizeGroupFilter(groupFilter, providerGroups)
+    if (normalized !== groupFilter) setGroupFilter(normalized)
+  }, [providerGroups, groupFilter])
+
+  const groupFilterChips = useMemo(() => {
+    if (!providerGroups.groups.length) return []
+    const providerIds = new Set<string>()
+    for (const acc of accounts) providerIds.add(acc.provider || 'workbuddy')
+    for (const g of groups) {
+      const gid = g.id || g.provider
+      if (gid) providerIds.add(gid)
     }
-    return Array.from(map.entries())
-  }, [filtered])
+    const counts = groupProviderCounts(providerGroups, [...providerIds])
+    const chips: Array<{ id: string; label: string; count: number; color?: string }> = [
+      { id: ALL_GROUP_FILTER, label: t('全部分组'), count: counts[ALL_GROUP_FILTER] || 0 },
+      ...providerGroups.groups.map(group => ({
+        id: group.id,
+        label: group.name,
+        count: counts[group.id] || 0,
+        color: providerGroupColorHex(group.color),
+      })),
+    ]
+    if ((counts[UNGROUPED_FILTER] || 0) > 0) {
+      chips.push({ id: UNGROUPED_FILTER, label: t('未分组'), count: counts[UNGROUPED_FILTER] || 0 })
+    }
+    return chips
+  }, [providerGroups, accounts, groups])
+
+  const toggleCollapsed = (provider: string) => {
+    setCollapsed(previous => {
+      const next = toggleCollapsedProvider(previous, provider)
+      try {
+        window.localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        /* 存储不可用时仅在本次会话生效 */
+      }
+      return next
+    })
+  }
 
   const selectedAccounts = useMemo(
     () => accounts.filter(acc => selectedIds.has(acc.id)),
@@ -465,6 +534,41 @@ export function AccountsView() {
         onChange={setKeyword}
         placeholder={t('搜索账号名称、邮箱或提供商…')}
       />
+      <div className='fc-filter-bar'>
+        <button
+          type='button'
+          className='fc-filter-pill'
+          onClick={() => store.openSheet({ kind: 'accounts-groups' })}
+        >
+          <GlyphIcon name='sliders' size={14} />
+          <span>{t('分组与排序')}</span>
+        </button>
+        {groupFilterChips.map(chip => {
+          const active = groupFilter === chip.id
+          return (
+            <button
+              key={chip.id}
+              type='button'
+              className={`fc-filter-pill ${active ? 'is-active' : ''}`}
+              onClick={() => setGroupFilter(chip.id)}
+            >
+              {chip.color ? (
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 999,
+                    background: chip.color,
+                    display: 'inline-block',
+                  }}
+                />
+              ) : null}
+              <span>{chip.label}</span>
+              <span style={{ opacity: 0.72 }}>{chip.count}</span>
+            </button>
+          )
+        })}
+      </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
         <div className='fc-filter-bar' style={{ flex: 1, minWidth: 0 }}>
           {QUICK_FILTERS.map(opt => {
@@ -573,22 +677,85 @@ export function AccountsView() {
           }
         />
       ) : (
-        grouped.map(([provider, list]) => (
+        grouped.map(section => {
+          const provider = section.provider
+          const list = section.accounts
+          const isCollapsed = collapsed.includes(provider)
+          const groupMeta = section.group
+          return (
           <div
             key={provider}
             style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
           >
             <SectionHeader
-              title={providerDisplayName(provider)}
+              title={
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  {groupMeta ? (
+                    <span
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: 999,
+                        flex: 'none',
+                        background: providerGroupColorHex(groupMeta.color),
+                      }}
+                    />
+                  ) : null}
+                  <span>{providerDisplayName(provider)}</span>
+                  {groupMeta ? (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: 'var(--fc-text-tertiary)',
+                        padding: '1px 6px',
+                        borderRadius: 999,
+                        background: 'var(--fc-card)',
+                        border: '1px solid var(--fc-line)',
+                      }}
+                    >
+                      {groupMeta.name}
+                    </span>
+                  ) : null}
+                </span>
+              }
               trailing={
-                <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
-                  {hasMore && (groupMatchedMap.get(provider) ?? 0) > list.length
-                    ? t('{shown} / {total} 个', { shown: list.length, total: groupMatchedMap.get(provider) ?? list.length })
-                    : t('{n} 个', { n: list.length })}
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
+                    {hasMore && (groupMatchedMap.get(provider) ?? 0) > list.length
+                      ? t('{shown} / {total} 个', { shown: list.length, total: groupMatchedMap.get(provider) ?? list.length })
+                      : t('{n} 个', { n: list.length })}
+                  </span>
+                  <button
+                    type='button'
+                    className='fc-tonal-icon-btn'
+                    style={{ width: 28, height: 28, background: 'var(--fc-card)' }}
+                    aria-label={t('分组设置')}
+                    title={t('分组设置')}
+                    onClick={() =>
+                      store.openSheet({
+                        kind: 'accounts-group-settings',
+                        provider,
+                        label: providerDisplayName(provider),
+                      })
+                    }
+                  >
+                    <GlyphIcon name='sliders' size={14} />
+                  </button>
+                  <button
+                    type='button'
+                    className='fc-tonal-icon-btn'
+                    style={{ width: 28, height: 28, background: 'var(--fc-card)' }}
+                    aria-label={isCollapsed ? t('展开分组') : t('折叠分组')}
+                    title={isCollapsed ? t('展开分组') : t('折叠分组')}
+                    onClick={() => toggleCollapsed(provider)}
+                  >
+                    <GlyphIcon name={isCollapsed ? 'chevron-right' : 'chevron-down'} size={15} />
+                  </button>
                 </span>
               }
             />
-            {list.map(acc => {
+            {!isCollapsed && list.map(acc => {
               const title = accountTitle(acc)
               const enabled = acc.enabled !== false
               const selected = selectedIds.has(acc.id)
@@ -724,7 +891,8 @@ export function AccountsView() {
               )
             })}
           </div>
-        ))
+          )
+        })
       )}
 
       {hasMore ? (

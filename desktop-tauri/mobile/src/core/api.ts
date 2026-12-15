@@ -10,6 +10,11 @@ import type {
   RevealCredentialsResponse,
 } from './account-credentials'
 import type {
+  AccountSortRule,
+  AccountSorting,
+  ProviderGroupsSettings,
+} from './accounts-groups'
+import type {
   LimiterGroup,
   LimiterRule,
   LimiterSnapshot,
@@ -30,6 +35,7 @@ export type ProviderSummary = {
   category?: 'agent' | 'web'
   source?: 'builtin' | 'plugin'
   loginAvailable?: boolean
+  userAgentOverridable?: boolean
 }
 
 export type RateLimitInfo = {
@@ -79,14 +85,34 @@ export type Account = {
     source?: string
     id?: string
     label?: string
+    error?: string
     protocol?: string
     host?: string
     port?: number | null
     config?: {
       source?: string
       proxyId?: string
+      proxyIds?: string[]
+      all?: boolean
+      listenerUid?: string
+      protocol?: string
+      host?: string
+      port?: number
+      username?: string
+      password?: string
+      nonDirect?: boolean
     } | null
   } | null
+  /** 失败后是否允许换号（默认 true）。 */
+  allowRouteSkip?: boolean
+  /** Codex 推理速度档位覆盖：'' 跟随默认 / default / priority / ultrafast。 */
+  codexServiceTier?: string
+  /** 账号级 User-Agent 覆盖（空串 = 使用提供商默认）。 */
+  userAgent?: string
+  /** 服务端声明该账号的提供商是否允许覆盖 User-Agent。 */
+  userAgentOverridable?: boolean
+  /** 自定义账号的 Base URL 覆盖。 */
+  baseUrl?: string | null
   maxConcurrent?: number
   maxRpm?: number
   rpmWaitSeconds?: number
@@ -221,6 +247,10 @@ export function updateAccountPatch(
     maxConcurrent?: number
     maxRpm?: number
     rpmWaitSeconds?: number
+    allowRouteSkip?: boolean
+    codexServiceTier?: string
+    userAgent?: string
+    checkinEnabled?: boolean
     usageQuery?: UsageQuerySettings
     apiKey?: string | null
     noAuth?: boolean
@@ -618,6 +648,16 @@ export function createAccountDirect(input: {
   authFileB64?: string
   authFileName?: string
   bundlePassword?: string
+  proxy?: unknown
+  enabled?: boolean
+  allowRouteSkip?: boolean
+  maxConcurrent?: number
+  maxRpm?: number
+  rpmWaitSeconds?: number
+  userAgent?: string
+  usageQuery?: UsageQuerySettings
+  limiterGroups?: LimiterGroup[]
+  balanceQuery?: Record<string, string>
 }): Promise<{
   account?: { id?: string; provider?: string }
   warning?: string
@@ -850,12 +890,24 @@ export function createCustomProvider(payload: {
   urlSuffix?: string
   presetKey?: string
   headers?: Record<string, string>
+  extraBody?: Record<string, unknown>
+  extraBodyMode?: 'default' | 'override'
   anthropicToolType?: string
   clientEmulation?: string
   balanceScheme?: string
   apiKey?: string
   noAuth?: boolean
   accountName?: string
+  proxy?: unknown
+  enabled?: boolean
+  allowRouteSkip?: boolean
+  maxConcurrent?: number
+  maxRpm?: number
+  rpmWaitSeconds?: number
+  userAgent?: string
+  usageQuery?: UsageQuerySettings
+  limiterGroups?: LimiterGroup[]
+  balanceQuery?: Record<string, string>
   models?: Array<{ id: string; enabled?: boolean; reasoning?: string; protocol?: string }>
 }): Promise<{ provider?: CustomProviderRecord; account?: Account }> {
   return apiCall<{ provider?: CustomProviderRecord; account?: Account }>('/api/custom-providers', {
@@ -869,6 +921,16 @@ export function addCustomProviderAccount(payload: {
   name?: string
   apiKey?: string
   noAuth?: boolean
+  proxy?: unknown
+  enabled?: boolean
+  allowRouteSkip?: boolean
+  maxConcurrent?: number
+  maxRpm?: number
+  rpmWaitSeconds?: number
+  userAgent?: string
+  usageQuery?: UsageQuerySettings
+  limiterGroups?: LimiterGroup[]
+  balanceQuery?: Record<string, string>
 }): Promise<{ account?: Account }> {
   return apiCall<{ account?: Account }>('/api/accounts', {
     method: 'POST',
@@ -1199,10 +1261,140 @@ export type ProxyPoolItem = {
   protocol: string
   host: string
   port: number | null
+  resolveError?: string | null
+  listenerUid?: string | null
+  lastTest?: { success?: boolean; ip?: string; durationMs?: number; error?: string; at?: number } | null
 }
 
 export function fetchProxyPool(signal?: AbortSignal): Promise<{ items?: ProxyPoolItem[] }> {
   return apiCall('/api/proxies/pool', { signal })
+}
+
+export type ProxyPoolResponse = {
+  items?: ProxyPoolItem[]
+  clash?: {
+    available?: boolean
+    error?: string | null
+    dir?: string
+    options?: Array<{
+      uid?: string
+      name?: string
+      port?: number
+      enabled?: boolean
+      profileActive?: boolean
+    }>
+  } | null
+}
+
+export type SystemProxyResponse = {
+  proxy?: {
+    source?: string
+    protocol?: string
+    host?: string
+    port?: number
+    username?: string
+    password?: string
+  } | null
+}
+
+export type ProxyTestResult = {
+  success?: boolean
+  status?: number | string | null
+  ip?: string
+  durationMs?: number
+  error?: string
+  proxy?: unknown
+  items?: ProxyPoolItem[]
+  saveError?: string
+}
+
+export function fetchProxyPoolWithClash(signal?: AbortSignal): Promise<ProxyPoolResponse> {
+  return apiCall<ProxyPoolResponse>('/api/proxies/pool', { signal })
+}
+
+export function fetchSystemProxy(): Promise<SystemProxyResponse> {
+  return apiCall<SystemProxyResponse>('/api/proxies/system')
+}
+
+export function testProxy(payload: { proxy?: unknown; id?: string }): Promise<ProxyTestResult> {
+  return apiCall<ProxyTestResult>('/api/proxies/test', { method: 'POST', body: payload })
+}
+
+export function testProxyPoolItem(id: string): Promise<ProxyTestResult> {
+  return apiCall<ProxyTestResult>('/api/proxies/pool/test', { method: 'POST', body: { id } })
+}
+
+/* ─── 账号自定义分组与排序（N-01） ───────────────────────── */
+
+export function fetchProviderGroups(signal?: AbortSignal): Promise<ProviderGroupsSettings> {
+  return apiCall<ProviderGroupsSettings>('/api/accounts/provider-groups', { signal })
+}
+
+export function saveProviderGroups(settings: ProviderGroupsSettings): Promise<ProviderGroupsSettings> {
+  return apiCall<ProviderGroupsSettings>('/api/accounts/provider-groups', {
+    method: 'PUT',
+    body: settings,
+  })
+}
+
+export function fetchAccountSorting(signal?: AbortSignal): Promise<AccountSorting> {
+  return apiCall<AccountSorting>('/api/accounts/sorting', { signal })
+}
+
+export function saveAccountSorting(payload: {
+  provider: string
+  rules: AccountSortRule[] | null
+  onlyIfUnset?: boolean
+}): Promise<AccountSorting> {
+  return apiCall<AccountSorting>('/api/accounts/sorting', { method: 'PUT', body: payload })
+}
+
+export function reorderAccounts(queue: string[]): Promise<unknown> {
+  return apiCall('/api/accounts/reorder', { method: 'POST', body: { queue } })
+}
+
+/* ─── 从其他工具导入（cc-switch，N-08） ───────────────────── */
+
+export type CcSwitchImportProvider = {
+  id: string | number
+  appType?: string
+  name?: string
+  protocol?: string
+  baseUrl?: string
+  apiKey?: string
+  models?: unknown[]
+  modelMappings?: Array<{ alias?: string; target?: string }>
+  importable?: boolean
+  reason?: string
+  notes?: string
+}
+
+export type CcSwitchImportScan = {
+  available?: boolean
+  reason?: string
+  path?: string
+  total?: number
+  providers?: CcSwitchImportProvider[]
+}
+
+export function fetchCcSwitchImport(signal?: AbortSignal): Promise<CcSwitchImportScan> {
+  return apiCall<CcSwitchImportScan>('/api/import/cc-switch', { signal })
+}
+
+/** 客户端识别内置清单（仅取 User-Agent 预置，供账号设置 UA 选择器使用）。 */
+export function fetchUserAgentPresets(signal?: AbortSignal): Promise<Array<{ id: string; name: string; ua: string }>> {
+  return apiCall<{ builtins?: Array<{ id?: unknown; name?: unknown; ua?: unknown }> }>('/api/client-identification', {
+    signal,
+  }).then(view => {
+    const list: Array<{ id: string; name: string; ua: string }> = []
+    for (const item of view?.builtins || []) {
+      const id = typeof item.id === 'string' ? item.id : ''
+      const name = typeof item.name === 'string' ? item.name : ''
+      const ua = typeof item.ua === 'string' ? item.ua.trim() : ''
+      if (id && name && ua) list.push({ id, name, ua })
+    }
+    return list
+  })
 }
 
 export type GatewayConfig = {
@@ -1235,6 +1427,9 @@ export type CustomProviderSummary = {
   urlSuffix?: string
   presetKey?: string
   enabled?: boolean
+  clientEmulation?: string
+  userAgentOverridable?: boolean
+  balanceScheme?: string
   headers?: Record<string, string>
   extraBody?: Record<string, unknown>
   extraBodyMode?: 'default' | 'override' | string
@@ -1248,6 +1443,10 @@ export function fetchCustomProviders(signal?: AbortSignal): Promise<{ providers?
 
 export function updateCustomProvider(patch: {
   id: string
+  name?: string
+  protocol?: string
+  baseUrl?: string
+  clientEmulation?: string
   headers?: Record<string, string>
   extraBody?: Record<string, unknown>
   extraBodyMode?: 'default' | 'override'
