@@ -27,6 +27,7 @@ import {
   RequestsSheet,
   ServersSheet,
 } from './views/SettingsSheets'
+import { ClientIdentificationSheet } from './views/ClientIdentificationSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PluginStoreView } from './views/PluginStoreView'
@@ -64,6 +65,8 @@ function ActiveSheetHost() {
       return <ForwardingConfigSheet onClose={close} />
     case 'usage-schedule':
       return <UsageScheduleSheet onClose={close} />
+    case 'client-identification':
+      return <ClientIdentificationSheet onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':

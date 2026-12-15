@@ -1387,6 +1387,8 @@
   "网关跨域访问设置已刷新": "Configurações de CORS do gateway atualizadas",
   "网关跨域访问（CORS）": "Acesso de outra origem ao gateway (CORS)",
   "网关面（/v1/*）默认不应答浏览器跨源请求：页面直连会被预检拦下，只报「无法连接 API」。注意来源是 * —— 未配「网关 Key」时任何网页都能借本机网关打上游，故默认关闭；只给自己用的话，让页面与网关同源（本地反代 /v1）更稳妥。面板接口（/api/*）不受影响。": "A API do gateway (/v1/*) não responde por padrão a requisições de outra origem feitas por navegador: a conexão direta da página é barrada no preflight e só mostra “não foi possível conectar à API”. Atenção: a origem é * — sem uma “Chave do gateway” configurada, qualquer página pode usar o gateway local para atingir o upstream; por isso o padrão é desativado. Se for só para você, é mais seguro deixar a página e o gateway na mesma origem (proxy reverso local em /v1). A API do painel (/api/*) não é afetada.",
+  "按每条请求的软件标识识别客户端": "Identifica clientes pela assinatura de software de cada requisição",
+  "关闭网络访问后，其他设备（包括这台手机）将无法连接网关；网关所在机器的本机访问不受影响。": "Após desativar o acesso pela rede, outros dispositivos (incluindo este celular) não poderão mais se conectar ao gateway; o acesso local na máquina do gateway não é afetado.",
   "网络访问": "Acesso pela rede",
   "网页工具调用": "Chamada de ferramentas Web",
   "网页工具调用设置已保存": "Configurações de ferramentas Web salvas",

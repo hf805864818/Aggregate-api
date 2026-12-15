@@ -91,6 +91,8 @@ export type SheetState =
   // 插件商店是整屏覆盖层（列表 → 详情两级），不是底部抽屉：这里只登记「开没开」，
   // 列表与详情的选中态留在这个组件内部，按 esc/返回逐级退出。
   | { kind: 'plugin-store' }
+  // 客户端识别（设置 → 网关）：底部抽屉里再叠编辑抽屉，两级都走本组件。
+  | { kind: 'client-identification' }
   | null
 
 export type ToastItem = {

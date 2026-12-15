@@ -1386,6 +1386,8 @@
   "网关跨域访问设置已刷新": "Gateway CORS settings refreshed",
   "网关跨域访问（CORS）": "Gateway CORS",
   "网关面（/v1/*）默认不应答浏览器跨源请求：页面直连会被预检拦下，只报「无法连接 API」。注意来源是 * —— 未配「网关 Key」时任何网页都能借本机网关打上游，故默认关闭；只给自己用的话，让页面与网关同源（本地反代 /v1）更稳妥。面板接口（/api/*）不受影响。": "The gateway endpoints (/v1/*) do not answer browser cross-origin requests by default: a page connecting directly is stopped by the preflight and only reports \"cannot connect to the API\". Note that the allowed origin is * — with no gateway key configured, any web page could use this machine's gateway to hit upstreams, which is why the default is off; if you only use it yourself, serving the page from the same origin as the gateway (a local reverse proxy for /v1) is safer. The panel API (/api/*) is unaffected.",
+  "按每条请求的软件标识识别客户端": "Identify clients by the software signature of each request",
+  "关闭网络访问后，其他设备（包括这台手机）将无法连接网关；网关所在机器的本机访问不受影响。": "After network access is turned off, other devices (including this phone) can no longer connect to the gateway; local access on the gateway machine is unaffected.",
   "网络访问": "Network access",
   "网页工具调用": "Web tool calling",
   "网页工具调用设置已保存": "Web tool calling settings saved",
