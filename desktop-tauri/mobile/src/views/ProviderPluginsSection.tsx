@@ -282,6 +282,8 @@ export function ProviderPluginsSection({
    * 是等一等还是点「立即刷新」。0 表示从来没成功刷过。
    */
   const [catalogCheckedAt, setCatalogCheckedAt] = useState(0)
+  /** Magpie 脚本目录的上次失败原因（空串 = 没失败 / 还没拉过）。空态用它区分「拉取失败」。 */
+  const [magpieError, setMagpieError] = useState('')
   /** 空列表的 8 秒自动重试跑过没有（只自动重试一次，别变成轮询）。 */
   const [emptyRetryDone, setEmptyRetryDone] = useState(false)
   /** 8 秒等待窗口内：界面显示「正在从官方目录拉取…」。 */
@@ -335,6 +337,7 @@ export function ProviderPluginsSection({
       if (signal?.aborted) return
       setItems(snapshot.plugins)
       setCatalogCheckedAt(snapshot.lastCheckedAt)
+      setMagpieError(snapshot.scriptCatalogError)
     } catch (error) {
       if (isAbort(error)) return
       // 目录级失败不带动作前缀：这里本来就没有「安装哪个插件」这回事，
@@ -365,6 +368,17 @@ export function ProviderPluginsSection({
       )
       if (result.errors.length > 0) {
         store.toast(t('刷新目录失败：{reason}', { reason: result.errors[0] }), 'danger')
+      }
+      if (result.magpie) {
+        if (result.magpie.error) {
+          store.toast(t('Magpie 目录刷新失败：{reason}', { reason: result.magpie.error }), 'danger')
+        } else {
+          store.toast(t('Magpie 目录已刷新'), 'success')
+        }
+      } else {
+        // 那条接口整体失败（旧网关没有它 / 网络断了）：不打断主流程，但要让用户知道
+        // Magpie 桶这次没刷，空态的「拉取失败，点重试」才有出处。
+        store.toast(t('Magpie 目录刷新失败，可稍后重试'), 'info')
       }
     } catch (error) {
       if (isAbort(error)) return
@@ -775,19 +789,38 @@ export function ProviderPluginsSection({
     // 目录里有东西、只是当前这一格没有：给这一格自己的空态，并留一个「看全部」出口。
     if (visibleItems.length === 0) {
       const copy = filterEmptyCopy(sourceFilter)
+      // Magpie 桶的三态：正在拉取 / 拉取失败（可重试）/ 真的还没有条目。
+      // 失败与否只有 `scripts.catalog.marketError` 知道，`load` 时带进了 `magpieError`。
+      const isMagpie = sourceFilter === 'magpie'
+      const magpieCopy = refreshing
+        ? t('正在拉取 Magpie 目录…')
+        : magpieError
+          ? t('Magpie 目录拉取失败，点重试')
+          : copy.description
       return (
         <EmptyBlock
           icon='cube'
           title={copy.title}
-          description={copy.description || undefined}
+          description={isMagpie ? magpieCopy || undefined : copy.description || undefined}
           action={
-            <button
-              type='button'
-              className='fc-btn is-tonal is-sm is-pill'
-              onClick={() => changeSourceFilter('all')}
-            >
-              {t('查看全部 {count}', { count: sourceCounts.all })}
-            </button>
+            isMagpie && !locked ? (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                disabled={refreshing}
+                onClick={() => void refreshCatalog()}
+              >
+                {refreshing ? t('刷新中…') : t('重试')}
+              </button>
+            ) : (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={() => changeSourceFilter('all')}
+              >
+                {t('查看全部 {count}', { count: sourceCounts.all })}
+              </button>
+            )
           }
         />
       )

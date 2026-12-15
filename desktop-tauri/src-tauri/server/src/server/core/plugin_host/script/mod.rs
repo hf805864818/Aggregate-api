@@ -47,6 +47,20 @@ pub fn refresh_catalog() -> serde_json::Value {
     catalog::wake(true);
     catalog::status()
 }
+
+/// 启动时后台预热脚本生态目录（与 provider 侧 `catalog::spawn` 同一待遇）。
+///
+/// 为什么需要：全新安装（零脚本包）时 `script::start` 在注册表空清单处提前返回，
+/// 目录的拉取只剩两个触发点 —— 第一次商店读取（`ensure_loaded`）与 6 小时一次的
+/// 定时任务。内嵌网关（iOS / Android staticlib）上若第一次拉取失败，退避期内
+/// 界面只能看到空的 Magpie 桶且没有「我们试过」的痕迹。启动时先拉一轮：
+/// `wake(false)` 尊重缓存 TTL 与失败冷却，已在途 / 已新鲜时是空操作。
+pub fn warm_catalog_on_boot() {
+    if !crate::server::config::scheduled_settings().magpie_plugin_check.enabled {
+        return;
+    }
+    catalog::wake(false);
+}
 pub(super) use trace::{
     find as capture_for_trace, note_upstream_request_id as note_upstream_request_id_for_trace,
     register as register_trace,

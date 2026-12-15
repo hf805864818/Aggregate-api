@@ -894,6 +894,8 @@ const PLUGINS_PATH = '/api/plugins'
 const PROGRESS_PATH = '/api/plugins/progress'
 /** 目录「立即刷新」（写接口，服务端会真的出网拉三路目录）。 */
 const CATALOG_REFRESH_PATH = '/api/plugins/catalog/refresh'
+/** Magpie 脚本目录「立即刷新」（`script/catalog` 的 status 信封，桌面 Magpie 栏刷新按钮同源）。 */
+const SCRIPT_CATALOG_REFRESH_PATH = '/api/plugins/scripts/catalog/refresh'
 
 /**
  * `icons=url` 让服务端把内联 `data:image/...` 换成站内静态链接
@@ -911,23 +913,12 @@ export type ProviderCatalogSnapshot = {
   lastCheckedAt: number
   /** 服务端此刻是否正在跑一轮目录刷新（后台排期或别人的手动触发）。 */
   checking: boolean
+  /** Magpie 脚本目录的上次失败原因（空串 = 没失败过或还没拉过）。 */
+  scriptCatalogError: string
 }
 
-/**
- * 从 `scope=store` 的两层目录里取「上次刷新」与「正在刷新」。
- *
- * `catalog.checkedAt` 是官网目录上次成功的时间，社区那份在同一位置。两个取较大值：
- * 只要有一层拉成功过，空列表上就该显示一个「我们确实试过」的时间，而不是一片空白。
- */
-function readCatalogMeta(storeRaw: unknown): { lastCheckedAt: number; checking: boolean } {
-  const store = isObject(storeRaw) ? storeRaw : {}
-  const catalog = isObject(store.catalog) ? store.catalog : {}
-  const community = isObject(store.communityWasmCatalog) ? store.communityWasmCatalog : {}
-  return {
-    lastCheckedAt: Math.max(count(catalog.checkedAt), count(community.checkedAt)),
-    checking: flag(catalog.checking) || flag(community.checking),
-  }
-}
+export { readCatalogMeta, readScriptCatalogStatus } from './script-catalog-meta'
+import { readCatalogMeta, readScriptCatalogStatus } from './script-catalog-meta'
 
 /**
  * 读目录 + 已装清单，合并成一张列表，外加目录自己的刷新状态。
@@ -956,10 +947,12 @@ export type ProviderCatalogRefresh = {
   /** 刷过的自定义源个数（0 表示没配置自定义源）。 */
   sources: number
   errors: string[]
+  /** Magpie 脚本目录刷新后的状态；那条接口整体失败时为 null。 */
+  magpie: { refreshing: boolean; checkedAt: number; error: string } | null
 }
 
 /**
- * 立刻让网关把三路目录拉一轮（`POST /api/plugins/catalog/refresh`）。
+ * 立刻让网关把三路目录 + Magpie 脚本目录各拉一轮。
  *
  * ── 为什么手机端非要这一发 ──────────────────────────────────
  * 官方 / 社区目录是网关**运行时**拉取后缓存的，不是编进安装包的；而
@@ -967,18 +960,31 @@ export type ProviderCatalogRefresh = {
  * 「刚装好、后台那一轮还没跑完」时，界面自己重拉多少次都还是空 —— 必须有一个
  * 明确要求网关去拉的写动作。写身份由服务端判（管理员会话 / `role=admin` Key），
  * 这里不重复实现第二套判据。
+ *
+ * ── Magpie 层为什么单独一发 ─────────────────────────────────
+ * `/api/plugins/catalog/refresh` 只管 wasm 提供商目录；Magpie 脚本目录
+ * （`script::catalog`）是另一套缓存，刷新入口是 `POST /api/plugins/scripts/catalog/refresh`
+ * （桌面「Magpie 插件」栏刷新按钮同源）。两发并行（`allSettled`）：Magpie 层失败
+ * 不影响主目录的计数上报，失败原因带回去给空态的「拉取失败，点重试」。
  */
 export async function refreshProviderCatalog(signal?: AbortSignal): Promise<ProviderCatalogRefresh> {
-  const payload = await apiCall<unknown>(CATALOG_REFRESH_PATH, { method: 'POST', body: {}, signal })
+  const [mainResult, scriptResult] = await Promise.allSettled([
+    apiCall<unknown>(CATALOG_REFRESH_PATH, { method: 'POST', body: {}, signal }),
+    apiCall<unknown>(SCRIPT_CATALOG_REFRESH_PATH, { method: 'POST', body: {}, signal }),
+  ])
+  if (mainResult.status === 'rejected') throw mainResult.reason
+  const payload = mainResult.value
   const container = isObject(payload) ? payload : {}
   const errors = Array.isArray(container.errors)
     ? container.errors.map(entry => text(entry)).filter(Boolean)
     : []
+  const magpie = scriptResult.status === 'fulfilled' ? readScriptCatalogStatus(scriptResult.value) : null
   return {
     official: count(container.official),
     community: count(container.community),
     sources: count(container.sources),
     errors,
+    magpie,
   }
 }
 
