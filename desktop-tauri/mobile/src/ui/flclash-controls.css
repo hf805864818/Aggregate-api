@@ -283,6 +283,23 @@
   animation: fcSlideUp 240ms var(--fc-ease-out);
 }
 
+/* A2A-KEYBOARD-OVERLAP-FIX：Keyboard.resize='body' 只压缩 body 高度，而
+   .fc-sheet-backdrop 是 fixed inset:0（相对 WebView 全屏）、面板贴视口底。
+   键盘弹起时面板底部（footer 的「登录并添加」按钮、最后几个输入框）会落在
+   键盘下面。键盘高度由 mobile/src/core/store.ts 的键盘状态机写入 CSS 变量
+   --fc-keyboard-height，这里把面板整体抬到键盘上方，并同步压缩最大高度，
+   让 header 保持可见、fc-sheet-body 在内部滚动，footer 始终可点。
+   命中面：所有走 BottomSheet 的抽屉（添加账号 / Key 编辑 / 签到计划 /
+   转发 / 设置等共用样式），一处修复全量生效。 */
+.keyboard-open .fc-sheet-panel {
+  max-height: calc(88dvh - var(--fc-keyboard-height, 0px));
+  margin-bottom: var(--fc-keyboard-height, 0px);
+}
+
+.keyboard-open .fc-sheet-footer {
+  padding-bottom: 10px;
+}
+
 .fc-sheet-handle-bar {
   flex: none;
   padding: 10px 0 4px;

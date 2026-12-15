@@ -1047,6 +1047,21 @@ if (typeof window !== 'undefined') {
     document.documentElement.classList.toggle('dock-prehide', hide)
   }
 
+  // A2A-KEYBOARD-OVERLAP-FIX：把键盘实际高度写进 CSS 变量 --fc-keyboard-height，
+  // 供 flclash-controls.css 的 .keyboard-open .fc-sheet-panel 抬升 bottom-sheet 用。
+  // 两条来源：① visualViewport 收缩量（键盘压缩视口的 WebView）；
+  // ② body 压缩量（capacitor.config.ts plugins.Keyboard.resize: 'body' 时
+  //    Capacitor 只缩 body、视口不变，visualViewport 看不出键盘高度）。
+  const updateKeyboardHeight = () => {
+    const vv = window.visualViewport
+    let kb = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0
+    if (kb <= 0) {
+      const bodyH = document.body?.clientHeight ?? 0
+      kb = Math.max(0, document.documentElement.clientHeight - bodyH)
+    }
+    document.documentElement.style.setProperty('--fc-keyboard-height', `${Math.round(kb)}px`)
+  }
+
   const setKeyboardOpen = (open: boolean) => {
     if (blurTimer) {
       clearTimeout(blurTimer)
@@ -1054,6 +1069,11 @@ if (typeof window !== 'undefined') {
     }
     if (!open) setDockPrehide(false)
     document.documentElement.classList.toggle('keyboard-open', open)
+    if (open) {
+      updateKeyboardHeight()
+    } else {
+      document.documentElement.style.setProperty('--fc-keyboard-height', '0px')
+    }
   }
 
   document.addEventListener(
@@ -1106,6 +1126,7 @@ if (typeof window !== 'undefined') {
   })
 
   const checkHeightResize = () => {
+    updateKeyboardHeight()
     const h = window.visualViewport?.height ?? window.innerHeight
     if (!nativeKeyboardOpen && !isTextInput(document.activeElement) && h > maxViewportHeight) {
       maxViewportHeight = h
