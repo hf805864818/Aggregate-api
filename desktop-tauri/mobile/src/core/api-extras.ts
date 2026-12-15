@@ -246,18 +246,94 @@ export type RequestRow = {
   firstResponseMs?: number | null
   isStream?: boolean | null
   attempts?: number
+  internalRetries?: number
   error?: string | null
   promptTokens?: number
   completionTokens?: number
   totalTokens?: number
   cacheReadTokens?: number
   cacheCreationTokens?: number
+  cacheCreation1hTokens?: number
   costUsd?: number | null
+  costPriced?: boolean
   priceSource?: 'custom' | 'provider_wildcard' | 'model_wildcard' | 'official' | 'same_as' | null
+  credit?: number | null
   client?: string
   clientLabel?: string
+  clientIp?: string
+  apiKeyId?: string
   apiKeyName?: string
-  attemptDetails?: Array<{ provider?: string; status?: number; error?: string }>
+  apiKeySource?: string
+  origin?: string
+  deviceId?: string
+  deviceName?: string
+  phase?: string
+  phaseStartedAt?: number | null
+  phaseElapsedMs?: number | null
+  isTest?: boolean
+  detailsLoaded?: boolean
+  hasRoute?: boolean
+  route?: unknown
+  downstreamRequestId?: string
+  upstreamRequestId?: string
+  clientReasoning?: string
+  upstreamReasoning?: string
+  reasoningTokens?: number
+  decodeTokens?: number | null
+  decodeMs?: number | null
+  decodeStatus?: string
+  hasSensitiveHits?: boolean
+  sensitiveHitCount?: number
+  hasPrivacyHits?: boolean
+  privacyHitCount?: number
+  privacyAction?: string
+  hasClientEvidence?: boolean
+  clientUserAgent?: string
+  sensitiveHits?: Array<{ word?: string; count?: number }>
+  privacyHits?: Array<{ kind?: string; count?: number; action?: string; restored?: number }>
+  attemptDetails?: RequestAttemptDetail[]
+  localDirect?: Record<string, unknown>
+}
+
+export type RequestAttemptDetail = {
+  provider?: string
+  providerLabel?: string
+  account?: string
+  accountId?: string
+  candidateId?: string
+  memberId?: string
+  model?: string
+  reasoning?: string
+  reason?: string
+  stickyHit?: boolean
+  startedAt?: number | null
+  responseAt?: number | null
+  finishedAt?: number | null
+  status?: number | string | null
+  error?: string | null
+  retries?: Array<{ reason?: string; status?: number | null; delayMs?: number }>
+  notice?: string | null
+  bodyBytes?: number | null
+  errorPolicy?: unknown
+  parallelBatch?: string
+  parallelOutcome?: string
+  proxyMode?: string
+  proxyLabel?: string
+  proxyAddr?: string
+}
+
+export type RequestSummary = {
+  total?: number
+  completed?: number
+  ok?: number
+  failed?: number
+  running?: number
+  stream?: number
+  nonStream?: number
+  retried?: number
+  sensitive?: number
+  privacy?: number
+  costUsd?: number | null
 }
 
 export type RequestPage = {
@@ -265,11 +341,17 @@ export type RequestPage = {
   total?: number
   matched?: number
   running?: number
+  summary?: RequestSummary | null
+  requestLogEnabled?: boolean
+  currency?: 'usd' | 'cny'
+  exchangeRate?: number
 }
 
 export type RequestFilterOptions = {
   models?: string[]
   providers?: Array<{ id?: string; label?: string }>
+  clients?: Array<{ value?: string; label?: string }>
+  apiKeys?: Array<{ value?: string; label?: string }>
 }
 
 export function fetchRequestFilters(signal?: AbortSignal): Promise<RequestFilterOptions> {
@@ -281,24 +363,54 @@ export function fetchRequests(
     offset?: number
     limit?: number
     status?: 'ok' | 'error' | 'running'
+    stream?: 'stream' | 'non_stream'
+    event?: 'retry' | 'sensitive' | 'privacy'
+    origin?: 'gateway' | 'local_direct'
     model?: string
     provider?: string
+    client?: string
+    clientIp?: string
+    apiKey?: string
     start?: number
     end?: number
+    startDate?: string
+    endDate?: string
+    productionOnly?: boolean
+    completedOnly?: boolean
+    summary?: '0' | 'facets' | 'full'
   },
   signal?: AbortSignal,
 ): Promise<RequestPage> {
   const query = new URLSearchParams()
   query.set('limit', String(params.limit || 50))
   query.set('view', 'list')
-  query.set('summary', '0')
+  query.set('summary', params.summary || 'facets')
   if (params.offset) query.set('offset', String(params.offset))
   if (params.status) query.set('status', params.status)
+  if (params.stream) query.set('stream', params.stream)
+  if (params.event) query.set('event', params.event)
+  if (params.origin) query.set('origin', params.origin)
   if (params.model) query.set('model', params.model)
   if (params.provider) query.set('provider', params.provider)
+  if (params.client !== undefined) query.set('client', params.client)
+  if (params.clientIp) query.set('clientIp', params.clientIp)
+  if (params.apiKey) query.set('apiKey', params.apiKey)
   if (params.start) query.set('start', String(params.start))
   if (params.end) query.set('end', String(params.end))
+  if (params.startDate) query.set('startDate', params.startDate)
+  if (params.endDate) query.set('endDate', params.endDate)
+  if (params.productionOnly) query.set('productionOnly', '1')
+  if (params.completedOnly) query.set('completedOnly', '1')
   return apiCall<RequestPage>(`/api/stats/requests?${query.toString()}`, { signal })
+}
+
+/** 以 buildRequestListParams 产出的查询串直接拉取列表（与清理预览共用筛选口径）。 */
+export function fetchRequestsQuery(
+  query: URLSearchParams | string,
+  signal?: AbortSignal,
+): Promise<RequestPage> {
+  const qs = typeof query === 'string' ? query : query.toString()
+  return apiCall<RequestPage>(`/api/stats/requests${qs ? `?${qs}` : ''}`, { signal })
 }
 
 export function fetchRequestDetail(
@@ -314,6 +426,90 @@ export function fetchRequestDetail(
 
 export function clearRequests(mode: 'raw' | 'all' = 'all'): Promise<unknown> {
   return apiCall(`/api/stats/requests?mode=${mode}`, { method: 'DELETE' })
+}
+
+export type RequestClearPreview = {
+  all?: number
+  raw?: number
+  downstreamRaw?: number | null
+  upstreamRaw?: number | null
+  reportDays?: number
+  reportTokens?: number
+  creditRows?: number
+  dbBytes?: number
+  vacuumRunning?: boolean
+}
+
+export type RequestRawBodies = {
+  id?: string
+  requestBody?: string
+  responseBody?: string
+  truncated?: boolean
+  remoteLocalOnly?: boolean
+  remoteClientPreview?: boolean
+  message?: string
+  [key: string]: unknown
+}
+
+export type DebugTrafficPayload = {
+  id?: string
+  ts?: number
+  url?: string
+  provider?: string
+  requestHeaders?: unknown
+  requestBody?: unknown
+  status?: number | null
+  responseHeaders?: unknown
+  responseBody?: unknown
+  truncated?: boolean
+}
+
+/** GET /api/stats/requests/raw?id=&rowId= —— 下游请求/响应正文。 */
+export function fetchRequestRaw(
+  params: { id: string; rowId?: number; clientDeviceId?: string },
+  signal?: AbortSignal,
+): Promise<RequestRawBodies> {
+  const query = new URLSearchParams()
+  query.set('id', params.id)
+  if (params.rowId) query.set('rowId', String(params.rowId))
+  if (params.clientDeviceId) query.set('clientDeviceId', params.clientDeviceId)
+  return apiCall<RequestRawBodies>(`/api/stats/requests/raw?${query.toString()}`, { signal, quiet: true })
+}
+
+/** GET /api/debug/traffic?id= —— 上游原始报文（头/体/状态，凭据字段服务端已脱敏）。 */
+export function fetchDebugTraffic(id: string, signal?: AbortSignal): Promise<DebugTrafficPayload> {
+  const query = new URLSearchParams()
+  query.set('id', id)
+  return apiCall<DebugTrafficPayload>(`/api/debug/traffic?${query.toString()}`, { signal, quiet: true })
+}
+
+/** GET /api/stats/requests/clear-preview —— 清理弹窗预览统计（与 DELETE 共用筛选口径）。 */
+export function fetchClearPreview(
+  params: URLSearchParams | string,
+  signal?: AbortSignal,
+): Promise<RequestClearPreview> {
+  const query = typeof params === 'string' ? params : params.toString()
+  return apiCall<RequestClearPreview>(`/api/stats/requests/clear-preview${query ? `?${query}` : ''}`, { signal })
+}
+
+/** DELETE /api/stats/requests?<flags + filter|all=1> —— 按清理弹窗选择执行清理。 */
+export function clearRequestsWithQuery(query: string): Promise<{
+  success?: boolean
+  mode?: string
+  deleted?: number
+  raw?: number
+  downstreamRaw?: number
+  upstreamRaw?: number
+  reportsCleared?: boolean
+}> {
+  return apiCall(`/api/stats/requests${query ? `?${query}` : ''}`, { method: 'DELETE' })
+}
+
+/** POST /api/stats/requests/terminate?id= —— 手动终止一条在途请求。 */
+export function terminateRequest(id: string): Promise<{ success?: boolean; terminated?: boolean }> {
+  const query = new URLSearchParams()
+  query.set('id', id)
+  return apiCall(`/api/stats/requests/terminate?${query.toString()}`, { method: 'POST', body: {} })
 }
 
 export type LogEntry = {

@@ -14,6 +14,12 @@ import type {
   LimiterRule,
   LimiterSnapshot,
 } from './account-limiter'
+import type {
+  FingerprintAnalyzeResponse,
+  FingerprintChallenge,
+  FingerprintRefreshResponse,
+  FingerprintStatusResponse,
+} from './models-fingerprint'
 
 /* ─── 会话与账号 ─────────────────────────────────────────── */
 
@@ -921,6 +927,10 @@ export type ModelTestResponse = {
   reasoning?: string
   images?: ModelTestImage[]
   error?: string
+  ttfb_ms?: number | null
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number }
 }
 
@@ -930,8 +940,13 @@ export function testModelOnline(
     model: string
     account_id?: string
     prompt?: string
+    system_prompt?: string
+    reasoning?: string
+    stream?: boolean
     size?: string
     images?: string[]
+    timeout_secs?: number
+    test_id?: string
     protocol?:
       | 'chat_completions'
       | 'responses'
@@ -947,6 +962,36 @@ export function testModelOnline(
   signal?: AbortSignal,
 ): Promise<ModelTestResponse> {
   return apiCall<ModelTestResponse>('/api/models/test', { method: 'POST', body: payload, signal })
+}
+
+/* ─── 模型指纹（G-12；参考库状态 / 刷新 / 探针生成 / 本地评分） ─── */
+
+export function fetchFingerprintStatus(signal?: AbortSignal): Promise<FingerprintStatusResponse> {
+  return apiCall<FingerprintStatusResponse>('/api/models/fingerprint/status', { signal })
+}
+
+export function refreshFingerprintBank(): Promise<FingerprintRefreshResponse> {
+  return apiCall<FingerprintRefreshResponse>('/api/models/fingerprint/refresh', { method: 'POST' })
+}
+
+export function generateFingerprintChallenges(payload: {
+  count: number
+  used_lengths?: number[]
+}): Promise<{ challenges?: FingerprintChallenge[] }> {
+  return apiCall<{ challenges?: FingerprintChallenge[] }>('/api/models/fingerprint/challenges', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function analyzeFingerprint(payload: {
+  outputs: Array<{ text: string; expected_count: number }>
+  reference_model?: string | null
+}): Promise<FingerprintAnalyzeResponse> {
+  return apiCall<FingerprintAnalyzeResponse>('/api/models/fingerprint/analyze', {
+    method: 'POST',
+    body: payload,
+  })
 }
 
 /* ─── 路由与候选队列 ─────────────────────────────────────── */

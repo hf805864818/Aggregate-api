@@ -1,6 +1,20 @@
 import { apiCall } from './client'
+import type { TraceRow } from './routing-exec'
 import type { ErrorPolicyView, ErrorSettings } from '../../../ui-shared/routing-errors-types'
 import type { ParallelPolicyView, ParallelSettings } from '../../../ui-shared/routing-parallel-types'
+
+export type {
+  ExecAccount,
+  ExecCarrier,
+  ExecSegment,
+  ExecTiming,
+  RouteConfigSnapshot,
+  TraceAttempt,
+  TraceCandidate,
+  TraceRouteDecision,
+  TraceRouteEntry,
+  TraceRow,
+} from './routing-exec'
 
 export type {
   CooldownMode,
@@ -107,4 +121,70 @@ export function saveRoutingParallel(settings: ParallelSettings, revision: string
     method: 'PUT',
     body: { settings, revision },
   })
+}
+
+/* ─── 请求回放 / 执行追踪（G-13） ─────────────────────────── */
+
+export type RoutingReplayQuery = {
+  model?: string
+  offset?: number
+  limit?: number
+  status?: 'error' | 'sticky' | string
+  includeCount?: boolean
+}
+
+export type RoutingReplayPage = {
+  entries?: TraceRow[]
+  matched?: number
+  offset?: number
+  limit?: number
+  available?: boolean
+}
+
+export function fetchRoutingReplays(
+  params: RoutingReplayQuery = {},
+  signal?: AbortSignal,
+): Promise<RoutingReplayPage> {
+  const query = new URLSearchParams()
+  if (params.model?.trim()) query.set('model', params.model.trim())
+  if (params.offset) query.set('offset', String(params.offset))
+  query.set('limit', String(params.limit || 30))
+  if (params.status && params.status !== 'all') query.set('status', params.status)
+  if (params.includeCount === false) query.set('includeCount', '0')
+  return apiCall<RoutingReplayPage>(`/api/routing/replays?${query.toString()}`, { signal })
+}
+
+export type RoutingTraceQuery = {
+  model?: string
+  search?: string
+  status?: 'error' | 'ok' | 'running' | 'switched' | 'sticky' | string
+  offset?: number
+  limit?: number
+  start?: number
+  end?: number
+}
+
+export function fetchRoutingTrace(
+  params: RoutingTraceQuery = {},
+  signal?: AbortSignal,
+): Promise<RoutingReplayPage> {
+  const query = new URLSearchParams()
+  if (params.model?.trim()) query.set('model', params.model.trim())
+  if (params.search?.trim()) query.set('search', params.search.trim())
+  if (params.status && params.status !== 'all') query.set('status', params.status)
+  if (params.offset) query.set('offset', String(params.offset))
+  query.set('limit', String(params.limit || 30))
+  if (params.start != null) query.set('start', String(params.start))
+  if (params.end != null) query.set('end', String(params.end))
+  return apiCall<RoutingReplayPage>(`/api/routing/trace?${query.toString()}`, { signal })
+}
+
+export function fetchRoutingTraceRequest(
+  params: { id: string; ts?: number },
+  signal?: AbortSignal,
+): Promise<TraceRow> {
+  const query = new URLSearchParams()
+  query.set('id', params.id)
+  if (params.ts != null) query.set('ts', String(params.ts))
+  return apiCall<TraceRow>(`/api/routing/trace/request?${query.toString()}`, { signal })
 }
