@@ -100,7 +100,7 @@ const DOMAIN_RULES = [
   { domain: 'checkin', files: ['checkin.ts', 'zcode.ts', 'api-checkin.ts', 'api-zcode.ts', 'zcode-plans.ts', 'zcode-claim-verification.js', 'claim-verification.ts', 'MobileClaimVerificationNotice.tsx', 'CheckinPage.tsx', 'ZcodeCaptchaPanel.tsx'], prefixes: ['checkin-', 'Checkin'] },
   { domain: 'tasks', files: ['tasks-panel.tsx', 'TasksPage.tsx', 'maintenance.ts', 'scheduled-jobs-page.tsx', 'ScheduledView.tsx', 'ScheduledTaskForm.tsx', 'MobileTaskCaptchaNotice.tsx', 'api-task-plugins.ts'], prefixes: ['maintenance-', 'task-'] },
   { domain: 'logs', files: ['logs.ts', 'LogsPage.tsx'], prefixes: ['logs-'] },
-  { domain: 'requests', files: ['RequestsPage.tsx', 'requests-page.tsx', 'requests-page-state.ts', 'request-summary-bar.tsx', 'request-timing-waterfall.tsx', 'request-detail.tsx', 'request-raw-panes.tsx', 'request-hover.tsx', 'request-clear-modal.tsx', 'conversation-preview.js', 'source-filters.tsx', 'request-cells.tsx', 'request-phase.ts', 'request-vision-detail.tsx'] },
+  { domain: 'requests', files: ['RequestsPage.tsx', 'RequestsSheet.tsx', 'requests-page.tsx', 'requests-page-state.ts', 'request-enhance.ts', 'request-summary-bar.tsx', 'request-timing-waterfall.tsx', 'request-detail.tsx', 'request-raw-panes.tsx', 'request-hover.tsx', 'request-clear-modal.tsx', 'conversation-preview.js', 'source-filters.tsx', 'request-cells.tsx', 'request-phase.ts', 'request-vision-detail.tsx'] },
   { domain: 'tables', files: ['table-columns.js', 'mobile-columns.js', 'table-col-settings.tsx', 'table-shell.tsx'] },
   { domain: 'port', files: ['port-panel.tsx'] },
   // 提供商插件页（一级菜单）：整页文案都在这一个文件里，量不大（三十来条），
