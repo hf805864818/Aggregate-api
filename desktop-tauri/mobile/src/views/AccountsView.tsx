@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   fetchAccounts,
   fetchCustomProviders,
@@ -74,7 +74,7 @@ export function accountTitle(acc: Account): string {
 }
 
 export function AccountsView() {
-  const { server, session, revision, navTabs } = useStore()
+  const { server, session, revision, navTabs, sheet } = useStore()
   const [accounts, setAccounts] = useState<Account[]>(() => session?.accounts?.accounts || [])
   const [counts, setCounts] = useState<AccountQueryCounts | null>(null)
   const [groups, setGroups] = useState<AccountQueryGroup[]>([])
@@ -92,6 +92,30 @@ export function AccountsView() {
   const [refreshingTokens, setRefreshingTokens] = useState(false)
   const [matchedTotal, setMatchedTotal] = useState<number | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [selectionMode, setSelectionMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const longPressTimer = useRef<number | null>(null)
+  const longPressStart = useRef<{ x: number; y: number } | null>(null)
+  const longPressFired = useRef(false)
+  const prevSheetKind = useRef<string | null>(null)
+
+  // 批量操作面板关闭后退出多选并清空选择（成功完成 / 用户取消都一致）。
+  useEffect(() => {
+    const prev = prevSheetKind.current
+    const next = sheet?.kind ?? null
+    prevSheetKind.current = next
+    if (prev === 'accounts-batch' && next !== 'accounts-batch') {
+      setSelectionMode(false)
+      setSelectedIds(new Set())
+    }
+  }, [sheet])
+
+  useEffect(
+    () => () => {
+      if (longPressTimer.current !== null) window.clearTimeout(longPressTimer.current)
+    },
+    [],
+  )
 
   const queryPayload = (offset: number) => ({
     q: keyword.trim() || undefined,
@@ -267,6 +291,93 @@ export function AccountsView() {
     return Array.from(map.entries())
   }, [filtered])
 
+  const selectedAccounts = useMemo(
+    () => accounts.filter(acc => selectedIds.has(acc.id)),
+    [accounts, selectedIds],
+  )
+  const filteredIdSet = useMemo(() => new Set(filtered.map(acc => acc.id)), [filtered])
+  const hiddenSelectedCount = useMemo(
+    () => selectedAccounts.filter(acc => !filteredIdSet.has(acc.id)).length,
+    [selectedAccounts, filteredIdSet],
+  )
+  const allFilteredSelected = filtered.length > 0 && filtered.every(acc => selectedIds.has(acc.id))
+
+  const clearLongPress = () => {
+    if (longPressTimer.current !== null) {
+      window.clearTimeout(longPressTimer.current)
+      longPressTimer.current = null
+    }
+    longPressStart.current = null
+  }
+
+  const enterSelection = (initialId?: string) => {
+    clearLongPress()
+    setSelectionMode(true)
+    setSelectedIds(initialId ? new Set([initialId]) : new Set())
+  }
+
+  const exitSelection = () => {
+    clearLongPress()
+    setSelectionMode(false)
+    setSelectedIds(new Set())
+  }
+
+  const toggleSelected = (id: string) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const selectAllFiltered = () => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      for (const acc of filtered) next.add(acc.id)
+      return next
+    })
+  }
+
+  const clearSelection = () => setSelectedIds(new Set())
+
+  const openBatchSheet = () => {
+    if (!selectedAccounts.length) return
+    store.openSheet({ kind: 'accounts-batch', accounts: selectedAccounts, allAccounts: accounts })
+  }
+
+  const onCardPointerDown = (event: ReactPointerEvent, acc: Account) => {
+    if (selectionMode) return
+    const target = event.target as HTMLElement | null
+    if (target?.closest('button, a, input, select, textarea')) return
+    clearLongPress()
+    longPressFired.current = false
+    longPressStart.current = { x: event.clientX, y: event.clientY }
+    longPressTimer.current = window.setTimeout(() => {
+      longPressTimer.current = null
+      longPressFired.current = true
+      enterSelection(acc.id)
+    }, 480)
+  }
+
+  const onCardPointerMove = (event: ReactPointerEvent) => {
+    if (!longPressStart.current) return
+    if (
+      Math.hypot(event.clientX - longPressStart.current.x, event.clientY - longPressStart.current.y) > 10
+    ) {
+      clearLongPress()
+    }
+  }
+
+  const onCardClick = (acc: Account) => {
+    if (longPressFired.current) {
+      longPressFired.current = false
+      return
+    }
+    if (selectionMode) toggleSelected(acc.id)
+    else store.openSheet({ kind: 'account-detail', account: acc })
+  }
+
   const handleToggle = async (acc: Account, next: boolean) => {
     setBusyId(acc.id)
     setAccounts(prev => prev.map(item => (item.id === acc.id ? { ...item, enabled: next } : item)))
@@ -311,7 +422,38 @@ export function AccountsView() {
   }, [groups])
   const hasMore = matchedTotal !== null && accounts.length < matchedTotal
 
-  const stickyHeader = (
+  const stickyHeader = selectionMode ? (
+    <div className='fc-batch-select-head'>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <span className='fc-batch-select-count'>
+          {t('已选 {count} 个', { count: selectedAccounts.length })}
+        </span>
+        {hiddenSelectedCount > 0 ? (
+          <span className='fc-batch-select-hint'>
+            {t('含 {count} 个筛选外', { count: hiddenSelectedCount })}
+          </span>
+        ) : null}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+        <button
+          type='button'
+          className='fc-filter-pill'
+          disabled={allFilteredSelected}
+          onClick={selectAllFiltered}
+        >
+          {t('全选')}
+        </button>
+        <button
+          type='button'
+          className='fc-filter-pill'
+          disabled={selectedAccounts.length === 0}
+          onClick={clearSelection}
+        >
+          {t('清空')}
+        </button>
+      </div>
+    </div>
+  ) : (
     <>
       <SearchField
         value={keyword}
@@ -346,6 +488,16 @@ export function AccountsView() {
           <span>{t('筛选')}</span>
           {advCount > 0 ? <span className='fc-filter-badge'>{advCount}</span> : null}
         </button>
+        <button
+          type='button'
+          className='fc-filter-pill'
+          style={{ flex: 'none' }}
+          disabled={filtered.length === 0}
+          onClick={() => enterSelection()}
+        >
+          <GlyphIcon name='check' size={14} />
+          <span>{t('批量')}</span>
+        </button>
       </div>
     </>
   )
@@ -357,7 +509,10 @@ export function AccountsView() {
       onBack={navTabs.includes('accounts') ? undefined : () => store.returnFromSubPage()}
       stickyHeader={stickyHeader}
       actions={
-        <>
+        selectionMode ? (
+          <TonalIconButton icon='close' label={t('取消')} onClick={exitSelection} />
+        ) : (
+          <>
           <TonalIconButton
             icon='calendar'
             onClick={() => store.setTab('checkin')}
@@ -375,7 +530,8 @@ export function AccountsView() {
             primary
             onClick={() => store.openSheet({ kind: 'add-account' })}
           />
-        </>
+          </>
+        )
       }
     >
       {grouped.length === 0 ? (
@@ -430,6 +586,7 @@ export function AccountsView() {
             {list.map(acc => {
               const title = accountTitle(acc)
               const enabled = acc.enabled !== false
+              const selected = selectedIds.has(acc.id)
               const limited = isAccountRateLimited(acc)
               const isPrimary =
                 currentId === acc.id ||
@@ -447,10 +604,17 @@ export function AccountsView() {
               const expiresAt = acc.accessTokenExpiresAt || acc.tokenExpiresAt || acc.expiresAt
 
               return (
-                <RecordCard
+                <div
                   key={acc.id}
-                  onClick={() => store.openSheet({ kind: 'account-detail', account: acc })}
+                  className={`fc-batch-card-wrap ${selectionMode && selected ? 'is-selected' : ''}`}
+                  onPointerDown={event => onCardPointerDown(event, acc)}
+                  onPointerMove={onCardPointerMove}
+                  onPointerUp={clearLongPress}
+                  onPointerLeave={clearLongPress}
+                  onPointerCancel={clearLongPress}
+                  onContextMenu={event => event.preventDefault()}
                 >
+                <RecordCard onClick={() => onCardClick(acc)}>
                   <div
                     style={{
                       display: 'flex',
@@ -500,11 +664,20 @@ export function AccountsView() {
                       </div>
                     </div>
 
-                    <CommonSwitch
-                      checked={enabled}
-                      disabled={busyId === acc.id}
-                      onChange={next => void handleToggle(acc, next)}
-                    />
+                    {selectionMode ? (
+                      <span
+                        className={`fc-select-dot ${selected ? 'is-selected' : ''}`}
+                        aria-hidden='true'
+                      >
+                        {selected ? <GlyphIcon name='check' size={14} /> : null}
+                      </span>
+                    ) : (
+                      <CommonSwitch
+                        checked={enabled}
+                        disabled={busyId === acc.id}
+                        onChange={next => void handleToggle(acc, next)}
+                      />
+                    )}
                   </div>
 
                   <div
@@ -536,6 +709,7 @@ export function AccountsView() {
                     ) : null}
                   </div>
                 </RecordCard>
+                </div>
               )
             })}
           </div>
@@ -558,6 +732,8 @@ export function AccountsView() {
         </div>
       ) : null}
 
+      {selectionMode ? <div style={{ height: 56, flex: 'none' }} aria-hidden='true' /> : null}
+
       <AccountsFilterSheet
         open={filterOpen}
         filters={filters}
@@ -567,6 +743,24 @@ export function AccountsView() {
         onReset={() => setFilters(DEFAULT_ACCOUNT_FILTERS)}
         onClose={() => setFilterOpen(false)}
       />
+
+      {selectionMode ? (
+        <div className='fc-batch-bar'>
+          <div className='fc-batch-bar-inner'>
+            <span className='fc-batch-bar-count'>
+              {t('已选 {count} 个', { count: selectedAccounts.length })}
+            </span>
+            <button
+              type='button'
+              className='fc-btn is-primary is-sm is-pill'
+              disabled={selectedAccounts.length === 0}
+              onClick={openBatchSheet}
+            >
+              {t('批量操作')}
+            </button>
+          </div>
+        </div>
+      ) : null}
     </CommonScaffold>
   )
 }

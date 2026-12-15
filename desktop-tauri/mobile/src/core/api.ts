@@ -3,6 +3,7 @@ import { watchClaimVerification } from './claim-verification'
 import { locale } from './i18n'
 import type { UsageQueryRow } from '../../../ui-shared/usage-query-state'
 import type { UsageQuerySettings } from '../../../ui-shared/usage-query-settings'
+import type { MaintenanceDetail, WarmupConfigPayload, WarmupWindowTarget } from '../../../ui-shared/maintenance-types'
 
 /* ─── 会话与账号 ─────────────────────────────────────────── */
 
@@ -104,6 +105,8 @@ export type SessionPayload = {
     providers?: ProviderSummary[]
   }
   providerIcons?: Record<string, string>
+  /** 插件申报的账号能力表（provider id → 能力位），用于与桌面同口径判断是否支持余额查询等。 */
+  accountFeatures?: Record<string, { usage?: boolean } | undefined>
   claimVerificationProviders?: string[]
   accountVerificationProviders?: string[]
   lastRequestModel?: string | null
@@ -173,7 +176,12 @@ export function deleteAccount(id: string): Promise<unknown> {
   return apiCall(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
-export function refreshAccount(id: string): Promise<unknown> {
+export type RefreshAccountResult = {
+  refreshedId?: string
+  list?: { accounts?: Account[] }
+}
+
+export function refreshAccount(id: string): Promise<RefreshAccountResult> {
   return apiCall('/api/accounts/refresh', { method: 'POST', body: { id } })
 }
 
@@ -194,6 +202,63 @@ export function clearAccountRateLimits(
     method: 'POST',
     body: model ? { model } : { includeProvider },
   })
+}
+
+/* ─── 账号批量操作（POST /api/accounts/batch） ─────────────── */
+
+/** 批量限制器动作枚举，与桌面 `BatchLimiterMode`、后端 `BatchLimiterMode::parse` 一致。 */
+export type BatchLimiterMode = 'append' | 'replace' | 'enable' | 'disable' | 'clear'
+
+/** 请求体形状与桌面 `BatchAccountsPayload`（accounts-shared.ts）逐字段一致。 */
+export type BatchAccountsPayload = {
+  action: string
+  ids: string[]
+  proxy?: unknown
+  maxConcurrent?: number
+  maxRpm?: number
+  rpmWaitSeconds?: number
+  codexServiceTier?: string
+  usageQuery?: UsageQuerySettings
+  limiterGroups?: unknown[]
+  limiters?: unknown[]
+  limiterMode?: BatchLimiterMode
+}
+
+/** 回执形状与桌面 `BatchAccountsResult`（accounts-shared.ts）一致。 */
+export type BatchAccountsResult = {
+  action?: string
+  ok?: Array<{ id?: string; name?: string; changes?: string[] }>
+  removed?: Array<{ id?: string; name?: string }>
+  failed?: Array<{ id?: string; name?: string; error?: string }>
+  skipped?: Array<{ id?: string; name?: string; reason?: string }>
+  list?: { accounts?: Account[]; [key: string]: unknown }
+}
+
+export function batchAccounts(payload: BatchAccountsPayload): Promise<BatchAccountsResult> {
+  return apiCall<BatchAccountsResult>('/api/accounts/batch', { method: 'POST', body: payload })
+}
+
+/* ─── 账号预热（maintenance/warmup） ───────────────────────── */
+
+export type ManualWarmupPayload = {
+  accountIds: string[]
+  targets?: Record<string, Record<string, string>>
+  groupIds?: string[]
+  onlyFullWindow: boolean
+  windowTarget: WarmupWindowTarget
+  prompt: string
+}
+
+export function fetchWarmupConfig(): Promise<WarmupConfigPayload> {
+  return apiCall<WarmupConfigPayload>('/api/maintenance/warmup/config')
+}
+
+export function runManualWarmup(payload: ManualWarmupPayload): Promise<MaintenanceDetail> {
+  return apiCall<MaintenanceDetail>('/api/maintenance/warmup/manual', { method: 'POST', body: payload })
+}
+
+export function fetchMaintenanceRecord(id: string): Promise<MaintenanceDetail> {
+  return apiCall<MaintenanceDetail>(`/api/maintenance/records/${encodeURIComponent(id)}`)
 }
 
 /* ─── 账号余额与额度 ─────────────────────────────────────── */
