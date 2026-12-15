@@ -1910,5 +1910,7 @@
   "读取插件设置失败": "Failed to load plugin settings",
   "对话并发 {n}": "{n} concurrent chats",
   "正式版 + Beta 版": "Stable + Beta",
-  "Beta 版": "Beta"
+  "Beta 版": "Beta",
+  "查看网关所在机的 AI 客户端，编辑模型配置、提示词、Skill 与 MCP 并预览写入": "View AI clients on the gateway host; edit model profiles, prompts, Skills, and MCP, and preview writes",
+  "Agent 配置": "Agent Configuration"
 }

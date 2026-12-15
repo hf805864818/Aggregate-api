@@ -695,6 +695,13 @@ export function SettingsView() {
       <SectionHeader title='监控与转发' />
       <ListGroup>
         <ListItem
+          icon='spark'
+          title={t('Agent 配置')}
+          subtitle={t('查看网关所在机的 AI 客户端，编辑模型配置、提示词、Skill 与 MCP 并预览写入')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'agent-config' })}
+        />
+        <ListItem
           icon='activity'
           title='请求日志'
           subtitle={

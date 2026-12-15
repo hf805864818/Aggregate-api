@@ -33,6 +33,7 @@ import { PromptRulesSheet } from './views/PromptRulesSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PluginStoreView } from './views/PluginStoreView'
+import { AgentConfigView } from './views/agent-config-view'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
@@ -88,6 +89,8 @@ function ActiveSheetHost() {
     case 'plugin-store':
       // 整屏覆盖层，不走 BottomSheet：商店是列表 → 详情两级，抽屉高度压不住。
       return <PluginStoreView onClose={close} />
+    case 'agent-config':
+      return <AgentConfigView onClose={close} />
     case 'pricing':
       return (
         <PricingSheet

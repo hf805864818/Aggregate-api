@@ -1912,5 +1912,7 @@
   "读取插件设置失败": "Falha ao carregar as configurações de plugin",
   "对话并发 {n}": "{n} conversas simultâneas",
   "正式版 + Beta 版": "Estável + Beta",
-  "Beta 版": "Beta"
+  "Beta 版": "Beta",
+  "查看网关所在机的 AI 客户端，编辑模型配置、提示词、Skill 与 MCP 并预览写入": "Veja os clientes de IA no host do gateway; edite perfis de modelo, prompts, Skills e MCP e visualize as gravações antes de aplicar",
+  "Agent 配置": "Configuração de Agent"
 }
