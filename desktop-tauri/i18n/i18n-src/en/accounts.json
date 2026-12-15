@@ -1468,5 +1468,17 @@
   "切换套餐通道？": "Switch plan channel?",
   "确认后立即生效，请求将改走所选通道对应的上游端点。": "Takes effect immediately after confirmation; requests will use the upstream endpoint for the selected channel.",
   "✅ 已切换套餐通道": "✅ Plan channel switched",
-  "需要人机验证时，可在下方「人机验证令牌池」中开始验证。": "When human verification is needed, start verification in the Verification Token Pool below."
+  "需要人机验证时，可在下方「人机验证令牌池」中开始验证。": "When human verification is needed, start verification in the Verification Token Pool below.",
+  "已配置 {n} 个条件组": "{n} condition groups configured",
+  "确定保存限制规则的修改？": "Save changes to the limiter rules?",
+  "保存限制规则": "Save limiter rules",
+  "已更新限制规则": "Limiter rules updated",
+  "已清空限制规则": "Limiter rules cleared",
+  "确定清空该账号的全部限制规则？": "Clear all limiter rules for this account?",
+  "该提供商没有余额查询，不能应用余额限制规则": "This provider has no balance query, so balance-based limiter rules cannot be applied",
+  "即将替换 {count} 个账号的全部限制规则，原有规则不会保留。": "This will replace all limiter rules for {count} accounts; existing rules will not be kept.",
+  "即将清空 {count} 个账号的全部限制规则；余额与 Token 将不再设限，已禁用的账号不会自动启用。": "This will clear all limiter rules for {count} accounts; balance and token usage will no longer be limited, and disabled accounts will not be re-enabled automatically.",
+  "每个条件组必须有 1~32 条条件": "Each condition group must have 1–32 conditions",
+  "本地消耗条件必须选择统计周期": "Local usage conditions require a counting period",
+  "最多添加 64 个限制条件组": "You can add up to 64 condition groups"
 }

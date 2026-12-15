@@ -1475,5 +1475,17 @@
   "切换套餐通道？": "Alternar canal do plano?",
   "确认后立即生效，请求将改走所选通道对应的上游端点。": "Entra em vigor após a confirmação; as solicitações passarão a usar o endpoint upstream do canal selecionado.",
   "✅ 已切换套餐通道": "✅ Canal do plano alternado",
-  "需要人机验证时，可在下方「人机验证令牌池」中开始验证。": "Quando for necessária verificação humana, inicie-a no Pool de Tokens de Verificação abaixo."
+  "需要人机验证时，可在下方「人机验证令牌池」中开始验证。": "Quando for necessária verificação humana, inicie-a no Pool de Tokens de Verificação abaixo.",
+  "已配置 {n} 个条件组": "{n} grupos de condições configurados",
+  "确定保存限制规则的修改？": "Salvar as alterações nas regras do limitador?",
+  "保存限制规则": "Salvar regras do limitador",
+  "已更新限制规则": "Regras do limitador atualizadas",
+  "已清空限制规则": "Regras do limitador limpas",
+  "确定清空该账号的全部限制规则？": "Limpar todas as regras do limitador desta conta?",
+  "该提供商没有余额查询，不能应用余额限制规则": "Este provedor não tem consulta de saldo, então regras de limitador baseadas em saldo não podem ser aplicadas",
+  "即将替换 {count} 个账号的全部限制规则，原有规则不会保留。": "Isso substituirá todas as regras do limitador de {count} contas; as regras existentes não serão mantidas.",
+  "即将清空 {count} 个账号的全部限制规则；余额与 Token 将不再设限，已禁用的账号不会自动启用。": "Isso limpará todas as regras do limitador de {count} contas; saldo e uso de Token deixarão de ser limitados, e contas desativadas não serão reativadas automaticamente.",
+  "每个条件组必须有 1~32 条条件": "Cada grupo de condições deve ter de 1 a 32 condições",
+  "本地消耗条件必须选择统计周期": "Condições de uso local exigem um período de contagem",
+  "最多添加 64 个限制条件组": "Você pode adicionar até 64 grupos de condições"
 }

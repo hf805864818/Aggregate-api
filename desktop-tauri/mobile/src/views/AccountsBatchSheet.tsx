@@ -7,13 +7,14 @@
 //     逐个校验 refreshedId / 账号存在 / 未需重登 / provider 不变）
 //   · warmup → GET /api/maintenance/warmup/config + POST /api/maintenance/warmup/manual
 //     （桌面 accounts-warmup.tsx 同款）
-//   · limiters → 依赖 G-15 手机端限制器数据模型，本次标注「暂缺」并禁用，不造假数据。
+//   · limiters → POST /api/accounts/batch（limiterMode + limiterGroups，G-15 已接入）。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   batchAccounts,
   fetchMaintenanceRecord,
   fetchProxyPool,
+  fetchUsageSnapshot,
   fetchWarmupConfig,
   refreshAccount,
   runManualWarmup,
@@ -39,6 +40,7 @@ import {
   refreshAccountTokensBatch,
   resolveBatchTargets,
   resolveWarmupOptions,
+  supportsUsageAccount,
   summarizeBatchResult,
   validateBatchResult,
   willDisableAllEnabled,
@@ -51,11 +53,22 @@ import {
   type BatchUsageUnit,
   type BatchWarmupDraft,
 } from '../core/accounts-batch'
+import {
+  LIMITER_BATCH_MODES,
+  expressionText,
+  limiterBatchModeLabel,
+  limiterBatchNeedsRules,
+  limiterBatchVerb,
+  type LimiterBatchMode,
+  type LimiterGroup,
+  type LimiterSnapshot,
+} from '../core/account-limiter'
 import { t } from '../core/i18n'
 import { store, useStore } from '../core/store'
 import { BottomSheet, CommonCard, CommonSwitch, SegmentedControl, TonalChip } from '../ui/components'
 import { PickerSheet, type PickerOption } from '../ui/pickers'
 import { GlyphIcon } from '../ui/icons'
+import { LimiterSection } from './AccountLimiter'
 import {
   USAGE_QUERY_DEFAULT_TIMEOUT,
   USAGE_QUERY_MAX_RETRIES,
@@ -165,6 +178,9 @@ export function AccountsBatchSheet({
     timeoutInput: String(USAGE_QUERY_DEFAULT_TIMEOUT),
     scheduleMode: 'global',
   }))
+  const [limiterMode, setLimiterMode] = useState<LimiterBatchMode>('append')
+  const [limiterDraft, setLimiterDraft] = useState<LimiterGroup[]>([])
+  const [limiterSnapshot, setLimiterSnapshot] = useState<LimiterSnapshot>({})
 
   // 预热
   const [warmupLoading, setWarmupLoading] = useState(false)
@@ -188,10 +204,20 @@ export function AccountsBatchSheet({
   useEffect(() => () => stopWarmupPolling(), [stopWarmupPolling])
 
   const { targets, skipped } = useMemo(
-    () => resolveBatchTargets(action, accounts, declaredFeatures),
-    [action, accounts, declaredFeatures],
+    () => resolveBatchTargets(action, accounts, declaredFeatures, { mode: limiterMode, groups: limiterDraft }),
+    [action, accounts, declaredFeatures, limiterMode, limiterDraft],
   )
   const targetsKey = useMemo(() => targets.map(item => item.id).join('\u0000'), [targets])
+  const limiterAllowBalance = useMemo(
+    () => accounts.some(item => supportsUsageAccount(item, declaredFeatures)),
+    [accounts, declaredFeatures],
+  )
+  const limiterProvider = useMemo(
+    () => accounts.length > 0 && accounts.every(item => (item.provider || '') === (accounts[0].provider || ''))
+      ? accounts[0].provider
+      : undefined,
+    [accounts],
+  )
 
   useEffect(() => {
     const controller = new AbortController()
@@ -200,6 +226,15 @@ export function AccountsBatchSheet({
       .catch(() => {})
     return () => controller.abort()
   }, [])
+
+  useEffect(() => {
+    if (action !== 'limiters') return
+    const controller = new AbortController()
+    fetchUsageSnapshot(controller.signal)
+      .then(snap => setLimiterSnapshot(snap))
+      .catch(() => {})
+    return () => controller.abort()
+  }, [action])
 
   useEffect(() => {
     if (action !== 'warmup' || !targetsKey) {
@@ -318,6 +353,30 @@ export function AccountsBatchSheet({
       lines.push(`${t('失败重试次数')}：${uq.retries}`)
       return lines
     }
+    if (act === 'limiters') {
+      const mode = payload.limiterMode || 'append'
+      const lines = [`${t('规则操作')}：${limiterBatchModeLabel(mode)}`]
+      if (limiterBatchNeedsRules(mode)) {
+        const groups = payload.limiterGroups || []
+        lines.push(t('已配置 {n} 个条件组', { n: groups.length }))
+        groups.forEach((group, index) => {
+          lines.push(
+            `${t('条件组 {n}', { n: index + 1 })}：${expressionText(group.conditions, undefined, limiterSnapshot, limiterProvider)}`,
+          )
+          lines.push(
+            `  ${t('触发动作')}：${group.action === 'disable' ? t('禁用整个账号（手动恢复）') : t('跳过（自动恢复）')}`
+            + (group.action === 'skip'
+              ? ` · ${group.target === 'account' ? t('整个账号') : t('命中条件的模型')}`
+              : ''),
+          )
+        })
+      } else if (mode === 'enable' || mode === 'disable') {
+        lines.push(t('仅统一修改现有规则的开关，保留阈值、动作和重置方式；不改变账号的启用状态。'))
+      } else if (mode === 'clear') {
+        lines.push(t('清空全部规则'))
+      }
+      return lines
+    }
     if (act === 'enable') {
       return [t('启用全部 {count} 个账号并恢复参与转发。', { count: targets.length })]
     }
@@ -354,9 +413,8 @@ export function AccountsBatchSheet({
 
   function prepareOperation(): PreparedOp | { error: string } {
     if (!accounts.length) return { error: t('没有选中的账号') }
-    if (action === 'limiters') return { error: t('手机端暂未支持限制规则编辑') }
     if (!targets.length) return { error: t('没有适用于本次操作的账号') }
-    const verb = batchActionLabel(action)
+    const verb = action === 'limiters' ? limiterBatchVerb(limiterMode) : batchActionLabel(action)
     if (action === 'refresh') {
       return {
         kind: 'refresh',
@@ -387,6 +445,8 @@ export function AccountsBatchSheet({
       rpmInput,
       rpmWaitInput,
       usage: usageDraft,
+      limiterMode,
+      limiterGroups: limiterDraft,
     }
     const built = buildBatchPayload(accounts.map(item => item.id), form)
     if ('error' in built) return { error: built.error }
@@ -474,8 +534,11 @@ export function AccountsBatchSheet({
       ? t('确认删除')
       : preparedOp?.action === 'disable'
         ? t('确认禁用')
-        : t('确认执行')
+        : preparedOp?.action === 'limiters'
+          ? preparedOp.verb
+          : t('确认执行')
   const confirmDanger = preparedOp?.action === 'remove'
+    || (preparedOp?.action === 'limiters' && (limiterMode === 'replace' || limiterMode === 'clear'))
 
   const footer =
     phase === 'edit' ? (
@@ -909,6 +972,65 @@ export function AccountsBatchSheet({
               </CommonCard>
             ) : null}
 
+            {action === 'limiters' ? (
+              <CommonCard>
+                <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('规则操作')}</div>
+                <div className='fc-batch-chips' role='radiogroup' aria-label={t('规则操作')}>
+                  {LIMITER_BATCH_MODES.map(mode => (
+                    <button
+                      key={mode}
+                      type='button'
+                      role='radio'
+                      aria-checked={limiterMode === mode}
+                      className={`fc-filter-pill fc-batch-chip ${limiterMode === mode ? 'is-active' : ''}`}
+                      onClick={() => {
+                        setLimiterMode(mode)
+                        setError('')
+                      }}
+                    >
+                      {limiterBatchModeLabel(mode)}
+                    </button>
+                  ))}
+                </div>
+                {limiterMode === 'append' ? (
+                  <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.5 }}>
+                    {t('保留各账号原有规则，只追加下面的规则；完全相同的规则不会重复添加。')}
+                  </div>
+                ) : null}
+                {limiterMode === 'enable' || limiterMode === 'disable' ? (
+                  <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.5 }}>
+                    {t('仅统一修改现有规则的开关，保留阈值、动作和重置方式；不改变账号的启用状态。')}
+                  </div>
+                ) : null}
+                {limiterMode === 'clear' ? (
+                  <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.5 }}>
+                    {t('清空全部规则')}
+                  </div>
+                ) : null}
+                {limiterBatchNeedsRules(limiterMode) ? (
+                  <>
+                    <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.5 }}>
+                      {t('跨账号批量配置仅支持通用条件；套餐实例不能直接复制到其他账号。')}
+                    </div>
+                    {!limiterDraft.length ? (
+                      <div className='fc-inner-block' style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.5 }}>
+                        {t('还没有批量规则，请先添加限制或从所选账号复制。')}
+                      </div>
+                    ) : null}
+                    <LimiterSection
+                      account={undefined}
+                      provider={limiterProvider}
+                      draft={limiterDraft}
+                      onChange={setLimiterDraft}
+                      snapshot={limiterSnapshot}
+                      allowBalance={limiterAllowBalance}
+                      context='batch'
+                    />
+                  </>
+                ) : null}
+              </CommonCard>
+            ) : null}
+
             {action === 'warmup' ? (
               <CommonCard>
                 <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('预热配额组与模型')}</div>
@@ -1144,6 +1266,36 @@ export function AccountsBatchSheet({
                   }}
                 >
                   {t('确定删除选中的 {count} 个账号？此操作不可恢复，账号的登录态会一并移除。', {
+                    count: targets.length,
+                  })}
+                </div>
+              ) : null}
+              {preparedOp.action === 'limiters' && limiterMode === 'replace' ? (
+                <div
+                  className='fc-inner-block'
+                  style={{
+                    color: 'var(--fc-danger)',
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {t('即将替换 {count} 个账号的全部限制规则，原有规则不会保留。', {
+                    count: targets.length,
+                  })}
+                </div>
+              ) : null}
+              {preparedOp.action === 'limiters' && limiterMode === 'clear' ? (
+                <div
+                  className='fc-inner-block'
+                  style={{
+                    color: 'var(--fc-danger)',
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {t('即将清空 {count} 个账号的全部限制规则；余额与 Token 将不再设限，已禁用的账号不会自动启用。', {
                     count: targets.length,
                   })}
                 </div>

@@ -28,6 +28,12 @@ import type {
   ManualWarmupPayload,
   RefreshAccountResult,
 } from './api'
+import {
+  batchNeedsBalance,
+  buildBatchLimiterFields,
+  type LimiterBatchMode,
+  type LimiterGroup,
+} from './account-limiter'
 
 /** 与桌面 `ACCOUNT_CONCURRENCY_MAX` / 后端 `MAX_CONCURRENT_LIMIT` 一致。 */
 export const BATCH_CONCURRENCY_MAX = 999
@@ -66,8 +72,6 @@ export const BATCH_ACTIONS: readonly BatchActionDef[] = [
   {
     id: 'limiters',
     label: '限制器',
-    unavailable: true,
-    unavailableReason: '手机端暂未支持限制规则编辑',
   },
   { id: 'refresh', label: '刷新 Token' },
   { id: 'enable', label: '启用' },
@@ -76,12 +80,13 @@ export const BATCH_ACTIONS: readonly BatchActionDef[] = [
   { id: 'remove', label: '删除', danger: true },
 ]
 
-/** 走 `POST /api/accounts/batch` 的动作（refresh / warmup 走各自接口；limiters 手机端暂缺）。 */
+/** 走 `POST /api/accounts/batch` 的动作（refresh / warmup 走各自接口）。 */
 export const BATCH_ENDPOINT_ACTIONS: ReadonlySet<BatchActionId> = new Set<BatchActionId>([
   'proxy',
   'concurrency',
   'rateLimit',
   'usageQuery',
+  'limiters',
   'enable',
   'disable',
   'remove',
@@ -212,8 +217,13 @@ export function resolveBatchTargets(
   action: BatchActionId,
   accounts: readonly Account[],
   declared?: DeclaredAccountFeatures,
+  limiter?: { mode: LimiterBatchMode; groups: readonly LimiterGroup[] },
 ): BatchTargets {
-  if (action === 'usageQuery') {
+  const limiterNeedsBalance = action === 'limiters'
+    && Boolean(limiter)
+    && (limiter!.mode === 'append' || limiter!.mode === 'replace')
+    && batchNeedsBalance(limiter!.groups)
+  if (action === 'usageQuery' || limiterNeedsBalance) {
     const targets: Account[] = []
     const skipped: BatchSkipItem[] = []
     for (const account of accounts) {
@@ -407,6 +417,8 @@ export type BatchFormState = {
   rpmInput: string
   rpmWaitInput: string
   usage: BatchUsageDraft
+  limiterMode: LimiterBatchMode
+  limiterGroups: LimiterGroup[]
 }
 
 export function initialBatchFormState(): BatchFormState {
@@ -417,6 +429,8 @@ export function initialBatchFormState(): BatchFormState {
     rpmInput: '',
     rpmWaitInput: String(BATCH_RPM_WAIT_DEFAULT),
     usage: initialUsageDraft(),
+    limiterMode: 'append',
+    limiterGroups: [],
   }
 }
 
@@ -458,6 +472,13 @@ export function buildBatchPayload(
       const parsed = buildUsageQueryPayload(form.usage)
       if ('error' in parsed) return parsed
       payload.usageQuery = parsed.value
+      break
+    }
+    case 'limiters': {
+      const built = buildBatchLimiterFields(form.limiterMode, form.limiterGroups || [])
+      if ('error' in built) return built
+      payload.limiterMode = built.fields.limiterMode
+      if (built.fields.limiterGroups) payload.limiterGroups = built.fields.limiterGroups
       break
     }
     case 'enable':
