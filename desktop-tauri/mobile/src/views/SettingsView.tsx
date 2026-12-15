@@ -720,6 +720,13 @@ export function SettingsView() {
           onClick={() => store.openSheet({ kind: 'forwarding-config' })}
         />
         <ListItem
+          icon='edit'
+          title={t('系统提示词')}
+          subtitle={t('多条件提示词规则、兜底正文、命中测试与网关自带提示词')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'prompt-rules' })}
+        />
+        <ListItem
           icon='clock'
           title={t('余额查询调度')}
           subtitle={t('调用后快速补查、空闲账号自动降频、禁用账号策略与同出口错峰')}
