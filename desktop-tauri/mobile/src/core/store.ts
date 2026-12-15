@@ -98,6 +98,8 @@ export type SheetState =
   | { kind: 'plugin-store' }
   // 客户端识别（设置 → 网关）：底部抽屉里再叠编辑抽屉，两级都走本组件。
   | { kind: 'client-identification' }
+  // 网关转发增强（设置 → 网关）：心跳保活 / 图片压缩 / models.dev / 网页工具调用。
+  | { kind: 'gateway-advanced' }
   // 系统提示词（设置 → 监控与转发）：底部抽屉里再叠规则/正文/网关编辑抽屉，两级都走本组件。
   | { kind: 'prompt-rules' }
   // 数据管理（设置 → 数据）：云同步 / 整库备份恢复 / 数据保留 / 数据存储（G-22 + S-12）

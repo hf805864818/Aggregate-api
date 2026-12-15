@@ -1913,5 +1913,15 @@
   "对话并发 {n}": "{n} conversas simultâneas",
   "正式版 + Beta 版": "Estável + Beta",
   "Beta 版": "Beta",
-  "导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入": "Exportar contas (todas / por provedor / única), importar arquivos JSON ou importar do cc-switch local"
+  "导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入": "Exportar contas (todas / por provedor / única), importar arquivos JSON ou importar do cc-switch local",
+  "保存重试、超时与排队设置": "Salvar configurações de repetição, tempo limite e fila",
+  "压缩参数已保存": "Parâmetros de compressão salvos",
+  "已更新 models.dev 设置": "Configurações do models.dev atualizadas",
+  "已更新图片压缩": "Compressão de imagens atualizada",
+  "已更新心跳保活": "Keepalive de stream atualizado",
+  "已更新网页工具调用": "Chamada de ferramentas web atualizada",
+  "心跳保活、图片压缩、models.dev 元数据与网页工具调用": "Keepalive de stream, compressão de imagens, metadados do models.dev e chamada de ferramentas web",
+  "心跳间隔已保存": "Intervalo de heartbeat salvo",
+  "网关转发增强": "Aprimoramentos de encaminhamento do gateway",
+  "转发与超时参数": "Configurações de encaminhamento e tempo limite"
 }

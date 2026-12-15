@@ -450,6 +450,110 @@ export function saveTimeoutSettings(patch: {
   return apiCall('/api/timeouts', { method: 'PUT', body: patch })
 }
 
+/* ─── 网关细项：排队 / 心跳保活 / 图片压缩 / models.dev / 网页工具 ── */
+
+export type QueueSettings = {
+  queueMaxWaits?: number
+  queueWaitSeconds?: number
+}
+
+export function fetchQueueSettings(signal?: AbortSignal): Promise<QueueSettings> {
+  return apiCall<QueueSettings>('/api/queue', { signal })
+}
+
+export function saveQueueSettings(patch: {
+  queueMaxWaits?: number
+  queueWaitSeconds?: number
+}): Promise<QueueSettings> {
+  return apiCall<QueueSettings>('/api/queue', { method: 'PUT', body: patch })
+}
+
+export type StreamKeepaliveState = {
+  enabled: boolean
+  seconds: number
+  saved?: boolean
+  defaultSeconds?: number
+  minSeconds?: number
+  maxSeconds?: number
+}
+
+export function fetchStreamKeepalive(signal?: AbortSignal): Promise<StreamKeepaliveState> {
+  return apiCall<StreamKeepaliveState>('/api/stream-keepalive', { signal })
+}
+
+export function saveStreamKeepalive(patch: {
+  enabled?: boolean
+  seconds?: number
+}): Promise<StreamKeepaliveState> {
+  return apiCall<StreamKeepaliveState>('/api/stream-keepalive', { method: 'PUT', body: patch })
+}
+
+export type ImageCompressSettings = {
+  imageCompressEnabled: boolean
+  imageCompressMaxEdge: number
+  imageCompressQuality: number
+  imageCompressThresholdKb: number
+}
+
+export function fetchImageCompress(signal?: AbortSignal): Promise<ImageCompressSettings> {
+  return apiCall<ImageCompressSettings>('/api/image-compress', { signal })
+}
+
+export function saveImageCompress(
+  patch: Partial<ImageCompressSettings>,
+): Promise<ImageCompressSettings> {
+  return apiCall<ImageCompressSettings>('/api/image-compress', { method: 'PUT', body: patch })
+}
+
+export type ModelsMetadataState = {
+  modelsDevEnabled: boolean
+  source?: string
+  updatedAt?: number
+  count?: number
+}
+
+export type ModelsMetadataRefreshResponse = {
+  result?: { status?: string; message?: string; count?: number; refreshedAt?: number }
+  status?: ModelsMetadataState
+}
+
+export function fetchModelsMetadata(signal?: AbortSignal): Promise<ModelsMetadataState> {
+  return apiCall<ModelsMetadataState>('/api/models/metadata', { signal })
+}
+
+export function saveModelsMetadata(enabled: boolean): Promise<ModelsMetadataState> {
+  return apiCall<ModelsMetadataState>('/api/models/metadata', {
+    method: 'PUT',
+    body: { modelsDevEnabled: enabled },
+  })
+}
+
+export function refreshModelsMetadata(): Promise<ModelsMetadataRefreshResponse> {
+  return apiCall<ModelsMetadataRefreshResponse>('/api/models/metadata/refresh', { method: 'POST' })
+}
+
+export type WebToolProvider = {
+  id: string
+  label: string
+  models: unknown[]
+}
+
+export type WebToolEmulationSettings = {
+  enabled: boolean
+  providers: WebToolProvider[]
+}
+
+export function fetchWebToolEmulation(signal?: AbortSignal): Promise<WebToolEmulationSettings> {
+  return apiCall<WebToolEmulationSettings>('/api/web-tool-emulation', { signal })
+}
+
+export function saveWebToolEmulation(enabled: boolean): Promise<WebToolEmulationSettings> {
+  return apiCall<WebToolEmulationSettings>('/api/web-tool-emulation', {
+    method: 'PUT',
+    body: { enabled },
+  })
+}
+
 export function saveCompatSwitch(
   kind: 'sanitize' | 'privacy' | 'keepalive-strip' | 'developer-role-compat' | 'reasoning-collapse' | 'cors',
   enabled: boolean,

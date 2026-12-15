@@ -30,6 +30,7 @@ import {
   ServersSheet,
 } from './views/SettingsSheets'
 import { ClientIdentificationSheet } from './views/ClientIdentificationSheet'
+import { GatewayAdvancedSheet } from './views/GatewayAdvancedSheet'
 import { PromptRulesSheet } from './views/PromptRulesSheet'
 import { DataSettingsSheet } from './views/DataSettingsSheet'
 import { NotificationSheet } from './views/NotificationSheet'
@@ -81,6 +82,8 @@ function ActiveSheetHost() {
       return <UsageScheduleSheet onClose={close} />
     case 'client-identification':
       return <ClientIdentificationSheet onClose={close} />
+    case 'gateway-advanced':
+      return <GatewayAdvancedSheet onClose={close} />
     case 'prompt-rules':
       return <PromptRulesSheet onClose={close} />
     case 'data-settings':
