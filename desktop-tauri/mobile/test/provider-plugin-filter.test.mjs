@@ -135,3 +135,98 @@ test('provider_list_filters_by_source', async t => {
     assert.equal(counts.official + counts.community + counts.magpie + counts.custom, counts.all)
   })
 })
+
+// ── Magpie 桶口径回归（与桌面 `script::catalog::ecosystem_counts` 同口径）──────
+// 桌面 Magpie 桶显示的是**全部生态条目**（`magpieTotal` 不按 kind 过滤），手机端
+// `fromScriptRecommendation` 此前按 `kind === 'provider'` 过滤，而线上目录里大量
+// 条目 kind 是 page / agent / middleware / tools（甚至缺省），导致手机 Magpie 恒 0。
+// 这里用真实形状的 `Entry::public()` 条目断言：所有 kind 都进 Magpie 桶，恒等式成立。
+import { register } from 'node:module'
+
+// `src/core/provider-plugins.ts` 及其依赖链里有无扩展名导入（打包器习惯），
+// 先挂解析钩子再动态导入；钩子只影响测试进程。
+register('./ts-resolve-hook.mjs', import.meta.url)
+const { fromScriptRecommendation } = await import('../src/core/provider-plugins.ts')
+
+/** 真实形状的目录条目（`Entry::public()` 字段子集，够 fromScriptRecommendation 判定）。 */
+function registryEntry(overrides) {
+  return {
+    name: 'some-script',
+    label: 'Some Script',
+    version: '1.2.3',
+    providers: [],
+    source: 'github:acme/some-script',
+    selector: '',
+    publisher: 'third-party',
+    magpieOfficial: false,
+    magpieRecommended: false,
+    summary: { 'zh-CN': '一个脚本' },
+    repository: 'acme/some-script',
+    repositoryUrl: '',
+    stars: 0,
+    downloads: 0,
+    kind: undefined,
+    installable: true,
+    unavailableReason: '',
+    providerVerified: false,
+    ...overrides,
+  }
+}
+
+test('fromScriptRecommendation_keeps_whole_ecosystem', async t => {
+  const kinds = [
+    ['none', undefined],
+    ['page', 'page'],
+    ['agent', 'agent'],
+    ['middleware', 'middleware'],
+    ['tools', 'tools'],
+  ]
+  for (const [tag, kind] of kinds) {
+    await t.test(`kind=${tag} 的目录条目进 Magpie 桶`, () => {
+      const item = fromScriptRecommendation(registryEntry({
+        name: `entry-${tag}`,
+        source: `github:acme/entry-${tag}`,
+        kind,
+      }))
+      assert.ok(item, `kind=${tag} 不该被丢掉`)
+      assert.equal(item.source, 'magpie')
+      assert.equal(item.id, `magpie:github:acme/entry-${tag}`)
+    })
+  }
+
+  await t.test('官方验证条目保留 providerVerified 角标', () => {
+    const item = fromScriptRecommendation(registryEntry({ providerVerified: true }))
+    assert.equal(item.verified, true)
+  })
+
+  await t.test('installable=false 的条目进桶但标不可安装', () => {
+    const item = fromScriptRecommendation(registryEntry({
+      name: 'broken',
+      installable: false,
+      unavailableReason: 'unsupported',
+    }))
+    assert.ok(item)
+    assert.equal(item.error, true)
+    assert.equal(item.unavailableReason, 'unsupported')
+  })
+
+  await t.test('全部生态条目进 Magpie 桶：恒等式成立', () => {
+    const kinds = [undefined, 'provider', 'page', 'agent', 'middleware', 'tools']
+    const list = kinds.flatMap((kind, index) => {
+      const item = fromScriptRecommendation(registryEntry({ name: `entry-${index}`, kind }))
+      return item ? [item] : []
+    })
+    assert.equal(list.length, kinds.length)
+    const counts = countProviderSources(list)
+    assert.equal(counts.all, kinds.length)
+    assert.equal(counts.magpie, kinds.length)
+    assert.equal(counts.official, 0)
+    assert.equal(counts.community, 0)
+    assert.equal(counts.custom, 0)
+    assert.equal(counts.official + counts.community + counts.magpie + counts.custom, counts.all)
+  })
+
+  await t.test('无法取名的条目仍被丢（没有 source 也没有 name）', () => {
+    assert.equal(fromScriptRecommendation(registryEntry({ name: '', source: '' })), null)
+  })
+})

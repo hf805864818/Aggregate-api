@@ -413,18 +413,19 @@ function scriptReinstallSource(packName: string, raw: unknown): string {
 /**
  * 推荐目录条目（`Entry::public()`）→ 列表条目。
  *
- * 只收桌面同口径的条目（`scriptRecommendations`）：`kind === 'provider'` 且
- * 已验证或带提供商；其余（纯签到脚本等）不进「提供商插件」列表。
+ * 收**整个脚本生态**的条目（与桌面 `script::catalog::ecosystem_counts` 同口径）：
+ * 不按 `kind` 过滤 —— 桌面「Magpie 插件」栏显示的就是全部生态条目（provider /
+ * page / agent / middleware / tools / 纯签到脚本都算），手机端此前误以为只收
+ * `kind === 'provider'`，导致 Magpie 桶恒为 0。`providerVerified` 只用来标
+ * 「可作为提供商登录」角标（`verified` 字段），不是入桶条件。
+ * `installable === false` 的条目仍画成「暂不可安装」。
  */
-function fromScriptRecommendation(raw: unknown): ProviderPlugin | null {
+export function fromScriptRecommendation(raw: unknown): ProviderPlugin | null {
   if (!isObject(raw)) return null
-  const kind = text(raw.kind)
-  if (kind && kind !== 'provider') return null
   const providers = Array.isArray(raw.providers)
     ? raw.providers.map(entry => text(entry)).filter(Boolean).map(id => ({ id, label: id }))
     : []
   const providerVerified = flag(raw.providerVerified)
-  if (!providerVerified && providers.length === 0) return null
   const name = text(raw.name)
   const installSource = text(raw.source) || name
   if (!installSource) return null
