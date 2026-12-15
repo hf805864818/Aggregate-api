@@ -3,6 +3,11 @@ import { watchClaimVerification } from './claim-verification'
 import { locale } from './i18n'
 import type { UsageQueryRow } from '../../../ui-shared/usage-query-state'
 import type { UsageQuerySettings } from '../../../ui-shared/usage-query-settings'
+import type {
+  BalanceQueryPublic,
+  RevealCredentialsPayload,
+  RevealCredentialsResponse,
+} from './account-credentials'
 
 /* ─── 会话与账号 ─────────────────────────────────────────── */
 
@@ -74,6 +79,21 @@ export type Account = {
   maxRpm?: number
   rpmWaitSeconds?: number
   usageQuery?: Partial<UsageQuerySettings>
+  /** 桌面端专用账号：明文凭证不可通过 reveal-credentials 查看（界面隐藏入口）。 */
+  desktop?: boolean
+  /** 自定义账号：是否已有 API Key（原值永不回显）。 */
+  hasApiKey?: boolean
+  /** 自定义账号：显式声明上游无需鉴权。 */
+  noAuth?: boolean
+  /** CatPaw：是否已配置余额查询凭证（原值永不回显）。 */
+  hasBalanceToken?: boolean
+  /** 自定义账号登记了余额方案时出现：方案 id + 非密字段 + 密字段 has* 标记。 */
+  balanceQuery?: BalanceQueryPublic
+  /** ZCode：当前「使用套餐」通道（coding-plan / start-plan）。 */
+  zcodePlan?: string
+  /** ZCode：是否具备套餐登录态（jwt）。 */
+  canClaim?: boolean
+  tokenTail?: string
   [key: string]: unknown
 }
 
@@ -149,8 +169,26 @@ export function fetchAccount(id: string, signal?: AbortSignal): Promise<Account>
   return apiCall(`/api/accounts/${encodeURIComponent(id)}`, { signal })
 }
 
+export function revealAccountCredentials(
+  id: string,
+  payload: RevealCredentialsPayload,
+  signal?: AbortSignal,
+): Promise<RevealCredentialsResponse> {
+  return apiCall(`/api/accounts/${encodeURIComponent(id)}/reveal-credentials`, {
+    method: 'POST',
+    body: payload,
+    signal,
+  })
+}
+
 export function setAccountEnabled(id: string, enabled: boolean): Promise<unknown> {
   return apiCall(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: { enabled } })
+}
+
+export type AccountUpdateResult = {
+  account?: Account
+  changes?: string[]
+  list?: unknown
 }
 
 export function updateAccountPatch(
@@ -164,9 +202,15 @@ export function updateAccountPatch(
     maxRpm?: number
     rpmWaitSeconds?: number
     usageQuery?: UsageQuerySettings
+    apiKey?: string | null
+    noAuth?: boolean
+    balanceToken?: string | null
+    balanceQuery?: Record<string, string | null>
+    zcodePlan?: string
+    baseUrl?: string | null
   },
-): Promise<unknown> {
-  return apiCall(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch })
+): Promise<AccountUpdateResult> {
+  return apiCall<AccountUpdateResult>(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch })
 }
 
 export function deleteAccount(id: string): Promise<unknown> {

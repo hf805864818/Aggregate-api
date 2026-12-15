@@ -1423,5 +1423,12 @@
   "ZCode 套餐明细 — {name}": "ZCode plans — {name}",
   "{shown} / {total} 个": "{shown} / {total}",
   "加载更多失败": "Failed to load more",
-  "加载更多（已显示 {shown} / {total}）": "Load more (showing {shown} / {total})"
+  "加载更多（已显示 {shown} / {total}）": "Load more (showing {shown} / {total})",
+  "商汤日日新": "SenseNova",
+  "智谱": "Zhipu",
+  "智谱（z.ai 国际）": "Zhipu (z.ai Global)",
+  "切换套餐通道？": "Switch plan channel?",
+  "确认后立即生效，请求将改走所选通道对应的上游端点。": "Takes effect immediately after confirmation; requests will use the upstream endpoint for the selected channel.",
+  "✅ 已切换套餐通道": "✅ Plan channel switched",
+  "需要人机验证时，可在下方「人机验证令牌池」中开始验证。": "When human verification is needed, start verification in the Verification Token Pool below."
 }
