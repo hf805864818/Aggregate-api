@@ -82,9 +82,11 @@ export type SheetState =
   // 账号导出 / 导入 / cc-switch 导入（设置 → 应用更新与数据安全）：单抽屉内分三段。
   | { kind: 'accounts-transfer' }
   | { kind: 'model-test'; model: ManageModel }
+  | { kind: 'model-fingerprint'; model?: ManageModel; models?: ManageModel[] }
   | { kind: 'model-mappings' }
   | { kind: 'key-editor'; item?: GatewayKey }
   | { kind: 'requests' }
+  | { kind: 'routing-trace'; request?: { id?: string; ts?: number; model?: string }; fromRequests?: boolean }
   | { kind: 'logs' }
   | { kind: 'forwarding-config' }
   | { kind: 'usage-schedule' }
