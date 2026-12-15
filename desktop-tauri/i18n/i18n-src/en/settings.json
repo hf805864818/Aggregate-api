@@ -1911,5 +1911,8 @@
   "对话并发 {n}": "{n} concurrent chats",
   "正式版 + Beta 版": "Stable + Beta",
   "Beta 版": "Beta",
-  "导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入": "Export accounts (all / by provider / single), import JSON files, or import from local cc-switch"
+  "导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入": "Export accounts (all / by provider / single), import JSON files, or import from local cc-switch",
+  "查看网关所在机的 AI 客户端，编辑模型配置、提示词、Skill 与 MCP 并预览写入": "View AI clients on the gateway host; edit model profiles, prompts, Skills, and MCP, and preview writes",
+  "Agent 配置": "Agent Configuration",
+  "管理出站代理池、测试连通性与查看账号占用": "Manage the outbound proxy pool, test connectivity and view account usage"
 }

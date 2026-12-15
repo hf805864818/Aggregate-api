@@ -84,7 +84,7 @@ const DOMAIN_RULES = [
   // 「Agent」页：本机 AI 客户端的配置接管（客户端清单 / 配置编辑 / 写入预览）
   { domain: 'agent', files: ['AgentPage.tsx'], prefixes: ['agent-'] },
   // 「工具服务」页：网络搜索 / 视觉分析（服务列表 / 详情 / 上游配置 / 本机接入）
-  { domain: 'tools', files: ['ToolsPage.tsx', 'ToolsImageGeneration.tsx'], prefixes: ['tools-'] },
+  { domain: 'tools', files: ['ToolsPage.tsx', 'ToolsImageGeneration.tsx', 'ToolsView.tsx', 'ToolsDetail.tsx', 'ToolsPanels.tsx', 'ToolsDialogs.tsx', 'ToolsUi.tsx', 'ToolsSection.tsx'], prefixes: ['tools-'] },
   // 「设置 → 版本信息」面板（桌面端 system-info-pane.tsx 与手机端
   // SystemInfoSheet.tsx 共用同一批文案：版本 / 环境 / 路径 / 开关）。
   // 归 settings 域 —— 它读的就是设置页的分类之一，文案与设置页其它面板同类。
@@ -94,9 +94,9 @@ const DOMAIN_RULES = [
   { domain: 'assistant', files: ['AssistantPage.tsx', 'ChatView.tsx', 'AssistantHistory.tsx', 'AssistantModelPicker.tsx', 'assistant.ts', 'assistantTools.ts', 'MarkdownLite.tsx'], prefixes: ['assistant-'] },
   { domain: 'update', files: ['upgrade-panel.js', 'UpdateProxySettings.tsx', 'RequiredUpdateGate.tsx', 'updates.ts', 'updater.ts', 'desktop-client-update-card.tsx'], prefixes: ['update-'] },
   { domain: 'keys', files: ['keys-page.tsx', 'KeysPage.tsx', 'KeysView.tsx', 'KeyUsageLimitCard.tsx', 'model-api-key.ts', 'model-api-key-field.tsx', 'model-api-key-memory.ts', 'use-model-api-keys.ts'], prefixes: ['keys-'] },
-  { domain: 'proxies', files: ['ProxiesPage.tsx', 'proxies-page.tsx', 'proxies-columns.ts', 'proxies-state.ts', 'proxies-dialogs.tsx', 'proxy-editor-sheet.tsx', 'proxy-retirement-dialog.tsx', 'proxy-import.ts', 'proxy-batch-editor.tsx', 'proxy-pool-cache.ts', 'sponsor.ts', 'sponsor-card.tsx', 'proxy-sponsor-cards.tsx'] },
+  { domain: 'proxies', files: ['ProxiesPage.tsx', 'proxies-page.tsx', 'proxies-columns.ts', 'proxies-state.ts', 'proxies-dialogs.tsx', 'proxy-editor-sheet.tsx', 'proxy-retirement-dialog.tsx', 'proxy-import.ts', 'proxy-batch-editor.tsx', 'proxy-pool-cache.ts', 'sponsor.ts', 'sponsor-card.tsx', 'proxy-sponsor-cards.tsx', 'proxies.ts', 'ProxiesSheet.tsx', 'ProxyEditorSheets.tsx'] },
   { domain: 'docs', files: ['docs-page.tsx', 'DocsPage.tsx', 'DocsProviderData.ts', 'provider-docs-view.tsx', 'docs-markdown.tsx', 'docs-bundle.ts'], prefixes: ['docs-provider-', 'docs-api-', 'docs-bundle-'] },
-  { domain: 'report', files: ['report-page.tsx', 'report-charts.ts', 'ReportPage.tsx', 'HomePage.tsx', 'DashboardView.tsx', 'chart-data.ts', 'chart-labels.tsx', 'chart-tooltips.tsx', 'report-recharts.tsx', 'source-stats.tsx', 'source-inspector-detail.tsx', 'api-key-detail.tsx', 'daily-trend-panel.tsx', 'credit-panel.tsx', 'credit-daily-chart.tsx', 'usage-donuts.tsx', 'activity-panel.tsx', 'cache-panels.tsx', 'overview-panel.tsx', 'rank-panel.tsx', 'usage-data.ts', 'compact-value.tsx', 'use-width.ts', 'report-merge.ts', 'merge-dialog.tsx', 'SourceUsageSection.tsx', 'MobileReportTrend.tsx'] },
+  { domain: 'report', files: ['report-page.tsx', 'report-charts.ts', 'ReportPage.tsx', 'HomePage.tsx', 'DashboardView.tsx', 'chart-data.ts', 'chart-labels.tsx', 'chart-tooltips.tsx', 'report-recharts.tsx', 'source-stats.tsx', 'source-inspector-detail.tsx', 'api-key-detail.tsx', 'daily-trend-panel.tsx', 'credit-panel.tsx', 'credit-daily-chart.tsx', 'usage-donuts.tsx', 'activity-panel.tsx', 'cache-panels.tsx', 'overview-panel.tsx', 'rank-panel.tsx', 'usage-data.ts', 'compact-value.tsx', 'use-width.ts', 'report-merge.ts', 'merge-dialog.tsx', 'SourceUsageSection.tsx', 'MobileReportTrend.tsx', 'ReportSheet.tsx', 'report-logic.ts', 'api-report.ts', 'report-charts.tsx'] },
   { domain: 'checkin', files: ['checkin.ts', 'zcode.ts', 'api-checkin.ts', 'api-zcode.ts', 'zcode-plans.ts', 'zcode-claim-verification.js', 'claim-verification.ts', 'MobileClaimVerificationNotice.tsx', 'CheckinPage.tsx', 'ZcodeCaptchaPanel.tsx'], prefixes: ['checkin-', 'Checkin'] },
   { domain: 'tasks', files: ['tasks-panel.tsx', 'TasksPage.tsx', 'maintenance.ts', 'scheduled-jobs-page.tsx', 'ScheduledView.tsx', 'ScheduledTaskForm.tsx', 'MobileTaskCaptchaNotice.tsx', 'api-task-plugins.ts'], prefixes: ['maintenance-', 'task-'] },
   { domain: 'logs', files: ['logs.ts', 'LogsPage.tsx'], prefixes: ['logs-'] },

@@ -48,6 +48,7 @@ import { GatewaySection } from './GatewaySection'
 import { KeepAliveSection } from './KeepAliveSection'
 import { LocalGatewaySection } from './LocalGatewaySection'
 import { PluginStoreSection } from './PluginStoreSection'
+import { ToolsSection } from './ToolsSection'
 import { ProfileSettingsSection } from './ProfileSettingsSection'
 
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeMode; label: string }> = [
@@ -560,6 +561,8 @@ export function SettingsView() {
 
       <PluginStoreSection />
 
+      <ToolsSection />
+
       {/*
         插件设置：手机端只留「看一眼 + 改两个开关」。
         桌面端那 7 个面板里，Bun 运行环境、运行容量调参、出网代理编辑三项
@@ -695,6 +698,13 @@ export function SettingsView() {
       <SectionHeader title='监控与转发' />
       <ListGroup>
         <ListItem
+          icon='spark'
+          title={t('Agent 配置')}
+          subtitle={t('查看网关所在机的 AI 客户端，编辑模型配置、提示词、Skill 与 MCP 并预览写入')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'agent-config' })}
+        />
+        <ListItem
           icon='activity'
           title='请求日志'
           subtitle={
@@ -718,6 +728,13 @@ export function SettingsView() {
           subtitle='自动续写、失败重试次数、连接超时与协议兼容开关'
           chevron
           onClick={() => store.openSheet({ kind: 'forwarding-config' })}
+        />
+        <ListItem
+          icon='globe'
+          title={t('网络代理')}
+          subtitle={t('管理出站代理池、测试连通性与查看账号占用')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'proxies' })}
         />
         <ListItem
           icon='edit'
