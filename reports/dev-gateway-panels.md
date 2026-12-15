@@ -69,6 +69,12 @@ ui/m/mobile.css b55dce020fc126f130f322dfbd76773888b33155e92e64ed1659e682d69ac606
 ui/sw.js        a0e16bb2b0cc34b4e5980070c21b99cb0e7d7ffbeff729b1286ab72db2b1cdec
 ```
 
-## 5. CI
+## 5. CI（`workflow_dispatch`，ref=`feat/mobile-gateway-panels`）
 
-提交后对分支 head 通过 GitHub REST `workflow_dispatch` 触发 `compile-check`、`frontend-artifacts`、`i18n-check`，结论见本次任务回复/后续报告更新。
+| workflow | 结论 | run |
+|---|---|---|
+| compile-check | success | https://github.com/hf805864818/Aggregate-api/actions/runs/49669199262 |
+| frontend-artifacts | success | https://github.com/hf805864818/Aggregate-api/actions/runs/49669203476 |
+| i18n-check | success | https://github.com/hf805864818/Aggregate-api/actions/runs/49669207658 |
+
+三道闸均在包含代码与产物的提交 `3506b3102894b32689f6244b102b8d53e6e79c99` 上通过；本报告补充 CI 记录后仅在分支上再追加一个报告提交，不改源码与产物。
