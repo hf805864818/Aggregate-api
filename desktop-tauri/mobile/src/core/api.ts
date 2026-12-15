@@ -4,6 +4,16 @@ import { locale } from './i18n'
 import type { UsageQueryRow } from '../../../ui-shared/usage-query-state'
 import type { UsageQuerySettings } from '../../../ui-shared/usage-query-settings'
 import type { MaintenanceDetail, WarmupConfigPayload, WarmupWindowTarget } from '../../../ui-shared/maintenance-types'
+import type { HiddenAccountsSummary } from '../../../ui-shared/plugins'
+import type { PluginStartupSnapshot } from '../../../ui-shared/plugin-startup'
+import type { AccountSorting } from '../../../ui-shared/account-sorting'
+import type {
+  CodexClientStatus,
+  CodexSwitchPayload,
+  CodexSwitchResult,
+  ConsumeResetCreditResult,
+  ResetCreditsReport,
+} from './account-insights'
 import type {
   BalanceQueryPublic,
   RevealCredentialsPayload,
@@ -138,6 +148,8 @@ export type SessionPayload = {
     accounts?: Account[]
     total?: number
     summary?: AccountListSummary
+    hiddenAccounts?: HiddenAccountsSummary
+    sorting?: AccountSorting
     providerIcons?: Record<string, string>
     providers?: ProviderSummary[]
   }
@@ -162,8 +174,71 @@ export function fetchAccounts(signal?: AbortSignal): Promise<{
   providers?: ProviderSummary[]
   currentAccountId?: string | null
   currentAccountIds?: Record<string, string | null>
+  hiddenAccounts?: HiddenAccountsSummary
+  sorting?: AccountSorting
 }> {
   return apiCall('/api/accounts', { signal })
+}
+
+/** N-05：此刻正在使用每个账号的下游请求数（实时 in-flight，进程内计数）。 */
+export function fetchAccountConnections(signal?: AbortSignal): Promise<{ counts?: Record<string, number> }> {
+  return apiCall<{ counts?: Record<string, number> }>('/api/accounts/connections', { signal })
+}
+
+/** N-05：整队重排（分组模式 `{ queue: [id, …] }`，必须是全部可见账号的一个排列）。 */
+export function reorderAccounts(queue: string[]): Promise<{ ok?: boolean; changed?: number }> {
+  return apiCall<{ ok?: boolean; changed?: number }>('/api/accounts/reorder', {
+    method: 'POST',
+    body: { queue },
+  })
+}
+
+/** N-06：移除已下线（改用 API 模板）提供商的旧账号。 */
+export function removeRetiredAccounts(provider: string): Promise<{ removed?: number }> {
+  return apiCall<{ removed?: number }>('/api/accounts/retired/remove', {
+    method: 'POST',
+    body: { provider },
+  })
+}
+
+/** N-06：插件启动态快照（实时刷新隐藏账号原因）。 */
+export function fetchPluginStartup(signal?: AbortSignal): Promise<PluginStartupSnapshot> {
+  return apiCall<PluginStartupSnapshot>('/api/plugins/startup', { signal, quiet: true })
+}
+
+/* ─── Codex 切号 / 重置卡（S-127 / S-128） ─────────────────── */
+
+export function fetchCodexSwitchStatus(
+  codexHome?: string,
+  signal?: AbortSignal,
+): Promise<CodexClientStatus> {
+  const query = codexHome && codexHome.trim()
+    ? `?codexHome=${encodeURIComponent(codexHome.trim())}`
+    : ''
+  return apiCall<CodexClientStatus>(`/api/accounts/codex-switch/status${query}`, { signal })
+}
+
+export function switchCodexAccount(id: string, payload: CodexSwitchPayload): Promise<CodexSwitchResult> {
+  return apiCall<CodexSwitchResult>(`/api/accounts/${encodeURIComponent(id)}/codex-switch`, {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function fetchCodexResetCredits(id: string, signal?: AbortSignal): Promise<ResetCreditsReport> {
+  return apiCall<ResetCreditsReport>(`/api/accounts/${encodeURIComponent(id)}/codex-reset-credits`, {
+    signal,
+  })
+}
+
+export function consumeCodexResetCredit(
+  id: string,
+  creditId: string,
+): Promise<ConsumeResetCreditResult> {
+  return apiCall<ConsumeResetCreditResult>(
+    `/api/accounts/${encodeURIComponent(id)}/codex-reset-credits/consume`,
+    { method: 'POST', body: { creditId, confirm: true } },
+  )
 }
 
 /**
@@ -357,6 +432,10 @@ export type UsageRow = UsageQueryRow & {
 export type UsageSnapshot = LimiterSnapshot & {
   at?: number
   results?: UsageRow[]
+  dailyBurn?: Record<string, unknown>
+  dailyBurnRev?: number
+  partial?: boolean
+  [key: string]: unknown
   resultsRev?: string
   resultsUnchanged?: boolean
 }

@@ -234,9 +234,11 @@ export function CheckinSheet({ onClose }: { onClose: () => void }) {
 
 export function AddAccountSheet({
   defaultProvider,
+  initialTab = 'plugin',
   onClose,
 }: {
   defaultProvider?: string
+  initialTab?: 'plugin' | 'preset' | 'custom'
   onClose: () => void
 }) {
   const { session } = useStore()
@@ -255,7 +257,7 @@ export function AddAccountSheet({
     () => selectableProviders(mergeProviderSummaries(session?.accounts?.providers, liveProviders)),
     [session?.accounts?.providers, liveProviders],
   )
-  const [addTab, setAddTab] = useState<'plugin' | 'preset' | 'custom'>('plugin')
+  const [addTab, setAddTab] = useState<'plugin' | 'preset' | 'custom'>(initialTab)
 
   const [selectedProvider, setSelectedProvider] = useState(
     () => defaultProvider || providers[0]?.id || 'codebuddy',

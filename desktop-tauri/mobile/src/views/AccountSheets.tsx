@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   clearAccountRateLimits,
   deleteAccount,
@@ -17,6 +17,26 @@ import {
   type ProxyPoolItem,
   type UsageRow,
 } from '../core/api'
+import {
+  checkinPlanEntryOf,
+  codexResetCreditsBadgeOf,
+  codexSwitchUnavailableReason,
+  earliestExpiryOf,
+  effectiveWindowResetAt,
+  exactResetLabel,
+  foldTitleText,
+  formatResetCountdown,
+  formatResetCreditRemaining,
+  isExhaustedRow,
+  isFullRow,
+  pickTopResetSummary,
+  shortDateLabel,
+  splitUsageRows,
+  supportsZcodePlanDetails,
+  usageModelQuotas,
+  usageWindowsOf,
+} from '../core/account-insights'
+import { parseDailyBurnSnapshot, type DailyBurnSummary } from '../core/accounts-view'
 import { formatDateTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { usageDisplayOf } from '../core/usage'
@@ -28,6 +48,10 @@ import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { accountTitle, isAccountBalancePaused, isAccountRateLimited } from './AccountsView'
 import { MobileAccountCaptchaCard } from './MobileAccountCaptchaCard'
 import { MobileAccountCredentials } from './MobileAccountCredentials'
+import { CreditDetailSheet, UsageWindowsBoardSheet } from './AccountUsageSheets'
+import { CodexResetCreditsSheet, CodexSwitchSheet } from './AccountCodexSheets'
+import { CheckinPlansSheet } from './CheckinPlansSheet'
+import type { PlanEntry } from '../../../ui-shared/checkin'
 import { LimiterSection } from './AccountLimiter'
 import {
   normalizeUsageScheduleMode,
@@ -108,6 +132,13 @@ export function AccountDetailSheet({
   const [limiterConfirm, setLimiterConfirm] = useState<'save' | 'clear' | null>(null)
   const [limiterRefreshing, setLimiterRefreshing] = useState(false)
   const [breakerNow, setBreakerNow] = useState(() => Date.now())
+  const [clockNow, setClockNow] = useState(() => Date.now())
+  const [dailyBurn, setDailyBurn] = useState<DailyBurnSummary | null>(null)
+  const [windowsBoardOpen, setWindowsBoardOpen] = useState(false)
+  const [creditDetailOpen, setCreditDetailOpen] = useState(false)
+  const [codexSwitchOpen, setCodexSwitchOpen] = useState(false)
+  const [codexResetOpen, setCodexResetOpen] = useState(false)
+  const [plansEntry, setPlansEntry] = useState<PlanEntry | null>(null)
   const breakerUntil = Number(account.breakerUntil) || 0
   const breakerRemaining = breakerUntil > breakerNow
     ? Math.max(1, Math.ceil((breakerUntil - breakerNow) / 1000))
@@ -122,6 +153,12 @@ export function AccountDetailSheet({
     }, 1000)
     return () => window.clearInterval(timer)
   }, [breakerUntil])
+
+  // 窗口重置倒计时 / 预计恢复时刻 / 重置卡剩余时间按分钟粒度刷新。
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNow(Date.now()), 15_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -150,6 +187,7 @@ export function AccountDetailSheet({
       .then(snapshot => {
         const row = snapshot.results?.find(item => item.id === initialAccount.id) || null
         setUsage(current => current ?? row)
+        setDailyBurn(parseDailyBurnSnapshot(snapshot).dailyBurn[initialAccount.id] || null)
         setLimiterSnapshot(snapshot)
       })
       .catch(() => {})
@@ -293,6 +331,28 @@ export function AccountDetailSheet({
       : usageDisplay?.tone === 'muted'
         ? 'var(--fc-text-secondary)'
         : 'var(--fc-primary)'
+  const usageEntry = useMemo<Record<string, unknown> | null>(() => {
+    if (!usage) return null
+    const nested = usage.usage
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      return nested as Record<string, unknown>
+    }
+    return usage as unknown as Record<string, unknown>
+  }, [usage])
+  const windows = useMemo(() => usageWindowsOf(usageEntry, clockNow), [usageEntry, clockNow])
+  const models = useMemo(() => usageModelQuotas(usageEntry), [usageEntry])
+  const windowSplit = useMemo(() => splitUsageRows(windows), [windows])
+  const topReset = useMemo(
+    () => pickTopResetSummary(windows, models, clockNow),
+    [windows, models, clockNow],
+  )
+  const primaryWindows = windowSplit.primary.filter(row => !windowSplit.hiddenIds.has(row.id))
+  const hiddenPrimaryCount = windowSplit.hiddenPrimary.length
+  const codexResetBadge = useMemo(() => codexResetCreditsBadgeOf(usageEntry), [usageEntry])
+  const codexBadgeRemaining = formatResetCreditRemaining(codexResetBadge.soonestExpiresAt, clockNow)
+  const isCodexAccount = account.provider === 'codex-subscription'
+  const codexSwitchBlocked = codexSwitchUnavailableReason(account)
+  const showZcodePlans = supportsZcodePlanDetails(account)
 
   return (
     <BottomSheet open title='账号详情' onClose={onClose}>
@@ -463,6 +523,222 @@ export function AccountDetailSheet({
                 {message}
               </div>
             ))}
+          </div>
+
+          {windows.length > 0 ? (
+            <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {topReset ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-primary)' }}>
+                    {t('最快恢复：{time}', { time: formatResetCountdown(topReset.resetsAt, clockNow).verbose })}
+                  </span>
+                  <span style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+                    {t('预计 {time}', { time: exactResetLabel(topReset.resetsAt, clockNow) })}
+                  </span>
+                  {topReset.multiple ? (
+                    <span style={{ fontSize: 11.5, color: 'var(--fc-warning)' }}>
+                      {t('多个窗口恢复时间不同，以最晚解除限制的窗口为准')}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {primaryWindows.map(row => {
+                const value = row.percentText || row.view
+                const resetAt = effectiveWindowResetAt(row)
+                const reset = resetAt !== null ? formatResetCountdown(resetAt, clockNow) : null
+                const valueColor = row.tone === 'warn'
+                  ? 'var(--fc-warning)'
+                  : row.tone === 'muted'
+                    ? 'var(--fc-text-tertiary)'
+                    : 'var(--fc-text)'
+                return (
+                  <div key={row.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {row.window}
+                        {row.label && row.label !== row.window ? ` · ${row.label}` : ''}
+                      </span>
+                      <span className='fc-mono' style={{ display: 'flex', gap: 5, alignItems: 'baseline', flex: 'none', fontSize: 12.5 }}>
+                        <span style={{ fontWeight: 700, color: valueColor }}>{value}</span>
+                        {reset ? (
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              color: reset.overdue
+                                ? 'var(--fc-text-tertiary)'
+                                : row.tone === 'warn'
+                                  ? 'var(--fc-warning)'
+                                  : 'var(--fc-text-tertiary)',
+                            }}
+                          >
+                            · {reset.inline}
+                          </span>
+                        ) : row.constrainedByModel && row.modelResetsAt !== null ? (
+                          <span style={{ fontSize: 11.5, color: 'var(--fc-warning)' }}>· {t('受模型配额限制')}</span>
+                        ) : null}
+                      </span>
+                    </div>
+                    {row.percent !== null && !row.unlimited ? (
+                      <div style={{ height: 4, borderRadius: 999, background: 'var(--fc-inset)', overflow: 'hidden' }}>
+                        <div
+                          style={{
+                            width: `${Math.max(0, Math.min(100, row.percent))}%`,
+                            height: '100%',
+                            background: row.tone === 'warn'
+                              ? 'var(--fc-warning)'
+                              : row.tone === 'muted'
+                                ? 'var(--fc-text-tertiary)'
+                                : 'var(--fc-primary)',
+                            opacity: row.tone === 'muted' ? 0.45 : 0.85,
+                          }}
+                        />
+                      </div>
+                    ) : null}
+                    {isFullRow(row) && !row.unlimited ? (
+                      <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+                        {t('当前满额，无需等待恢复')}
+                      </div>
+                    ) : null}
+                    {!row.unlimited && isExhaustedRow(row) && row.expiresAt !== null ? (
+                      <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+                        {t('到期 {date}', { date: formatDateTime(row.expiresAt) })}
+                      </div>
+                    ) : null}
+                    {row.aside ? (
+                      <div style={{ fontSize: 11, color: 'var(--fc-text-tertiary)' }}>{t('仅供展示，不参与路由')}</div>
+                    ) : null}
+                  </div>
+                )
+              })}
+
+              {windowSplit.inlineSupplement.map(row => (
+                <div
+                  key={row.id}
+                  style={{ display: 'flex', justifyContent: 'space-between', gap: 10, fontSize: 12, color: 'var(--fc-text-secondary)' }}
+                >
+                  <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {row.aside ? row.label : row.window}
+                  </span>
+                  <span className='fc-mono'>{row.percentText || row.view}</span>
+                </div>
+              ))}
+
+              {windowSplit.folds.map((fold, idx) => {
+                const hint = earliestExpiryOf(fold, windowSplit, clockNow)
+                return (
+                  <button
+                    key={`${fold.name}-${idx}`}
+                    type='button'
+                    className='fc-btn is-sm'
+                    style={{ justifyContent: 'space-between', width: '100%', height: 'auto', padding: '7px 10px' }}
+                    onClick={() => setWindowsBoardOpen(true)}
+                  >
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>{foldTitleText(fold)}</span>
+                    {hint ? (
+                      <span style={{ fontSize: 11.5, color: hint.soon ? 'var(--fc-warning)' : 'var(--fc-text-tertiary)' }}>
+                        {t('最早 {date} 到期', { date: shortDateLabel(hint.at, clockNow) })}
+                      </span>
+                    ) : null}
+                  </button>
+                )
+              })}
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type='button'
+                  className='fc-btn is-sm is-tonal'
+                  onClick={() => setWindowsBoardOpen(true)}
+                >
+                  {t('查看全部窗口')}
+                </button>
+                {hiddenPrimaryCount > 0 ? (
+                  <span style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+                    {t('另有 {n} 个窗口已折叠，点「查看全部窗口」展开', { n: hiddenPrimaryCount })}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type='button'
+              className='fc-btn is-sm is-tonal'
+              onClick={() => setCreditDetailOpen(true)}
+            >
+              <GlyphIcon name='dollar' size={14} />
+              <span>{t('余额详情 / 积分明细')}</span>
+            </button>
+          </div>
+        </CommonCard>
+      ) : null}
+
+      {isCodexAccount ? (
+        <CommonCard>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('Codex 客户端')}</div>
+              <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 2, lineHeight: 1.45 }}>
+                {t('将该账号的官方登录态写入网关所在机器的 Codex 配置目录，支持备份回滚。')}
+              </div>
+            </div>
+          </div>
+          {codexResetBadge.count > 0 || codexBadgeRemaining ? (
+            <button
+              type='button'
+              className={`fc-btn is-sm ${codexBadgeRemaining?.urgent && !codexBadgeRemaining.expired ? 'is-primary' : 'is-tonal'}`}
+              style={{ justifyContent: 'flex-start', width: '100%' }}
+              onClick={() => setCodexResetOpen(true)}
+            >
+              <GlyphIcon name='gift' size={14} />
+              <span>
+                {t('重置卡 ×{n}', { n: codexResetBadge.count })}
+                {codexBadgeRemaining && !codexBadgeRemaining.expired ? ` · ${codexBadgeRemaining.text}` : ''}
+              </span>
+            </button>
+          ) : null}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <button
+              type='button'
+              className='fc-btn is-sm is-tonal'
+              disabled={Boolean(codexSwitchBlocked)}
+              title={codexSwitchBlocked || t('将该 Codex 账号的官方登录态切换到网关所在机器的客户端')}
+              onClick={() => setCodexSwitchOpen(true)}
+            >
+              {t('切号')}
+            </button>
+            <button
+              type='button'
+              className='fc-btn is-sm'
+              onClick={() => setCodexResetOpen(true)}
+            >
+              {t('重置卡明细')}
+            </button>
+          </div>
+          {codexSwitchBlocked ? (
+            <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>{codexSwitchBlocked}</div>
+          ) : null}
+        </CommonCard>
+      ) : null}
+
+      {showZcodePlans ? (
+        <CommonCard>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('ZCode 套餐')}</div>
+              <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 2, lineHeight: 1.45 }}>
+                {t('查看本期活动、可领套餐与账号名下套餐，可配合人机验证领取。')}
+              </div>
+            </div>
+            <button
+              type='button'
+              className='fc-btn is-sm is-tonal'
+              style={{ flex: 'none' }}
+              onClick={() => setPlansEntry(checkinPlanEntryOf(account, accountTitle(account)))}
+            >
+              {t('套餐明细')}
+            </button>
           </div>
         </CommonCard>
       ) : null}
@@ -1129,6 +1405,63 @@ export function AccountDetailSheet({
           </div>
         </CommonCard>
       )}
+
+      <UsageWindowsBoardSheet
+        open={windowsBoardOpen}
+        title={t('各窗口恢复时间')}
+        entry={usageEntry}
+        now={clockNow}
+        onClose={() => setWindowsBoardOpen(false)}
+      />
+      <CreditDetailSheet
+        open={creditDetailOpen}
+        title={t('额度与积分明细 · {name}', { name: accountTitle(account) })}
+        row={usage}
+        dailyBurn={dailyBurn}
+        now={clockNow}
+        onClose={() => setCreditDetailOpen(false)}
+        onRefresh={handleQueryUsage}
+        refreshing={usageBusy}
+      />
+      {isCodexAccount ? (
+        <>
+          <CodexSwitchSheet
+            open={codexSwitchOpen}
+            account={account}
+            accountName={accountTitle(account)}
+            onClose={() => setCodexSwitchOpen(false)}
+          />
+          <CodexResetCreditsSheet
+            open={codexResetOpen}
+            account={account}
+            accountName={accountTitle(account)}
+            now={clockNow}
+            onClose={() => setCodexResetOpen(false)}
+            onConsumed={() => {
+              fetchUsageSnapshot(undefined, [account.id])
+                .then(snapshot => {
+                  const row = snapshot.results?.find(item => item.id === account.id) || null
+                  if (row) setUsage(row)
+                  setDailyBurn(parseDailyBurnSnapshot(snapshot).dailyBurn[account.id] || null)
+                })
+                .catch(() => {})
+            }}
+          />
+        </>
+      ) : null}
+      <CheckinPlansSheet
+        entry={plansEntry}
+        onClose={() => setPlansEntry(null)}
+        onChange={() => {
+          fetchUsageSnapshot(undefined, [initialAccount.id])
+            .then(snapshot => {
+              const row = snapshot.results?.find(item => item.id === initialAccount.id) || null
+              if (row) setUsage(row)
+              setDailyBurn(parseDailyBurnSnapshot(snapshot).dailyBurn[initialAccount.id] || null)
+            })
+            .catch(() => {})
+        }}
+      />
     </BottomSheet>
   )
 }

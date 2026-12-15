@@ -54,7 +54,13 @@ function ActiveSheetHost() {
     case 'nav-customizer':
       return <NavCustomizerSheet onClose={close} />
     case 'add-account':
-      return <AddAccountSheet defaultProvider={sheet.defaultProvider} onClose={close} />
+      return (
+        <AddAccountSheet
+          defaultProvider={sheet.defaultProvider}
+          initialTab={sheet.initialTab}
+          onClose={close}
+        />
+      )
     case 'account-detail':
       return <AccountDetailSheet account={sheet.account} onClose={close} />
     case 'accounts-batch':
