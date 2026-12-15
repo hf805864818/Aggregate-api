@@ -83,6 +83,7 @@ export type SheetState =
   | { kind: 'model-mappings' }
   | { kind: 'key-editor'; item?: GatewayKey }
   | { kind: 'requests' }
+  | { kind: 'routing-trace'; request?: { id?: string; ts?: number; model?: string }; fromRequests?: boolean }
   | { kind: 'logs' }
   | { kind: 'forwarding-config' }
   | { kind: 'usage-schedule' }

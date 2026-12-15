@@ -400,6 +400,14 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const openTrace = (row: RequestRow) => {
+    store.openSheet({
+      kind: 'routing-trace',
+      request: { id: row.id, ts: row.ts, model: row.model || row.clientModel },
+      fromRequests: true,
+    })
+  }
+
   return (
     <>
       <BottomSheet
@@ -568,6 +576,18 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
                 时间：{formatDateTime(selected.ts)}
               </div>
             </div>
+            {selected.id ? (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={e => {
+                  e.stopPropagation()
+                  openTrace(selected)
+                }}
+              >
+                {t('查看执行追踪')}
+              </button>
+            ) : null}
             {selected.error ? (
               <div
                 className='fc-inner-block'
@@ -623,9 +643,23 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
                     >
                       {row.model || row.clientModel || '未知模型'}
                     </span>
-                    <TonalChip tone={running ? 'primary' : ok ? 'success' : 'danger'}>
-                      {running ? '进行中' : `HTTP ${row.status}`}
-                    </TonalChip>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      {row.id ? (
+                        <button
+                          type='button'
+                          className='fc-btn is-tonal is-sm is-pill'
+                          onClick={e => {
+                            e.stopPropagation()
+                            openTrace(row)
+                          }}
+                        >
+                          {t('执行追踪')}
+                        </button>
+                      ) : null}
+                      <TonalChip tone={running ? 'primary' : ok ? 'success' : 'danger'}>
+                        {running ? '进行中' : `HTTP ${row.status}`}
+                      </TonalChip>
+                    </div>
                   </div>
                   {proto.mainLabel || streamLabel ? (
                     <div

@@ -20,6 +20,7 @@ import { NavCustomizerSheet } from './views/NavCustomizerSheet'
 import { ProfileOnboardingView } from './views/ProfileOnboardingView'
 import { ModePickerView } from './views/ModePickerView'
 import { RoutingView } from './views/RoutingView'
+import { RoutingTraceSheet } from './views/RoutingTraceSheet'
 import { ScheduledView } from './views/ScheduledView'
 import {
   ForwardingConfigSheet,
@@ -69,6 +70,16 @@ function ActiveSheetHost() {
       return <KeyEditorSheet item={sheet.item} onClose={close} />
     case 'requests':
       return <RequestsSheet onClose={close} />
+    case 'routing-trace':
+      return (
+        <RoutingTraceSheet
+          initial={sheet.request}
+          onClose={() => {
+            if (sheet.fromRequests) store.openSheet({ kind: 'requests' })
+            else close()
+          }}
+        />
+      )
     case 'logs':
       return <LogsSheet onClose={close} />
     case 'forwarding-config':

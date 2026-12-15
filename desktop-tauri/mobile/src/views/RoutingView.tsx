@@ -276,6 +276,13 @@ export function RoutingView() {
                 chevron
                 onClick={() => setStickySheetOpen(true)}
               />
+              <ListItem
+                icon='activity'
+                title={t('路由回放与执行追踪')}
+                subtitle={t('回放历史请求的候选账号、淘汰原因与时间线')}
+                chevron
+                onClick={() => store.openSheet({ kind: 'routing-trace' })}
+              />
             </ListGroup>
 
             <SectionHeader title={t('容错与保护')} />
