@@ -98,6 +98,11 @@ export type SheetState =
   | { kind: 'client-identification' }
   // 系统提示词（设置 → 监控与转发）：底部抽屉里再叠规则/正文/网关编辑抽屉，两级都走本组件。
   | { kind: 'prompt-rules' }
+  // 插件设置写能力（设置 → 插件）：检查计划 / 运行容量 / 出网代理 / Bun 运行环境。
+  | { kind: 'plugin-check' }
+  | { kind: 'plugin-capacity' }
+  | { kind: 'plugin-proxy' }
+  | { kind: 'plugin-bun' }
   | null
 
 export type ToastItem = {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { compactRequestsDb, fetchGatewayConfig, fetchStorageInfo, saveGatewayConfig, type StorageSummary } from '../core/api'
 import {
   fetchPluginCapacity,
@@ -7,8 +7,10 @@ import {
   savePluginSettings,
   type PluginCapacitySnapshot,
   type PluginSettings,
+  type PluginSettingsPatch,
   type UpdateProxyState,
 } from '../core/api-plugin-settings'
+import { proxyDisplayLabel } from '../core/plugins-settings-model'
 import { logout } from '../core/auth'
 import { ApiError, probe, readPanelAuth } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
@@ -96,6 +98,7 @@ export function SettingsView() {
     sessionError,
     mobileUpdate,
     revision,
+    sheet,
   } = useStore()
   const currentLocale = rawLocale()
   /**
@@ -151,6 +154,9 @@ export function SettingsView() {
   const [updateProxy, setUpdateProxy] = useState<UpdateProxyState | null>(null)
   const [pluginError, setPluginError] = useState('')
   const [pluginSaving, setPluginSaving] = useState(false)
+  /** 从插件设置弹层（检查计划 / 运行容量 / 出网代理 / Bun）返回后重读一次。 */
+  const [pluginReload, setPluginReload] = useState(0)
+  const previousSheetKind = useRef<string | null>(null)
   /**
    * 这一节对当前身份**不开放**（读路径 403）。
    *
@@ -235,6 +241,17 @@ export function SettingsView() {
     return () => controller.abort()
   }, [revision, server?.base])
 
+  // 弹层关闭时重读插件设置：弹层里改过的值（容量 / 检查计划 / 出网代理 / Bun）
+  // 必须立刻反映到这一节的副标题上，不能等切服务器或刷新会话。
+  useEffect(() => {
+    const kind = sheet?.kind ?? null
+    const previous = previousSheetKind.current
+    previousSheetKind.current = kind
+    if (previous && previous.startsWith('plugin-') && !kind) {
+      setPluginReload(value => value + 1)
+    }
+  }, [sheet])
+
   /**
    * 插件设置 / 运行容量 / 更新出网线路：三条只读来源并行取。
    *
@@ -275,7 +292,7 @@ export function SettingsView() {
       if (proxyRes.status === 'fulfilled') setUpdateProxy(proxyRes.value)
     })
     return () => controller.abort()
-  }, [revision, server?.base])
+  }, [revision, server?.base, pluginReload])
 
   /**
    * 写插件设置：面板会话或 `role=admin` 的 Key 都行，服务端 `write_denied` 是同一道闸。
@@ -284,7 +301,7 @@ export function SettingsView() {
    * 用户界面能点、请求发不出去。
    */
   const applyPluginSettings = async (
-    patch: { autoUpdate: boolean } | { stable: boolean; beta: boolean },
+    patch: PluginSettingsPatch,
     successText: string,
   ) => {
     // 没读到当前值就写，等于拿「界面上显示的默认档」覆盖真实配置
@@ -294,7 +311,11 @@ export function SettingsView() {
     try {
       const saved = await savePluginSettings(patch)
       setPluginSettings(saved)
-      store.toast(successText, 'success')
+      if (saved.saved === false) {
+        store.toast(t('设置已生效，但写入磁盘失败（重启后会恢复原设置）'), 'danger')
+      } else {
+        store.toast(successText, 'success')
+      }
     } catch (err) {
       store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
     } finally {
@@ -436,7 +457,7 @@ export function SettingsView() {
   const capacityLimit = pluginCapacity?.effective?.conversations
   const capacityLabel =
     typeof capacityLimit === 'number' ? t('对话并发 {n}', { n: capacityLimit }) : '—'
-  const egressLabel = updateProxy?.proxy?.label || t('直连')
+  const egressLabel = proxyDisplayLabel(updateProxy?.proxy ?? null, t)
   const channelFollowsApp = pluginSettings?.channelMode === 'follow'
   const checkFollowsApp = pluginSettings?.checkMode === 'follow'
   /**
@@ -594,14 +615,31 @@ export function SettingsView() {
         </div>
 
         {pluginEditable ? (
-          <SegmentedControl
-            inCard
-            options={channelOptions}
-            value={channelChoice}
-            onChange={next =>
-              void applyPluginSettings(channelPatchOf(next), t('插件设置已保存'))
-            }
-          />
+          <>
+            <SegmentedControl
+              inCard
+              options={channelOptions}
+              value={channelChoice}
+              onChange={next =>
+                void applyPluginSettings(channelPatchOf(next), t('插件设置已保存'))
+              }
+            />
+            {channelFollowsApp ? null : (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <span style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+                  {t('单独设置')}
+                </span>
+                <button
+                  type='button'
+                  className='fc-btn is-tonal is-sm is-pill'
+                  disabled={pluginSaving}
+                  onClick={() => void applyPluginSettings({ channelMode: 'follow' }, t('插件设置已保存'))}
+                >
+                  {t('改为跟随软件')}
+                </button>
+              </div>
+            )}
+          </>
         ) : (
           <div style={{ fontSize: 13, color: 'var(--fc-text-secondary)' }}>{channelLabel}</div>
         )}
@@ -664,14 +702,17 @@ export function SettingsView() {
       </CommonCard>
 
       {/*
-        只读三行：手机上既没有对应对象（本机进程 / Clash 监听器 / 定时器都在网关那侧），
-        误改代价也高，所以只展示当前值并标注要回桌面端改。
+        写能力入口（N-16 + S-88）：检查计划 / 运行容量上限 / 出网代理 / Bun 运行环境。
+        点开对应底部弹层；弹层内按当前身份再判一次读写（只读 Key 读 403 时画锁定态），
+        关闭后由上面的 `pluginReload` 重读本节副标题。
       */}
       <ListGroup>
         <ListItem
           icon='clock'
           title={t('检查计划')}
-          subtitle={`${checkPlanLabel} · ${t('需在桌面端修改')}`}
+          subtitle={checkPlanLabel}
+          chevron
+          onClick={() => store.openSheet({ kind: 'plugin-check' })}
           trailing={
             checkFollowsApp ? <TonalChip tone='neutral'>{t('跟随软件')}</TonalChip> : null
           }
@@ -679,12 +720,23 @@ export function SettingsView() {
         <ListItem
           icon='activity'
           title={t('运行容量上限')}
-          subtitle={`${capacityLabel} · ${t('需在桌面端修改')}`}
+          subtitle={capacityLabel}
+          chevron
+          onClick={() => store.openSheet({ kind: 'plugin-capacity' })}
         />
         <ListItem
           icon='globe'
           title={t('当前出网代理')}
-          subtitle={`${egressLabel} · ${t('需在桌面端修改')}`}
+          subtitle={egressLabel}
+          chevron
+          onClick={() => store.openSheet({ kind: 'plugin-proxy' })}
+        />
+        <ListItem
+          icon='terminal'
+          title={t('Bun 运行环境')}
+          subtitle={t('第三方脚本插件使用的 Bun 运行时')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'plugin-bun' })}
         />
       </ListGroup>
 

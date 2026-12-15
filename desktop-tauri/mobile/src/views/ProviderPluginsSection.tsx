@@ -17,6 +17,7 @@ import {
   isScriptPlugin,
   refreshProviderCatalog,
   setProviderPluginEnabled,
+  setProviderEnabled,
   setScriptPluginEnabled,
   uninstallProviderPlugin,
   uninstallScriptPlugin,
@@ -36,8 +37,14 @@ import {
 } from '../core/plugins-file-install'
 import { describePluginStoreError, type PluginStoreFailure } from '../core/plugin-store'
 import { store } from '../core/store'
-import { EmptyBlock, ListGroup, ListItem, SegmentedControl, TonalChip } from '../ui/components'
+import { CommonSwitch, EmptyBlock, ListGroup, ListItem, SegmentedControl, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { showsClineHeaders, showsZcodeCaptchaPool } from '../core/plugins-pack-admin-model'
+import {
+  ClineHeadersSection,
+  PluginPackTasksSection,
+  ZCodeCaptchaPoolSection,
+} from './PluginPackAdminSections'
 import { PluginsSourcesSheet } from './PluginsSourcesSheet'
 
 /**
@@ -541,6 +548,35 @@ export function ProviderPluginsSection({
     }
   }
 
+  /** 包内单个提供商启停（`POST /api/plugins/provider`）。 */
+  const runProviderToggle = async (item: ProviderPlugin, providerId: string, enabled: boolean): Promise<void> => {
+    if (locked) return onGoLogin()
+    if (busy) return
+    setBusy({ id: item.id, kind: 'provider' })
+    setActionError(null)
+    const controller = new AbortController()
+    actionControllerRef.current = controller
+    try {
+      await setProviderEnabled(item.id, providerId, enabled, controller.signal)
+      store.toast(
+        enabled
+          ? t('已启用提供商 {name}', { name: providerId })
+          : t('已停用提供商 {name}', { name: providerId }),
+        'success',
+      )
+      await load(undefined, true)
+      void store.refresh(true)
+    } catch (error) {
+      if (isAbort(error)) return
+      const failure = describeProviderActionError(error, 'provider', item.name || item.id)
+      setActionError(failure)
+      if (selectedId !== item.id) store.toast(failure.message, 'danger')
+    } finally {
+      if (actionControllerRef.current === controller) actionControllerRef.current = null
+      setBusy(null)
+    }
+  }
+
   /* ─── 从文件安装 ─────────────────────────────────────── */
 
   /**
@@ -933,6 +969,16 @@ export function ProviderPluginsSection({
           </div>
           {item.summary ? <div className='fc-plugin-hero-summary'>{item.summary}</div> : null}
           {item.unavailableReason ? <div className='fc-plugin-note'>{item.unavailableReason}</div> : null}
+          {item.installed && (item.protocol > 0 || item.installedAt > 0) ? (
+            <div className='fc-plugin-note' style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+              {item.protocol > 0 ? (
+                <span>{t('协议版本')} {item.protocol}</span>
+              ) : null}
+              {item.installedAt > 0 ? (
+                <span>{t('安装于 {time}', { time: formatDateTime(item.installedAt) })}</span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {item.error && item.reason ? (
@@ -1096,6 +1142,94 @@ export function ProviderPluginsSection({
             </>
           )}
         </div>
+
+        {item.installed && !isScriptPlugin(item) && item.providers.length > 0 ? (
+          <div className='fc-plugin-perm-block'>
+            <div className='fc-plugin-block-head'>
+              <span className='fc-plugin-block-title'>
+                <GlyphIcon name='cube' size={14} />
+                {t('提供商启停')}
+              </span>
+              <span className='fc-plugin-block-count'>
+                {item.providers.filter(provider => provider.enabled && !provider.overriddenBy).length}/{item.providers.length} {t('已启用')}
+              </span>
+            </div>
+            <div className='fc-plugin-note'>{t('这个包提供的提供商（可单独停用某一家）')}</div>
+            {item.providers.map(provider => {
+              const overridden = Boolean(provider.overriddenBy)
+              const checked = item.enabled && provider.enabled && !overridden
+              return (
+                <div
+                  key={provider.id}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '4px 0' }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13, wordBreak: 'break-word' }}>{t(provider.label)}</div>
+                    {overridden ? (
+                      <div className='fc-plugin-row-source'>
+                        {t('已由其他插件接管，请到对应插件中管理。')}
+                      </div>
+                    ) : provider.enabled && !provider.loaded ? (
+                      <div className='fc-plugin-row-source'>{t('未加载')}</div>
+                    ) : null}
+                  </div>
+                  <CommonSwitch
+                    checked={checked}
+                    disabled={
+                      Boolean(busy) ||
+                      !item.enabled ||
+                      Boolean(item.unavailableReason) ||
+                      overridden
+                    }
+                    locked={locked}
+                    onChange={next => void runProviderToggle(item, provider.id, next)}
+                  />
+                </div>
+              )
+            })}
+          </div>
+        ) : null}
+
+        {item.installed && item.origins.length > 0 ? (
+          <div className='fc-plugin-perm-block'>
+            <div className='fc-plugin-block-head'>
+              <span className='fc-plugin-block-title'>
+                <GlyphIcon name='globe' size={14} />
+                {t('联网域名白名单（{count}）', { count: item.origins.length })}
+              </span>
+            </div>
+            <div className='fc-plugin-note'>{t('插件运行时可访问的域名清单（来自包内声明）。')}</div>
+            <ul className='fc-plugin-perm-list'>
+              {item.origins.map(origin => (
+                <li key={origin} className='fc-plugin-perm-item'>
+                  <span className='fc-plugin-perm-bullet'>
+                    <GlyphIcon name='globe' size={12} />
+                  </span>
+                  <div className='fc-plugin-perm-body'>
+                    <div className='fc-plugin-perm-label fc-mono'>{origin}</div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        {item.installed && !isScriptPlugin(item) ? (
+          <>
+            {showsZcodeCaptchaPool(item.providers.map(provider => provider.id)) ? (
+              <ZCodeCaptchaPoolSection locked={locked} writeProps={writeProps} onGoLogin={onGoLogin} />
+            ) : null}
+            {showsClineHeaders(item.providers.map(provider => provider.id)) ? (
+              <ClineHeadersSection locked={locked} writeProps={writeProps} onGoLogin={onGoLogin} />
+            ) : null}
+            <PluginPackTasksSection
+              providerIds={item.providers.map(provider => provider.id)}
+              locked={locked}
+              writeProps={writeProps}
+              onGoLogin={onGoLogin}
+            />
+          </>
+        ) : null}
 
         {item.notes ? (
           <div className='fc-plugin-readme-block'>

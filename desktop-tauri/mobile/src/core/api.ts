@@ -1132,6 +1132,9 @@ export type ProxyPoolItem = {
   protocol: string
   host: string
   port: number | null
+  resolved?: { protocol?: string; host?: string; port?: number | null; label?: string } | null
+  resolveError?: string | null
+  usedBy?: unknown[]
 }
 
 export function fetchProxyPool(signal?: AbortSignal): Promise<{ items?: ProxyPoolItem[] }> {

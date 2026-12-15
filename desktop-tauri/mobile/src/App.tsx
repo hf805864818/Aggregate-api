@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { t } from './core/i18n'
 import { isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
 import { runBackHandler, store, useStore } from './core/store'
@@ -33,6 +33,13 @@ import { PromptRulesSheet } from './views/PromptRulesSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PluginStoreView } from './views/PluginStoreView'
+import { hasPanelSession, resolveCanWrite } from './core/plugin-store'
+import {
+  PluginBunRuntimeSheet,
+  PluginCapacitySheet,
+  PluginCheckPlanSheet,
+  PluginProxySheet,
+} from './views/PluginSettingsSheets'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
@@ -41,6 +48,26 @@ import { MobileTaskCaptchaNotice } from './views/MobileTaskCaptchaNotice'
 
 function ActiveSheetHost() {
   const { sheet } = useStore()
+  /**
+   * 插件设置弹层的写权限，与设置页 `canWritePluginSettings` 同一判据：
+   * 面板会话或 `role=admin` 的 Key（`resolveCanWrite` 带 60 秒缓存）。
+   * 先按「有面板会话」画，探测回来再解锁；弹层自身的读 403 仍由锁定态兜底。
+   */
+  const [canWritePluginSettings, setCanWritePluginSettings] = useState(hasPanelSession())
+  useEffect(() => {
+    if (!sheet || !sheet.kind.startsWith('plugin-')) return
+    let alive = true
+    void resolveCanWrite()
+      .then(next => {
+        if (alive) setCanWritePluginSettings(next)
+      })
+      .catch(() => {
+        if (alive) setCanWritePluginSettings(hasPanelSession())
+      })
+    return () => {
+      alive = false
+    }
+  }, [sheet])
   if (!sheet) return null
   const close = () => store.closeSheet()
 
@@ -88,6 +115,14 @@ function ActiveSheetHost() {
     case 'plugin-store':
       // 整屏覆盖层，不走 BottomSheet：商店是列表 → 详情两级，抽屉高度压不住。
       return <PluginStoreView onClose={close} />
+    case 'plugin-check':
+      return <PluginCheckPlanSheet editable={canWritePluginSettings} onClose={close} />
+    case 'plugin-capacity':
+      return <PluginCapacitySheet editable={canWritePluginSettings} onClose={close} />
+    case 'plugin-proxy':
+      return <PluginProxySheet editable={canWritePluginSettings} onClose={close} />
+    case 'plugin-bun':
+      return <PluginBunRuntimeSheet editable={canWritePluginSettings} onClose={close} />
     case 'pricing':
       return (
         <PricingSheet

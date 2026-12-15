@@ -110,7 +110,9 @@ const DOMAIN_RULES = [
   { domain: 'common', files: ['runtime-capacity.ts', 'runtime-capacity-panel.tsx', 'plugin-artwork-appearance.ts', 'plugin-artwork.tsx', 'plugin-permission-reads.ts', 'plugin-task-settings.tsx', 'plugin-tasks.tsx', 'plugin-task-types.ts', 'plugin-helpers.tsx', 'plugin-managed-task-permissions.tsx', 'plugin-startup.ts', 'plugin-startup-view.tsx', 'plugin-hidden.ts', 'plugins.ts', 'PluginsPage.tsx', 'PluginCards.tsx', 'PluginSettingsSheet.tsx', 'PluginPackSettingsSheet.tsx',
     // 手机端插件商店（两个来源：定时任务插件 / 提供商插件）—— 文案与桌面插件页同类，
     // 登记进来就不会再报「未登记文件」的 warning，键也继续落 common。
-    'plugin-store.ts', 'PluginStoreView.tsx', 'provider-plugins.ts', 'ProviderPluginsSection.tsx'], prefixes: ['plugins-'] },
+    'plugin-store.ts', 'PluginStoreView.tsx', 'provider-plugins.ts', 'ProviderPluginsSection.tsx',
+    // 手机端插件设置写能力 / 用量采集 / 专属管理面板（G-10 + N-16）
+    'PluginSettingsSheets.tsx', 'PluginCollectorsSection.tsx', 'PluginPackAdminSections.tsx'], prefixes: ['plugins-'] },
 ]
 
 /* ─── 文件枚举 ─────────────────────────────── */

@@ -1,94 +1,85 @@
 import { apiCall } from './client'
+import type {
+  PluginCapacitySettings,
+  PluginCapacitySnapshot,
+  PluginSettings,
+  PluginSettingsPatch,
+  ProxyPoolItem,
+  UpdateProxyDescription,
+  UpdateProxyPayload,
+  UpdateProxySaveResult,
+  UpdateProxyState,
+} from './plugins-settings-model'
+
+export type {
+  PluginCapacitySettings,
+  PluginCapacitySnapshot,
+  PluginSettings,
+  PluginSettingsMode,
+  PluginSettingsPatch,
+  ProxyPoolItem,
+  UpdateProxyDescription,
+  UpdateProxyPayload,
+  UpdateProxySaveResult,
+  UpdateProxyState,
+} from './plugins-settings-model'
 
 /**
- * 插件设置的手机端只读 / 受限写入口。
+ * 插件设置的手机端读写入口（N-16 补齐写能力）。
  *
- * 手机端只做「看得见 + 改两个开关」，四件事分开取：
+ * 四组接口分开取，任一失败只影响自己那一块，不会把整节顶掉：
  *
- *   · `GET  /api/plugins/settings`  → 检查计划（自动检查开关 / 间隔）、更新通道
- *     （正式版 / beta）、自动更新，以及两个 mode 字段（`follow` = 跟随软件）。
- *     写路径 `POST` 与桌面端同一份 `plugin_host::settings::configure`，
- *     服务端对写请求做管理员校验（`write_denied`），拿只读 Key 会 403。
- *   · `GET  /api/plugins/capacity`  → 运行容量的**生效值**（桌面端「运行容量」面板
- *     同一个快照）。手机端只展示上限，不改参。
- *   · `GET  /api/update/proxy`      → 「软件 / 插件更新」的出网线路（null = 直连）。
+ *   · `GET  /api/plugins/settings`  → 检查计划（跟随软件 / 单独设置、自动检查开关 / 间隔）、
+ *     更新通道（正式版 / beta）、自动更新。写路径是 **PATCH** 同一路径
+ *     （`plugin_host::settings::configure`；旧代码写成 POST 会直接 405），
+ *     服务端对写请求做管理员校验（`write_denied`），只读 Key 会 403。
+ *   · `GET/PATCH /api/plugins/capacity` → 运行容量：GET 读生效值与修订号，
+ *     PATCH 带 `{settings, revision}` 整份保存（修订号不匹配回 409，需重读）。
+ *   · `GET  /api/update/proxy`      → 「软件 / 插件更新」的出网线路（null = 系统代理；
+ *     `{source:'direct'}` = 直连；`{source:'pool', proxyId}` = 代理池条目）。
+ *     `POST /api/update/proxy` `{proxy}` 换线路（写入口，需要管理员凭据）。
+ *   · 代理池条目来自 `GET /api/proxies/pool`（`core/api.ts::fetchProxyPool`）。
  *
- * 为什么分成三个请求而不是一个聚合接口：服务端没有聚合接口，且三者的鉴权面
- * 不同（容量与出网线路是全局设置，插件设置含管理员写路径）。手机端并行取，
- * 任一失败只影响自己那一行，不会把整节顶掉。
- */
-
-/** `plugin_host::settings::SettingsMode`：follow = 跟随软件，custom = 独立配置 */
-export type PluginSettingsMode = 'follow' | 'custom'
-
-export type PluginSettings = {
-  channelMode: PluginSettingsMode
-  checkMode: PluginSettingsMode
-  autoCheck: boolean
-  interval: number
-  stable: boolean
-  beta: boolean
-  autoUpdate: boolean
-}
-
-/** 插件设置的写载荷：只写要改的字段，服务端按 patch 合并。 */
-export type PluginSettingsPatch = {
-  autoUpdate?: boolean
-  stable?: boolean
-  beta?: boolean
-}
-
-/**
- * 运行容量快照（`ui-shared/runtime-capacity.ts` 的 `CapacitySnapshot` 子集）。
- *
- * 手机端只读 `effective.*`：它是「用户配的上限」与「机器资源推出来的上限」
- * 取小之后的生效值，正是用户问「现在能跑多少」时要的那个数。
- * `settings.maxConversations` 是用户显式填的值，`mode=auto` 时不准，不展示。
- */
-export type PluginCapacitySnapshot = {
-  settings?: {
-    mode?: 'auto' | 'manual'
-    maxConversations?: number
-  }
-  effective?: {
-    conversations?: number
-    interactive?: number
-    background?: number
-    images?: number
-    connections?: number
-  }
-  revision?: string
-}
-
-/** 更新出网线路：`null` 表示直连；`label` 由服务端 `describe_account_proxy` 给。 */
-export type UpdateProxyState = {
-  proxy?: {
-    source?: string
-    label?: string
-  } | null
-}
-
-/**
- * 两条**读**路径都是 `quiet`。
- *
- * 安全侧把 `role=user` 的读豁免收窄成显式路径表之后，`/api/plugins/settings` 与
- * `/api/plugins/capacity` 都不在表里（它们含全局配置），只读 Key 一律 403。
- * 不 quiet 的话，`client.ts` 的 403 `management_access_denied` 拦截会把整个 App
- * 顶成整页登录门禁 —— 用户只是想看设置页。交给调用方画锁定态（见
- * `SettingsView` 的 `pluginLocked`），登录按钮也在那里。
+ * 全局设置对 `role=user` 的 Key 不开放读取（`http.rs::USER_READ_PATHS` 只放行
+ * `/api/plugins` 四条只读入口），所以在读路径上统一 `quiet: true`：403 交调用方画
+ * 锁定态（`pluginLocked` / 弹层里的「用管理员账号登录」），不把整个 App 顶成登录门禁。
  */
 export function fetchPluginSettings(signal?: AbortSignal): Promise<PluginSettings> {
   return apiCall<PluginSettings>('/api/plugins/settings', { signal, quiet: true })
 }
 
 export function savePluginSettings(patch: PluginSettingsPatch): Promise<PluginSettings> {
-  return apiCall<PluginSettings>('/api/plugins/settings', { method: 'POST', body: patch })
+  return apiCall<PluginSettings>('/api/plugins/settings', { method: 'PATCH', body: patch })
 }
 
 export function fetchPluginCapacity(signal?: AbortSignal): Promise<PluginCapacitySnapshot> {
   return apiCall<PluginCapacitySnapshot>('/api/plugins/capacity', { signal, quiet: true })
 }
 
+/** 保存运行容量：必须带当前修订号（`snapshot.revision`），服务端做乐观锁校验。 */
+export function savePluginCapacity(
+  settings: PluginCapacitySettings,
+  revision: string,
+): Promise<PluginCapacitySnapshot> {
+  return apiCall<PluginCapacitySnapshot>('/api/plugins/capacity', {
+    method: 'PATCH',
+    body: { settings, revision },
+  })
+}
+
 export function fetchUpdateProxy(signal?: AbortSignal): Promise<UpdateProxyState> {
-  return apiCall<UpdateProxyState>('/api/update/proxy', { signal })
+  return apiCall<UpdateProxyState>('/api/update/proxy', { signal, quiet: true })
+}
+
+export function saveUpdateProxy(proxy: UpdateProxyPayload): Promise<UpdateProxySaveResult> {
+  return apiCall<UpdateProxySaveResult>('/api/update/proxy', {
+    method: 'POST',
+    body: { proxy },
+  })
+}
+
+/** 代理池条目（出网代理下拉用）。`quiet: true`：只读 Key 读 403 不触发整页登录门禁。 */
+export async function fetchUpdateProxyPool(signal?: AbortSignal): Promise<ProxyPoolItem[]> {
+  const result = await apiCall<{ items?: ProxyPoolItem[] }>('/api/proxies/pool', { signal, quiet: true })
+  return Array.isArray(result?.items) ? result.items : []
 }
