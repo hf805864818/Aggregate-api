@@ -93,6 +93,8 @@ export type SheetState =
   | { kind: 'plugin-store' }
   // 客户端识别（设置 → 网关）：底部抽屉里再叠编辑抽屉，两级都走本组件。
   | { kind: 'client-identification' }
+  // 系统提示词（设置 → 监控与转发）：底部抽屉里再叠规则/正文/网关编辑抽屉，两级都走本组件。
+  | { kind: 'prompt-rules' }
   | null
 
 export type ToastItem = {

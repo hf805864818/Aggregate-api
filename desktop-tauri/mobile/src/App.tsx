@@ -28,6 +28,7 @@ import {
   ServersSheet,
 } from './views/SettingsSheets'
 import { ClientIdentificationSheet } from './views/ClientIdentificationSheet'
+import { PromptRulesSheet } from './views/PromptRulesSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PluginStoreView } from './views/PluginStoreView'
@@ -67,6 +68,8 @@ function ActiveSheetHost() {
       return <UsageScheduleSheet onClose={close} />
     case 'client-identification':
       return <ClientIdentificationSheet onClose={close} />
+    case 'prompt-rules':
+      return <PromptRulesSheet onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':
