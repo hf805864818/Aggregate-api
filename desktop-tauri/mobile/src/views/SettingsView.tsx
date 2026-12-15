@@ -44,6 +44,7 @@ import {
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { GatewaySection } from './GatewaySection'
 import { KeepAliveSection } from './KeepAliveSection'
 import { LocalGatewaySection } from './LocalGatewaySection'
 import { PluginStoreSection } from './PluginStoreSection'
@@ -550,6 +551,8 @@ export function SettingsView() {
       </ListGroup>
 
       <ProfileSettingsSection />
+
+      <GatewaySection />
 
       <LocalGatewaySection />
 
