@@ -720,6 +720,13 @@ export function SettingsView() {
           onClick={() => store.openSheet({ kind: 'forwarding-config' })}
         />
         <ListItem
+          icon='globe'
+          title={t('网络代理')}
+          subtitle={t('管理出站代理池、测试连通性与查看账号占用')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'proxies' })}
+        />
+        <ListItem
           icon='edit'
           title={t('系统提示词')}
           subtitle={t('多条件提示词规则、兜底正文、命中测试与网关自带提示词')}

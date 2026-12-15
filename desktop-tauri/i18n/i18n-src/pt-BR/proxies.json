@@ -415,5 +415,8 @@
   "启用（禁用后，本机切号将无法使用此代理；仍可测试）": "Ativado (quando desativado, a troca local não poderá usar este proxy; o teste continua disponível)",
   "通过本机代理访问该网址，检查是否能收到 HTTP 响应。留空沿用默认值。": "Acesse esta URL pelo proxy local para verificar se há resposta HTTP. Deixe em branco para usar o padrão.",
   "有 {n} 个本机切号配置正在使用它（{names}）—— 删除后这些账号在本机切号时需重新选择代理，不会自动直连。": "{n} configurações de troca local estão usando este proxy ({names}) — após excluir, selecione outro proxy local ao trocar essas contas (não haverá fallback direto).",
-  "其中 {n} 条正被本机切号配置使用 —— 删除后需重新选择相关账号的本机代理，不会自动直连。": "{n} itens estão em uso por configurações de troca local — após excluir, selecione novos proxies locais para essas contas (não haverá fallback direto)."
+  "其中 {n} 条正被本机切号配置使用 —— 删除后需重新选择相关账号的本机代理，不会自动直连。": "{n} itens estão em uso por configurações de troca local — após excluir, selecione novos proxies locais para essas contas (não haverá fallback direto).",
+  "测试网址无效": "URL de teste inválida",
+  "测试网址过长": "URL de teste muito longa",
+  "批量选择": "Seleção múltipla"
 }

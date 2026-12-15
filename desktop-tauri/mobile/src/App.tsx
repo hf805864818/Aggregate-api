@@ -31,6 +31,7 @@ import {
 } from './views/SettingsSheets'
 import { ClientIdentificationSheet } from './views/ClientIdentificationSheet'
 import { PromptRulesSheet } from './views/PromptRulesSheet'
+import { ProxiesSheet } from './views/ProxiesSheet'
 import { DataSettingsSheet } from './views/DataSettingsSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
@@ -85,6 +86,8 @@ function ActiveSheetHost() {
       return <PromptRulesSheet onClose={close} />
     case 'data-settings':
       return <DataSettingsSheet onClose={close} />
+    case 'proxies':
+      return <ProxiesSheet onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':

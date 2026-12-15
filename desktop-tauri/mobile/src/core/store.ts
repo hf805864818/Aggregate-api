@@ -102,6 +102,8 @@ export type SheetState =
   | { kind: 'prompt-rules' }
   // 数据管理（设置 → 数据）：云同步 / 整库备份恢复 / 数据保留 / 数据存储（G-22 + S-12）
   | { kind: 'data-settings' }
+  // 网络代理（设置 → 监控与转发）：代理池列表 + 新增/编辑/删除/测试设置子弹层。
+  | { kind: 'proxies' }
   | null
 
 export type ToastItem = {
