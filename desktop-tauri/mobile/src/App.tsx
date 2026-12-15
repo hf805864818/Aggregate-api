@@ -14,7 +14,11 @@ import { AuthGateView, ServerSetupView } from './views/AuthView'
 import { ChatView } from './views/ChatView'
 import { CheckinView } from './views/CheckinView'
 import { DashboardView } from './views/DashboardView'
-import { KeyEditorSheet, ModelMappingSheet, ModelTestSheet } from './views/ForwardingSheets'
+import { KeyEditorSheet, ModelMappingSheet } from './views/ForwardingSheets'
+import { ModelConfigSheet } from './views/models-config-sheet'
+import { ModelsFetchSheet } from './views/models-fetch-sheet'
+import { ModelsProviderSheet } from './views/models-provider-sheet'
+import { ModelTestSheet } from './views/models-test-sheet'
 import { KeysView } from './views/KeysView'
 import { ModelFingerprintSheet } from './views/models-fingerprint'
 import { ModelsView } from './views/ModelsView'
@@ -69,6 +73,18 @@ function ActiveSheetHost() {
       return <AccountsTransferSheet onClose={close} />
     case 'model-test':
       return <ModelTestSheet model={sheet.model} onClose={close} />
+    case 'model-config':
+      return <ModelConfigSheet model={sheet.model} onClose={close} />
+    case 'models-fetch':
+      return <ModelsFetchSheet providerId={sheet.providerId} customProviderId={sheet.customProviderId} onClose={close} />
+    case 'models-providers':
+      return (
+        <ModelsProviderSheet
+          focus={sheet.focus}
+          onSelectProvider={sheet.onSelectProvider}
+          onClose={close}
+        />
+      )
     case 'model-fingerprint':
       return <ModelFingerprintSheet initialModel={sheet.model} models={sheet.models} onClose={close} />
     case 'model-mappings':

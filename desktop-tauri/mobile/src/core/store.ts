@@ -84,6 +84,9 @@ export type SheetState =
   | { kind: 'model-test'; model: ManageModel }
   | { kind: 'model-fingerprint'; model?: ManageModel; models?: ManageModel[] }
   | { kind: 'model-mappings' }
+  | { kind: 'model-config'; model: ManageModel }
+  | { kind: 'models-fetch'; providerId?: string; customProviderId?: string }
+  | { kind: 'models-providers'; focus?: 'custom' | 'create' | 'add-model'; onSelectProvider?: (provider: string) => void }
   | { kind: 'key-editor'; item?: GatewayKey }
   | { kind: 'requests' }
   | { kind: 'routing-trace'; request?: { id?: string; ts?: number; model?: string }; fromRequests?: boolean }

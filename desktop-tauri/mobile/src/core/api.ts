@@ -758,6 +758,8 @@ export type ManageModel = {
   kind?: string
   enabled?: boolean
   aliases?: string[]
+  reasoning?: string | null
+  protocol?: string
   supports_image_generation?: boolean
   supports_image_editing?: boolean
   effectiveProtocol?: string
@@ -767,6 +769,9 @@ export type ManageModel = {
   toolCallingMode?: string | null
   reasoningLevels?: string[] | null
   pricing?: import('./pricing').ModelPricingInfo | null
+  capabilities?: Record<string, unknown> | null
+  capOverrides?: string[] | null
+  capSources?: Record<string, string> | null
 }
 
 export type ManageMapping = {
@@ -774,14 +779,25 @@ export type ManageMapping = {
   target?: string
   provider?: string
   enabled?: boolean
+  reasoning?: string | null
+  ownedBy?: string | null
   isDefault?: boolean
   dangling?: boolean
+  carried?: boolean
 }
 
 export type ManageView = {
   models?: ManageModel[]
   mappings?: ManageMapping[]
-  providers?: Array<{ provider?: string; providerLabel?: string }>
+  providers?: Array<{
+    provider?: string
+    providerLabel?: string
+    count?: number
+    source?: string
+    refreshedAt?: number
+    settingsAvailable?: boolean
+  }>
+  reasoningLevels?: string[]
 }
 
 export function fetchManageModels(signal?: AbortSignal): Promise<ManageView> {
@@ -796,14 +812,44 @@ export function setModelEnabled(payload: {
   return apiCall<ManageView>('/api/models/state', { method: 'POST', body: payload })
 }
 
-export function refreshModelsCatalog(): Promise<unknown> {
-  return apiCall('/api/models/refresh', { method: 'POST' })
+export type ModelsRefreshPayload = {
+  accounts?: Record<string, string>
+  providers?: string[]
+}
+
+export type ModelsRefreshItem = {
+  id?: string
+  provider?: string
+  providerLabel?: string
+  accountId?: string
+  status?: 'refreshed' | 'failed' | 'skipped' | string
+  message?: string | null
+  count?: number | null
+  refreshedAt?: number | null
+  fixed?: boolean
+  retryAt?: number | null
+  durationMs?: number | null
+}
+
+export type ModelsRefreshResponse = {
+  results?: ModelsRefreshItem[]
+  refreshed?: number
+  skipped?: number
+  failed?: number
+  runId?: number
+  models?: Array<{ id?: string; name?: string; provider?: string; providerLabel?: string }>
+}
+
+export function refreshModelsCatalog(payload?: ModelsRefreshPayload): Promise<ModelsRefreshResponse> {
+  return apiCall<ModelsRefreshResponse>('/api/models/refresh', { method: 'POST', body: payload ?? {} })
 }
 
 export function saveModelMapping(payload: {
   alias: string
   target: string
   provider?: string
+  reasoning?: string | null
+  ownedBy?: string | null
   enabled?: boolean
   create?: boolean
 }): Promise<ManageView> {
@@ -919,6 +965,12 @@ export type ModelTestResponse = {
   account_id?: string
   accountName?: string
   account_name?: string
+  upstream_model?: string | null
+  upstream_reasoning?: string | null
+  attempts?: number
+  apiKeyId?: string
+  apiKeyName?: string
+  apiKeySource?: string
   provider?: string
   model?: string
   protocol?: string
@@ -960,8 +1012,14 @@ export function testModelOnline(
       | 'systemone'
   },
   signal?: AbortSignal,
+  options?: { apiKey?: string },
 ): Promise<ModelTestResponse> {
-  return apiCall<ModelTestResponse>('/api/models/test', { method: 'POST', body: payload, signal })
+  return apiCall<ModelTestResponse>('/api/models/test', {
+    method: 'POST',
+    body: payload,
+    signal,
+    ...(options?.apiKey ? { apiKey: options.apiKey } : {}),
+  })
 }
 
 /* ─── 模型指纹（G-12；参考库状态 / 刷新 / 探针生成 / 本地评分） ─── */
@@ -1248,6 +1306,11 @@ export function fetchCustomProviders(signal?: AbortSignal): Promise<{ providers?
 
 export function updateCustomProvider(patch: {
   id: string
+  name?: string
+  protocol?: string
+  baseUrl?: string
+  urlSuffix?: string
+  enabled?: boolean
   headers?: Record<string, string>
   extraBody?: Record<string, unknown>
   extraBodyMode?: 'default' | 'override'
