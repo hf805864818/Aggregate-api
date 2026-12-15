@@ -1505,3 +1505,48 @@
   color: var(--fc-text-tertiary);
   margin-top: 2px;
 }
+
+/* ─── Report (G-01) ─────────────────────────────────────── */
+.fc-report-chips {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  -webkit-overflow-scrolling: touch;
+}
+.fc-report-chip {
+  flex-shrink: 0;
+  border: 1px solid var(--fc-divider);
+  background: transparent;
+  color: var(--fc-text-secondary);
+  border-radius: 999px;
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.fc-report-chip.is-active {
+  background: var(--fc-primary);
+  border-color: var(--fc-primary);
+  color: #fff;
+}
+.fc-report-select,
+.fc-report-date {
+  height: 30px;
+  border-radius: 10px;
+  border: 1px solid var(--fc-divider);
+  background: var(--fc-inset);
+  color: var(--fc-text);
+  font-size: 12px;
+  padding: 0 8px;
+  font-family: inherit;
+}
+.fc-report-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}

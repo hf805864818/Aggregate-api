@@ -98,12 +98,20 @@ export type SheetState =
   // 插件商店是整屏覆盖层（列表 → 详情两级），不是底部抽屉：这里只登记「开没开」，
   // 列表与详情的选中态留在这个组件内部，按 esc/返回逐级退出。
   | { kind: 'plugin-store' }
+  // Agent 配置（G-02）：整屏覆盖层，列表 → 客户端详情 → 表单 / 预览抽屉；只操作网关所在机。
+  | { kind: 'agent-config' }
   // 客户端识别（设置 → 网关）：底部抽屉里再叠编辑抽屉，两级都走本组件。
   | { kind: 'client-identification' }
   // 系统提示词（设置 → 监控与转发）：底部抽屉里再叠规则/正文/网关编辑抽屉，两级都走本组件。
   | { kind: 'prompt-rules' }
+  // 统计报表整屏页（KPI 之外的维度/趋势/热力图/缓存/积分/来源透视）。
+  | { kind: 'report' }
   // 数据管理（设置 → 数据）：云同步 / 整库备份恢复 / 数据保留 / 数据存储（G-22 + S-12）
   | { kind: 'data-settings' }
+  // 网络代理（设置 → 监控与转发）：代理池列表 + 新增/编辑/删除/测试设置子弹层。
+  | { kind: 'proxies' }
+  // MCP & Skills（设置 → 工具服务）：整屏覆盖层，列表 → 详情两级都在 ToolsView 内部。
+  | { kind: 'mcp-skills' }
   | null
 
 export type ToastItem = {

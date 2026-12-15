@@ -1189,20 +1189,123 @@ export function resetKeyUsage(id: string): Promise<KeysPayload> {
   })
 }
 
-/* ─── 代理池（供账号出站代理选择） ───────────────────────── */
+/* ─── 代理池（账号出站代理选择 + 手机端「网络代理」页） ───── */
 
-export type ProxyPoolItem = {
-  id: string
-  name: string
-  source: string
-  enabled: boolean
-  protocol: string
-  host: string
-  port: number | null
+export type {
+  ProxyImportDraft,
+  ProxyImportIssue,
+  ProxyImportReport,
+  ProxyPoolItem,
+  ProxyPoolPayload,
+  ProxySettings,
+  ProxyTestDraft,
+  ProxyTestRecord,
+  ProxyTestResult,
+  ProxyUsageAccount,
+  ProxyWritePayload,
+} from './proxies'
+
+import type {
+  ProxyImportDraft,
+  ProxyPoolItem,
+  ProxyPoolPayload,
+  ProxySettings,
+  ProxyTestDraft,
+  ProxyTestResult,
+  ProxyWritePayload,
+} from './proxies'
+
+/** 账号详情 / 批量操作里选代理时的轻量读取（保持原有 401 处理口径） */
+export function fetchProxyPool(signal?: AbortSignal): Promise<ProxyPoolPayload> {
+  return apiCall('/api/proxies/pool', { signal })
 }
 
-export function fetchProxyPool(signal?: AbortSignal): Promise<{ items?: ProxyPoolItem[] }> {
-  return apiCall('/api/proxies/pool', { signal })
+/* ─── 「网络代理」管理页：全部带 quiet，401/403 由页面显示锁定态 + 登录引导 ─── */
+
+export function loadProxyPool(signal?: AbortSignal): Promise<ProxyPoolPayload> {
+  return apiCall<ProxyPoolPayload>('/api/proxies/pool', { signal, quiet: true })
+}
+
+export function createProxyPoolItem(payload: ProxyWritePayload): Promise<ProxyPoolPayload> {
+  return apiCall<ProxyPoolPayload>('/api/proxies/pool', { method: 'POST', body: payload, quiet: true })
+}
+
+export function createProxyPoolItems(items: ProxyImportDraft[]): Promise<ProxyPoolPayload> {
+  return apiCall<ProxyPoolPayload>('/api/proxies/pool', { method: 'POST', body: { items }, quiet: true })
+}
+
+export function updateProxyPoolItem(payload: ProxyWritePayload & { id: string }): Promise<ProxyPoolPayload> {
+  return apiCall<ProxyPoolPayload>('/api/proxies/pool/update', { method: 'POST', body: payload, quiet: true })
+}
+
+export function setProxyPoolItemEnabled(id: string, enabled: boolean): Promise<ProxyPoolPayload> {
+  return apiCall<ProxyPoolPayload>('/api/proxies/pool/enable', {
+    method: 'POST',
+    body: { id, enabled },
+    quiet: true,
+  })
+}
+
+export function removeProxyPoolItem(
+  id: string,
+  options?: { resetUpdateProxy?: boolean },
+): Promise<ProxyPoolPayload> {
+  return apiCall<ProxyPoolPayload>('/api/proxies/pool/remove', {
+    method: 'POST',
+    body: { id, ...(options?.resetUpdateProxy ? { resetUpdateProxy: true } : {}) },
+    quiet: true,
+  })
+}
+
+export function testProxyPoolItem(id: string): Promise<ProxyTestResult> {
+  return apiCall<ProxyTestResult>('/api/proxies/pool/test', { method: 'POST', body: { id }, quiet: true })
+}
+
+export function testProxyDraft(proxy: ProxyTestDraft): Promise<ProxyTestResult> {
+  return apiCall<ProxyTestResult>('/api/proxies/test', { method: 'POST', body: { proxy }, quiet: true })
+}
+
+export function syncClashProxyPool(): Promise<ProxyPoolPayload> {
+  return apiCall<ProxyPoolPayload>('/api/proxies/pool/sync-clash', { method: 'POST', body: {}, quiet: true })
+}
+
+export function fetchProxySettings(signal?: AbortSignal): Promise<ProxySettings> {
+  return apiCall<ProxySettings>('/api/proxies/settings', { signal, quiet: true })
+}
+
+export function saveProxySettings(testUrl: string): Promise<ProxySettings> {
+  return apiCall<ProxySettings>('/api/proxies/settings', { method: 'POST', body: { testUrl }, quiet: true })
+}
+
+export type SystemProxySnapshot = {
+  proxy?: {
+    source?: string
+    protocol?: string
+    host?: string
+    port?: number
+    username?: string
+    password?: string
+  } | null
+}
+
+export function fetchSystemProxy(signal?: AbortSignal): Promise<SystemProxySnapshot> {
+  return apiCall<SystemProxySnapshot>('/api/proxies/system', { signal, quiet: true })
+}
+
+export type ProxiesOverviewPayload = {
+  accounts?: Array<{
+    id?: string
+    name?: string
+    priority?: number
+    enabled?: boolean
+    proxy?: unknown
+  }>
+  clash?: unknown
+  note?: string
+}
+
+export function fetchProxiesOverview(signal?: AbortSignal): Promise<ProxiesOverviewPayload> {
+  return apiCall<ProxiesOverviewPayload>('/api/proxies', { signal, quiet: true })
 }
 
 export type GatewayConfig = {
