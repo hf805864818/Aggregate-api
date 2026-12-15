@@ -98,6 +98,8 @@ export type SheetState =
   | { kind: 'client-identification' }
   // 系统提示词（设置 → 监控与转发）：底部抽屉里再叠规则/正文/网关编辑抽屉，两级都走本组件。
   | { kind: 'prompt-rules' }
+  // 数据管理（设置 → 数据）：云同步 / 整库备份恢复 / 数据保留 / 数据存储（G-22 + S-12）
+  | { kind: 'data-settings' }
   | null
 
 export type ToastItem = {

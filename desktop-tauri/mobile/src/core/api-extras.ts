@@ -497,6 +497,14 @@ export type StorageSummary = {
     accounts?: number
     logs?: number
     requests?: number
+    /** 按天聚合报表覆盖的天数（GET /api/storage，S-12） */
+    dailyDays?: number
+    /** 上游调试报文条数（与 debug 同值，服务端保留兼容字段 debug） */
+    upstreamRaw?: number
+    /** 下游正文明细条数 */
+    downstreamRaw?: number
+    /** 兼容字段：与 upstreamRaw 同值 */
+    debug?: number
   }
 }
 

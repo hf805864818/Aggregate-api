@@ -985,6 +985,13 @@ export function SettingsView() {
       <ListGroup>
         <ListItem
           icon='database'
+          title={t('数据管理')}
+          subtitle={t('云同步 · 整库备份 / 恢复 · 数据保留 · 数据存储')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'data-settings' })}
+        />
+        <ListItem
+          icon='database'
           title='数据库空间'
           subtitle={
             storage?.database?.bytes
