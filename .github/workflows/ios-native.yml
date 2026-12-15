@@ -15,6 +15,11 @@ name: ios-native
 #
 # 注意：crate 未落地时本 workflow **显式失败**（::error:: + exit 1），不静默跳过 ——
 # 静默跳过会让人误以为"静态库已经编过了"。
+#
+# intel 池逃生：GitHub 托管的 arm 池（macos-26/macos-15）长期排队 15 分钟后被取消、
+# 拿不到机器（连续 18+ 小时，见 docs/release/RELEASE.md）。权威腿改用 x64 镜像
+# macos-15-intel —— 这只是 runner 标签替换，交叉编译目标仍是 aarch64-apple-ios，
+# 产物内容不变，artifact 名保持 libagent2api_server.a-macos-26 不变。arm 池恢复后可改回。
 
 on:
   workflow_dispatch:
@@ -58,8 +63,8 @@ jobs:
       matrix:
         include: ${{
           github.event_name == 'workflow_dispatch'
-            && fromJSON('[{"runner":"macos-26","artifact":"libagent2api_server.a-macos-26","experimental":false}]')
-            || fromJSON('[{"runner":"macos-26","artifact":"libagent2api_server.a-macos-26","experimental":false},
+            && fromJSON('[{"runner":"macos-15-intel","artifact":"libagent2api_server.a-macos-26","experimental":false}]')
+            || fromJSON('[{"runner":"macos-15-intel","artifact":"libagent2api_server.a-macos-26","experimental":false},
                          {"runner":"macos-15","artifact":"libagent2api_server.a","experimental":true}]')
           }}
         # macos-26 是权威腿：它绿 = 整条 run 绿。同名会撞 artifact，加后缀。

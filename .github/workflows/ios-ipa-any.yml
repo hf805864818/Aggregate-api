@@ -30,6 +30,11 @@ name: ios-ipa-any
 #   出包后追加硬断言：App 二进制里必须有 api/plugin-store/catalog 等标记、
 #   /health 的版本字符串必须等于 package.json、Info.plist 版本必须等于同一个 package.json。
 #   取不到库/验不过时不再靠「只告警」混过去 —— 断言会把残包判红，宁可不出包。
+#
+# intel 池逃生：arm 池（macos-26/macos-15）长期排队 15 分钟后被取消、拿不到机器，
+# 权威腿改用 x64 镜像 macos-15-intel —— 只是 runner 标签替换，Xcode 在 intel 机上
+# 照样能编 arm64 iOS 目标，产物内容不变；artifact 名保持 App-ipa-macos-26 不变。
+# arm 池恢复后可改回（见 docs/release/RELEASE.md）。
 
 # 不要加 push / pull_request 触发：每次合并都会变成一次 macOS 排队，而这里的队列本来就拿不到机器。
 # 需要补跑时用 retry-ipa.yml（每 6 小时按需派发）或手动 gh workflow run。
@@ -212,8 +217,8 @@ jobs:
       matrix:
         include: ${{
           github.event_name == 'workflow_dispatch'
-            && fromJSON('[{"runner":"macos-26","artifact":"App-ipa-macos-26","experimental":false}]')
-            || fromJSON('[{"runner":"macos-26","artifact":"App-ipa-macos-26","experimental":false},
+            && fromJSON('[{"runner":"macos-15-intel","artifact":"App-ipa-macos-26","experimental":false}]')
+            || fromJSON('[{"runner":"macos-15-intel","artifact":"App-ipa-macos-26","experimental":false},
                          {"runner":"macos-15","artifact":"App-ipa-macos-15","experimental":true},
                          {"runner":"macos-latest","artifact":"App-ipa","experimental":true}]')
           }}

@@ -419,6 +419,22 @@ gh run list --workflow=ios-ipa-any.yml --limit 3
 2. **不要给 `ios-ipa-any.yml` 加 `push: branches: [main]`**。每次合并都会变成一次排队，队列本来就拿不到机器，只会让真正需要的那次排得更后面。
 3. **不要靠「再推一次代码」来重投**。重投是派发 workflow，不是造一个空提交。
 
+#### 5.3.5 intel 池逃生方案（2026-12-15）
+
+arm 池（`macos-26` / `macos-15`）连续 18+ 小时「排队 15 分钟 → cancelled、steps=0、无 runner 名、无日志」，
+重投（§5.3.2 / §5.3.3）不再有效。处置：把 `ios-native.yml` 与 `ios-ipa-any.yml` 的**权威腿** runner 标签
+换成 x64 镜像池 `macos-15-intel`（与 arm 池是不同镜像、不同容量池）。
+
+- **只是 runner 标签替换**：交叉编译目标是 `aarch64-apple-ios`（cargo target）与 iOS 设备包，与构建机自身
+  架构无关 —— Xcode 在 intel 机上照样能编 arm64 iOS 目标，产物内容不变。
+- **artifact 名不变**：`libagent2api_server.a-macos-26` / `App-ipa-macos-26` 等取件名保持原样，
+  `release.yml` 与 resolve-lib 的取件名不用动。
+- experimental 腿（`macos-15` / `macos-latest`）原样保留。
+- **何时可改回**：arm 池恢复稳定（重投能连续拿到 runner、日志有 `runner=` 行）后，把标签换回 `macos-26`
+  即可；只需还原两个 workflow 文件里的 matrix，artifact 名与断言逻辑均不受影响。
+- 若 intel 池同样拿不到机器，剩余选项：自建 runner（需实体 Mac）、第三方 CI（如 Codemacos / MacStadium）、
+  继续等 arm 池恢复。
+
 ### 5.4 禁止跨 head 复用静态库（同提交断言）
 
 **现象**：iPhone 上插件商店报 `Not found: GET /api/plugin-store/catalog`，但包里前端是新的。
@@ -700,3 +716,4 @@ gh api repos/:owner/:repo/branches/main/protection \
 
 **验证生效**：随便开一个只改 `ui/islands/ui.js`（不重建）的 PR，`artifacts` 应该变红并且
 `Merge` 按钮被禁用；把产物重建后再推一版，它应该变绿。
+
