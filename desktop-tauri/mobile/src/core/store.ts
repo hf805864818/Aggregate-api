@@ -98,6 +98,8 @@ export type SheetState =
   | { kind: 'client-identification' }
   // 系统提示词（设置 → 监控与转发）：底部抽屉里再叠规则/正文/网关编辑抽屉，两级都走本组件。
   | { kind: 'prompt-rules' }
+  // 统计报表整屏页（KPI 之外的维度/趋势/热力图/缓存/积分/来源透视）。
+  | { kind: 'report' }
   | null
 
 export type ToastItem = {
