@@ -7,6 +7,7 @@ import { ProfileHintBanner } from './ui/ProfileHintBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
 import { AccountsBatchSheet } from './views/AccountsBatchSheet'
+import { AccountsTransferSheet } from './views/accounts-transfer-sheet'
 import { AddAccountSheet } from './views/CheckinAndAddSheets'
 import { AccountsView } from './views/AccountsView'
 import { AuthGateView, ServerSetupView } from './views/AuthView'
@@ -30,6 +31,7 @@ import {
 } from './views/SettingsSheets'
 import { ClientIdentificationSheet } from './views/ClientIdentificationSheet'
 import { PromptRulesSheet } from './views/PromptRulesSheet'
+import { DataSettingsSheet } from './views/DataSettingsSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PluginStoreView } from './views/PluginStoreView'
@@ -61,6 +63,8 @@ function ActiveSheetHost() {
           onClose={close}
         />
       )
+    case 'accounts-transfer':
+      return <AccountsTransferSheet onClose={close} />
     case 'model-test':
       return <ModelTestSheet model={sheet.model} onClose={close} />
     case 'model-mappings':
@@ -79,6 +83,8 @@ function ActiveSheetHost() {
       return <ClientIdentificationSheet onClose={close} />
     case 'prompt-rules':
       return <PromptRulesSheet onClose={close} />
+    case 'data-settings':
+      return <DataSettingsSheet onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':

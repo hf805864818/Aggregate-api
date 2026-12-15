@@ -79,6 +79,8 @@ export type SheetState =
   // 账号批量操作面板：accounts 是本次选中的账号；allAccounts 是当前已加载的账号列表，
   // 供「全部启用中的账号将被禁用/删除」的兜底提醒判断存活账号（与桌面 confirmOperation 同口径）。
   | { kind: 'accounts-batch'; accounts: Account[]; allAccounts: Account[] }
+  // 账号导出 / 导入 / cc-switch 导入（设置 → 应用更新与数据安全）：单抽屉内分三段。
+  | { kind: 'accounts-transfer' }
   | { kind: 'model-test'; model: ManageModel }
   | { kind: 'model-mappings' }
   | { kind: 'key-editor'; item?: GatewayKey }
@@ -98,6 +100,8 @@ export type SheetState =
   | { kind: 'client-identification' }
   // 系统提示词（设置 → 监控与转发）：底部抽屉里再叠规则/正文/网关编辑抽屉，两级都走本组件。
   | { kind: 'prompt-rules' }
+  // 数据管理（设置 → 数据）：云同步 / 整库备份恢复 / 数据保留 / 数据存储（G-22 + S-12）
+  | { kind: 'data-settings' }
   | null
 
 export type ToastItem = {
