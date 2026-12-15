@@ -860,6 +860,24 @@ export function SettingsView() {
         onClose={() => setLangPickerOpen(false)}
       />
 
+      <SectionHeader title={t('安全')} />
+      <ListGroup>
+        <ListItem
+          icon='shield'
+          title={t('隐私脱敏')}
+          subtitle={t('脱敏开关、默认动作、检测类别、保密词、白名单、自定义规则与实时预览')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'privacy' })}
+        />
+        <ListItem
+          icon='sliders'
+          title={t('关键词替换')}
+          subtitle={t('编辑替换词表、匹配方式、消息角色、应用提供商与恢复默认词表')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'sanitize' })}
+        />
+      </ListGroup>
+
       <SectionHeader title='应用更新与数据安全' />
       <CommonCard>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>

@@ -31,6 +31,8 @@ import {
 } from './views/SettingsSheets'
 import { ClientIdentificationSheet } from './views/ClientIdentificationSheet'
 import { PromptRulesSheet } from './views/PromptRulesSheet'
+import { PrivacySheet } from './views/PrivacySheet'
+import { SanitizeSheet } from './views/SanitizeSheet'
 import { DataSettingsSheet } from './views/DataSettingsSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
@@ -83,6 +85,10 @@ function ActiveSheetHost() {
       return <ClientIdentificationSheet onClose={close} />
     case 'prompt-rules':
       return <PromptRulesSheet onClose={close} />
+    case 'privacy':
+      return <PrivacySheet onClose={close} />
+    case 'sanitize':
+      return <SanitizeSheet onClose={close} />
     case 'data-settings':
       return <DataSettingsSheet onClose={close} />
     case 'password':

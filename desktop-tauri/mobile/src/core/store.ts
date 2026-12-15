@@ -87,6 +87,10 @@ export type SheetState =
   | { kind: 'requests' }
   | { kind: 'logs' }
   | { kind: 'forwarding-config' }
+  // 设置 → 安全：隐私脱敏完整规则编辑器（S-08）
+  | { kind: 'privacy' }
+  // 设置 → 安全：关键词替换完整规则编辑器（S-09）
+  | { kind: 'sanitize' }
   | { kind: 'usage-schedule' }
   | { kind: 'nav-customizer' }
   | { kind: 'password' }
