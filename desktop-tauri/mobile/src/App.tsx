@@ -7,6 +7,7 @@ import { ProfileHintBanner } from './ui/ProfileHintBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
 import { AccountsBatchSheet } from './views/AccountsBatchSheet'
+import { AccountsTransferSheet } from './views/accounts-transfer-sheet'
 import { AddAccountSheet } from './views/CheckinAndAddSheets'
 import { AccountsView } from './views/AccountsView'
 import { AuthGateView, ServerSetupView } from './views/AuthView'
@@ -61,6 +62,8 @@ function ActiveSheetHost() {
           onClose={close}
         />
       )
+    case 'accounts-transfer':
+      return <AccountsTransferSheet onClose={close} />
     case 'model-test':
       return <ModelTestSheet model={sheet.model} onClose={close} />
     case 'model-mappings':

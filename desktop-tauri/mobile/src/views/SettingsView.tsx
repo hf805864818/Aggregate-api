@@ -985,6 +985,13 @@ export function SettingsView() {
       <ListGroup>
         <ListItem
           icon='database'
+          title={t('账号导入 / 导出')}
+          subtitle={t('导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'accounts-transfer' })}
+        />
+        <ListItem
+          icon='database'
           title='数据库空间'
           subtitle={
             storage?.database?.bytes
