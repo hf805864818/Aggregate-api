@@ -84,6 +84,9 @@ export type SheetState =
   | { kind: 'model-test'; model: ManageModel }
   | { kind: 'model-mappings' }
   | { kind: 'key-editor'; item?: GatewayKey }
+  | { kind: 'key-cc-switch'; item: GatewayKey }
+  | { kind: 'docs' }
+  | { kind: 'system-info' }
   | { kind: 'requests' }
   | { kind: 'logs' }
   | { kind: 'forwarding-config' }

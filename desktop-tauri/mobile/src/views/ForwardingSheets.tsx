@@ -37,6 +37,14 @@ import {
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { PickerSheet, type PickerOption } from '../ui/pickers'
+import {
+  buildModelCandidates,
+  canonicalModelSelection,
+  filterModelCandidates,
+  modelScopeCounts,
+  normalizeListMode,
+  type ListMode,
+} from '../core/key-model-scope'
 
 type ProtocolType =
   | 'chat_completions'
@@ -609,6 +617,13 @@ export function KeyEditorSheet({
   const [routingGroupListMode, setRoutingGroupListMode] = useState<'allow' | 'deny'>(
     () => (item?.routingGroupListMode === 'deny' ? 'deny' : 'allow'),
   )
+  const [allowedModels, setAllowedModels] = useState<string[]>(
+    () => (item?.allowedModels || []).filter(v => typeof v === 'string' && v.trim()),
+  )
+  const [modelListMode, setModelListMode] = useState<ListMode>(() =>
+    normalizeListMode(item?.modelListMode),
+  )
+  const [modelSearch, setModelSearch] = useState('')
   const [maxConcurrentInput, setMaxConcurrentInput] = useState<string>(() =>
     item?.maxConcurrent && item.maxConcurrent > 0 ? String(item.maxConcurrent) : '',
   )
@@ -616,6 +631,7 @@ export function KeyEditorSheet({
   const [providers, setProviders] = useState<ProviderSummary[]>([])
   const [accounts, setAccounts] = useState<Array<{ id: string; name?: string; provider: string; providerLabel?: string; enabled?: boolean }>>([])
   const [routingGroups, setRoutingGroups] = useState<Array<{ id: string; name: string; model: string }>>([])
+  const [modelsByProvider, setModelsByProvider] = useState<Record<string, string[]>>({})
   const [busy, setBusy] = useState(false)
   const [resetting, setResetting] = useState(false)
 
@@ -625,6 +641,7 @@ export function KeyEditorSheet({
         setProviders(res.providers || [])
         setAccounts(res.accounts || [])
         setRoutingGroups(res.routingGroups || [])
+        setModelsByProvider(res.modelsByProvider || {})
       })
       .catch(() => {})
   }, [])
@@ -644,6 +661,26 @@ export function KeyEditorSheet({
   const toggleRoutingGroup = (id: string) => {
     setAllowedRoutingGroups(prev =>
       prev.includes(id) ? prev.filter(g => g !== id) : [...prev, id],
+    )
+  }
+
+  const modelCandidates = buildModelCandidates(
+    modelsByProvider,
+    allowedProviders,
+    providerListMode,
+    allowedModels,
+  )
+  const filteredModelCandidates = filterModelCandidates(modelCandidates, modelSearch)
+  const modelScope = modelScopeCounts(modelCandidates, allowedModels)
+  const effectiveAllowedModels = canonicalModelSelection(allowedModels, modelCandidates)
+  const modelPlaceholder = modelListMode === 'deny'
+    ? t('不排除任何模型（{n} 个可选）', { n: modelCandidates.length })
+    : t('全部模型（{n} 个可选）', { n: modelCandidates.length })
+  const toggleModel = (value: string) => {
+    setAllowedModels(prev =>
+      prev.some(v => v.toLowerCase() === value.toLowerCase())
+        ? prev.filter(v => v.toLowerCase() !== value.toLowerCase())
+        : [...prev, value],
     )
   }
 
@@ -702,9 +739,11 @@ export function KeyEditorSheet({
           allowedProviders,
           allowedAccounts,
           allowedRoutingGroups,
+          allowedModels: effectiveAllowedModels,
           providerListMode,
           accountListMode,
           routingGroupListMode,
+          modelListMode,
           expiresAt: parsedExpiresAt,
           maxConcurrent: parsedConcurrent,
           usageLimit: parsedUsage.value,
@@ -718,10 +757,11 @@ export function KeyEditorSheet({
           allowedProviders,
           allowedAccounts,
           allowedRoutingGroups,
-          allowedModels: [],
+          allowedModels: effectiveAllowedModels,
           providerListMode,
           accountListMode,
           routingGroupListMode,
+          modelListMode,
           expiresAt: parsedExpiresAt,
           maxConcurrent: parsedConcurrent,
           usageLimit: parsedUsage.value,
@@ -945,6 +985,86 @@ export function KeyEditorSheet({
           </div>
         </CommonCard>
       ) : null}
+
+      <CommonCard>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <span style={{ fontSize: 13, fontWeight: 700 }}>{t('模型范围')}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type='button'
+              className={`fc-btn is-sm is-pill ${modelListMode === 'allow' ? 'is-primary' : ''}`}
+              onClick={() => setModelListMode('allow')}
+            >
+              {t('白名单')}
+            </button>
+            <button
+              type='button'
+              className={`fc-btn is-sm is-pill ${modelListMode === 'deny' ? 'is-danger' : ''}`}
+              onClick={() => setModelListMode('deny')}
+            >
+              {t('黑名单')}
+            </button>
+          </div>
+        </div>
+        <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.5 }}>
+          {modelPlaceholder}
+          {modelScope.selected > 0
+            ? ` · ${t('已选')} ${modelScope.selected}${modelScope.removed > 0 ? ` · ${t('（已移除）')} ${modelScope.removed}` : ''}`
+            : ''}
+        </div>
+        {modelScope.selected > 0 ? (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {modelCandidates
+              .filter(option => allowedModels.some(v => v.toLowerCase() === option.value.toLowerCase()))
+              .map(option => (
+                <button
+                  key={`picked-${option.value}`}
+                  type='button'
+                  className={`fc-btn is-sm is-pill ${option.removed ? 'is-danger' : 'is-primary'}`}
+                  onClick={() => toggleModel(option.value)}
+                  aria-label={`${option.value} ${t('移除')}`}
+                >
+                  {option.value}
+                  {option.removed ? t('（已移除）') : ''}
+                  <GlyphIcon name='close' size={12} />
+                </button>
+              ))}
+          </div>
+        ) : null}
+        <SearchField
+          value={modelSearch}
+          onChange={setModelSearch}
+          placeholder={t('搜索模型…')}
+          inSheet
+        />
+        {modelCandidates.length === 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+            {t('当前没有可用模型（账号未登录或清单为空）')}
+          </div>
+        ) : filteredModelCandidates.length === 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+            {t('没有匹配的选项')}
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
+            {filteredModelCandidates.map(option => {
+              const active = allowedModels.some(v => v.toLowerCase() === option.value.toLowerCase())
+              return (
+                <button
+                  key={`cand-${option.value}`}
+                  type='button'
+                  className={`fc-btn is-sm is-pill ${active ? 'is-primary' : ''}`}
+                  onClick={() => toggleModel(option.value)}
+                  aria-pressed={active}
+                >
+                  {option.value}
+                  {option.removed ? t('（已移除）') : ''}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </CommonCard>
 
       <CommonCard>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>

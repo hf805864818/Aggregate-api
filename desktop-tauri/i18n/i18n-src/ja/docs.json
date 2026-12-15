@@ -305,5 +305,16 @@
   "Token 自动续期": "トークン自動更新",
   "TypeSafe System One 决策评估接口（noul / choice / score）；上游为 OpenAI Decisions 时自动互转。": "TypeSafe System One 意思決定評価（noul / choice / score）。上流が OpenAI Decisions の場合は自動で双方向変換します。",
   "usage 的 prompt_tokens、completion_tokens、total_tokens 表示用量，不等于统一货币价格。上游未提供时可能缺失或为 0。": "usage の prompt_tokens、completion_tokens、total_tokens は用量で、共通の通貨価格ではありません。上流が提供しない場合は省略または 0 になることがあります。",
-  "WorkBuddy 走官方图片接口：size 省略或设为 auto 时按 1024x1024 请求；该通道不接受 quality、style、background 与 moderation，请把风格与质量要求写进 prompt。参考图以 data URL 内联在 JSON 请求里发送（不是 multipart），模型 id 由上游目录下发，换版本时以 /v1/models 为准。": "WorkBuddy は公式の画像 API を使用します。size を省略または auto にした場合は 1024x1024 で要求します。この経路は quality、style、background、moderation を受け付けないため、スタイルと品質の指定は prompt に書いてください。参照画像は data URL として JSON リクエストにインラインで送信され（multipart ではありません）、モデル id は上流のカタログから配信されます。バージョンが変わったら /v1/models を確認してください。"
+  "WorkBuddy 走官方图片接口：size 省略或设为 auto 时按 1024x1024 请求；该通道不接受 quality、style、background 与 moderation，请把风格与质量要求写进 prompt。参考图以 data URL 内联在 JSON 请求里发送（不是 multipart），模型 id 由上游目录下发，换版本时以 /v1/models 为准。": "WorkBuddy は公式の画像 API を使用します。size を省略または auto にした場合は 1024x1024 で要求します。この経路は quality、style、background、moderation を受け付けないため、スタイルと品質の指定は prompt に書いてください。参照画像は data URL として JSON リクエストにインラインで送信され（multipart ではありません）、モデル id は上流のカタログから配信されます。バージョンが変わったら /v1/models を確認してください。",
+  "OpenAI Chat Completions": "OpenAI Chat Completions",
+  "OpenAI Responses": "OpenAI Responses",
+  "Anthropic Messages": "Anthropic Messages",
+  "Gemini GenerateContent": "Gemini GenerateContent",
+  "Gemini StreamGenerateContent": "Gemini StreamGenerateContent",
+  "OpenAI Embeddings": "OpenAI Embeddings",
+  "OpenAI Decisions": "OpenAI Decisions",
+  "System One": "System One",
+  "文档重排（Rerank）": "ドキュメントリランク（Rerank）",
+  "对候选文本或图文文档按相关性重新打分排序；兼容硅基流动 / Cohere / Jina 重排结构。": "候補のテキストまたは画像付き文書を関連度で再スコアリングして並べ替えます。SiliconFlow / Cohere / Jina のリランク形式に対応。",
+  "文本与多模态向量嵌入；兼容混合能力自定义提供商与 OpenAI 标准响应结构。": "テキストおよびマルチモーダルのベクトル埋め込み。混在機能のカスタムプロバイダーと OpenAI 標準のレスポンス形式に対応。"
 }

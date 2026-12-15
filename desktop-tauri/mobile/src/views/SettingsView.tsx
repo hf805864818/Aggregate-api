@@ -720,6 +720,13 @@ export function SettingsView() {
           onClick={() => store.openSheet({ kind: 'forwarding-config' })}
         />
         <ListItem
+          icon='link'
+          title={t('文档')}
+          subtitle={t('接口地址、鉴权规则、模型能力与请求示例')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'docs' })}
+        />
+        <ListItem
           icon='edit'
           title={t('系统提示词')}
           subtitle={t('多条件提示词规则、兜底正文、命中测试与网关自带提示词')}
@@ -996,6 +1003,13 @@ export function SettingsView() {
           subtitle={t('云同步 · 整库备份 / 恢复 · 数据保留 · 数据存储')}
           chevron
           onClick={() => store.openSheet({ kind: 'data-settings' })}
+        />
+        <ListItem
+          icon='activity'
+          title={t('版本信息')}
+          subtitle={t('版本、运行环境、数据与日志位置、开关与计数')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'system-info' })}
         />
         <ListItem
           icon='database'

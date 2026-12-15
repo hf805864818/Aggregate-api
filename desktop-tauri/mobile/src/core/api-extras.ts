@@ -332,21 +332,53 @@ export type LogEntry = {
 export type LogPage = {
   entries?: LogEntry[]
   total?: number
+  matched?: number
+  grouped?: number
+  lastId?: number
+  byLevel?: Record<string, number>
+  categories?: Record<string, string>
+  debugEnabled?: boolean
+}
+
+/** 直接按查询串读取日志（与 `/api/logs?...` 同形，供 log-filters 的 buildLogQuery 使用）。 */
+export function fetchLogsByQuery(query: string, signal?: AbortSignal): Promise<LogPage> {
+  return apiCall<LogPage>(`/api/logs?${query}`, { signal })
 }
 
 export function fetchLogs(
-  params: { level?: string; keyword?: string; limit?: number },
+  params: {
+    level?: string
+    category?: string
+    keyword?: string
+    start?: number
+    end?: number
+    limit?: number
+    offset?: number
+    aggregate?: boolean
+    view?: 'important' | 'all' | 'debug'
+  },
   signal?: AbortSignal,
 ): Promise<LogPage> {
   const query = new URLSearchParams()
   query.set('limit', String(params.limit || 60))
+  if (params.offset) query.set('offset', String(params.offset))
   if (params.level && params.level !== 'all') query.set('level', params.level)
+  if (params.category) query.set('category', params.category)
   if (params.keyword?.trim()) query.set('keyword', params.keyword.trim())
+  if (typeof params.start === 'number' && Number.isFinite(params.start)) query.set('start', String(params.start))
+  if (typeof params.end === 'number' && Number.isFinite(params.end)) query.set('end', String(params.end))
+  if (params.aggregate) query.set('aggregate', '1')
+  if (params.view) query.set('view', params.view)
   return apiCall<LogPage>(`/api/logs?${query.toString()}`, { signal })
 }
 
-export function clearLogs(): Promise<unknown> {
-  return apiCall('/api/logs', { method: 'DELETE' })
+/**
+ * `DELETE /api/logs?<query>`：服务端要求无筛选清空必须显式带 `all=1`，
+ * 带筛选时只删命中条目。`query` 为空默认全量清空（all=1）。
+ */
+export function clearLogs(query = 'all=1'): Promise<unknown> {
+  const suffix = query.trim() || 'all=1'
+  return apiCall(`/api/logs?${suffix}`, { method: 'DELETE' })
 }
 
 /* ─── 转发参数、存储、调试、密码 ─────────────────────────── */

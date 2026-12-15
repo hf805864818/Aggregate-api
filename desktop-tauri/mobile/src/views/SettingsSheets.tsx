@@ -6,6 +6,7 @@ import {
   fetchDebugMode,
   fetchForwardingBundle,
   fetchLogs,
+  fetchLogsByQuery,
   fetchRequestDetail,
   fetchRequestFilters,
   fetchRequests,
@@ -47,6 +48,19 @@ import {
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { PickerSheet, type PickerOption } from '../ui/pickers'
+import { SearchField } from '../ui/components'
+import {
+  LOG_TIME_PRESETS,
+  activeLogFilterCount,
+  buildLogQuery,
+  clearLogQuery,
+  hasServerLogFilters,
+  readLogFilters,
+  saveLogFilters,
+  type LogFilterState,
+  type LogLevelFilter,
+  type LogTimePreset,
+} from '../core/log-filters'
 
 /* ─── 1. 服务器管理抽屉 ──────────────────────────────────── */
 
@@ -739,33 +753,52 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
 
 /* ─── 3. 运行日志抽屉 ────────────────────────────────────── */
 
-type LogLevelFilter = 'all' | 'info' | 'warn' | 'error'
-
 const LOG_LEVELS: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'info', label: 'INFO' },
-  { id: 'warn', label: 'WARN' },
-  { id: 'error', label: 'ERROR' },
+  { id: 'all', label: '全部级别' },
+  { id: 'info', label: '信息及以上' },
+  { id: 'warn', label: '警告及以上' },
+  { id: 'error', label: '仅错误' },
 ]
 
+const LOG_TIME_LABELS: Record<LogTimePreset, string> = {
+  today: '今天',
+  yesterday: '昨天',
+  '7': '7 天',
+  '30': '30 天',
+  month: '本月',
+  all: '全部',
+  custom: '自定义',
+}
+
 export function LogsSheet({ onClose }: { onClose: () => void }) {
-  const [level, setLevel] = useState<LogLevelFilter>('all')
+  const [filters, setFilters] = useState<LogFilterState>(() => readLogFilters())
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [debugMode, setDebugMode] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
 
-  const load = async (lvl = level) => {
+  const load = async (next: LogFilterState = filters) => {
+    setLoading(true)
+    setError('')
     try {
-      const page = await fetchLogs({ level: lvl, limit: 60 })
+      const page = await fetchLogsByQuery(buildLogQuery(next, { limit: 60 }))
       setLogs(page.entries || [])
-    } catch {
-      /* ignore */
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
     }
   }
 
   useEffect(() => {
-    void load(level)
+    saveLogFilters(filters)
+    const timer = setTimeout(() => {
+      void load(filters)
+    }, 250)
+    return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [level])
+  }, [filters])
 
   useEffect(() => {
     fetchDebugMode()
@@ -773,10 +806,37 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
       .catch(() => {})
   }, [])
 
+  const patchFilters = (patch: Partial<LogFilterState>) => {
+    setFilters(prev => ({ ...prev, ...patch }))
+  }
+
+  const resetFilters = () => {
+    setFilters({ ...readLogFilters(), level: 'all', keyword: '', preset: 'all', customStart: '', customEnd: '' })
+  }
+
+  const handleClear = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const filtered = hasServerLogFilters(filters)
+      await clearLogs(clearLogQuery(filters))
+      store.toast(filtered ? t('已清空当前筛选的日志') : t('运行日志已清空'), 'success')
+      setLogs([])
+      void load(filters)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('操作失败：{error}', { error: String(err) }), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const activeCount = activeLogFilterCount(filters)
+  const hasFilter = activeCount > 0
+
   return (
     <BottomSheet
       open
-      title='运行日志'
+      title={t('运行日志')}
       onClose={onClose}
       fixedHeader={
         <>
@@ -802,7 +862,76 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
               }
             />
           </ListGroup>
-          <ConnectedButtonGroup options={LOG_LEVELS} value={level} onChange={setLevel} />
+          <SearchField
+            value={filters.keyword}
+            onChange={keyword => patchFilters({ keyword })}
+            placeholder={t('搜索插件、消息、提供商或账号…')}
+            inSheet
+          />
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }} role='group' aria-label={t('按最低级别筛选')}>
+            {LOG_LEVELS.map(item => (
+              <button
+                key={item.id}
+                type='button'
+                className={`fc-btn is-sm is-pill ${filters.level === item.id ? 'is-primary' : ''}`}
+                aria-pressed={filters.level === item.id}
+                onClick={() => patchFilters({ level: item.id })}
+              >
+                {t(item.label)}
+              </button>
+            ))}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
+                {t('时间范围')}
+              </span>
+              {hasFilter ? (
+                <button
+                  type='button'
+                  className='fc-btn is-sm is-pill'
+                  onClick={resetFilters}
+                >
+                  {t('清除筛选')}
+                </button>
+              ) : null}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }} role='group' aria-label={t('事件日志时间范围')}>
+              {LOG_TIME_PRESETS.map(preset => (
+                <button
+                  key={preset}
+                  type='button'
+                  className={`fc-btn is-sm is-pill ${filters.preset === preset ? 'is-primary' : ''}`}
+                  aria-pressed={filters.preset === preset}
+                  onClick={() => patchFilters({ preset })}
+                >
+                  {t(LOG_TIME_LABELS[preset])}
+                </button>
+              ))}
+            </div>
+            {filters.preset === 'custom' ? (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)' }}>{t('开始日期')}</span>
+                  <input
+                    type='date'
+                    className='fc-input'
+                    value={filters.customStart}
+                    onChange={event => patchFilters({ customStart: event.target.value })}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)' }}>{t('结束日期')}</span>
+                  <input
+                    type='date'
+                    className='fc-input'
+                    value={filters.customEnd}
+                    onChange={event => patchFilters({ customEnd: event.target.value })}
+                  />
+                </label>
+              </div>
+            ) : null}
+          </div>
         </>
       }
       actions={
@@ -810,32 +939,37 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           <button
             type='button'
             className='fc-btn is-sm is-pill'
-            onClick={() => void load()}
+            disabled={loading}
+            onClick={() => void load(filters)}
           >
-            刷新
+            {loading ? t('读取中…') : t('刷新')}
           </button>
           {logs.length > 0 ? (
             <button
               type='button'
               className='fc-btn is-danger is-sm is-pill'
-              onClick={async () => {
-                try {
-                  await clearLogs()
-                  setLogs([])
-                  store.toast('已清空运行日志', 'success')
-                } catch (err) {
-                  store.toast(err instanceof Error ? err.message : '清理失败', 'danger')
-                }
-              }}
+              disabled={busy}
+              onClick={() => void handleClear()}
             >
-              清空
+              {t('清空')}
             </button>
           ) : null}
         </>
       }
     >
+      {error ? (
+        <div role='status' style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12.5, color: 'var(--fc-danger)' }}>
+          <span style={{ wordBreak: 'break-word' }}>{t('读取日志失败')}: {error}</span>
+          <button type='button' className='fc-btn is-sm is-pill' onClick={() => void load(filters)}>
+            {t('重试')}
+          </button>
+        </div>
+      ) : null}
       {logs.length === 0 ? (
-        <EmptyBlock icon='terminal' title='暂无运行日志' />
+        <EmptyBlock
+          icon='terminal'
+          title={loading ? t('正在加载日志…') : hasFilter ? t('没有符合筛选条件的日志') : t('暂无日志')}
+        />
       ) : (
         logs.map((entry, idx) => {
           const lvl = (entry.level || 'info').toLowerCase()

@@ -305,5 +305,16 @@
   "Token 自动续期": "Automatic token renewal",
   "TypeSafe System One 决策评估接口（noul / choice / score）；上游为 OpenAI Decisions 时自动互转。": "TypeSafe System One decision evaluation (noul / choice / score); automatically translates bidirectionally when upstream uses OpenAI Decisions.",
   "usage 的 prompt_tokens、completion_tokens、total_tokens 表示用量，不等于统一货币价格。上游未提供时可能缺失或为 0。": "usage.prompt_tokens, completion_tokens, and total_tokens measure usage, not a uniform monetary price. Values may be omitted or 0 when the upstream does not provide them.",
-  "WorkBuddy 走官方图片接口：size 省略或设为 auto 时按 1024x1024 请求；该通道不接受 quality、style、background 与 moderation，请把风格与质量要求写进 prompt。参考图以 data URL 内联在 JSON 请求里发送（不是 multipart），模型 id 由上游目录下发，换版本时以 /v1/models 为准。": "WorkBuddy uses its official image API: an omitted size, or size=auto, is requested as 1024x1024; this channel does not accept quality, style, background or moderation, so describe style and quality in the prompt. Reference images are sent inline as data URLs inside the JSON request (not multipart), and model ids come from the upstream catalog — check /v1/models when the version changes."
+  "WorkBuddy 走官方图片接口：size 省略或设为 auto 时按 1024x1024 请求；该通道不接受 quality、style、background 与 moderation，请把风格与质量要求写进 prompt。参考图以 data URL 内联在 JSON 请求里发送（不是 multipart），模型 id 由上游目录下发，换版本时以 /v1/models 为准。": "WorkBuddy uses its official image API: an omitted size, or size=auto, is requested as 1024x1024; this channel does not accept quality, style, background or moderation, so describe style and quality in the prompt. Reference images are sent inline as data URLs inside the JSON request (not multipart), and model ids come from the upstream catalog — check /v1/models when the version changes.",
+  "OpenAI Chat Completions": "OpenAI Chat Completions",
+  "OpenAI Responses": "OpenAI Responses",
+  "Anthropic Messages": "Anthropic Messages",
+  "Gemini GenerateContent": "Gemini GenerateContent",
+  "Gemini StreamGenerateContent": "Gemini StreamGenerateContent",
+  "OpenAI Embeddings": "OpenAI Embeddings",
+  "OpenAI Decisions": "OpenAI Decisions",
+  "System One": "System One",
+  "文档重排（Rerank）": "Document rerank (Rerank)",
+  "对候选文本或图文文档按相关性重新打分排序；兼容硅基流动 / Cohere / Jina 重排结构。": "Rescores and sorts candidate text or image-text documents by relevance; compatible with SiliconFlow / Cohere / Jina rerank schemas.",
+  "文本与多模态向量嵌入；兼容混合能力自定义提供商与 OpenAI 标准响应结构。": "Text and multimodal vector embeddings; compatible with custom providers with mixed capabilities and the standard OpenAI response shape."
 }

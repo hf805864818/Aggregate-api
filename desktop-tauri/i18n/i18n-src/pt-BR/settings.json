@@ -1913,5 +1913,8 @@
   "对话并发 {n}": "{n} conversas simultâneas",
   "正式版 + Beta 版": "Estável + Beta",
   "Beta 版": "Beta",
-  "导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入": "Exportar contas (todas / por provedor / única), importar arquivos JSON ou importar do cc-switch local"
+  "导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入": "Exportar contas (todas / por provedor / única), importar arquivos JSON ou importar do cc-switch local",
+  "接口地址、鉴权规则、模型能力与请求示例": "Endpoints da API, regras de autenticação, recursos dos modelos e exemplos de requisição",
+  "版本、运行环境、数据与日志位置、开关与计数": "Versão, ambiente, locais de dados e logs, chaves e contagens",
+  "移动端": "Aplicativo móvel"
 }

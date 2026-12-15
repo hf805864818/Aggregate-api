@@ -16,6 +16,7 @@ import {
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { PERIOD_KEYS, formatMetricShort, periodShort } from './KeyUsageLimitCard'
+import { ccSwitchImportBlockReason } from '../core/cc-switch'
 
 export function KeysView() {
   const { server, revision, navTabs } = useStore()
@@ -74,6 +75,23 @@ export function KeysView() {
     } catch (err) {
       store.toast(err instanceof Error ? err.message : t('删除 Key 失败'), 'danger')
     }
+  }
+
+  const handleOpenCcSwitch = (item: GatewayKey) => {
+    const blocked = ccSwitchImportBlockReason(item)
+    if (blocked === 'disabled') {
+      store.toast(t('请先启用此 Key 再导入'), 'danger')
+      return
+    }
+    if (blocked === 'expired') {
+      store.toast(t('此 Key 已过期，请先延长有效期'), 'danger')
+      return
+    }
+    if (blocked === 'no-key') {
+      store.toast(t('该 Key 未返回完整密钥，无法导入 CC Switch'), 'danger')
+      return
+    }
+    store.openSheet({ kind: 'key-cc-switch', item })
   }
 
   const handleCloneKey = async (item: GatewayKey) => {
@@ -303,6 +321,15 @@ export function KeysView() {
                     aria-label={t('克隆')}
                   >
                     <span>{t('克隆')}</span>
+                  </button>
+                  <button
+                    type='button'
+                    className='fc-btn is-tonal is-sm is-pill'
+                    onClick={() => handleOpenCcSwitch(item)}
+                    aria-label={t('一键导入到 CC Switch')}
+                    title={t('一键导入到 CC Switch')}
+                  >
+                    <span>CC Switch</span>
                   </button>
                   <button
                     type='button'

@@ -1911,5 +1911,8 @@
   "对话并发 {n}": "{n} concurrent chats",
   "正式版 + Beta 版": "Stable + Beta",
   "Beta 版": "Beta",
-  "导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入": "Export accounts (all / by provider / single), import JSON files, or import from local cc-switch"
+  "导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入": "Export accounts (all / by provider / single), import JSON files, or import from local cc-switch",
+  "接口地址、鉴权规则、模型能力与请求示例": "API endpoints, auth rules, model capabilities, and request examples",
+  "版本、运行环境、数据与日志位置、开关与计数": "Version, runtime, data and log locations, switches, and counts",
+  "移动端": "Mobile app"
 }
