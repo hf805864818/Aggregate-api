@@ -43,11 +43,9 @@ import {
   TonalChip,
 } from '../ui/components'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
-
-function confirmAction(message: string): boolean {
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') return window.confirm(message)
-  return true
-}
+import { AdminLockCard } from '../ui/admin-lock'
+import { useConfirm } from '../ui/confirm-dialog'
+import { useCanWrite } from '../ui/useCanWrite'
 
 function errorText(failure: unknown): string {
   return failure instanceof Error ? failure.message : String(failure)
@@ -106,6 +104,7 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
   const [draft, setDraft] = useState<PrivacyState | null>(null)
   const [loadError, setLoadError] = useState('')
   const [error, setError] = useState('')
+  const [denied, setDenied] = useState(false)
   const [conflict, setConflict] = useState(false)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -117,6 +116,8 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
   const [testing, setTesting] = useState(false)
   const [testError, setTestError] = useState('')
   const [result, setResult] = useState<PrivacyPreviewResult | null>(null)
+  const canWrite = useCanWrite()
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const alive = useRef(true)
   const seq = useRef(0)
@@ -141,6 +142,7 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
       try {
         const raw = await privacyApi.load()
         if (!alive.current || token !== seq.current) return
+        setDenied(false)
         const next = privacyStateFrom(raw, INITIAL_PRIVACY)
         setServer(next)
         if (next.status === 'ready') {
@@ -152,7 +154,12 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
         }
       } catch (failure) {
         if (!alive.current || token !== seq.current) return
-        setLoadError(errorText(failure))
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setLoadError('')
+        } else {
+          setLoadError(errorText(failure))
+        }
       } finally {
         if (alive.current && token === seq.current) setLoading(false)
       }
@@ -176,7 +183,8 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
   }, [onClose])
 
   const ready = Boolean(server && server.status === 'ready' && draft)
-  const disabled = !ready || busy
+  const editable = canWrite && !denied
+  const disabled = !ready || busy || !editable
   const dirty = Boolean(ready && server && draft && !samePrivacyDraft(draft, server))
 
   function updateDraft(patch: Partial<PrivacyState>): void {
@@ -194,6 +202,7 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
     try {
       const raw = await privacyApi.load()
       if (!alive.current || token !== seq.current) return
+      setDenied(false)
       const next = privacyStateFrom(raw, INITIAL_PRIVACY)
       setServer(next)
       if (next.status === 'ready') {
@@ -208,7 +217,11 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
       }
     } catch (failure) {
       if (alive.current && token === seq.current) {
-        if (ready) setError(errorText(failure))
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setError('')
+          setLoadError('')
+        } else if (ready) setError(errorText(failure))
         else setLoadError(errorText(failure))
       }
     } finally {
@@ -255,9 +268,19 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
     }
   }
 
-  function handleRefresh(): void {
+  async function handleRefresh(): Promise<void> {
     if (busy) return
-    if (dirty && !confirmAction(t('刷新会丢弃未保存的草稿，继续？'))) return
+    if (
+      dirty &&
+      !(await confirm({
+        title: t('放弃未保存的修改？'),
+        message: t('刷新会丢弃未保存的草稿，继续？'),
+        confirmLabel: t('刷新'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
     void reload()
   }
 
@@ -270,13 +293,21 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
   }
 
   async function handleSave(): Promise<void> {
-    if (!draft || !server || busy) return
+    if (!draft || !server || busy || !editable) return
     const invalid = validatePrivacyDraft(draft)
     if (invalid) {
       setError(invalid)
       return
     }
-    if (!confirmAction(t('保存后立即对出站请求生效，确定保存隐私脱敏设置？'))) return
+    if (
+      !(await confirm({
+        title: t('保存隐私脱敏设置？'),
+        message: t('保存后立即对出站请求生效，确定保存隐私脱敏设置？'),
+        confirmLabel: t('保存设置'),
+      }))
+    ) {
+      return
+    }
     setBusy(true)
     setError('')
     setConflict(false)
@@ -294,6 +325,12 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
     } catch (failure) {
       if (!alive.current) return
       const status = failure instanceof ApiError ? failure.status : 0
+      if (status === 401 || status === 403) {
+        setDenied(true)
+        setError('')
+        setConflict(false)
+        return
+      }
       setError(errorText(failure))
       setConflict(status === 409)
     } finally {
@@ -302,7 +339,7 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
   }
 
   async function runTest(): Promise<void> {
-    if (!draft || disabled || testing) return
+    if (!draft || disabled || testing || !editable) return
     const textError = privacyTestTextError(sample, draft.limits)
     if (textError) {
       setTestError(textError)
@@ -322,6 +359,11 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
     } catch (failure) {
       if (!alive.current) return
       setResult(null)
+      if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+        setDenied(true)
+        setTestError('')
+        return
+      }
       setTestError(errorText(failure))
     } finally {
       if (alive.current) setTesting(false)
@@ -371,12 +413,12 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
           type='button'
           className='fc-btn is-sm is-pill'
           disabled={busy}
-          onClick={handleRefresh}
+          onClick={() => void handleRefresh()}
         >
           {t('刷新')}
         </button>
       }
-      footer={ready ? (
+      footer={ready && editable ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
             {dirty ? t('有未保存的修改') : t('当前设置已保存')}
@@ -411,7 +453,11 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
           {t(PRIVACY_TIPS.panel)}
         </div>
 
-        {loadError && !ready ? (
+        {editable ? null : (
+          <AdminLockCard onLogin={() => { onClose(); store.openAuth() }} />
+        )}
+
+        {loadError && !ready && !denied ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{loadError}</div>
             <button
@@ -695,9 +741,17 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
                           className='fc-btn is-danger is-sm is-pill'
                           disabled={disabled}
                           onClick={() => {
-                            if (confirmAction(t('确定删除这条自定义识别规则？'))) {
-                              updateDraft({ customRules: draft.customRules.filter(item => item.id !== rule.id) })
-                            }
+                            void (async () => {
+                              const ok = await confirm({
+                                title: t('删除识别规则？'),
+                                message: t('确定删除这条自定义识别规则？'),
+                                confirmLabel: t('删除'),
+                                danger: true,
+                              })
+                              if (ok) {
+                                updateDraft({ customRules: draft.customRules.filter(item => item.id !== rule.id) })
+                              }
+                            })()
                           }}
                         >
                           {t('删除')}
@@ -938,6 +992,7 @@ export function PrivacySheet({ onClose }: { onClose: () => void }) {
           }}
         />
       ) : null}
+      {confirmDialog}
     </BottomSheet>
   )
 }

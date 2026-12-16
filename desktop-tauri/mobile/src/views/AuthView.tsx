@@ -15,6 +15,7 @@ import { resumePendingLocalProfile } from '../core/local-profile-flow'
 import { store, useStore } from '../core/store'
 import { CommonCard, DashboardCard, ListGroup, ListItem, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { InsecureHttpNotice } from '../ui/security-notice'
 import { useReloadSoon } from '../ui/useReloadSoon'
 
 function TurnstileFrame({
@@ -202,6 +203,7 @@ export function ServerSetupView() {
               onChange={e => setAddress(e.target.value)}
               placeholder='例如 192.168.1.10:3065 或 https://gw.example.com'
             />
+            <InsecureHttpNotice base={address} />
 
             <button
               type='button'

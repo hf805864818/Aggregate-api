@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ManageModel } from '../core/api'
 import { prepareImage } from '../core/assistant-media'
+import { MAX_IMAGE_BYTES } from '../core/assistant-chat'
 import { t } from '../core/i18n'
 import { store } from '../core/store'
 import { BottomSheet, EmptyBlock, ListGroup, ListItem, TonalChip } from '../ui/components'
@@ -106,6 +107,16 @@ export function AssistantImageSheet({
       for (const file of Array.from(files).slice(0, room)) {
         if (!/^image\/(png|jpeg|webp)$/i.test(file.type) && !/\.(png|jpe?g|webp)$/i.test(file.name)) {
           store.toast(t('只支持图片文件（PNG / JPG / WebP / GIF）。'), 'danger')
+          continue
+        }
+        if (Number(file.size) > MAX_IMAGE_BYTES) {
+          store.toast(
+            t('「{name}」超过 {n} MB，换一张小一点的。', {
+              name: file.name || t('未知文件'),
+              n: MAX_IMAGE_BYTES / 1024 / 1024,
+            }),
+            'danger',
+          )
           continue
         }
         try {

@@ -29,6 +29,8 @@ import {
   SegmentedControl,
   TonalChip,
 } from '../ui/components'
+import { useConfirm } from '../ui/confirm-dialog'
+import { InsecureHttpNotice } from '../ui/security-notice'
 import { useReloadSoon } from '../ui/useReloadSoon'
 
 /**
@@ -327,6 +329,7 @@ function ProfileEditorSheet({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const local = kind === 'local'
   const gateway = !local
@@ -410,6 +413,13 @@ function ProfileEditorSheet({
 
   const handleClearKey = async () => {
     if (!profile || busy) return
+    const ok = await confirm({
+      title: t('清除密钥？'),
+      message: t('清除后该接入方式将无法访问网关，需要重新填写 Key。'),
+      confirmLabel: t('清除密钥'),
+      danger: true,
+    })
+    if (!ok) return
     setError('')
     setBusy(true)
     try {
@@ -498,6 +508,7 @@ function ProfileEditorSheet({
 
         {gateway ? (
           <>
+            <InsecureHttpNotice base={address} />
             <input
               type='text'
               className='fc-input fc-mono'
@@ -564,6 +575,7 @@ function ProfileEditorSheet({
           <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--fc-danger)' }}>{error}</div>
         ) : null}
       </div>
+      {confirmDialog}
     </BottomSheet>
   )
 }

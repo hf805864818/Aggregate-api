@@ -45,6 +45,7 @@ import { store } from '../core/store'
 import { groupsOf, limiterBadgeOf, limiterChanges, type LimiterGroup, type LimiterSnapshot } from '../core/account-limiter'
 import { BottomSheet, CommonCard, CommonSwitch, ListGroup, ListItem, SegmentedControl, TonalChip } from '../ui/components'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { useConfirm } from '../ui/confirm-dialog'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { accountTitle, isAccountBalancePaused, isAccountRateLimited } from './AccountsView'
 import { MobileAccountCaptchaCard } from './MobileAccountCaptchaCard'
@@ -113,6 +114,7 @@ export function AccountDetailSheet({
   onClose: () => void
 }) {
   const [account, setAccount] = useState<Account>(initialAccount)
+  const { confirm, dialog: confirmDialog } = useConfirm()
   const [nameInput, setNameInput] = useState(() => accountTitle(initialAccount))
   const [concInput, setConcInput] = useState(() => String(Number(initialAccount.maxConcurrent) || 0))
   const [rpmInput, setRpmInput] = useState(() => String(Number(initialAccount.maxRpm) || 0))
@@ -1423,6 +1425,7 @@ export function AccountDetailSheet({
             className='fc-btn is-tonal'
             disabled={Boolean(busyAction)}
             onClick={() => {
+              void (async () => {
               const nextBase = providerBaseUrl.trim()
               const nextProtocol = providerProtocol || 'chat_completions'
               if (!nextBase) {
@@ -1436,14 +1439,15 @@ export function AccountDetailSheet({
                 store.toast(t('连接设置没有改动'), 'info')
                 return
               }
-              const confirmed = typeof window !== 'undefined' && typeof window.confirm === 'function'
-                ? window.confirm(
-                  t('保存提供商共用配置？「{name}」名下 {count} 个账号共用这些连接设置。修改协议或 Base URL 可能中断正在进行的请求。', {
-                    name: customProvider.name || customProvider.id || '',
-                    count: sharedAccountCount,
-                  }),
-                )
-                : true
+              const confirmed = await confirm({
+                title: t('保存提供商共用配置？'),
+                message: t('「{name}」名下 {count} 个账号共用这些连接设置。修改协议或 Base URL 可能中断正在进行的请求。', {
+                  name: customProvider.name || customProvider.id || '',
+                  count: sharedAccountCount,
+                }),
+                confirmLabel: t('保存连接设置'),
+                danger: true,
+              })
               if (!confirmed) return
               const providerId = customProvider.id || ''
               void runAction('providerConnection', async () => {
@@ -1459,6 +1463,7 @@ export function AccountDetailSheet({
                 }
                 store.toast(t('已保存提供商连接设置'), 'success')
               })
+              })()
             }}
           >
             {busyAction === 'providerConnection' ? t('保存中…') : t('保存连接设置')}
@@ -1747,6 +1752,7 @@ export function AccountDetailSheet({
             .catch(() => {})
         }}
       />
+      {confirmDialog}
     </BottomSheet>
   )
 }

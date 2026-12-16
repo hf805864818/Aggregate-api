@@ -30,7 +30,13 @@ import {
   fetchCcSwitchScan,
   importAccountsPayload,
 } from '../core/accounts-transfer-api'
-import { readPickedFileText, shareOrDownloadTextFile } from '../core/accounts-transfer-file'
+import {
+  importAccountLimitExceeded,
+  importSelectionLimitError,
+  MAX_IMPORT_ACCOUNTS,
+  readPickedFileText,
+  shareOrDownloadTextFile,
+} from '../core/accounts-transfer-file'
 import { copyText, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { store } from '../core/store'
@@ -327,6 +333,19 @@ export function AccountsTransferSheet({ onClose }: { onClose: () => void }) {
   async function handleImportFiles(list: FileList | null): Promise<void> {
     if (!list || !list.length || importBusy) return
     const picked = Array.from(list)
+    const limitError = importSelectionLimitError(picked)
+    if (limitError) {
+      const message = limitError.code === 'too_many_files'
+        ? t('一次最多选择 {n} 个导入文件。', { n: limitError.max })
+        : t('文件「{name}」超过 {size} MiB 上限，无法导入。', {
+            name: limitError.name || t('未知文件'),
+            size: Math.round(limitError.maxBytes / 1024 / 1024),
+          })
+      setImportError(message)
+      store.toast(message, 'danger')
+      if (importInputRef.current) importInputRef.current.value = ''
+      return
+    }
     setImportError('')
     setImportBusy(true)
     try {
@@ -348,6 +367,14 @@ export function AccountsTransferSheet({ onClose }: { onClose: () => void }) {
       let next: PreparedImport
       if (texts.length) {
         next = prepareImportFiles(texts, { multi: picked.length > 1 })
+        if (next.payload && importAccountLimitExceeded(next.payload.accounts.length)) {
+          throw new Error(
+            t('导入文件包含 {n} 个账号，超过单次上限 {max} 个。', {
+              n: next.payload.accounts.length,
+              max: MAX_IMPORT_ACCOUNTS,
+            }),
+          )
+        }
       } else {
         next = {
           files: [],

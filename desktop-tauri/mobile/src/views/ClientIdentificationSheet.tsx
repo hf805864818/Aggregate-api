@@ -12,6 +12,7 @@ import {
 import { clientIdentificationApi } from '../core/api-gateway'
 import { t } from '../core/i18n'
 import { store } from '../core/store'
+import { useConfirm } from '../ui/confirm-dialog'
 import {
   BottomSheet,
   CommonCard,
@@ -56,11 +57,6 @@ function matchLabel(matchType: ClientRule['matchType']): string {
   }
 }
 
-function confirmAction(message: string): boolean {
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') return window.confirm(message)
-  return true
-}
-
 function ErrorLine({ error, onReload }: { error: string; onReload: () => void }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -77,6 +73,7 @@ export function ClientIdentificationSheet({ onClose }: { onClose: () => void }) 
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [editor, setEditor] = useState<ClientRule | null | undefined>(undefined)
+  const { confirm, dialog: confirmDialog } = useConfirm()
   const seq = useRef(0)
   const alive = useRef(true)
   useEffect(() => {
@@ -180,9 +177,14 @@ export function ClientIdentificationSheet({ onClose }: { onClose: () => void }) 
                       void save({ ...view.config, acceptDeclarations: false }, view.revision)
                       return
                     }
-                    if (confirmAction(t('开启后，调用方可声明已登记的客户端名称，用于日志、统计和提示词规则。这不是身份认证，不会获得额外权限。'))) {
-                      void save({ ...view.config, acceptDeclarations: true }, view.revision)
-                    }
+                    void (async () => {
+                      const ok = await confirm({
+                        title: t('开启来源声明？'),
+                        message: t('开启后，调用方可声明已登记的客户端名称，用于日志、统计和提示词规则。这不是身份认证，不会获得额外权限。'),
+                        confirmLabel: t('开启'),
+                      })
+                      if (ok) void save({ ...view.config, acceptDeclarations: true }, view.revision)
+                    })()
                   }}
                 />
                 <div style={{ minWidth: 0, flex: 1 }}>
@@ -255,9 +257,17 @@ export function ClientIdentificationSheet({ onClose }: { onClose: () => void }) 
                           className='fc-btn is-danger is-sm is-pill'
                           disabled={busy}
                           onClick={() => {
-                            if (confirmAction(t('删除后，新请求不再使用这条规则；历史记录保持不变。'))) {
-                              void save({ ...view.config, rules: view.config.rules.filter(item => item.id !== rule.id) }, view.revision)
-                            }
+                            void (async () => {
+                              const ok = await confirm({
+                                title: t('删除识别规则？'),
+                                message: t('删除后，新请求不再使用这条规则；历史记录保持不变。'),
+                                confirmLabel: t('删除'),
+                                danger: true,
+                              })
+                              if (ok) {
+                                void save({ ...view.config, rules: view.config.rules.filter(item => item.id !== rule.id) }, view.revision)
+                              }
+                            })()
                           }}
                         >
                           <GlyphIcon name='trash' size={12} />
@@ -303,9 +313,17 @@ export function ClientIdentificationSheet({ onClose }: { onClose: () => void }) 
                             className='fc-btn is-danger is-sm is-pill'
                             disabled={busy || view.config.rules.some(rule => rule.clientId === client.id)}
                             onClick={() => {
-                              if (confirmAction(t('删除后不再接受这个分类的来源声明，历史记录保留原来的名称和用量。'))) {
-                                void save({ ...view.config, clients: view.config.clients.filter(item => item.id !== client.id) }, view.revision)
-                              }
+                              void (async () => {
+                                const ok = await confirm({
+                                  title: t('删除客户端分类？'),
+                                  message: t('删除后不再接受这个分类的来源声明，历史记录保留原来的名称和用量。'),
+                                  confirmLabel: t('删除'),
+                                  danger: true,
+                                })
+                                if (ok) {
+                                  void save({ ...view.config, clients: view.config.clients.filter(item => item.id !== client.id) }, view.revision)
+                                }
+                              })()
                             }}
                           >
                             {t('删除')}
@@ -345,6 +363,7 @@ export function ClientIdentificationSheet({ onClose }: { onClose: () => void }) 
           onReload={() => void load()}
         />
       ) : null}
+      {confirmDialog}
     </BottomSheet>
   )
 }

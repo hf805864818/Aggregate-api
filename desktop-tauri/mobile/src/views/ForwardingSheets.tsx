@@ -37,6 +37,7 @@ import {
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { PickerSheet, type PickerOption } from '../ui/pickers'
+import { useConfirm } from '../ui/confirm-dialog'
 import {
   buildModelCandidates,
   canonicalModelSelection,
@@ -382,6 +383,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
   const [mapSearch, setMapSearch] = useState('')
   const [targetPickerOpen, setTargetPickerOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const reload = async () => {
     try {
@@ -441,6 +443,19 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
     } finally {
       setBusy(false)
     }
+  }
+
+  const requestRemove = async (m: ManageMapping) => {
+    const ok = await confirm({
+      title: t('删除模型映射？'),
+      message: t('将移除别名「{alias}」到「{target}」的映射，之后使用该别名的请求不再转发到目标模型。', {
+        alias: m.alias || '',
+        target: m.target || '',
+      }),
+      confirmLabel: t('删除'),
+      danger: true,
+    })
+    if (ok) await handleRemove(m)
   }
 
   const filteredMappings = mappings.filter(m => {
@@ -552,7 +567,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
                   type='button'
                   className='fc-btn is-danger is-sm is-pill'
                   disabled={busy}
-                  onClick={() => void handleRemove(m)}
+                  onClick={() => void requestRemove(m)}
                 >
                   <GlyphIcon name='trash' size={14} />
                 </button>
@@ -571,6 +586,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         onSelect={setTarget}
         onClose={() => setTargetPickerOpen(false)}
       />
+      {confirmDialog}
     </BottomSheet>
   )
 }
@@ -634,6 +650,7 @@ export function KeyEditorSheet({
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, string[]>>({})
   const [busy, setBusy] = useState(false)
   const [resetting, setResetting] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   useEffect(() => {
     fetchKeys()
@@ -686,6 +703,13 @@ export function KeyEditorSheet({
 
   const handleResetUsage = async () => {
     if (!item?.id || busy || resetting) return
+    const ok = await confirm({
+      title: t('清零用量？'),
+      message: t('将把这把 API Key 的累计 Token 与请求数统计清零，此操作不可恢复。'),
+      confirmLabel: t('清零用量'),
+      danger: true,
+    })
+    if (!ok) return
     setResetting(true)
     try {
       const updated = await resetKeyUsage(item.id)
@@ -1120,6 +1144,7 @@ export function KeyEditorSheet({
         resetting={resetting}
         onResetUsage={isEdit ? () => void handleResetUsage() : undefined}
       />
+      {confirmDialog}
     </BottomSheet>
   )
 }

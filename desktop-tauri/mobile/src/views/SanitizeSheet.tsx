@@ -36,11 +36,10 @@ import {
 import { GlyphIcon } from '../ui/icons'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
 import { toggleProvider } from '../core/privacy-rules'
-
-function confirmAction(message: string): boolean {
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') return window.confirm(message)
-  return true
-}
+import { ApiError } from '../core/client'
+import { AdminLockCard } from '../ui/admin-lock'
+import { useConfirm } from '../ui/confirm-dialog'
+import { useCanWrite } from '../ui/useCanWrite'
 
 function errorText(failure: unknown): string {
   return failure instanceof Error ? failure.message : String(failure)
@@ -68,9 +67,12 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
   const [draft, setDraft] = useState<SanitizeDraft | null>(null)
   const [loadError, setLoadError] = useState('')
   const [error, setError] = useState('')
+  const [denied, setDenied] = useState(false)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [editor, setEditor] = useState<{ rule: SanitizeRule; isNew: boolean } | null>(null)
+  const canWrite = useCanWrite()
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const alive = useRef(true)
   const seq = useRef(0)
@@ -87,6 +89,7 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
       try {
         const raw = await sanitizeApi.load()
         if (!alive.current || token !== seq.current) return
+        setDenied(false)
         const next = sanitizeStateFrom(raw, INITIAL_SANITIZE)
         setServer(next)
         if (next.status === 'ready') {
@@ -98,7 +101,12 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
         }
       } catch (failure) {
         if (!alive.current || token !== seq.current) return
-        setLoadError(errorText(failure))
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setLoadError('')
+        } else {
+          setLoadError(errorText(failure))
+        }
       } finally {
         if (alive.current && token === seq.current) setLoading(false)
       }
@@ -118,8 +126,9 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
   }, [onClose])
 
   const ready = Boolean(server && server.status === 'ready' && draft)
-  const disabled = !ready || busy
-  const editable = Boolean(server && server.editable)
+  const writable = canWrite && !denied
+  const disabled = !ready || busy || !writable
+  const supportsVocabularyEdit = Boolean(server && server.editable)
   const patch = ready && server && draft ? computeSanitizeSavePatch(server, draft) : {}
   const dirty = ready && !sanitizePatchEmpty(patch)
   const defaultLabel = ready && server && draft ? isDefaultRulesLabel(server, draft) : false
@@ -141,6 +150,7 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
     try {
       const raw = await sanitizeApi.load()
       if (!alive.current || token !== seq.current) return
+      setDenied(false)
       const next = sanitizeStateFrom(raw, INITIAL_SANITIZE)
       setServer(next)
       if (next.status === 'ready') {
@@ -152,7 +162,11 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
       }
     } catch (failure) {
       if (alive.current && token === seq.current) {
-        if (ready) setError(errorText(failure))
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setError('')
+          setLoadError('')
+        } else if (ready) setError(errorText(failure))
         else setLoadError(errorText(failure))
       }
     } finally {
@@ -163,9 +177,19 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
     }
   }
 
-  function handleRefresh(): void {
+  async function handleRefresh(): Promise<void> {
     if (busy) return
-    if (dirty && !confirmAction(t('刷新会丢弃未保存的草稿，继续？'))) return
+    if (
+      dirty &&
+      !(await confirm({
+        title: t('放弃未保存的修改？'),
+        message: t('刷新会丢弃未保存的草稿，继续？'),
+        confirmLabel: t('刷新'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
     void reload()
   }
 
@@ -176,15 +200,23 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
   }
 
   async function handleSave(): Promise<void> {
-    if (!server || !draft || busy) return
-    if (!editable && Object.keys(patch).length === 0) return
+    if (!server || !draft || busy || !writable) return
+    if (!supportsVocabularyEdit && Object.keys(patch).length === 0) return
     const invalid = sanitizeDraftError(draft, server)
     if (invalid) {
       setError(invalid)
       return
     }
     if (sanitizePatchEmpty(patch)) return
-    if (!confirmAction(t('保存后下一次请求立即生效，确定保存关键词替换设置？'))) return
+    if (
+      !(await confirm({
+        title: t('保存关键词替换设置？'),
+        message: t('保存后下一次请求立即生效，确定保存关键词替换设置？'),
+        confirmLabel: t('保存设置'),
+      }))
+    ) {
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -200,7 +232,14 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
       setEditor(null)
       store.toast(t('已保存'), 'success')
     } catch (failure) {
-      if (alive.current) setError(errorText(failure))
+      if (alive.current) {
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setError('')
+        } else {
+          setError(errorText(failure))
+        }
+      }
     } finally {
       if (alive.current) setBusy(false)
     }
@@ -210,9 +249,18 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
     return server?.options.find(option => option.id === id)?.label ?? id
   }
 
-  function restoreDefaultRules(): void {
+  async function restoreDefaultRules(): Promise<void> {
     if (!server || !draft) return
-    if (!confirmAction(t('恢复默认词表会丢弃当前词表修改，改为内置默认词表，确定继续？'))) return
+    if (
+      !(await confirm({
+        title: t('恢复默认词表？'),
+        message: t('恢复默认词表会丢弃当前词表修改，改为内置默认词表，确定继续？'),
+        confirmLabel: t('恢复默认词表'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
     updateDraft(current => ({
       ...current,
       rules: server.defaults.map(rule => ({ ...rule, roles: [...rule.roles] })),
@@ -220,9 +268,18 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
     }))
   }
 
-  function restoreDefaultProviders(): void {
+  async function restoreDefaultProviders(): Promise<void> {
     if (!server || !draft) return
-    if (!confirmAction(t('恢复默认应用范围会改为仅应用 WorkBuddy 国内版与国际版，确定继续？'))) return
+    if (
+      !(await confirm({
+        title: t('恢复默认应用范围？'),
+        message: t('恢复默认应用范围会改为仅应用 WorkBuddy 国内版与国际版，确定继续？'),
+        confirmLabel: t('恢复默认范围'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
     const defaults = sanitizeProvidersDefault(server)
     updateDraft(current => ({
       ...current,
@@ -255,12 +312,12 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
           type='button'
           className='fc-btn is-sm is-pill'
           disabled={busy}
-          onClick={handleRefresh}
+          onClick={() => void handleRefresh()}
         >
           {t('刷新')}
         </button>
       }
-      footer={ready ? (
+      footer={ready && writable ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
             {dirty ? t('有未保存的修改') : t('当前设置已保存')}
@@ -296,7 +353,9 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
           {t(SANITIZE_TIP)}
         </div>
 
-        {loadError && !ready ? (
+        {writable ? null : <AdminLockCard onLogin={() => { onClose(); store.openAuth() }} />}
+
+        {loadError && !ready && !denied ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{loadError}</div>
             <button
@@ -347,7 +406,7 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
               />
             </ListGroup>
 
-            {!editable ? (
+            {!supportsVocabularyEdit ? (
               <div style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
                 {t('当前后端不支持词表编辑与提供商范围，请更新后端后重试。')}
               </div>
@@ -416,7 +475,7 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
                     type='button'
                     className='fc-btn is-tonal is-sm is-pill'
                     disabled={disabled}
-                    onClick={restoreDefaultProviders}
+                    onClick={() => void restoreDefaultProviders()}
                   >
                     {t('恢复默认范围')}
                   </button>
@@ -453,7 +512,7 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
                     type='button'
                     className='fc-btn is-sm is-pill'
                     disabled={disabled}
-                    onClick={restoreDefaultRules}
+                    onClick={() => void restoreDefaultRules()}
                   >
                     {t('恢复默认词表')}
                   </button>
@@ -532,10 +591,18 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
                                 className='fc-btn is-danger is-sm is-pill'
                                 disabled={disabled}
                                 onClick={() => {
-                                  if (confirmAction(t('确定删除这条替换规则？'))) {
-                                    setEditor(null)
-                                    changeRules(draft.rules.filter(item => item.id !== rule.id))
-                                  }
+                                  void (async () => {
+                                    const ok = await confirm({
+                                      title: t('删除替换规则？'),
+                                      message: t('确定删除这条替换规则？'),
+                                      confirmLabel: t('删除'),
+                                      danger: true,
+                                    })
+                                    if (ok) {
+                                      setEditor(null)
+                                      changeRules(draft.rules.filter(item => item.id !== rule.id))
+                                    }
+                                  })()
                                 }}
                               >
                                 {t('删除')}
@@ -581,6 +648,7 @@ export function SanitizeSheet({ onClose }: { onClose: () => void }) {
           }}
         />
       ) : null}
+      {confirmDialog}
     </BottomSheet>
   )
 }

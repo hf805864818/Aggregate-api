@@ -42,6 +42,7 @@ import {
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { useConfirm } from '../ui/confirm-dialog'
 
 type ConfigTab = 'mapping' | 'capability' | 'pricing'
 
@@ -87,6 +88,7 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
   const [reasoningPickerOpen, setReasoningPickerOpen] = useState(false)
   const [capDraft, setCapDraft] = useState<CapabilityDraft>(() => buildCapabilityDraft(model.capabilities, model.capOverrides))
   const [draftTouched, setDraftTouched] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const loadAll = async () => {
     try {
@@ -262,6 +264,19 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
     }
   }
 
+  const requestDeleteAlias = async (alias: string, target: string) => {
+    const ok = await confirm({
+      title: t('删除模型映射？'),
+      message: t('将删除别名「{alias}」到「{target}」的映射，之后使用该别名的请求不再转发到当前模型。', {
+        alias,
+        target,
+      }),
+      confirmLabel: t('删除'),
+      danger: true,
+    })
+    if (ok) await deleteAlias(alias, target)
+  }
+
   const saveCapabilities = async () => {
     if (busy) return
     const { patch, errorKey } = buildCapabilityPatch(capDraft)
@@ -415,7 +430,7 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
                     type='button'
                     className='fc-btn is-danger is-sm is-pill'
                     disabled={busy}
-                    onClick={() => void deleteAlias(item.alias, item.target)}
+                    onClick={() => void requestDeleteAlias(item.alias, item.target)}
                     aria-label={t('删除映射')}
                   >
                     <GlyphIcon name='trash' size={13} />
@@ -526,6 +541,7 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
         }}
         onClose={() => setReasoningPickerOpen(false)}
       />
+      {confirmDialog}
     </BottomSheet>
   )
 }

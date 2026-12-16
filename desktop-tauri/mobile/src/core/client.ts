@@ -398,6 +398,26 @@ function readErrorCode(payload: unknown): string {
   return ''
 }
 
+/**
+ * raw fetch（二进制 / multipart / 文本）与 `apiCall` 统一的 401/403 收口。
+ * 会话续期失败或只读 Key 触发管理面拒绝时，与全局请求同一出口：
+ * 清面板会话并交给 `onAuthLost` 引导登录 / 处理 Key 丢失。
+ */
+export function handleRawAuthFailure(status: number, payload: unknown): void {
+  if (status === 401) {
+    const type = readErrorType(payload)
+    if (type === CAPABILITY_REQUIRED_TYPE || isCapabilityPayload(payload)) return
+    if (type === 'panel_login_required') {
+      clearPanelAuth()
+      onAuthLost?.('login')
+    } else if (type === 'invalid_api_key') {
+      onAuthLost?.('key')
+    }
+  } else if (status === 403 && readErrorCode(payload) === 'management_access_denied') {
+    if (!hasPanelSession()) onAuthLost?.('login')
+  }
+}
+
 function errorMessage(error: unknown, status: number): string {
   if (typeof error === 'string' && error) return error
   if (error && typeof error === 'object') {
