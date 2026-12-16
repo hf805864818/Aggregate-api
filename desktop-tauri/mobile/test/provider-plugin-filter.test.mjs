@@ -18,6 +18,7 @@ import {
   filterProviderPlugins,
   matchesProviderSourceFilter,
   providerSourceBucket,
+  providerSourceOf,
 } from '../src/core/provider-plugin-filter.ts'
 
 /** 构造一条最小可用的目录条目（筛选只读 `id` / `source` 两个字段）。 */
@@ -229,4 +230,27 @@ test('fromScriptRecommendation_keeps_whole_ecosystem', async t => {
   await t.test('无法取名的条目仍被丢（没有 source 也没有 name）', () => {
     assert.equal(fromScriptRecommendation(registryEntry({ name: '', source: '' })), null)
   })
+})
+
+test('custom_source_entries_merged_into_catalog_keep_custom_bucket', () => {
+  const entries = [
+    { id: 'a', name: 'A', source: 'official', sourceKind: 'custom_source', sourceId: 's1', sourceName: '群内源' },
+    { id: 'b', name: 'B', source: 'official', sourceKind: 'custom_source', sourceId: 's1', sourceName: '群内源' },
+    { id: 'c', name: 'C', source: 'official', sourceKind: 'custom_source', sourceId: 's1', sourceName: '群内源' },
+    { id: 'd', name: 'D', source: 'official', sourceKind: 'custom_source', sourceId: 's1', sourceName: '群内源' },
+    { id: 'e', name: 'E', source: 'official', sourceKind: '' },
+    { id: 'f', name: 'F', source: 'community_wasm' },
+    { id: 'g', name: 'G', source: 'magpie' },
+  ]
+  const counts = countProviderSources(entries)
+  assert.equal(counts.custom, 4)
+  assert.equal(counts.official, 1)
+  assert.equal(counts.all, entries.length)
+  assert.equal(counts.official + counts.community + counts.magpie + counts.custom, entries.length)
+  const custom = filterProviderPlugins(entries, 'custom')
+  assert.deepEqual(custom.map(x => x.id), ['a', 'b', 'c', 'd'])
+  assert.equal(providerSourceOf({ source: 'official', sourceKind: 'custom_source' }), 'custom_source')
+  assert.equal(providerSourceOf({ source: 'official', sourceId: 's1' }), 'custom_source')
+  assert.equal(providerSourceOf({ source: 'official', sourceKind: '' }), 'official')
+  assert.equal(providerSourceOf({ source: 'community_wasm' }), 'community_wasm')
 })
