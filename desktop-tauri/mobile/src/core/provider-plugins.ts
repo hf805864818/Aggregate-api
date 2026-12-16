@@ -6,6 +6,7 @@ import {
   type PluginPermission,
   type PluginStoreFailure,
 } from './plugin-store'
+import { sameScriptOperation, type ScriptOperation } from './plugins-bun-model'
 
 /**
  * 提供商插件（Agent / 网页插件）—— 手机端数据层。
@@ -1061,7 +1062,10 @@ export function isScriptPlugin(item: ProviderPlugin): boolean {
  * `trusted` 与 `checkinAllowed` 是桌面同一份语义（旧网关还读后者）。服务端同步校验
  * 并返回 `{ operation }`（后台在装），手机端拿到响应即算提交成功，随后重拉目录。
  */
-export async function installScriptPlugin(item: ProviderPlugin, signal?: AbortSignal): Promise<void> {
+export async function installScriptPlugin(
+  item: ProviderPlugin,
+  signal?: AbortSignal,
+): Promise<ScriptOperation | null> {
   const source = item.installSource || item.name
   const body: Record<string, unknown> = {
     name: source,
@@ -1072,7 +1076,70 @@ export async function installScriptPlugin(item: ProviderPlugin, signal?: AbortSi
   }
   // 带 `id` = 按原来源更新 / 重装已装包（桌面 `reinstallRequest` 语义）。
   if (item.installed && !item.id.startsWith('magpie:')) body.id = item.id
-  await apiCall<unknown>('/api/plugins/scripts/install', { method: 'POST', body, signal })
+  const payload = await apiCall<unknown>('/api/plugins/scripts/install', { method: 'POST', body, signal })
+  return readScriptOperation(isObject(payload) ? payload.operation : null)
+}
+
+/** 读一个脚本插件后台任务（服务端 `script::operations` 的状态值）。 */
+function readScriptOperation(raw: unknown): ScriptOperation | null {
+  if (!isObject(raw)) return null
+  return {
+    operationId: text(raw.operationId) || undefined,
+    startedAt: count(raw.startedAt),
+    active: flag(raw.active),
+    action: text(raw.action) || undefined,
+    stage: text(raw.stage) || undefined,
+    message: text(raw.message) || undefined,
+    error: text(raw.error) || null,
+    target: isObject(raw.target) ? (raw.target as ScriptOperation['target']) : null,
+  }
+}
+
+/**
+ * 等一次脚本插件安装 / 更新任务结束，并给出结局。
+ *
+ * 与 wasm 提供商包不同，脚本插件的进度挂在 `GET /api/plugins?scope=installed&icons=url`
+ * 的 `scripts.operation` 上（服务端 `script::operations::state`），不在 `/api/plugins/progress`
+ * 的 `operations[]` 里 —— 所以 `waitForProviderOperation` 永远等不到它，旧代码提交后直接
+ * 弹「已在后台安装」而不看结局：下载 / 校验 / 加载失败全被吞掉，列表当然刷不出新插件。
+ * 还要同时覆盖提交那一发就失败的情形：`POST /api/plugins/scripts/install` 同步校验不过
+ * 会回 400，由 `apiCall` 抛出，调用方照常显示错误。
+ *
+ * 结局语义沿用 `waitForProviderOperation`：只有 `done` 可以弹成功；`failed` 带服务端
+ * 原文（`operation.error`）；超时与「整段时间没看到这条任务」都算不确定，不算成功。
+ */
+export async function waitForScriptOperation(
+  initial: ScriptOperation,
+  signal?: AbortSignal,
+): Promise<ScriptOperationWait> {
+  const startedAt = Date.now()
+  let operation: ScriptOperation = initial
+  while (operation.active !== false) {
+    if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
+    if (Date.now() - startedAt >= OPERATION_TIMEOUT_MS) {
+      return { state: 'timeout', operation }
+    }
+    await delay(OPERATION_POLL_MS, signal)
+    let next: ScriptOperation | null
+    try {
+      next = await fetchInstalledScriptOperation(signal)
+    } catch (error) {
+      if (isAbort(error)) throw error
+      return { state: 'unknown', operation }
+    }
+    if (!next || !sameScriptOperation(initial, next)) {
+      return { state: 'unknown', operation }
+    }
+    operation = next
+  }
+  if (operation.error || operation.stage === 'failed') return { state: 'failed', operation }
+  return { state: 'done', operation }
+}
+
+/** 读已装清单里的 `scripts.operation`（同一份接口，桌面 `plugins-scripts` 也这么轮询）。 */
+async function fetchInstalledScriptOperation(signal?: AbortSignal): Promise<ScriptOperation | null> {
+  const payload = await apiCall<unknown>(`${PLUGINS_PATH}?scope=installed&icons=url`, { signal })
+  return readScriptOperation(isObject(payload) && isObject(payload.scripts) ? payload.scripts.operation : null)
 }
 
 /** 启用 / 停用脚本插件（`action: enable` + `enabled`，与桌面同一形状）。 */
@@ -1138,6 +1205,13 @@ export type ProviderOperationWait = {
   state: ProviderOperationState
   /** 最后一次看到的快照；整段时间一条任务都没看到时为 `null`。 */
   operation: ProviderOperation | null
+}
+
+/** 脚本插件后台任务的结局（与 `ProviderOperationWait` 同一套状态）。 */
+export type ScriptOperationWait = {
+  state: ProviderOperationState
+  /** 最后一次看到的快照；`null` 表示响应里没带 operation（旧网关）。 */
+  operation: ScriptOperation | null
 }
 
 /** 轮询读进度，单次失败按 1s / 2s / 4s 退避重试 ≤3 次。 */

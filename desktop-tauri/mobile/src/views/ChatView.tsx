@@ -956,6 +956,7 @@ export function ChatView() {
       {/* 消息滚动流 */}
       <div
         ref={listRef}
+        className='fc-chat-list'
         style={{
           flex: 1,
           overflowY: 'auto',

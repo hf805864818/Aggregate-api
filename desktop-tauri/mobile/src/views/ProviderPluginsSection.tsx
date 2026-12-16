@@ -3,6 +3,7 @@ import type { ChangeEvent, CSSProperties } from 'react'
 import { t } from '../core/i18n'
 import {
   countProviderSources,
+  filterProviderPlugins,
   type ProviderSourceFilter,
 } from '../core/provider-plugin-filter'
 import {
@@ -27,9 +28,11 @@ import {
   uninstallScriptPlugin,
   updateProviderPlugin,
   waitForProviderOperation,
+  waitForScriptOperation,
   type ProviderAction,
   type ProviderOperationWait,
   type ProviderPlugin,
+  type ScriptOperationWait,
 } from '../core/provider-plugins'
 import { formatDateTime } from '../core/format'
 import {
@@ -140,6 +143,41 @@ function reportSettledOperation(settled: ProviderOperationWait): void {
     // 服务端原文照抄，但「镜像通道也挂了」要换成能指导下一步的说法
     // （`describeProviderInstallFailureText` 里那句「可在桌面端配置插件镜像」）。
     store.toast(describeProviderInstallFailureText(settled.operation.error), 'danger')
+    return
+  }
+  store.toast(t('后台仍在安装，稍后刷新列表'), 'info')
+}
+
+/**
+ * 脚本插件（Magpie）安装 / 更新的结局上报。
+ *
+ * 与 wasm 包的 `reportSettledOperation` 同一口径，但失败要同时落到详情页红块与
+ * 顶部 toast：安装任务失败的原因只在 `scripts.operation.error` 里，手机端不再
+ * 静默弹「已在后台安装」把人骗去刷新列表（上次的线上现象就是它）。
+ */
+function reportScriptSettled(
+  settled: ScriptOperationWait | null,
+  kind: ProviderAction,
+  item: ProviderPlugin,
+  onFailure: (failure: PluginStoreFailure) => void,
+): void {
+  if (settled?.state === 'failed') {
+    const error = settled.operation?.error || ''
+    const label = item.name || item.id
+    const reason = error || t('未知错误')
+    const message = t(
+      kind === 'update' ? '更新「{name}」失败：{reason}' : '安装「{name}」失败：{reason}',
+      { name: label, reason },
+    )
+    store.toast(error ? describeProviderInstallFailureText(error) : message, 'danger')
+    onFailure({
+      kind: 'action-failed',
+      messageKey: kind === 'update' ? '更新「{name}」失败：{reason}' : '安装「{name}」失败：{reason}',
+      message,
+      detail: error,
+      status: 0,
+      needsLogin: false,
+    })
     return
   }
   store.toast(t('后台仍在安装，稍后刷新列表'), 'info')
@@ -511,11 +549,25 @@ export function ProviderPluginsSection({
       // 服务端同步校验并在后台安装，响应即算提交成功；进度由桌面 SSE / 重拉目录
       // 观察，手机端不轮询 wasm 那条 `/api/plugins/progress`（那是另一套任务表）。
       if (kind === 'install' && isScriptPlugin(item)) {
-        await installScriptPlugin(item, controller.signal)
-        store.toast(t('已在后台安装 {name}，稍后刷新列表', { name: item.name }), 'info')
+        const operation = await installScriptPlugin(item, controller.signal)
+        const settled = operation
+          ? await waitForScriptOperation(operation, controller.signal)
+          : null
+        if (settled?.state === 'done') {
+          store.toast(t('已安装 {name}', { name: item.name }), 'success')
+        } else {
+          reportScriptSettled(settled, kind, item, setActionError)
+        }
       } else if (kind === 'update' && isScriptPlugin(item)) {
-        await installScriptPlugin(item, controller.signal)
-        store.toast(t('已在后台更新 {name}，稍后刷新列表', { name: item.name }), 'info')
+        const operation = await installScriptPlugin(item, controller.signal)
+        const settled = operation
+          ? await waitForScriptOperation(operation, controller.signal)
+          : null
+        if (settled?.state === 'done') {
+          store.toast(t('已更新 {name}', { name: item.name }), 'success')
+        } else {
+          reportScriptSettled(settled, kind, item, setActionError)
+        }
       } else if (kind === 'install') {
         await installProviderPlugin(item.id, controller.signal)
         const settled = await waitForProviderOperation(item.id, controller.signal)
