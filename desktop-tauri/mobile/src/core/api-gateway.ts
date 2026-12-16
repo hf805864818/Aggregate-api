@@ -21,20 +21,19 @@ import { apiCall } from './client'
  * 那个地址本身。提示文案沿用桌面端那句「本机地址不代表公网可达」。
  */
 
-export type GatewaySystemInfo = {
-  deployment?: {
-    host?: string
-    port?: number
-    panelPort?: number
-    uiHosted?: boolean
-  }
-  security?: {
-    adminRegistered?: boolean
-  }
-}
+export type GatewaySystemInfo = import('./system-info').SystemInfo
 
-export function fetchGatewaySystemInfo(signal?: AbortSignal): Promise<GatewaySystemInfo> {
-  return apiCall<GatewaySystemInfo>('/api/system-info', { signal })
+/**
+ * `GET /api/system-info`。G-24 起返回完整字段（版本 / 环境 / 位置与端口 /
+ * 安全 / 开关 / 计数）；`hideUsername` 由后端把主目录前缀替换成 `~`，
+ * 传参是为了让「复制全部信息」拿到的也是脱敏后的文本。
+ */
+export function fetchGatewaySystemInfo(
+  signal?: AbortSignal,
+  options?: { hideUsername?: boolean },
+): Promise<GatewaySystemInfo> {
+  const path = options?.hideUsername ? '/api/system-info?hideUsername=1' : '/api/system-info'
+  return apiCall<GatewaySystemInfo>(path, { signal })
 }
 
 /**

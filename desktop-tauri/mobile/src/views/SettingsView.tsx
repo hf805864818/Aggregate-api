@@ -730,6 +730,13 @@ export function SettingsView() {
           onClick={() => store.openSheet({ kind: 'forwarding-config' })}
         />
         <ListItem
+          icon='link'
+          title={t('文档')}
+          subtitle={t('接口地址、鉴权规则、模型能力与请求示例')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'docs' })}
+        />
+        <ListItem
           icon='globe'
           title={t('网络代理')}
           subtitle={t('管理出站代理池、测试连通性与查看账号占用')}
@@ -877,6 +884,24 @@ export function SettingsView() {
         onClose={() => setLangPickerOpen(false)}
       />
 
+      <SectionHeader title={t('安全')} />
+      <ListGroup>
+        <ListItem
+          icon='shield'
+          title={t('隐私脱敏')}
+          subtitle={t('脱敏开关、默认动作、检测类别、保密词、白名单、自定义规则与实时预览')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'privacy' })}
+        />
+        <ListItem
+          icon='sliders'
+          title={t('关键词替换')}
+          subtitle={t('编辑替换词表、匹配方式、消息角色、应用提供商与恢复默认词表')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'sanitize' })}
+        />
+      </ListGroup>
+
       <SectionHeader title='应用更新与数据安全' />
       <CommonCard>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -1013,6 +1038,13 @@ export function SettingsView() {
           subtitle={t('云同步 · 整库备份 / 恢复 · 数据保留 · 数据存储')}
           chevron
           onClick={() => store.openSheet({ kind: 'data-settings' })}
+        />
+        <ListItem
+          icon='activity'
+          title={t('版本信息')}
+          subtitle={t('版本、运行环境、数据与日志位置、开关与计数')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'system-info' })}
         />
         <ListItem
           icon='database'
