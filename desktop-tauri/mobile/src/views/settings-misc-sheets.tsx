@@ -543,7 +543,14 @@ export function BrandingSheet({ onClose }: { onClose: () => void }) {
       setLogo(undefined)
       store.toast(t('品牌设置已保存'), 'success')
     } catch (failure) {
-      if (alive.current) setError(errorText(failure))
+      if (alive.current) {
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setError('')
+        } else {
+          setError(errorText(failure))
+        }
+      }
     } finally {
       if (alive.current) setBusy(false)
     }

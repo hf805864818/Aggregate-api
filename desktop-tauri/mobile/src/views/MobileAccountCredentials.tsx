@@ -187,6 +187,20 @@ function AccountCredentialRevealSection({
   const revealRootRef = useRef<HTMLDivElement | null>(null)
   const autoClearTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const clipboardTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 仅在本次确实复制过明文后才清剪贴板，避免误清用户之后复制的其他内容。
+  const clipboardDirty = useRef(false)
+
+  const clearClipboard = () => {
+    if (!clipboardDirty.current) return
+    clipboardDirty.current = false
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+        void navigator.clipboard.writeText('').catch(() => {})
+      }
+    } catch {
+      /* 剪贴板不可用时忽略 */
+    }
+  }
 
   const clearRevealed = () => {
     setFields(null)
@@ -201,14 +215,8 @@ function AccountCredentialRevealSection({
     if (clipboardTimer.current) {
       clearTimeout(clipboardTimer.current)
       clipboardTimer.current = null
-      try {
-        if (typeof navigator !== 'undefined') {
-          void navigator.clipboard?.writeText('').catch(() => {})
-        }
-      } catch {
-        /* 剪贴板不可用时忽略 */
-      }
     }
+    clearClipboard()
   }
 
   useEffect(() => {
@@ -247,8 +255,15 @@ function AccountCredentialRevealSection({
 
   useEffect(
     () => () => {
-      if (autoClearTimer.current) clearTimeout(autoClearTimer.current)
-      if (clipboardTimer.current) clearTimeout(clipboardTimer.current)
+      if (autoClearTimer.current) {
+        clearTimeout(autoClearTimer.current)
+        autoClearTimer.current = null
+      }
+      if (clipboardTimer.current) {
+        clearTimeout(clipboardTimer.current)
+        clipboardTimer.current = null
+      }
+      clearClipboard()
     },
     [],
   )
@@ -300,12 +315,13 @@ function AccountCredentialRevealSection({
       store.toast(t('复制失败，请手动选中复制'), 'danger')
       return
     }
+    clipboardDirty.current = true
     const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
     if (clipboard && typeof clipboard.writeText === 'function') {
       if (clipboardTimer.current) clearTimeout(clipboardTimer.current)
       clipboardTimer.current = setTimeout(() => {
         clipboardTimer.current = null
-        void clipboard.writeText('').catch(() => {})
+        clearClipboard()
       }, 45_000)
       store.toast(
         t('已复制 {label}，45 秒后自动清空剪贴板', { label: t(field.label) }),
