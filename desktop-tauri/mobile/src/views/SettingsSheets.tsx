@@ -1,10 +1,10 @@
 import {
   useEffect,
+  useRef,
   useState,
 } from 'react'
 import {
   changePanelPassword,
-  clearLogs,
   fetchDebugMode,
   fetchForwardingBundle,
   fetchLogs,
@@ -18,8 +18,18 @@ import {
   type LogEntry,
 } from '../core/api'
 import { probe } from '../core/client'
-import { formatDateTime } from '../core/format'
+import { copyText, formatDateTime } from '../core/format'
 import { t } from '../core/i18n'
+import {
+  clearLogsFiltered,
+  downloadLogsText,
+  fetchLogStats,
+} from '../core/settings-misc-api'
+import {
+  countJsonlEntries,
+  logsFilterActive,
+  type LogStatsCounts,
+} from '../core/settings-misc'
 import {
   logContext,
   logSource,
@@ -27,6 +37,7 @@ import {
 } from '../../../ui-shared/logs'
 import {
   baseLabel,
+  isPackaged,
   normalizeBase,
 } from '../core/servers'
 import {
@@ -42,6 +53,7 @@ import {
   ListGroup,
   ListItem,
   RecordCard,
+  SearchField,
   SectionHeader,
   TonalChip,
 } from '../ui/components'
@@ -217,50 +229,159 @@ export { RequestsSheet } from './RequestsSheet'
 
 type LogLevelFilter = 'all' | 'info' | 'warn' | 'error'
 
-const LOG_LEVELS: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'info', label: 'INFO' },
-  { id: 'warn', label: 'WARN' },
-  { id: 'error', label: 'ERROR' },
-]
-
 export function LogsSheet({ onClose }: { onClose: () => void }) {
   const [level, setLevel] = useState<LogLevelFilter>('all')
+  const [keyword, setKeyword] = useState('')
   const [logs, setLogs] = useState<LogEntry[]>([])
+  const [matched, setMatched] = useState<number | null>(null)
+  const [stats, setStats] = useState<LogStatsCounts | null>(null)
   const [debugMode, setDebugMode] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [busyAction, setBusyAction] = useState<'export' | 'clear' | null>(null)
+  const [exportResult, setExportResult] = useState<{
+    filename: string
+    count: number
+    text: string
+  } | null>(null)
+  const [error, setError] = useState('')
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
 
-  const load = async (lvl = level) => {
+  const load = async (lvl: LogLevelFilter = level, kw: string = keyword) => {
+    setLoading(true)
     try {
-      const page = await fetchLogs({ level: lvl, limit: 60 })
-      setLogs(page.entries || [])
+      const page = await fetchLogs({ level: lvl, keyword: kw, limit: 60 })
+      if (!alive.current) return
+      const entries = page.entries || []
+      setLogs(entries)
+      setMatched(
+        typeof page.matched === 'number'
+          ? page.matched
+          : typeof page.total === 'number'
+            ? page.total
+            : entries.length,
+      )
+      setError('')
+    } catch (err) {
+      if (alive.current) setError(err instanceof Error ? err.message : t('加载失败'))
+    } finally {
+      if (alive.current) setLoading(false)
+    }
+  }
+
+  const loadStats = async () => {
+    try {
+      const next = await fetchLogStats()
+      if (alive.current) setStats(next)
     } catch {
-      /* ignore */
+      /* 统计失败不影响列表 */
     }
   }
 
   useEffect(() => {
-    void load(level)
+    const timer = window.setTimeout(() => {
+      void load(level, keyword)
+    }, keyword.trim() ? 300 : 0)
+    return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [level])
+  }, [level, keyword])
 
   useEffect(() => {
+    void loadStats()
     fetchDebugMode()
-      .then(res => setDebugMode(Boolean(res.debugMode)))
+      .then(res => {
+        if (alive.current) setDebugMode(Boolean(res.debugMode))
+      })
       .catch(() => {})
   }, [])
+
+  const triggerBrowserDownload = (filename: string, text: string) => {
+    const blob = new Blob([text], { type: 'application/x-ndjson;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const handleExport = async () => {
+    if (busyAction) return
+    setBusyAction('export')
+    try {
+      const res = await downloadLogsText({ level, keyword })
+      const count = countJsonlEntries(res.text)
+      if (count === 0) {
+        store.toast(t('暂无日志可导出'), 'info')
+        return
+      }
+      if (!alive.current) return
+      setExportResult({ filename: res.filename, count, text: res.text })
+      if (!isPackaged()) triggerBrowserDownload(res.filename, res.text)
+      store.toast(
+        t('已导出 {count} 条日志：{filename}', { count, filename: res.filename }),
+        'success',
+      )
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('导出失败'), 'danger')
+    } finally {
+      if (alive.current) setBusyAction(null)
+    }
+  }
+
+  const handleClear = async () => {
+    if (busyAction) return
+    const active = logsFilterActive(level, keyword)
+    const count = matched ?? logs.length
+    const message = active
+      ? t('确定清空当前筛选出的 {count} 条日志？清空后无法恢复。', { count })
+      : t('确定清空全部 {count} 条运行日志？清空后无法恢复。', { count })
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      if (!window.confirm(message)) return
+    }
+    setBusyAction('clear')
+    try {
+      await clearLogsFiltered({ level, keyword })
+      if (!alive.current) return
+      setLogs([])
+      setMatched(0)
+      setExportResult(null)
+      store.toast(t('运行日志已清空'), 'success')
+      await Promise.all([load(level, keyword), loadStats()])
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('清理失败'), 'danger')
+    } finally {
+      if (alive.current) setBusyAction(null)
+    }
+  }
+
+  const levelOptions: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
+    { id: 'all', label: t('全部') },
+    { id: 'info', label: 'INFO' },
+    { id: 'warn', label: 'WARN' },
+    { id: 'error', label: 'ERROR' },
+  ]
+  const filterActive = logsFilterActive(level, keyword)
 
   return (
     <BottomSheet
       open
-      title='运行日志'
+      title={t('运行日志')}
       onClose={onClose}
       fixedHeader={
         <>
           <ListGroup>
             <ListItem
               icon='terminal'
-              title='调试日志模式 (Debug)'
-              subtitle='输出详细的协议转换与上游交互日志'
+              title={t('调试日志模式 (Debug)')}
+              subtitle={t('输出详细的协议转换与上游交互日志')}
               trailing={
                 <CommonSwitch
                   checked={debugMode}
@@ -268,17 +389,134 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
                     setDebugMode(next)
                     try {
                       await saveDebugMode(next)
-                      store.toast(next ? '已开启调试日志' : '已关闭调试日志', 'success')
+                      store.toast(
+                        next ? t('已开启调试日志') : t('已关闭调试日志'),
+                        'success',
+                      )
                     } catch (err) {
                       setDebugMode(!next)
-                      store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+                      store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
                     }
                   }}
                 />
               }
             />
           </ListGroup>
-          <ConnectedButtonGroup options={LOG_LEVELS} value={level} onChange={setLevel} />
+          <SearchField
+            inSheet
+            value={keyword}
+            onChange={setKeyword}
+            placeholder={t('搜索日志内容…')}
+          />
+          <ConnectedButtonGroup options={levelOptions} value={level} onChange={setLevel} />
+          {stats || matched !== null ? (
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+                fontSize: 11.5,
+                color: 'var(--fc-text-tertiary)',
+              }}
+            >
+              {stats ? (
+                <span>
+                  {t('共 {total} 条 · 错误 {error} · 警告 {warn} · 调试 {debug}', {
+                    total: stats.total,
+                    error: stats.error,
+                    warn: stats.warn,
+                    debug: stats.debug,
+                  })}
+                </span>
+              ) : null}
+              {matched !== null ? (
+                <span>
+                  {filterActive
+                    ? t('当前筛选命中 {count} 条', { count: matched })
+                    : t('当前 {count} 条', { count: matched })}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {exportResult ? (
+            <CommonCard>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>
+                    {t('已导出 {count} 条日志', { count: exportResult.count })}
+                  </div>
+                  <div
+                    className='fc-mono'
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--fc-text-tertiary)',
+                      wordBreak: 'break-all',
+                    }}
+                  >
+                    {exportResult.filename}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type='button'
+                    className='fc-btn is-tonal is-sm is-pill'
+                    onClick={() => {
+                      void copyText(exportResult.text).then(ok => {
+                        store.toast(
+                          ok
+                            ? t('已复制全部日志')
+                            : t('复制失败，请手动选择复制'),
+                          ok ? 'success' : 'danger',
+                        )
+                      })
+                    }}
+                  >
+                    {t('复制全部')}
+                  </button>
+                  {!isPackaged() ? (
+                    <button
+                      type='button'
+                      className='fc-btn is-tonal is-sm is-pill'
+                      onClick={() =>
+                        triggerBrowserDownload(exportResult.filename, exportResult.text)
+                      }
+                    >
+                      {t('下载文件')}
+                    </button>
+                  ) : typeof navigator !== 'undefined' &&
+                    typeof navigator.share === 'function' ? (
+                    <button
+                      type='button'
+                      className='fc-btn is-tonal is-sm is-pill'
+                      onClick={() => {
+                        void navigator
+                          .share({ title: exportResult.filename, text: exportResult.text })
+                          .catch(() => {})
+                      }}
+                    >
+                      {t('分享')}
+                    </button>
+                  ) : null}
+                  <button
+                    type='button'
+                    className='fc-btn is-sm is-pill'
+                    onClick={() => setExportResult(null)}
+                  >
+                    {t('关闭')}
+                  </button>
+                </div>
+              </div>
+            </CommonCard>
+          ) : null}
         </>
       }
       actions={
@@ -286,32 +524,42 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           <button
             type='button'
             className='fc-btn is-sm is-pill'
+            disabled={loading}
             onClick={() => void load()}
           >
-            刷新
+            {t('刷新')}
           </button>
-          {logs.length > 0 ? (
+          <button
+            type='button'
+            className='fc-btn is-tonal is-sm is-pill'
+            disabled={busyAction !== null}
+            onClick={() => void handleExport()}
+          >
+            {busyAction === 'export' ? t('导出中…') : t('导出当前筛选')}
+          </button>
+          {logs.length > 0 || matched !== null || filterActive ? (
             <button
               type='button'
               className='fc-btn is-danger is-sm is-pill'
-              onClick={async () => {
-                try {
-                  await clearLogs()
-                  setLogs([])
-                  store.toast('已清空运行日志', 'success')
-                } catch (err) {
-                  store.toast(err instanceof Error ? err.message : '清理失败', 'danger')
-                }
-              }}
+              disabled={busyAction !== null}
+              onClick={() => void handleClear()}
             >
-              清空
+              {busyAction === 'clear' ? t('清空中…') : filterActive ? t('清空当前筛选') : t('清空')}
             </button>
           ) : null}
         </>
       }
     >
+      {error ? (
+        <div style={{ fontSize: 12.5, color: 'var(--fc-danger)', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span>{error}</span>
+          <button type='button' className='fc-btn is-sm is-pill' onClick={() => void load()}>
+            {t('重试')}
+          </button>
+        </div>
+      ) : null}
       {logs.length === 0 ? (
-        <EmptyBlock icon='terminal' title='暂无运行日志' />
+        <EmptyBlock icon='terminal' title={t('暂无运行日志')} />
       ) : (
         logs.map((entry, idx) => {
           const lvl = (entry.level || 'info').toLowerCase()

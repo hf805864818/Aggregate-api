@@ -112,6 +112,12 @@ export type SheetState =
   | { kind: 'proxies' }
   // MCP & Skills（设置 → 工具服务）：整屏覆盖层，列表 → 详情两级都在 ToolsView 内部。
   | { kind: 'mcp-skills' }
+  // 设置杂项：机器人校验 / 品牌 / 管理员账号 / 提供商能力表 / 反馈与交流群
+  | { kind: 'captcha' }
+  | { kind: 'branding' }
+  | { kind: 'admin-account' }
+  | { kind: 'provider-docs' }
+  | { kind: 'about-links'; section: 'feedback' | 'community' }
   | null
 
 export type ToastItem = {

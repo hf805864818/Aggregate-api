@@ -17,6 +17,14 @@ import { resolveCanWrite } from '../core/plugin-store'
 import { isChineseUnits, type UnitsPreference } from '../core/units'
 import { baseLabel, nativePlatform, openExternalUrl, serverIdentity } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
+import { fetchPanelAccount } from '../core/settings-misc-api'
+import {
+  OFFICIAL_WEBSITE_URL,
+  SOURCE_REPO_URL,
+  setAccountListPref,
+  type PanelAccount,
+} from '../core/settings-misc'
+import { useAccountListPrefs } from '../core/settings-account-prefs'
 import { store, useStore, type ThemeMode } from '../core/store'
 import {
   APP_VERSION,
@@ -142,6 +150,8 @@ export function SettingsView() {
   const [newAccountsDisabledBusy, setNewAccountsDisabledBusy] = useState(false)
   const [langPickerOpen, setLangPickerOpen] = useState(false)
   const [storage, setStorage] = useState<StorageSummary | null>(null)
+  const [panelAccount, setPanelAccount] = useState<PanelAccount | null>(null)
+  const accountPrefs = useAccountListPrefs()
   const [compacting, setCompacting] = useState(false)
   const [probing, setProbing] = useState(false)
   const [gatewayVer, setGatewayVer] = useState<string>('')
@@ -235,6 +245,20 @@ export function SettingsView() {
       .catch(() => {})
     return () => controller.abort()
   }, [revision, server?.base])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const id = serverIdentity()
+    if (!server?.base) return
+    fetchPanelAccount(controller.signal)
+      .then(info => {
+        if (serverIdentity() === id) setPanelAccount(info)
+      })
+      .catch(() => {
+        if (serverIdentity() === id) setPanelAccount(null)
+      })
+    return () => controller.abort()
+  }, [revision, server?.base, session])
 
   /**
    * 插件设置 / 运行容量 / 更新出网线路：三条只读来源并行取。
@@ -549,6 +573,33 @@ export function SettingsView() {
           }
           onClick={adminSession ? undefined : () => store.openAuth()}
         />
+        <ListItem
+          icon='shield'
+          title={t('管理员账号')}
+          subtitle={
+            panelAccount
+              ? panelAccount.registered
+                ? t('用户名：{username}', { username: panelAccount.username || '—' })
+                : t('尚未注册管理员')
+              : t('查看管理员用户名与重置管理员说明')
+          }
+          trailing={
+            panelAccount?.registered ? (
+              <TonalChip tone={panelAccount.loginEnabled ? 'success' : 'neutral'}>
+                {panelAccount.loginEnabled ? t('已启用登录') : t('已关闭登录')}
+              </TonalChip>
+            ) : null
+          }
+          chevron
+          onClick={() => store.openSheet({ kind: 'admin-account' })}
+        />
+        <ListItem
+          icon='shield'
+          title={t('机器人校验')}
+          subtitle={t('登录 / 注册的 ALTCHA 或 Cloudflare Turnstile 校验')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'captcha' })}
+        />
       </ListGroup>
 
       <ProfileSettingsSection />
@@ -835,6 +886,13 @@ export function SettingsView() {
 
       <ListGroup>
         <ListItem
+          icon='globe'
+          title={t('品牌设置')}
+          subtitle={t('自定义网站和应用界面中显示的名称与 Logo')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'branding' })}
+        />
+        <ListItem
           icon='link'
           title={t('使用系统浏览器时不自动打开')}
           subtitle={t('仅生成只读授权链接供复制，不自动跳转浏览器')}
@@ -866,6 +924,32 @@ export function SettingsView() {
           chevron
           onClick={() => store.openSheet({ kind: 'nav-customizer' })}
         />
+        <ListItem
+          icon='accounts'
+          title={t('积分合计只统计当前筛选出来的账号')}
+          subtitle={t('分组头部的可用合计按当前筛选 / 搜索后可见的账号计算，不受分页影响')}
+          trailing={
+            <CommonSwitch
+              checked={accountPrefs.groupTotalFiltered}
+              onChange={next => {
+                setAccountListPref('groupTotalFiltered', next)
+              }}
+            />
+          }
+        />
+        <ListItem
+          icon='eye-off'
+          title={t('隐藏账号名（显示成星号）')}
+          subtitle={t('账号列表中的名称与邮箱显示为星号')}
+          trailing={
+            <CommonSwitch
+              checked={accountPrefs.namesHidden}
+              onChange={next => {
+                setAccountListPref('namesHidden', next)
+              }}
+            />
+          }
+        />
       </ListGroup>
 
       <PickerSheet
@@ -876,6 +960,45 @@ export function SettingsView() {
         onSelect={next => setLocale(next)}
         onClose={() => setLangPickerOpen(false)}
       />
+
+      <SectionHeader title={t('文档与帮助')} />
+      <ListGroup>
+        <ListItem
+          icon='cube'
+          title={t('提供商能力适配表')}
+          subtitle={t('各提供商的 LLM 请求、Token 续期、余额查询、签到等能力支持情况')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'provider-docs' })}
+        />
+        <ListItem
+          icon='globe'
+          title={t('访问官网')}
+          subtitle='agent2api.dev'
+          chevron
+          onClick={() => void openExternalUrl(OFFICIAL_WEBSITE_URL)}
+        />
+        <ListItem
+          icon='spark'
+          title={t('开源仓库')}
+          subtitle='github.com/aimod-cc/Agent2API'
+          chevron
+          onClick={() => void openExternalUrl(SOURCE_REPO_URL)}
+        />
+        <ListItem
+          icon='edit'
+          title={t('反馈与需求')}
+          subtitle={t('问题反馈、功能建议与请求提供商 / 模型支持')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'about-links', section: 'feedback' })}
+        />
+        <ListItem
+          icon='chat'
+          title={t('加入交流群')}
+          subtitle={t('QQ 群与 Telegram 群')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'about-links', section: 'community' })}
+        />
+      </ListGroup>
 
       <SectionHeader title='应用更新与数据安全' />
       <CommonCard>

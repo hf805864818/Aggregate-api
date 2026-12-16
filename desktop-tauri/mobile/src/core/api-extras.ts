@@ -528,6 +528,7 @@ export type LogEntry = {
 export type LogPage = {
   entries?: LogEntry[]
   total?: number
+  matched?: number
 }
 
 export function fetchLogs(

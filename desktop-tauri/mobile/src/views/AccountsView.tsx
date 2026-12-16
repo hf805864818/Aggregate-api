@@ -12,10 +12,17 @@ import {
   type AccountStatusFilter,
   type UsageRow,
 } from '../core/api'
-import { formatRelativeTime, providerDisplayName, syncProviderLabels } from '../core/format'
+import { formatRelativeTime, formatUsageNumber, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
 import { limiterBadgeOf, type LimiterSnapshot } from '../core/account-limiter'
 import { serverIdentity } from '../core/servers'
+import { useAccountListPrefs } from '../core/settings-account-prefs'
+import {
+  displayAccountName,
+  selectGroupTotalAccounts,
+  summarizeGroupBalance,
+  type UsageBalanceInput,
+} from '../core/settings-misc'
 import { usageDisplayOf } from '../core/usage'
 import { store, useStore } from '../core/store'
 import {
@@ -76,6 +83,7 @@ export function accountTitle(acc: Account): string {
 
 export function AccountsView() {
   const { server, session, revision, navTabs, sheet } = useStore()
+  const accountPrefs = useAccountListPrefs()
   const [accounts, setAccounts] = useState<Account[]>(() => session?.accounts?.accounts || [])
   const [counts, setCounts] = useState<AccountQueryCounts | null>(null)
   const [groups, setGroups] = useState<AccountQueryGroup[]>([])
@@ -426,6 +434,42 @@ export function AccountsView() {
     return map
   }, [groups])
   const hasMore = matchedTotal !== null && accounts.length < matchedTotal
+  /**
+   * 分组头「可用合计」：口径由本地偏好 `groupTotalFiltered` 决定 ——
+   * 默认整组（偏好关闭）用会话里的整份账号池按提供商取全组成员；
+   * 开启后只统计当前筛选 / 搜索后可见的行（分页不参与）。
+   */
+  const allAccountsPool = useMemo(() => {
+    const sessionAccounts = session?.accounts?.accounts
+    return Array.isArray(sessionAccounts) && sessionAccounts.length > 0
+      ? sessionAccounts
+      : accounts
+  }, [session, accounts])
+  const groupBalanceMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof summarizeGroupBalance> & { totalMembers: number }>()
+    for (const [provider, list] of grouped) {
+      const key = provider.toLowerCase()
+      const allInGroup = allAccountsPool.filter(
+        acc => (acc.provider || 'other').toLowerCase() === key,
+      )
+      const members = selectGroupTotalAccounts(
+        list,
+        allInGroup.length > 0 ? allInGroup : list,
+        accountPrefs.groupTotalFiltered,
+      )
+      const balance = summarizeGroupBalance(
+        members,
+        usageMap as Record<string, UsageBalanceInput | undefined>,
+      )
+      const totalMembers = Math.max(
+        allInGroup.length,
+        list.length,
+        groupMatchedMap.get(provider) ?? 0,
+      )
+      map.set(provider, { ...balance, totalMembers })
+    }
+    return map
+  }, [grouped, allAccountsPool, accountPrefs.groupTotalFiltered, usageMap, groupMatchedMap])
 
   const stickyHeader = selectionMode ? (
     <div className='fc-batch-select-head'>
@@ -573,7 +617,43 @@ export function AccountsView() {
           }
         />
       ) : (
-        grouped.map(([provider, list]) => (
+        grouped.map(([provider, list]) => {
+          const groupBalance = groupBalanceMap.get(provider)
+          const showGroupBalance = Boolean(
+            groupBalance &&
+              groupBalance.totalMembers > 1 &&
+              (groupBalance.sum !== null || groupBalance.unlimited > 0),
+          )
+          const balanceAmount = !groupBalance
+            ? '—'
+            : groupBalance.unlimited > 0
+              ? '∞'
+              : groupBalance.sum !== null
+                ? formatUsageNumber(groupBalance.sum)
+                : '—'
+          const balanceUnit =
+            groupBalance?.additive && groupBalance.unit && groupBalance.unit !== '积分'
+              ? groupBalance.unit
+              : ''
+          const balanceNote =
+            groupBalance &&
+            groupBalance.unlimited === 0 &&
+            groupBalance.counted < groupBalance.total
+              ? t('计入 {counted}/{total}', {
+                  counted: groupBalance.counted,
+                  total: groupBalance.total,
+                })
+              : ''
+          const balanceTitle = groupBalance
+            ? accountPrefs.groupTotalFiltered
+              ? t('当前筛选下 {n} 个账号的可用余额之和（随筛选、搜索变化，不受分页影响）', {
+                  n: groupBalance.total,
+                })
+              : t('本组 {n} 个账号的可用余额之和，按整组统计（不受筛选、搜索影响）', {
+                  n: groupBalance.total,
+                })
+            : ''
+          return (
           <div
             key={provider}
             style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
@@ -581,15 +661,37 @@ export function AccountsView() {
             <SectionHeader
               title={providerDisplayName(provider)}
               trailing={
-                <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
-                  {hasMore && (groupMatchedMap.get(provider) ?? 0) > list.length
-                    ? t('{shown} / {total} 个', { shown: list.length, total: groupMatchedMap.get(provider) ?? list.length })
-                    : t('{n} 个', { n: list.length })}
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                    justifyContent: 'flex-end',
+                  }}
+                >
+                  {showGroupBalance ? (
+                    <span
+                      title={balanceTitle}
+                      style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)' }}
+                    >
+                      {t('可用合计')}{' '}
+                      <b style={{ color: 'var(--fc-text)' }}>{balanceAmount}</b>
+                      {balanceUnit ? ` ${balanceUnit}` : ''}
+                      {balanceNote ? ` · ${balanceNote}` : ''}
+                    </span>
+                  ) : null}
+                  <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
+                    {hasMore && (groupMatchedMap.get(provider) ?? 0) > list.length
+                      ? t('{shown} / {total} 个', { shown: list.length, total: groupMatchedMap.get(provider) ?? list.length })
+                      : t('{n} 个', { n: list.length })}
+                  </span>
                 </span>
               }
             />
             {list.map(acc => {
               const title = accountTitle(acc)
+              const shownTitle = displayAccountName(title, accountPrefs.namesHidden)
               const enabled = acc.enabled !== false
               const selected = selectedIds.has(acc.id)
               const limited = isAccountRateLimited(acc)
@@ -650,7 +752,7 @@ export function AccountsView() {
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          {title}
+                          {shownTitle}
                         </div>
                         <div
                           style={{
@@ -663,7 +765,7 @@ export function AccountsView() {
                           }}
                         >
                           {acc.email && acc.email !== title
-                            ? acc.email
+                            ? displayAccountName(acc.email, accountPrefs.namesHidden)
                             : providerDisplayName(acc.provider)}
                           {acc.editionLabel ? ` · ${acc.editionLabel}` : ''}
                         </div>
@@ -724,7 +826,8 @@ export function AccountsView() {
               )
             })}
           </div>
-        ))
+          )
+        })
       )}
 
       {hasMore ? (

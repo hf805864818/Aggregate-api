@@ -46,6 +46,13 @@ import { SettingsView } from './views/SettingsView'
 import { ToolsView } from './views/ToolsView'
 import { MobileClaimVerificationNotice } from './views/MobileClaimVerificationNotice'
 import { MobileTaskCaptchaNotice } from './views/MobileTaskCaptchaNotice'
+import {
+  AboutLinksSheet,
+  AdminAccountSheet,
+  BrandingSheet,
+  CaptchaSheet,
+  ProviderDocsSheet,
+} from './views/settings-misc-sheets'
 
 function ActiveSheetHost() {
   const { sheet } = useStore()
@@ -107,6 +114,16 @@ function ActiveSheetHost() {
       return <DataSettingsSheet onClose={close} />
     case 'proxies':
       return <ProxiesSheet onClose={close} />
+    case 'captcha':
+      return <CaptchaSheet onClose={close} />
+    case 'branding':
+      return <BrandingSheet onClose={close} />
+    case 'admin-account':
+      return <AdminAccountSheet onClose={close} />
+    case 'provider-docs':
+      return <ProviderDocsSheet onClose={close} />
+    case 'about-links':
+      return <AboutLinksSheet section={sheet.section} onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':
