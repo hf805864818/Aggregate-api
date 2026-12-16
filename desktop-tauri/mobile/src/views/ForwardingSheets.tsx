@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   createKey,
   fetchKeys,
@@ -23,6 +23,13 @@ import {
   ModelTestImageResults,
 } from './ModelTestImageView'
 import { formatDuration, providerDisplayName } from '../core/format'
+import {
+  danglingMappingKey,
+  danglingMappings,
+  danglingState,
+  isDanglingDefault,
+  removeDanglingMappings,
+} from '../core/models-batch'
 import { t } from '../core/i18n'
 import { store } from '../core/store'
 import {
@@ -382,6 +389,9 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
   const [mapSearch, setMapSearch] = useState('')
   const [targetPickerOpen, setTargetPickerOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [danglingConfirm, setDanglingConfirm] = useState('')
+  const [removeAllConfirm, setRemoveAllConfirm] = useState(false)
+  const [danglingBusy, setDanglingBusy] = useState(false)
 
   const reload = async () => {
     try {
@@ -443,11 +453,72 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const filteredMappings = mappings.filter(m => {
+  const dangling = useMemo(() => danglingMappings(mappings), [mappings])
+  const activeMappings = useMemo(() => mappings.filter(m => m.dangling !== true), [mappings])
+  const filteredMappings = activeMappings.filter(m => {
     const q = mapSearch.trim().toLowerCase()
     if (!q) return true
     return (m.alias || '').toLowerCase().includes(q) || (m.target || '').toLowerCase().includes(q)
   })
+
+  const handleRemoveDangling = async (m: ManageMapping) => {
+    if (!m.alias || !m.target || danglingBusy) return
+    setDanglingBusy(true)
+    try {
+      const updated = await removeModelMapping({
+        alias: m.alias,
+        target: m.target,
+        provider: m.provider,
+      })
+      setMappings(updated.mappings || [])
+      setDanglingConfirm('')
+      store.toast(t('已移除映射'), 'success')
+      void store.refresh(true)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : String(err), 'danger')
+    } finally {
+      setDanglingBusy(false)
+    }
+  }
+
+  const handleRemoveAllDangling = async () => {
+    if (danglingBusy || dangling.length === 0) return
+    setDanglingBusy(true)
+    try {
+      const items = [...dangling]
+      const outcome = await removeDanglingMappings(items, async item => {
+        const updated = await removeModelMapping({
+          alias: item.alias,
+          target: item.target,
+          provider: item.provider,
+        })
+        setMappings(updated.mappings || [])
+      })
+      if (outcome.failed === 0) {
+        store.toast(t('已删除 {n} 条未挂载映射', { n: outcome.removed }), 'success')
+      } else {
+        const fresh = await fetchManageModels().catch(() => null)
+        if (fresh) {
+          setMappings(fresh.mappings || [])
+          setModels(fresh.models || [])
+        }
+        store.toast(
+          t('未挂载映射：已删除 {removed} 条，失败 {failed} 条。首个失败：{error}', {
+            removed: outcome.removed,
+            failed: outcome.failed,
+            error: outcome.firstError,
+          }),
+          'danger',
+        )
+      }
+      setRemoveAllConfirm(false)
+      void store.refresh(true)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : String(err), 'danger')
+    } finally {
+      setDanglingBusy(false)
+    }
+  }
 
   const modelOptions: PickerOption[] = models
     .map(m => {
@@ -515,6 +586,146 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         </button>
       </CommonCard>
 
+      {dangling.length > 0 ? (
+        <CommonCard>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <span style={{ fontSize: 13.5, fontWeight: 700 }}>{t('未挂载的模型映射')}</span>
+              <TonalChip tone='warning'>{dangling.length}</TonalChip>
+            </div>
+            {!removeAllConfirm ? (
+              <button
+                type='button'
+                className='fc-btn is-danger is-sm is-pill'
+                style={{ flexShrink: 0 }}
+                disabled={danglingBusy}
+                onClick={() => {
+                  setRemoveAllConfirm(true)
+                  setDanglingConfirm('')
+                }}
+              >
+                {t('删除全部未挂载映射')}
+              </button>
+            ) : null}
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', lineHeight: 1.55 }}>
+            {t('这些映射指向的上游模型已不在当前清单里，挂不到任何模型行上：它们不会出现在 /v1/models，用对应别名发请求也会失败。删除后该对外名即可重新使用。')}
+          </div>
+          {removeAllConfirm ? (
+            <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--fc-danger)', fontWeight: 600, lineHeight: 1.55 }}>
+                {t('确定删除此区域列出的全部 {n} 条未挂载映射？此操作不可撤销，不会删除正常挂载的映射或模型。', {
+                  n: dangling.length,
+                })}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type='button'
+                  className='fc-btn is-sm'
+                  style={{ flex: 1 }}
+                  disabled={danglingBusy}
+                  onClick={() => setRemoveAllConfirm(false)}
+                >
+                  {t('取消')}
+                </button>
+                <button
+                  type='button'
+                  className='fc-btn is-danger is-sm'
+                  style={{ flex: 1 }}
+                  disabled={danglingBusy}
+                  onClick={() => void handleRemoveAllDangling()}
+                >
+                  {danglingBusy ? t('删除中…') : t('确认删除')}
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {dangling.map((m, idx) => {
+            const key = danglingMappingKey(m)
+            const isDefault = isDanglingDefault(m)
+            const state = danglingState(m)
+            const confirming = danglingConfirm === key
+            return (
+              <div
+                key={`${key}-${idx}`}
+                style={{
+                  borderTop: '1px solid var(--fc-border, rgba(128,128,128,0.18))',
+                  paddingTop: 8,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)' }}>
+                      {m.provider ? providerDisplayName(m.provider) : t('全部提供商')}
+                    </div>
+                    <div
+                      className='fc-mono'
+                      style={{ fontSize: 12.5, fontWeight: 700, wordBreak: 'break-all', marginTop: 2 }}
+                    >
+                      {isDefault ? m.alias : `${m.alias} → ${m.target}`}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                      {isDefault ? <TonalChip>{t('默认绑定')}</TonalChip> : null}
+                      <TonalChip tone={state === 'offline' ? 'danger' : 'warning'}>
+                        {state === 'offline' ? t('目标已下线') : t('未接入')}
+                      </TonalChip>
+                    </div>
+                  </div>
+                  {!confirming ? (
+                    <button
+                      type='button'
+                      className='fc-btn is-danger is-sm is-pill'
+                      disabled={danglingBusy}
+                      aria-label={t('删除未挂载的映射')}
+                      title={t('删除未挂载的映射')}
+                      onClick={() => {
+                        setDanglingConfirm(key)
+                        setRemoveAllConfirm(false)
+                      }}
+                    >
+                      <GlyphIcon name='trash' size={14} />
+                    </button>
+                  ) : null}
+                </div>
+                {confirming ? (
+                  <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontSize: 12.5, color: 'var(--fc-danger)', fontWeight: 600, lineHeight: 1.55 }}>
+                      {t('确定删除映射「{alias} → {target}」？它指向的上游模型已不在清单里。', {
+                        alias: String(m.alias || ''),
+                        target: String(m.target || ''),
+                      })}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type='button'
+                        className='fc-btn is-sm'
+                        style={{ flex: 1 }}
+                        disabled={danglingBusy}
+                        onClick={() => setDanglingConfirm('')}
+                      >
+                        {t('取消')}
+                      </button>
+                      <button
+                        type='button'
+                        className='fc-btn is-danger is-sm'
+                        style={{ flex: 1 }}
+                        disabled={danglingBusy}
+                        onClick={() => void handleRemoveDangling(m)}
+                      >
+                        {danglingBusy ? t('删除中…') : t('确认删除')}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )
+          })}
+        </CommonCard>
+      ) : null}
+
       <SectionHeader title={`当前映射 (${filteredMappings.length})`} />
 
       {filteredMappings.length === 0 ? (
@@ -547,7 +758,6 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
                 </div>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                {m.dangling ? <TonalChip tone='warning'>目标未挂载</TonalChip> : null}
                 <button
                   type='button'
                   className='fc-btn is-danger is-sm is-pill'
