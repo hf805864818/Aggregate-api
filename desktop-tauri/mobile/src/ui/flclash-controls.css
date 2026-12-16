@@ -300,6 +300,15 @@
   padding-bottom: 10px;
 }
 
+/* A2A-KEYBOARD-SCROLL-FIX：确认弹层（confirm-dialog，fixed inset:0 垂直居中、
+   无滚动容器）键盘态改为顶部对齐并让遮罩可滚，requireText 的确认输入框不被键盘盖住。 */
+.keyboard-open .fc-confirm-backdrop {
+  align-items: flex-start !important;
+  overflow-y: auto;
+  padding-top: calc(var(--fc-safe-top, 0px) + 16px) !important;
+  padding-bottom: calc(var(--fc-keyboard-height, 0px) + 16px) !important;
+}
+
 .fc-sheet-handle-bar {
   flex: none;
   padding: 10px 0 4px;
