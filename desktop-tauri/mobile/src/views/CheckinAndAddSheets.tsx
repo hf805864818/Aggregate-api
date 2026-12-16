@@ -47,6 +47,7 @@ import { initialProxyDraft, readProxyDraft, type ProxyDraft } from '../core/acco
 import { MobileCredentialField, type MobileCredentialSpec } from './MobileCredentialField'
 import { MobileInteractionPanel } from './MobileInteractionPanel'
 import { MobileSmsLogin } from './MobileSmsLogin'
+import { runSmsSuccessActions, smsSuccessActions } from '../core/sms-login-flow'
 import { store, useStore } from '../core/store'
 import {
   BottomSheet,
@@ -293,6 +294,14 @@ export function AddAccountSheet({
   const [balanceQueryValues, setBalanceQueryValues] = useState<Record<string, string>>({})
   const [noAutoOpen, setNoAutoOpen] = useLoginNoAutoOpen()
   const activeFlowRef = useRef('')
+  /**
+   * 短信登录成功后要做的收尾（toast + 刷新账号列表 + 关抽屉）。
+   *
+   * 用 ref 存最新回调：`MobileSmsLogin` 的 `onSuccess` 只在挂载时捕获一次，
+   * 而 `onClose` 每次父级渲染都可能是新函数；走 ref 才能保证回调永远是
+   * 本轮最新的那个（避免旧闭包里的 `onClose` 无效 / 抽屉关不掉）。
+   */
+  const smsSuccessRef = useRef<() => void>(() => {})
 
   const oauthFlowToken = loginFlow?.state || loginFlow?.flow || ''
   activeFlowRef.current = oauthFlowToken || smsFlow
@@ -310,6 +319,31 @@ export function AddAccountSheet({
     cancelActiveFlow()
     onClose()
   }, [cancelActiveFlow, onClose])
+
+  /**
+   * 短信 / 验证码登录成功后的统一收尾（与桌面端 `afterAdd` 对齐）：
+   *   toast「账号添加成功」→ 强制刷新账号列表 → 关闭添加抽屉。
+   *
+   * 顺序有讲究：先 toast 再关抽屉，`ToastHost` 在 App 根部（抽屉之上），
+   * 关闭不会吃掉提示；刷新走 `store.refresh(true)` 以避免被在途请求吞掉。
+   * 用 ref 包裹并让 `activeFlowRef` 立即清空，防止 `handleClose` 在组件卸载
+   * 时再对已完成的 flow 发一次 cancel（会把刚保存成功的账号回滚成已取消）。
+   */
+  const finishSmsSuccess = useCallback(() => {
+    activeFlowRef.current = ''
+    setLoginFlow(null)
+    setSmsFlow('')
+    // 顺序与桌面端 afterAdd 一致：toast → refresh(true) → 关闭抽屉。
+    // 动作清单在 core/sms-login-flow.ts 里（有单测覆盖），这里只做执行适配。
+    // close 直接走 onClose：flow 已经清空，再走 handleClose 只会多一次空 cancel。
+    runSmsSuccessActions(smsSuccessActions(t), {
+      toast: (text, tone) => store.toast(text, tone),
+      refresh: force => void store.refresh(force),
+      close: onClose,
+    })
+  }, [onClose])
+
+  smsSuccessRef.current = finishSmsSuccess
 
   useEffect(() => () => {
     if (activeFlowRef.current) void cancelDynamicLogin(activeFlowRef.current)
@@ -755,12 +789,7 @@ export function AddAccountSheet({
                 remark={accountName}
                 disabled={Boolean(methodUnavailableReason)}
                 onFlowChange={setSmsFlow}
-                onSuccess={() => {
-                  activeFlowRef.current = ''
-                  store.toast(t('账号添加成功'), 'success')
-                  void store.refresh(true)
-                  onClose()
-                }}
+                onSuccess={() => smsSuccessRef.current()}
               />
             ) : (
               <>
