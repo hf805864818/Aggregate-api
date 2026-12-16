@@ -11,6 +11,8 @@
  *   { source: 'custom', protocol, host, port, username, password, nonDirect? } → 自定义
  */
 
+import { t } from './i18n'
+
 export type ProxyProtocol = 'http' | 'socks5'
 
 export type ProxyDraftMode = 'system' | 'direct' | 'pool' | 'rotate' | 'clash' | 'custom'
@@ -311,7 +313,9 @@ export function poolItemLabel(item: ProxyPoolLike): string {
 
 export function clashOptionLabel(option: ClashOptionLike): string {
   const base = `${option.name || option.uid || ''} :${option.port ?? ''}`
-  return base + (option.profileActive === false ? ' (其他订阅)' : '') + (option.enabled === false ? ' (已禁用)' : '')
+  return base
+    + (option.profileActive === false ? ` (${t('其他订阅')})` : '')
+    + (option.enabled === false ? ` (${t('已禁用')})` : '')
 }
 
 /** 保存前做一次本地连通性测试的入参：系统/直连无需 payload。 */

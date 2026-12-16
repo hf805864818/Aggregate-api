@@ -655,7 +655,7 @@ export function ModelsFetchSheet({
                       disabled={Boolean(customBusy)}
                       onClick={() => void cleanStale()}
                     >
-                      {customBusy === 'clean' ? t('清理中…') : t('确认清理')}
+                      {customBusy === 'clean' ? t('清理中…') : t('确认清理失效模型')}
                     </button>
                   </div>
                 </CommonCard>

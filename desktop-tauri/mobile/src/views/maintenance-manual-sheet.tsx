@@ -44,7 +44,7 @@ export function MaintenanceManualSheet({
   const [savedConfig, setSavedConfig] = useState<WarmupConfig | null>(null)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [targets, setTargets] = useState<Record<string, Record<string, string>>>({})
-  const [prompt, setPrompt] = useState('你好')
+  const [prompt, setPrompt] = useState(() => t('你好'))
   const [onlyFullWindow, setOnlyFullWindow] = useState(true)
   const [windowTarget, setWindowTarget] = useState<WarmupWindowTarget>('either')
   const [search, setSearch] = useState('')
@@ -58,7 +58,7 @@ export function MaintenanceManualSheet({
       const data = await fetchWarmupConfig()
       setProviders(data.providers || [])
       setSavedConfig(data.config)
-      setPrompt(data.config.prompt || '你好')
+      setPrompt(data.config.prompt || t('你好'))
       setWindowTarget(data.config.windowTarget || 'either')
       setOnlyFullWindow(data.config.onlyFullWindow !== false)
     } catch (cause) {
@@ -283,7 +283,7 @@ export function MaintenanceManualSheet({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div>
                   <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 4 }}>{t('预热提示词')}</div>
-                  <input className='fc-input' value={prompt} placeholder='你好' onChange={e => setPrompt(e.target.value)} />
+                  <input className='fc-input' value={prompt} placeholder={t('你好')} onChange={e => setPrompt(e.target.value)} />
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                   <div style={{ minWidth: 0 }}>

@@ -226,8 +226,11 @@ export function AgentResourcesView({ client, kind }: { client: AgentClient; kind
   }
 
   const confirmDelete = (title: string, message: string, action: () => void) => {
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    if (typeof window === 'undefined' || typeof window.confirm !== 'function') return
+    try {
       if (!window.confirm(`${title}\n\n${message}`)) return
+    } catch {
+      return
     }
     action()
   }

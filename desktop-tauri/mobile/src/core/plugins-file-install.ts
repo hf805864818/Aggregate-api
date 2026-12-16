@@ -318,15 +318,13 @@ export async function installPluginFromFile(
    * `resolveMaxPackBytes` 的结果模块级缓存（`cachedMaxPackBytes`），所以第二次
    * 选文件起就是纯本地判断，不多打一发 `/api/plugins/progress`。
    */
-  if (!isScript) {
-    const maxBytes = await resolveMaxPackBytes(signal)
-    if (file.size > maxBytes) {
-      throw localFileFailure(
-        t('插件包超过网关上限（{size}）', { size: formatMiB(maxBytes) }),
-        FILE_TOO_LARGE_TYPE,
-        'read',
-      )
-    }
+  const maxBytes = await resolveMaxPackBytes(signal)
+  if (file.size > maxBytes) {
+    throw localFileFailure(
+      t('插件包超过网关上限（{size}）', { size: formatMiB(maxBytes) }),
+      FILE_TOO_LARGE_TYPE,
+      'read',
+    )
   }
 
   /* ① 读文件 */

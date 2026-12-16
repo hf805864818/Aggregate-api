@@ -10,7 +10,7 @@ import {
   type ManageModel,
   type ManageView,
 } from '../core/api'
-import { setModelCapabilities } from '../core/models-api'
+import { removeCustomModel, setModelCapabilities } from '../core/models-api'
 import {
   buildCapabilityDraft,
   buildCapabilityPatch,
@@ -23,6 +23,7 @@ import {
   patchCustomModel,
   reasoningOptions,
   removeCustomMapping,
+  removeCustomModels,
   setCustomBinding,
   type CapabilityDraft,
   type ModelTestCapabilityKey,
@@ -42,6 +43,7 @@ import {
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { useConfirm } from '../ui/confirm-dialog'
 
 type ConfigTab = 'mapping' | 'capability' | 'pricing'
 
@@ -87,6 +89,8 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
   const [reasoningPickerOpen, setReasoningPickerOpen] = useState(false)
   const [capDraft, setCapDraft] = useState<CapabilityDraft>(() => buildCapabilityDraft(model.capabilities, model.capOverrides))
   const [draftTouched, setDraftTouched] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
 
   const loadAll = async () => {
     try {
@@ -121,6 +125,7 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
   }, [custom, customRecord, manage, model, modelId, provider])
 
   const enabled = manageRow.enabled !== false
+  const removable = custom || manageRow.source === 'manual'
   const mappings = useMemo(() => modelAliasMappings(manageRow, manage?.mappings || []), [manageRow, manage])
   const defaultReasoning = useMemo(
     () => modelDefaultReasoning({ ...manageRow, ...(custom ? { reasoning: customRecord?.models?.find(item => String(item.id || '').toLowerCase() === modelId.toLowerCase())?.reasoning ?? '' } : {}) }, manage?.mappings || []),
@@ -262,6 +267,19 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
     }
   }
 
+  const requestDeleteAlias = async (alias: string, target: string) => {
+    const ok = await confirm({
+      title: t('删除模型映射？'),
+      message: t('将删除别名「{alias}」到「{target}」的映射，之后使用该别名的请求不再转发到当前模型。', {
+        alias,
+        target,
+      }),
+      confirmLabel: t('删除'),
+      danger: true,
+    })
+    if (ok) await deleteAlias(alias, target)
+  }
+
   const saveCapabilities = async () => {
     if (busy) return
     const { patch, errorKey } = buildCapabilityPatch(capDraft)
@@ -285,6 +303,34 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
       store.toast(errText(err), 'danger')
     } finally {
       setBusy(false)
+    }
+  }
+
+  const deleteModel = async () => {
+    if (busy) return
+    if (!removable) return
+    setBusy(true)
+    try {
+      if (custom) {
+        if (!customRecord) throw new Error(t('该自定义提供商已不存在（可能已被删除），请刷新后重试'))
+        const { draft, removed } = removeCustomModels(customProviderDraft(customRecord), [modelId])
+        if (removed <= 0) throw new Error(t('该提供商的清单里没有模型「{name}」', { name: modelId }))
+        const res = await saveCustomProviderModels(customProviderSavePayload(provider, draft))
+        if (res?.provider) {
+          setCustoms(prev => prev.map(cp => (cp.id === provider ? res.provider! : cp)))
+        }
+      } else {
+        const updated = await removeCustomModel({ provider, id: modelId })
+        reloadManage(updated)
+      }
+      store.toast(t('模型已移除'), 'success')
+      void store.refresh(true)
+      onClose()
+    } catch (err) {
+      store.toast(errText(err), 'danger')
+    } finally {
+      setBusy(false)
+      setConfirmingDelete(false)
     }
   }
 
@@ -415,7 +461,7 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
                     type='button'
                     className='fc-btn is-danger is-sm is-pill'
                     disabled={busy}
-                    onClick={() => void deleteAlias(item.alias, item.target)}
+                    onClick={() => void requestDeleteAlias(item.alias, item.target)}
                     aria-label={t('删除映射')}
                   >
                     <GlyphIcon name='trash' size={13} />
@@ -515,6 +561,54 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
         </>
       ) : null}
 
+      {removable ? (
+        <CommonCard>
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>
+            {custom ? t('移除自定义模型') : t('移除此模型登记')}
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', lineHeight: 1.55 }}>
+            {formatRemovableHint(custom)}
+          </div>
+          {confirmingDelete ? (
+            <>
+              <div style={{ fontSize: 12.5, color: 'var(--fc-danger)', fontWeight: 600, lineHeight: 1.55 }}>
+                {t('确定删除模型「{id}」？别名映射也会一并移除，操作不可撤销。', { id: modelId })}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type='button'
+                  className='fc-btn is-sm'
+                  style={{ flex: 1 }}
+                  disabled={busy}
+                  onClick={() => setConfirmingDelete(false)}
+                >
+                  {t('取消')}
+                </button>
+                <button
+                  type='button'
+                  className='fc-btn is-danger is-sm'
+                  style={{ flex: 1 }}
+                  disabled={busy}
+                  onClick={() => void deleteModel()}
+                >
+                  {busy ? t('删除中…') : t('确认删除')}
+                </button>
+              </div>
+            </>
+          ) : (
+            <button
+              type='button'
+              className='fc-btn is-danger'
+              disabled={busy}
+              onClick={() => setConfirmingDelete(true)}
+            >
+              <GlyphIcon name='trash' size={15} />
+              <span>{custom ? t('移除自定义模型') : t('移除此模型登记')}</span>
+            </button>
+          )}
+        </CommonCard>
+      ) : null}
+
       <PickerSheet
         open={reasoningPickerOpen}
         title={t('选择思考等级')}
@@ -526,6 +620,13 @@ export function ModelConfigSheet({ model, onClose }: { model: ManageModel; onClo
         }}
         onClose={() => setReasoningPickerOpen(false)}
       />
+      {confirmDialog}
     </BottomSheet>
   )
+}
+
+function formatRemovableHint(custom: boolean): string {
+  return custom
+    ? t('从该自定义提供商移除该模型，并删除指向它的别名映射。')
+    : t('手动登记的上游模型；移除它会直接删掉这条登记')
 }

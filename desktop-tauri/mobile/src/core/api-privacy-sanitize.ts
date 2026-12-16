@@ -12,18 +12,19 @@ import type { SanitizePatch } from './sanitize-rules'
  *   GET  /api/sanitize        → SanitizeState JSON
  *   PUT  /api/sanitize        → SanitizeState JSON（部分更新；规则/提供商 null 恢复默认）
  *
- * `quiet: true`：401/403 不触发全局登录门禁，由抽屉内展示错误与刷新入口。
+ * 读接口 `quiet: true`：401/403 由抽屉内切锁定态；写接口不静默，
+ * 401/403 走全局登录门禁，同时抽屉内也会切到锁定态。
  */
 export const privacyApi = {
   load: (signal?: AbortSignal) => apiCall<unknown>('/api/privacy', { signal, quiet: true }),
   save: (patch: PrivacyPatch) =>
-    apiCall<unknown>('/api/privacy', { method: 'PUT', body: patch, quiet: true }),
+    apiCall<unknown>('/api/privacy', { method: 'PUT', body: patch }),
   test: (text: string, config: PrivacyPatch) =>
-    apiCall<unknown>('/api/privacy/test', { method: 'POST', body: { text, config }, quiet: true }),
+    apiCall<unknown>('/api/privacy/test', { method: 'POST', body: { text, config } }),
 }
 
 export const sanitizeApi = {
   load: (signal?: AbortSignal) => apiCall<unknown>('/api/sanitize', { signal, quiet: true }),
   save: (patch: SanitizePatch) =>
-    apiCall<unknown>('/api/sanitize', { method: 'PUT', body: patch, quiet: true }),
+    apiCall<unknown>('/api/sanitize', { method: 'PUT', body: patch }),
 }

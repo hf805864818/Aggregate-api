@@ -1577,9 +1577,9 @@
   "展开分组": "Expandir grupo",
   "已保存分组与排序": "Grupos e ordenação salvos",
   "已保存提供商连接设置": "Configurações de conexão do provedor salvas",
-  "已创建「{name}」并添加账号": "\"{name}\" criado e conta adicionada",
+  "已创建「{name}」并添加账号": "Criado \"{name}\" e adicionada uma conta",
   "已存在同名分组「{name}」": "Já existe um grupo chamado \"{name}\"",
-  "已开启无需鉴权，可留空": "Sem autenticação ativado; pode deixar em branco",
+  "已开启无需鉴权，可留空": "Sem autenticação está ativado; pode ficar em branco",
   "已恢复默认规则": "Regras padrão restauradas",
   "已更新转发行为": "Comportamento de encaminhamento atualizado",
   "已添加到「{name}」": "Adicionado a \"{name}\"",
@@ -1773,5 +1773,10 @@
   "预热启动失败": "Falha ao iniciar o aquecimento",
   "预热状态": "Status do aquecimento",
   "预热记录": "Registro de aquecimento",
-  "额度与积分明细 · {name}": "Cota e detalhes de créditos · {name}"
+  "额度与积分明细 · {name}": "Cota e detalhes de créditos · {name}",
+  "查询余额失败": "Falha na consulta de saldo",
+  "已更新账号出站代理": "Proxy de saída da conta atualizado",
+  "其他订阅": "Outra assinatura",
+  "{label}：{value} {unit}": "{label}: {value} {unit}",
+  "阈值必须是非负数字": "O limite deve ser um número não negativo"
 }

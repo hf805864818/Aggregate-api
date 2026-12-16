@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   fetchAccount,
   revealAccountCredentials,
@@ -39,8 +38,11 @@ import {
 import { ApiError } from '../core/client'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
+import { apiBase } from '../core/servers'
 import { store } from '../core/store'
 import { CommonCard, CommonSwitch, SegmentedControl, TonalChip } from '../ui/components'
+import { ConfirmDialog } from '../ui/confirm-dialog'
+import { InsecureHttpNotice } from '../ui/security-notice'
 
 type BalanceFieldText = {
   label: string
@@ -168,75 +170,6 @@ type PendingConfirm = {
   action: () => Promise<void>
 }
 
-function ConfirmDialog({
-  pending,
-  busy,
-  onCancel,
-  onConfirm,
-}: {
-  pending: PendingConfirm | null
-  busy: boolean
-  onCancel: () => void
-  onConfirm: () => void
-}) {
-  if (!pending) return null
-  const dialog = (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 90,
-        background: 'rgba(8, 10, 14, 0.52)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 20,
-      }}
-      onClick={event => {
-        event.stopPropagation()
-        if (!busy) onCancel()
-      }}
-    >
-      <div
-        role='alertdialog'
-        aria-modal='true'
-        style={{
-          width: '100%',
-          maxWidth: 360,
-          background: 'var(--fc-card)',
-          borderRadius: 'var(--fc-r-xl)',
-          padding: 18,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 12,
-          boxShadow: 'var(--fc-shadow-sheet)',
-        }}
-        onClick={event => event.stopPropagation()}
-      >
-        <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--fc-text)' }}>{pending.title}</div>
-        <div style={{ fontSize: 12.5, lineHeight: 1.5, color: 'var(--fc-text-secondary)' }}>
-          {pending.message}
-        </div>
-        <div style={{ display: 'flex', gap: 10 }}>
-          <button type='button' className='fc-btn' style={{ flex: 1 }} disabled={busy} onClick={onCancel}>
-            {t('取消')}
-          </button>
-          <button
-            type='button'
-            className={`fc-btn ${pending.danger ? 'is-danger' : 'is-primary'}`}
-            style={{ flex: 1 }}
-            disabled={busy}
-            onClick={onConfirm}
-          >
-            {busy ? t('处理中…') : pending.confirmLabel}
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-  return typeof document !== 'undefined' ? createPortal(dialog, document.body) : dialog
-}
-
 function AccountCredentialRevealSection({
   accountId,
   supported,
@@ -251,6 +184,9 @@ function AccountCredentialRevealSection({
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const revealRootRef = useRef<HTMLDivElement | null>(null)
+  const autoClearTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clipboardTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const clearRevealed = () => {
     setFields(null)
@@ -258,11 +194,64 @@ function AccountCredentialRevealSection({
     setPassword('')
     setError('')
     setConfirmOpen(false)
+    if (autoClearTimer.current) {
+      clearTimeout(autoClearTimer.current)
+      autoClearTimer.current = null
+    }
+    if (clipboardTimer.current) {
+      clearTimeout(clipboardTimer.current)
+      clipboardTimer.current = null
+      try {
+        if (typeof navigator !== 'undefined') {
+          void navigator.clipboard?.writeText('').catch(() => {})
+        }
+      } catch {
+        /* 剪贴板不可用时忽略 */
+      }
+    }
   }
 
   useEffect(() => {
     clearRevealed()
   }, [accountId])
+
+  useEffect(() => {
+    if (fields === null) return
+    const resetTimer = () => {
+      if (autoClearTimer.current) clearTimeout(autoClearTimer.current)
+      autoClearTimer.current = setTimeout(() => clearRevealed(), 45_000)
+    }
+    resetTimer()
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') clearRevealed()
+    }
+    const onBlur = () => clearRevealed()
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('blur', onBlur)
+    const node = revealRootRef.current
+    node?.addEventListener('pointerdown', resetTimer)
+    node?.addEventListener('keydown', resetTimer)
+    node?.addEventListener('touchstart', resetTimer)
+    return () => {
+      if (autoClearTimer.current) {
+        clearTimeout(autoClearTimer.current)
+        autoClearTimer.current = null
+      }
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('blur', onBlur)
+      node?.removeEventListener('pointerdown', resetTimer)
+      node?.removeEventListener('keydown', resetTimer)
+      node?.removeEventListener('touchstart', resetTimer)
+    }
+  }, [fields !== null])
+
+  useEffect(
+    () => () => {
+      if (autoClearTimer.current) clearTimeout(autoClearTimer.current)
+      if (clipboardTimer.current) clearTimeout(clipboardTimer.current)
+    },
+    [],
+  )
 
   async function openConfirm(): Promise<void> {
     if (busy) return
@@ -307,8 +296,24 @@ function AccountCredentialRevealSection({
 
   async function handleCopy(field: RevealedCredentialField): Promise<void> {
     const ok = await copyText(field.value)
-    if (ok) store.toast(t('已复制 {label}', { label: t(field.label) }), 'success')
-    else store.toast(t('复制失败，请手动选中复制'), 'danger')
+    if (!ok) {
+      store.toast(t('复制失败，请手动选中复制'), 'danger')
+      return
+    }
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+    if (clipboard && typeof clipboard.writeText === 'function') {
+      if (clipboardTimer.current) clearTimeout(clipboardTimer.current)
+      clipboardTimer.current = setTimeout(() => {
+        clipboardTimer.current = null
+        void clipboard.writeText('').catch(() => {})
+      }, 45_000)
+      store.toast(
+        t('已复制 {label}，45 秒后自动清空剪贴板', { label: t(field.label) }),
+        'success',
+      )
+    } else {
+      store.toast(t('已复制 {label}，用完请及时清空剪贴板', { label: t(field.label) }), 'success')
+    }
   }
 
   if (!supported) {
@@ -334,6 +339,7 @@ function AccountCredentialRevealSection({
               <div style={{ fontSize: 13, fontWeight: 700 }}>{t('确认查看账号凭证')}</div>
               {requiresPassword ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <InsecureHttpNotice base={apiBase()} />
                   <label htmlFor='mobile-reveal-password' style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
                     {t('面板登录密码')}
                   </label>
@@ -395,7 +401,7 @@ function AccountCredentialRevealSection({
           )}
         </div>
       ) : (
-        <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div ref={revealRootRef} className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
             <div style={{ fontSize: 13, fontWeight: 700 }}>{t('已存储的账号凭证')}</div>
             <button type='button' className='fc-btn is-sm' onClick={clearRevealed}>
@@ -998,14 +1004,19 @@ export function MobileAccountCredentials({
         </>
       ) : null}
 
-      <ConfirmDialog
-        pending={confirm}
+      {confirm ? (
+        <ConfirmDialog
+        title={confirm?.title || ''}
+        message={confirm?.message || ''}
+        confirmLabel={confirm?.confirmLabel || t('确认')}
+        danger={confirm?.danger}
         busy={confirmBusy || busyAny}
         onCancel={() => {
           if (!confirmBusy && !busyAny) setConfirm(null)
         }}
         onConfirm={() => void confirmPending()}
-      />
+        />
+      ) : null}
     </CommonCard>
   )
 }

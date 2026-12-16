@@ -41,6 +41,7 @@ import { pushBackHandler, store } from '../core/store'
 import { BottomSheet, CommonCard, CommonSwitch, SectionHeader, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
+import { useConfirm } from '../ui/confirm-dialog'
 import {
   PromptBodySheet,
   PromptGatewaySheet,
@@ -62,11 +63,6 @@ type MainPicker =
   | { kind: 'fallback-mode' }
   | { kind: 'sample'; field: SampleField }
   | null
-
-function confirmAction(message: string): boolean {
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') return window.confirm(message)
-  return true
-}
 
 function dispatchPromptChanged(): void {
   if (typeof window !== 'undefined') window.dispatchEvent(new Event(PROMPT_CHANGED))
@@ -108,6 +104,7 @@ export function PromptRulesSheet({ onClose }: { onClose: () => void }) {
   const [previewResult, setPreviewResult] = useState<PromptPreview | null>(null)
   const [previewBusy, setPreviewBusy] = useState(false)
   const [previewError, setPreviewError] = useState('')
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const alive = useRef(true)
   const seq = useRef(0)
@@ -282,7 +279,17 @@ export function PromptRulesSheet({ onClose }: { onClose: () => void }) {
 
   async function refreshAll(): Promise<void> {
     if (busyRef.current) return
-    if (dirtyRef.current && !confirmAction(t('刷新会丢弃未保存的草稿，继续？'))) return
+    if (
+      dirtyRef.current &&
+      !(await confirm({
+        title: t('放弃未保存的修改？'),
+        message: t('刷新会丢弃未保存的草稿，继续？'),
+        confirmLabel: t('刷新'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
     await loadLatest()
   }
 
@@ -389,10 +396,19 @@ export function PromptRulesSheet({ onClose }: { onClose: () => void }) {
     void commitConfig({ ...base, rules: moveRule(base.rules, index, delta) })
   }
 
-  function deleteRule(rule: PromptRuleView): void {
+  async function deleteRule(rule: PromptRuleView): Promise<void> {
     const base = draftRef.current
     if (!base) return
-    if (!confirmAction(t('删除后，新请求不再使用这条规则；历史记录保持不变。'))) return
+    if (
+      !(await confirm({
+        title: t('删除提示词规则？'),
+        message: t('删除后，新请求不再使用这条规则；历史记录保持不变。'),
+        confirmLabel: t('删除'),
+        danger: true,
+      }))
+    ) {
+      return
+    }
     if (expandedId === rule.id) setExpandedId(null)
     void commitConfig({ ...base, rules: removeRule(base.rules, rule.id) })
   }
@@ -743,7 +759,7 @@ export function PromptRulesSheet({ onClose }: { onClose: () => void }) {
                           style={{ width: 30, minWidth: 30, padding: 0, color: 'var(--fc-danger)' }}
                           disabled={busy}
                           aria-label={t('删除规则')}
-                          onClick={() => deleteRule(rule)}
+                        onClick={() => void deleteRule(rule)}
                         >
                           <GlyphIcon name='trash' size={14} />
                         </button>
@@ -1103,6 +1119,7 @@ export function PromptRulesSheet({ onClose }: { onClose: () => void }) {
           onReload={reloadKeepDraft}
         />
       ) : null}
+      {confirmDialog}
     </BottomSheet>
   )
 }

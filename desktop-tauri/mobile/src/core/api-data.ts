@@ -1,4 +1,4 @@
-import { ApiError, apiCall, authHeaders, refreshPanelAuth, url } from './client'
+import { ApiError, apiCall, authHeaders, handleRawAuthFailure, refreshPanelAuth, url } from './client'
 import { t } from './i18n'
 import {
   backupFilenameFromResponse,
@@ -94,12 +94,20 @@ async function rawFetch(
       0,
     )
   }
-  if (response.status === 401 && retry) {
+  if (response.status === 401) {
     const payload = parseJsonSafe(await response.clone().text().catch(() => ''))
-    if (errorTypeOf(payload) === 'panel_login_required') {
+    if (retry && errorTypeOf(payload) === 'panel_login_required') {
       const refreshed = await refreshPanelAuth()
       if (refreshed) return rawFetch(path, buildInit, signal, false)
+      handleRawAuthFailure(401, payload)
+    } else if (!retry && errorTypeOf(payload) === 'panel_login_required') {
+      handleRawAuthFailure(401, payload)
+    } else {
+      handleRawAuthFailure(401, payload)
     }
+  } else if (!response.ok) {
+    const payload = parseJsonSafe(await response.clone().text().catch(() => ''))
+    handleRawAuthFailure(response.status, payload)
   }
   return response
 }

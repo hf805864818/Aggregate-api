@@ -199,7 +199,7 @@ export function DashboardView() {
         <>
           <TonalIconButton
             icon='activity'
-            label='报表'
+            label={t('报表')}
             onClick={() => store.openSheet({ kind: 'report' })}
           />
           <TonalIconButton
@@ -379,8 +379,8 @@ export function DashboardView() {
       {statsError ? (
         <DashboardCard
           icon='alert'
-          title='读取报表失败'
-          trailing={<TonalChip tone='danger'>错误</TonalChip>}
+          title={t('读取报表失败')}
+          trailing={<TonalChip tone='danger'>{t('错误')}</TonalChip>}
         >
           <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
             {t('读取报表失败：{error}', { error: statsError })}
@@ -391,7 +391,7 @@ export function DashboardView() {
             onClick={() => setReloadTick(tick => tick + 1)}
           >
             <GlyphIcon name='refresh' size={14} />
-            <span>重试</span>
+            <span>{t('重试')}</span>
           </button>
         </DashboardCard>
       ) : null}
@@ -541,7 +541,7 @@ export function DashboardView() {
       </div>
 
       {/* 次级指标：缓存读取 / 活跃天数 / 连续天数 / Top 模型 */}
-      <DashboardCard icon='database' title='补充指标' subtitle='缓存表现与活跃度'>
+      <DashboardCard icon='database' title={t('补充指标')} subtitle={t('缓存表现与活跃度')}>
         <div className='fc-report-grid-2'>
           <div className='fc-inner-block' style={{ padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 2 }}>
             <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)', fontWeight: 600 }}>{t('缓存读取')}</span>
@@ -591,7 +591,7 @@ export function DashboardView() {
             className='fc-btn is-tonal is-sm is-pill'
             onClick={() => store.openSheet({ kind: 'report' })}
           >
-            完整报表 →
+            {t('完整报表 →')}
           </button>
         }
       >
@@ -626,7 +626,11 @@ export function DashboardView() {
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: 'var(--fc-text-secondary)', flexWrap: 'wrap' }}>
               <span>
                 {trendSelectedRow
-                  ? `${trendSelectedRow.date} · ${formatCompact(trendSelectedRow.tokens)} Token · ${formatNumber(trendSelectedRow.requests)} 次请求`
+                  ? t('{date} · {tokens} Token · {requests} 次请求', {
+                    date: trendSelectedRow.date,
+                    tokens: formatCompact(trendSelectedRow.tokens),
+                    requests: formatNumber(trendSelectedRow.requests),
+                  })
                   : t('日均 {value}', {
                     value: trendMetric === 'tokens' ? `${formatCompact(trendView.average)} Token` : formatNumber(trendView.average),
                   })}

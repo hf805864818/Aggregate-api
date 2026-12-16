@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   fetchCustomProviders,
   fetchManageModels,
@@ -17,6 +17,15 @@ import {
   isCustomProviderId,
   patchCustomModel,
 } from '../core/models-catalog'
+import {
+  allModelsSelected,
+  collectBatchMappings,
+  hiddenSelectedCount,
+  modelRowKey,
+  selectAllModels,
+  selectedModelsOf,
+  toggleModelSelection,
+} from '../core/models-batch'
 import { copyText, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
 import { formatUnitPrice, isExplicitFreePrice, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
@@ -34,6 +43,7 @@ import {
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
 import { FingerprintBadge } from './models-fingerprint'
+import { ModelsBatchSheet } from './models-batch-sheet'
 
 const PAGE_SIZE = 50
 
@@ -46,6 +56,12 @@ export function ModelsView() {
   const [providerFilter, setProviderFilter] = useState('all')
   const [providerPickerOpen, setProviderPickerOpen] = useState(false)
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE)
+  const [selectionMode, setSelectionMode] = useState(false)
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
+  const [batchOpen, setBatchOpen] = useState(false)
+  const longPressTimer = useRef<number | null>(null)
+  const longPressStart = useRef<{ x: number; y: number } | null>(null)
+  const longPressFired = useRef(false)
 
   const loadModels = async (signal?: AbortSignal) => {
     const id = serverIdentity()
@@ -110,6 +126,94 @@ export function ModelsView() {
 
   const shownModels = useMemo(() => filteredModels.slice(0, visibleLimit), [filteredModels, visibleLimit])
   const hasMoreModels = shownModels.length < filteredModels.length
+  const selectedModels = useMemo(() => selectedModelsOf(models, selectedKeys), [models, selectedKeys])
+  const hiddenSelected = useMemo(() => hiddenSelectedCount(filteredModels, selectedKeys), [filteredModels, selectedKeys])
+  const allFilteredSelected = useMemo(() => allModelsSelected(filteredModels, selectedKeys), [filteredModels, selectedKeys])
+  const allMappings = useMemo(
+    () => collectBatchMappings(manage?.mappings || [], customProviders),
+    [manage?.mappings, customProviders],
+  )
+
+  useEffect(() => {
+    if (!selectionMode) return
+    const present = new Set(models.filter(m => m.id || m.name).map(modelRowKey))
+    setSelectedKeys(prev => {
+      let changed = false
+      const next = new Set<string>()
+      for (const key of prev) {
+        if (present.has(key)) next.add(key)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [models, selectionMode])
+
+  const clearLongPress = () => {
+    if (longPressTimer.current !== null) {
+      window.clearTimeout(longPressTimer.current)
+      longPressTimer.current = null
+    }
+    longPressStart.current = null
+  }
+
+  useEffect(
+    () => () => {
+      if (longPressTimer.current !== null) window.clearTimeout(longPressTimer.current)
+    },
+    [],
+  )
+
+  const enterSelection = (initialKey?: string) => {
+    clearLongPress()
+    setSelectionMode(true)
+    setSelectedKeys(initialKey ? new Set([initialKey]) : new Set())
+  }
+
+  const exitSelection = () => {
+    clearLongPress()
+    setSelectionMode(false)
+    setSelectedKeys(new Set())
+    setBatchOpen(false)
+  }
+
+  const toggleSelected = (key: string) => {
+    setSelectedKeys(prev => toggleModelSelection(prev, key))
+  }
+
+  const onCardPointerDown = (event: ReactPointerEvent, model: ManageModel) => {
+    if (selectionMode) return
+    const target = event.target as HTMLElement | null
+    if (target?.closest('button, a, input, select, textarea')) return
+    const id = model.id || model.name || ''
+    if (!id) return
+    clearLongPress()
+    longPressFired.current = false
+    longPressStart.current = { x: event.clientX, y: event.clientY }
+    longPressTimer.current = window.setTimeout(() => {
+      longPressTimer.current = null
+      longPressFired.current = true
+      enterSelection(modelRowKey(model))
+    }, 480)
+  }
+
+  const onCardPointerMove = (event: ReactPointerEvent) => {
+    if (!longPressStart.current) return
+    if (Math.hypot(event.clientX - longPressStart.current.x, event.clientY - longPressStart.current.y) > 10) {
+      clearLongPress()
+    }
+  }
+
+  const onCardClick = (model: ManageModel) => {
+    if (longPressFired.current) {
+      longPressFired.current = false
+      return
+    }
+    if (selectionMode) {
+      toggleSelected(modelRowKey(model))
+      return
+    }
+    store.openSheet({ kind: 'model-config', model })
+  }
 
   const activeProvider = providerFilter === 'all' ? null : allProviders.find(item => item.id === providerFilter) || null
   const providerLabel = (id: string) => activeProvider?.id === id ? activeProvider.label : providerDisplayName(id)
@@ -241,7 +345,39 @@ export function ModelsView() {
     return undefined
   }
 
-  const stickyHeader = (
+  const stickyHeader = selectionMode ? (
+    <div className='fc-batch-select-head'>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <span className='fc-batch-select-count'>
+          {t('已选 {count} 个', { count: selectedModels.length })}
+        </span>
+        {hiddenSelected > 0 ? (
+          <span className='fc-batch-select-hint'>
+            {t('含 {count} 个筛选外', { count: hiddenSelected })}
+          </span>
+        ) : null}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+        <button
+          type='button'
+          className='fc-filter-pill'
+          disabled={allFilteredSelected || filteredModels.length === 0}
+          title={t('全选当前筛选结果')}
+          onClick={() => setSelectedKeys(prev => selectAllModels(filteredModels, prev, true))}
+        >
+          {t('全选（{n}）', { n: filteredModels.length })}
+        </button>
+        <button
+          type='button'
+          className='fc-filter-pill'
+          disabled={selectedKeys.size === 0}
+          onClick={() => setSelectedKeys(new Set())}
+        >
+          {t('清空')}
+        </button>
+      </div>
+    </div>
+  ) : (
     <>
       <SearchField
         value={keyword}
@@ -281,6 +417,22 @@ export function ModelsView() {
       >
         <span>{t('共 {n} 个模型', { n: filteredModels.length })}</span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {filteredModels.length > 0 ? (
+            <button
+              type='button'
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--fc-primary)',
+                fontWeight: 600,
+                cursor: 'pointer',
+                padding: 0,
+              }}
+              onClick={() => enterSelection()}
+            >
+              {t('批量')}
+            </button>
+          ) : null}
           <button
             type='button'
             style={{
@@ -320,24 +472,28 @@ export function ModelsView() {
       onBack={navTabs.includes('models') ? undefined : () => store.returnFromSubPage()}
       stickyHeader={stickyHeader}
       actions={
-        <>
-          <TonalIconButton
-            icon='dollar'
-            label={t('计价')}
-            onClick={() => store.openSheet({ kind: 'pricing' })}
-          />
-          <TonalIconButton
-            icon='route'
-            label={t('映射')}
-            onClick={() => store.openSheet({ kind: 'model-mappings' })}
-          />
-          <TonalIconButton
-            icon='refresh'
-            label={t('获取模型')}
-            onClick={() => store.openSheet({ kind: 'models-fetch' })}
-            title={t('获取模型')}
-          />
-        </>
+        selectionMode ? (
+          <TonalIconButton icon='close' label={t('取消')} onClick={exitSelection} />
+        ) : (
+          <>
+            <TonalIconButton
+              icon='dollar'
+              label={t('计价')}
+              onClick={() => store.openSheet({ kind: 'pricing' })}
+            />
+            <TonalIconButton
+              icon='route'
+              label={t('映射')}
+              onClick={() => store.openSheet({ kind: 'model-mappings' })}
+            />
+            <TonalIconButton
+              icon='refresh'
+              label={t('获取模型')}
+              onClick={() => store.openSheet({ kind: 'models-fetch' })}
+              title={t('获取模型')}
+            />
+          </>
+        )
       }
     >
       {filteredModels.length === 0 ? (
@@ -364,6 +520,8 @@ export function ModelsView() {
           {shownModels.map((m, idx) => {
             const id = m.id || m.name || `model-${idx}`
             const enabled = m.enabled !== false
+            const rowKey = modelRowKey(m)
+            const selected = selectionMode && selectedKeys.has(rowKey)
             const p = m.pricing
             const eff = p?.effective || p?.base
             const srcCurrency = eff?.currency || p?.currency || 'usd'
@@ -375,12 +533,40 @@ export function ModelsView() {
                 : t('未定价')
             const sourceText = p?.priced ? pricingSourceLabel(p.source) : null
             return (
-              <RecordCard
+              <div
                 key={`${m.provider || 'p'}-${id}-${idx}`}
-                onClick={() => store.openSheet({ kind: 'model-config', model: m })}
+                className={`fc-batch-card-wrap ${selected ? 'is-selected' : ''}`}
+                onPointerDown={event => onCardPointerDown(event, m)}
+                onPointerMove={onCardPointerMove}
+                onPointerUp={clearLongPress}
+                onPointerLeave={clearLongPress}
+                onPointerCancel={clearLongPress}
+                onContextMenu={event => event.preventDefault()}
               >
+              <RecordCard onClick={() => onCardClick(m)}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                    {selectionMode ? (
+                      <span
+                        aria-hidden='true'
+                        style={{
+                          width: 22,
+                          height: 22,
+                          borderRadius: '50%',
+                          border: selected ? 'none' : '1.5px solid var(--fc-border, #9aa0a6)',
+                          background: selected ? 'var(--fc-primary)' : 'transparent',
+                          color: '#fff',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                          fontSize: 13,
+                          fontWeight: 700,
+                        }}
+                      >
+                        {selected ? '✓' : ''}
+                      </span>
+                    ) : null}
                     <ProviderAvatar provider={m.provider} label={m.providerLabel} size={34} />
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div
@@ -408,9 +594,11 @@ export function ModelsView() {
                       </div>
                     </div>
                   </div>
-                  <div onClick={e => e.stopPropagation()}>
-                    <CommonSwitch checked={enabled} onChange={next => void handleToggleModel(m, next)} />
-                  </div>
+                  {selectionMode ? null : (
+                    <div onClick={e => e.stopPropagation()}>
+                      <CommonSwitch checked={enabled} onChange={next => void handleToggleModel(m, next)} />
+                    </div>
+                  )}
                 </div>
 
                 <div
@@ -478,6 +666,7 @@ export function ModelsView() {
                   </div>
                 </div>
               </RecordCard>
+              </div>
             )
           })}
           {hasMoreModels ? (
@@ -505,6 +694,37 @@ export function ModelsView() {
         }}
         onClose={() => setProviderPickerOpen(false)}
       />
+      {selectionMode ? (
+        <div className='fc-batch-bar'>
+          <div className='fc-batch-bar-inner'>
+            <span className='fc-batch-bar-count'>
+              {t('已选 {count} 个', { count: selectedModels.length })}
+            </span>
+            <button
+              type='button'
+              className='fc-btn is-primary is-sm is-pill'
+              disabled={selectedModels.length === 0}
+              onClick={() => setBatchOpen(true)}
+            >
+              {t('批量操作')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {batchOpen ? (
+        <ModelsBatchSheet
+          models={selectedModels}
+          mappings={allMappings}
+          globalReasoningLevels={manage?.reasoningLevels || null}
+          onClose={() => setBatchOpen(false)}
+          onRefresh={() => void loadModels()}
+          onDone={() => {
+            setBatchOpen(false)
+            exitSelection()
+            void loadModels()
+          }}
+        />
+      ) : null}
     </CommonScaffold>
   )
 }

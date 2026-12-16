@@ -5,7 +5,15 @@
  * 纯逻辑与类型在 `settings-misc.ts`；本文件只管请求与响应归一。
  */
 
-import { ApiError, apiCall, authHeaders, refreshPanelAuth, refreshPanelAuthIfExpiring, resolveUrl } from './client'
+import {
+  ApiError,
+  apiCall,
+  authHeaders,
+  handleRawAuthFailure,
+  refreshPanelAuth,
+  refreshPanelAuthIfExpiring,
+  resolveUrl,
+} from './client'
 import { markNetworkFailure, markNetworkSuccess } from './network'
 import { serverIdentity } from './servers'
 import {
@@ -17,6 +25,7 @@ import {
   normalizePanelAccount,
   normalizeProviderDocs,
   parseBrandingResponse,
+  sanitizeLogExportFilename,
   type Branding,
   type BrandingPatch,
   type CaptchaPatch,
@@ -35,7 +44,7 @@ export async function fetchCaptchaSettings(signal?: AbortSignal): Promise<Captch
 
 export async function saveCaptchaSettings(patch: CaptchaPatch): Promise<CaptchaSettings> {
   return normalizeCaptchaSettings(
-    await apiCall('/api/captcha', { method: 'PUT', body: patch, quiet: true }),
+    await apiCall('/api/captcha', { method: 'PUT', body: patch }),
   )
 }
 
@@ -56,7 +65,7 @@ export async function fetchBranding(signal?: AbortSignal): Promise<Branding> {
 
 export async function saveBranding(patch: BrandingPatch): Promise<Branding> {
   return resolveBranding(
-    await apiCall('/api/branding', { method: 'PUT', body: patch, quiet: true }),
+    await apiCall('/api/branding', { method: 'PUT', body: patch }),
   )
 }
 
@@ -77,7 +86,7 @@ export async function clearLogsFiltered(params: {
   keyword?: string
 }): Promise<{ removed?: number; total?: number }> {
   const query = buildLogsDeleteQuery(params)
-  return apiCall(`/api/logs?${query}`, { method: 'DELETE', quiet: true })
+  return apiCall(`/api/logs?${query}`, { method: 'DELETE' })
 }
 
 /**
@@ -114,13 +123,16 @@ export async function downloadLogsText(params: {
   if (!response.ok) {
     const raw = await response.text().catch(() => '')
     let message = raw.trim()
+    let parsedPayload: unknown = null
     try {
-      const parsed = JSON.parse(raw) as { error?: { message?: string } | string }
+      parsedPayload = JSON.parse(raw)
+      const parsed = parsedPayload as { error?: { message?: string } | string }
       if (typeof parsed?.error === 'string') message = parsed.error
       else if (parsed?.error?.message) message = parsed.error.message
     } catch {
       /* 非 JSON 错误体保持原文 */
     }
+    handleRawAuthFailure(response.status, parsedPayload)
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       markNetworkFailure(`HTTP ${response.status}`, identity)
     }
@@ -131,7 +143,7 @@ export async function downloadLogsText(params: {
   const match = /filename="?([^";]+)"?/i.exec(disposition)
   return {
     text,
-    filename: match?.[1]?.trim() || logsExportFilename(),
+    filename: sanitizeLogExportFilename(match?.[1]?.trim() || '', logsExportFilename()),
   }
 }
 

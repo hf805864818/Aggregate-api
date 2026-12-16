@@ -14,6 +14,7 @@ import {
   TonalChip,
   TonalIconButton,
 } from '../ui/components'
+import { ConfirmDialog } from '../ui/confirm-dialog'
 import { GlyphIcon } from '../ui/icons'
 import { PERIOD_KEYS, formatMetricShort, periodShort } from './KeyUsageLimitCard'
 import { ccSwitchImportBlockReason } from '../core/cc-switch'
@@ -23,6 +24,10 @@ export function KeysView() {
   const [keysData, setKeysData] = useState<KeysPayload | null>(null)
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({})
   const [keyword, setKeyword] = useState('')
+  const [pendingConfirm, setPendingConfirm] = useState<
+    { kind: 'delete' | 'disable'; item: GatewayKey } | null
+  >(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
 
   const loadKeys = async (signal?: AbortSignal) => {
     const id = serverIdentity()
@@ -77,6 +82,70 @@ export function KeysView() {
     }
   }
 
+  const keyRoleText = (item: GatewayKey) =>
+    item.role === 'admin' ? t('管理员') : t('仅调模型')
+
+  const keyScopeText = (item: GatewayKey): string => {
+    const parts: string[] = []
+    const providers = item.allowedProviders || []
+    if (providers.length) {
+      parts.push(
+        item.providerListMode === 'deny'
+          ? t('排除 {n} 个提供商', { n: providers.length })
+          : t('限 {n} 个提供商', { n: providers.length }),
+      )
+    } else {
+      parts.push(t('全提供商可用'))
+    }
+    const groups = item.allowedRoutingGroups || []
+    if (groups.length) {
+      parts.push(
+        item.routingGroupListMode === 'deny'
+          ? t('排除 {n} 个路由组', { n: groups.length })
+          : t('限 {n} 个路由组', { n: groups.length }),
+      )
+    }
+    const accounts = item.allowedAccounts || []
+    if (accounts.length) {
+      parts.push(
+        item.accountListMode === 'deny'
+          ? t('排除 {n} 个账号', { n: accounts.length })
+          : t('限 {n} 个账号', { n: accounts.length }),
+      )
+    }
+    const models = item.allowedModels || []
+    if (models.length) {
+      parts.push(
+        item.modelListMode === 'deny'
+          ? t('排除 {n} 个模型', { n: models.length })
+          : t('限 {n} 个模型', { n: models.length }),
+      )
+    }
+    return parts.join(t('、'))
+  }
+
+  const confirmDescription = (item: GatewayKey): string => {
+    const name = item.name?.trim() || t('未命名 Key')
+    return [
+      t('Key 名称：{name}', { name }),
+      t('角色：{role}', { role: keyRoleText(item) }),
+      t('绑定范围：{scope}', { scope: keyScopeText(item) }),
+    ].join('\n')
+  }
+
+  const confirmPending = async () => {
+    if (!pendingConfirm || confirmBusy) return
+    const current = pendingConfirm
+    setConfirmBusy(true)
+    try {
+      if (current.kind === 'delete') await handleDeleteKey(current.item)
+      else await handleToggleKey(current.item, false)
+    } finally {
+      setConfirmBusy(false)
+      setPendingConfirm(null)
+    }
+  }
+
   const handleOpenCcSwitch = (item: GatewayKey) => {
     const blocked = ccSwitchImportBlockReason(item)
     if (blocked === 'disabled') {
@@ -118,7 +187,10 @@ export function KeysView() {
       />
     ) : undefined
 
+  const pendingItem = pendingConfirm?.item
+  const pendingName = pendingItem?.name?.trim() || t('未命名 Key')
   return (
+    <>
     <CommonScaffold
       title={t('Key')}
       badge={<TonalChip tone='primary'>{allKeys.length}</TonalChip>}
@@ -203,7 +275,19 @@ export function KeysView() {
                     {displaySecret}
                   </div>
                 </div>
-                <CommonSwitch checked={item.enabled !== false} onChange={next => void handleToggleKey(item, next)} />
+                <CommonSwitch
+                  checked={item.enabled !== false}
+                  onChange={next => {
+                    if (next) {
+                      void handleToggleKey(item, true)
+                    } else {
+                      setPendingConfirm({ kind: 'disable', item })
+                    }
+                  }}
+                />
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
+                {t('停用或删除后，使用该 Key 的客户端会立即失败。')}
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
@@ -342,7 +426,7 @@ export function KeysView() {
                   <button
                     type='button'
                     className='fc-btn is-danger is-sm is-pill'
-                    onClick={() => void handleDeleteKey(item)}
+                    onClick={() => setPendingConfirm({ kind: 'delete', item })}
                     aria-label={t('删除')}
                   >
                     <GlyphIcon name='trash' size={14} />
@@ -354,5 +438,38 @@ export function KeysView() {
         })
       )}
     </CommonScaffold>
+    {pendingConfirm && pendingItem ? (
+      <ConfirmDialog
+        title={
+          pendingConfirm.kind === 'delete'
+            ? pendingItem.role === 'admin'
+              ? t('删除管理员 Key？')
+              : t('删除这把 Key？')
+            : t('停用这把 Key？')
+        }
+        message={
+          pendingConfirm.kind === 'delete'
+            ? `${confirmDescription(pendingItem)}\n\n${
+                pendingItem.role === 'admin'
+                  ? t('删除后使用该 Key 的客户端会立即失败，且不可恢复；该 Key 的管理面读写能力也会同步失效。')
+                  : t('删除后使用该 Key 的客户端会立即失败，且不可恢复。')
+              }`
+            : `${confirmDescription(pendingItem)}\n\n${t('停用后使用该 Key 的客户端会立即失败，可随时重新启用。')}`
+        }
+        confirmLabel={pendingConfirm.kind === 'delete' ? t('删除 Key') : t('停用 Key')}
+        danger
+        busy={confirmBusy}
+        requireText={
+          pendingConfirm.kind === 'delete' && pendingItem.role === 'admin'
+            ? pendingItem.name?.trim() || pendingName
+            : undefined
+        }
+        onCancel={() => {
+          if (!confirmBusy) setPendingConfirm(null)
+        }}
+        onConfirm={() => void confirmPending()}
+      />
+    ) : null}
+    </>
   )
 }

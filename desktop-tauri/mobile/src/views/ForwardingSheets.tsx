@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   createKey,
   fetchKeys,
@@ -6,23 +6,22 @@ import {
   removeModelMapping,
   resetKeyUsage,
   saveModelMapping,
-  testModelOnline,
   updateKey,
   type GatewayKey,
   type GatewayKeyRole,
   type ManageMapping,
   type ManageModel,
-  type ModelTestResponse,
   type ProviderSummary,
 } from '../core/api'
 import { KeyUsageLimitCard, mobileDraftFromLimit, parseMobileUsageDraft } from './KeyUsageLimitCard'
+import { providerDisplayName } from '../core/format'
 import {
-  DEFAULT_MOBILE_IMAGE_EDIT_PROMPT,
-  DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT,
-  ModelTestImageParams,
-  ModelTestImageResults,
-} from './ModelTestImageView'
-import { formatDuration, providerDisplayName } from '../core/format'
+  danglingMappingKey,
+  danglingMappings,
+  danglingState,
+  isDanglingDefault,
+  removeDanglingMappings,
+} from '../core/models-batch'
 import { t } from '../core/i18n'
 import { store } from '../core/store'
 import {
@@ -35,8 +34,9 @@ import {
   SectionHeader,
   TonalChip,
 } from '../ui/components'
-import { GlyphIcon, ProviderAvatar } from '../ui/icons'
+import { GlyphIcon } from '../ui/icons'
 import { PickerSheet, type PickerOption } from '../ui/pickers'
+import { useConfirm } from '../ui/confirm-dialog'
 import {
   buildModelCandidates,
   canonicalModelSelection,
@@ -45,332 +45,6 @@ import {
   normalizeListMode,
   type ListMode,
 } from '../core/key-model-scope'
-
-type ProtocolType =
-  | 'chat_completions'
-  | 'responses'
-  | 'anthropic'
-  | 'gemini'
-  | 'images_generations'
-  | 'images_edits'
-  | 'embeddings'
-  | 'rerank'
-  | 'decisions'
-  | 'systemone'
-
-const PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
-  { id: 'chat_completions', label: 'OpenAI Chat' },
-  { id: 'responses', label: 'Responses' },
-  { id: 'anthropic', label: 'Anthropic' },
-  { id: 'gemini', label: 'Gemini' },
-]
-
-const EMBEDDING_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
-  { id: 'embeddings', label: 'Embeddings' },
-]
-
-const RERANK_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
-  { id: 'rerank', label: 'Rerank' },
-]
-
-const DECISION_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
-  { id: 'decisions', label: 'Decisions' },
-  { id: 'systemone', label: 'System One' },
-]
-
-/* ─── 1. 在线模型测试抽屉 ────────────────────────────────── */
-
-/**
- * 这次失败是不是「Key 角色不够」（`/api/models/test` 是 admin-only）。
- *
- * ── 为什么两个判据都要看 ──────────────────────────────────────
- * 服务端 `GatewayError::with_code("model_test_admin_required")` 把标识放在
- * 响应体的 `error.code` 上，而 `error.type` 恒为 `invalid_request_error`
- * （见 `errors.rs` 的 `error_type()`）；手机端的 `ApiError` 只透传了
- * `error.type`，所以单看 `type` 永远匹配不到。
- * 因此：先按 `type` / `code` 认（将来 `ApiError` 透传 code 后自动生效），
- * 再兜底按「403 + 那句 403 文案里的 `role=admin`」认 —— 两者都由
- * `ensure_model_test_admin` 同一处产出，文案改了这里也会跟着失效得显眼。
- */
-function isModelTestAdminRequired(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false
-  const shaped = err as { type?: unknown; code?: unknown; status?: unknown; message?: unknown }
-  const marker = (value: unknown) => typeof value === 'string' && value === 'model_test_admin_required'
-  if (marker(shaped.type) || marker(shaped.code)) return true
-  return shaped.status === 403
-    && typeof shaped.message === 'string'
-    && shaped.message.includes('role=admin')
-}
-
-export function ModelTestSheet({
-  model,
-  onClose,
-}: {
-  model: ManageModel
-  onClose: () => void
-}) {
-  const modelId = model.id || model.name || ''
-  const provider = model.provider || ''
-  const isImage = model.kind === 'image'
-    || model.supports_image_generation === true
-    || model.supports_image_editing === true
-    || model.effectiveProtocol === 'images'
-  const supportsImageGen = isImage && (
-    model.supports_image_generation === true
-    || (model.supports_image_generation !== false && model.supports_image_editing !== true)
-  )
-  const supportsImageEdit = isImage && model.supports_image_editing === true
-  const imageUnavailable = isImage && !supportsImageGen && !supportsImageEdit
-  const isEmbedding = model.kind === 'embedding' || model.supports_embeddings === true
-  const isRerank = model.kind === 'rerank' || model.supports_rerank === true
-  const isDecision = model.kind === 'decision' || model.supports_decisions === true
-  const imageProtocolOptions: ReadonlyArray<{ id: ProtocolType; label: string }> = [
-    ...(supportsImageGen ? [{ id: 'images_generations' as const, label: '图片生成' }] : []),
-    ...(supportsImageEdit ? [{ id: 'images_edits' as const, label: '图片编辑' }] : []),
-  ]
-  const initialProtocol: ProtocolType = isImage
-    ? (supportsImageGen ? 'images_generations' : 'images_edits')
-    : isEmbedding ? 'embeddings' : isRerank ? 'rerank' : isDecision ? 'decisions' : 'chat_completions'
-  const defaultPromptFor = (proto: ProtocolType): string => (
-    proto === 'images_generations'
-      ? DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT
-      : proto === 'images_edits'
-        ? DEFAULT_MOBILE_IMAGE_EDIT_PROMPT
-        : isEmbedding ? '你好' : isRerank ? '人工智能' : isDecision ? '订单破损，请尽快退款' : '你好，请用一句话回答1+1等于几？'
-  )
-  const [protocol, setProtocol] = useState<ProtocolType>(() => initialProtocol)
-  const [prompt, setPrompt] = useState(() => defaultPromptFor(initialProtocol))
-  const [imageSize, setImageSize] = useState('')
-  const [refImages, setRefImages] = useState<string[]>([])
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<ModelTestResponse | null>(null)
-  /** 这次失败是「Key 角色不够」：结果区给一条能直接去改 Key 的出口。 */
-  const [adminRequired, setAdminRequired] = useState(false)
-  const isImageEdit = isImage && protocol === 'images_edits'
-
-  useEffect(() => {
-    setProtocol(initialProtocol)
-    setPrompt(defaultPromptFor(initialProtocol))
-    setImageSize('')
-    setRefImages([])
-    setResult(null)
-    setAdminRequired(false)
-  }, [modelId, provider, initialProtocol])
-
-  const handleProtocolChange = (next: ProtocolType) => {
-    const prevDefault = defaultPromptFor(protocol)
-    setProtocol(next)
-    if (!prompt.trim() || prompt.trim() === prevDefault) {
-      setPrompt(defaultPromptFor(next))
-    }
-  }
-
-  const handleRunTest = async () => {
-    if (!modelId || !provider || busy || imageUnavailable) return
-    if (isImageEdit && !refImages.length) {
-      store.toast('图片编辑需要至少选择 1 张参考图', 'danger')
-      return
-    }
-    setBusy(true)
-    setResult(null)
-    setAdminRequired(false)
-    try {
-      const effectiveProtocol: ProtocolType = isImage
-        ? (protocol === 'images_edits' && supportsImageEdit ? 'images_edits' : (supportsImageGen ? 'images_generations' : 'images_edits'))
-        : isEmbedding
-          ? 'embeddings'
-          : isRerank
-            ? 'rerank'
-            : isDecision
-              ? (protocol === 'systemone' ? 'systemone' : 'decisions')
-              : protocol
-      const res = await testModelOnline({
-        provider,
-        model: modelId,
-        prompt: prompt.trim() || defaultPromptFor(effectiveProtocol),
-        protocol: effectiveProtocol,
-        ...(isImage && imageSize ? { size: imageSize } : {}),
-        ...(effectiveProtocol === 'images_edits' ? { images: refImages } : {}),
-      })
-      setResult(res)
-    } catch (err) {
-      setAdminRequired(isModelTestAdminRequired(err))
-      setResult({
-        ok: false,
-        error: err instanceof Error ? err.message : '请求失败',
-      })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const images = Array.isArray(result?.images) ? result.images : []
-  const durationMs = result?.durationMs ?? result?.duration_ms
-  const accountLabel = result?.accountName || result?.account_name || result?.accountId || result?.account_id
-  const succeeded = Boolean(result && !result.error && (result.ok || result.success || result.reply || result.content || images.length > 0))
-
-  return (
-    <BottomSheet open title='在线模型连通测试' onClose={onClose}>
-      <CommonCard>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <ProviderAvatar provider={provider} label={model.providerLabel} size={42} />
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div
-              className='fc-mono'
-              style={{
-                fontSize: 14.5,
-                fontWeight: 700,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {modelId}
-            </div>
-            <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-              {providerDisplayName(provider, model.providerLabel)}
-            </div>
-          </div>
-        </div>
-
-        {!imageUnavailable ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
-              调用协议
-            </span>
-            <ConnectedButtonGroup
-              inCard
-              options={
-                isImage
-                  ? imageProtocolOptions
-                  : isEmbedding ? EMBEDDING_PROTOCOL_OPTIONS : isRerank ? RERANK_PROTOCOL_OPTIONS : isDecision ? DECISION_PROTOCOL_OPTIONS : PROTOCOL_OPTIONS
-              }
-              value={protocol}
-              onChange={handleProtocolChange}
-            />
-          </div>
-        ) : (
-          <div className='fc-inner-block' style={{ color: 'var(--fc-danger)', fontSize: 12.5 }}>
-            该提供商当前未启用图片生成或图片编辑通道，请检查并更新提供商插件。
-          </div>
-        )}
-
-        <textarea
-          className='fc-textarea'
-          rows={2}
-          value={prompt}
-          onChange={e => setPrompt(e.target.value)}
-          placeholder={
-            isImage
-              ? (isImageEdit ? '输入图片编辑指令…' : '输入生图提示词…')
-              : isEmbedding ? '输入测试文本…' : isRerank ? '输入测试查询语句…' : isDecision ? '输入待评估材料…' : '输入测试提示词…'
-          }
-        />
-
-        {isImage && !imageUnavailable ? (
-          <ModelTestImageParams
-            editing={isImageEdit}
-            size={imageSize}
-            onSizeChange={setImageSize}
-            images={refImages}
-            onImagesChange={setRefImages}
-          />
-        ) : null}
-
-        <button
-          type='button'
-          className='fc-btn is-primary'
-          disabled={busy || imageUnavailable || (isImageEdit && !refImages.length)}
-          onClick={handleRunTest}
-        >
-          <GlyphIcon name='bolt' size={16} />
-          <span>{busy ? (isImage ? '正在等待上游出图…' : '正在请求上游模型…') : '发送测试请求'}</span>
-        </button>
-      </CommonCard>
-
-      {result ? (
-        <CommonCard>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ fontSize: 14, fontWeight: 700 }}>测试结果</span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              {durationMs !== undefined ? (
-                <TonalChip>{formatDuration(durationMs)}</TonalChip>
-              ) : null}
-              <TonalChip tone={succeeded ? 'success' : 'danger'}>
-                {succeeded ? '连通正常' : '调用失败'}
-              </TonalChip>
-            </div>
-          </div>
-
-          {accountLabel ? (
-            <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-              命中账号：{accountLabel}
-            </div>
-          ) : null}
-
-          {result.error ? (
-            <div
-              className='fc-inner-block'
-              style={{ color: 'var(--fc-danger)', fontSize: 13, wordBreak: 'break-word' }}
-            >
-              {result.error}
-            </div>
-          ) : null}
-
-          {adminRequired ? (
-            <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <span style={{ fontSize: 13, fontWeight: 700 }}>{t('模型测试需要管理员 Key')}</span>
-              <span style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-                {t('到「网关 Key」页新建一把 Key 并把角色选为「管理员」，或把现有 Key 的角色改成「管理员」后再测。')}
-              </span>
-              <button
-                type='button'
-                className='fc-btn is-primary'
-                onClick={() => {
-                  onClose()
-                  store.setTab('keys')
-                }}
-              >
-                <GlyphIcon name='key' size={16} />
-                <span>{t('去换 Key')}</span>
-              </button>
-            </div>
-          ) : null}
-
-          {result.reasoning ? (
-            <div
-              className='fc-inner-block'
-              style={{
-                fontSize: 12.5,
-                color: 'var(--fc-text-secondary)',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-              }}
-            >
-              思考过程：{result.reasoning}
-            </div>
-          ) : null}
-
-          {images.length > 0 ? (
-            <ModelTestImageResults images={images} />
-          ) : result.reply || result.content ? (
-            <div
-              className='fc-inner-block'
-              style={{
-                fontSize: 13.5,
-                color: 'var(--fc-text)',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-              }}
-            >
-              {result.reply || result.content}
-            </div>
-          ) : null}
-        </CommonCard>
-      ) : null}
-    </BottomSheet>
-  )
-}
 
 /* ─── 2. 模型别名映射抽屉 ────────────────────────────────── */
 
@@ -382,6 +56,10 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
   const [mapSearch, setMapSearch] = useState('')
   const [targetPickerOpen, setTargetPickerOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
+  const [danglingConfirm, setDanglingConfirm] = useState('')
+  const [removeAllConfirm, setRemoveAllConfirm] = useState(false)
+  const [danglingBusy, setDanglingBusy] = useState(false)
 
   const reload = async () => {
     try {
@@ -443,11 +121,85 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const filteredMappings = mappings.filter(m => {
+  const requestRemove = async (m: ManageMapping) => {
+    const ok = await confirm({
+      title: t('删除模型映射？'),
+      message: t('将移除别名「{alias}」到「{target}」的映射，之后使用该别名的请求不再转发到目标模型。', {
+        alias: m.alias || '',
+        target: m.target || '',
+      }),
+      confirmLabel: t('删除'),
+      danger: true,
+    })
+    if (ok) await handleRemove(m)
+  }
+
+  const dangling = useMemo(() => danglingMappings(mappings), [mappings])
+  const activeMappings = useMemo(() => mappings.filter(m => m.dangling !== true), [mappings])
+  const filteredMappings = activeMappings.filter(m => {
     const q = mapSearch.trim().toLowerCase()
     if (!q) return true
     return (m.alias || '').toLowerCase().includes(q) || (m.target || '').toLowerCase().includes(q)
   })
+
+  const handleRemoveDangling = async (m: ManageMapping) => {
+    if (!m.alias || !m.target || danglingBusy) return
+    setDanglingBusy(true)
+    try {
+      const updated = await removeModelMapping({
+        alias: m.alias,
+        target: m.target,
+        provider: m.provider,
+      })
+      setMappings(updated.mappings || [])
+      setDanglingConfirm('')
+      store.toast(t('已移除映射'), 'success')
+      void store.refresh(true)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : String(err), 'danger')
+    } finally {
+      setDanglingBusy(false)
+    }
+  }
+
+  const handleRemoveAllDangling = async () => {
+    if (danglingBusy || dangling.length === 0) return
+    setDanglingBusy(true)
+    try {
+      const items = [...dangling]
+      const outcome = await removeDanglingMappings(items, async item => {
+        const updated = await removeModelMapping({
+          alias: item.alias,
+          target: item.target,
+          provider: item.provider,
+        })
+        setMappings(updated.mappings || [])
+      })
+      if (outcome.failed === 0) {
+        store.toast(t('已删除 {n} 条未挂载映射', { n: outcome.removed }), 'success')
+      } else {
+        const fresh = await fetchManageModels().catch(() => null)
+        if (fresh) {
+          setMappings(fresh.mappings || [])
+          setModels(fresh.models || [])
+        }
+        store.toast(
+          t('未挂载映射：已删除 {removed} 条，失败 {failed} 条。首个失败：{error}', {
+            removed: outcome.removed,
+            failed: outcome.failed,
+            error: outcome.firstError,
+          }),
+          'danger',
+        )
+      }
+      setRemoveAllConfirm(false)
+      void store.refresh(true)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : String(err), 'danger')
+    } finally {
+      setDanglingBusy(false)
+    }
+  }
 
   const modelOptions: PickerOption[] = models
     .map(m => {
@@ -515,6 +267,146 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         </button>
       </CommonCard>
 
+      {dangling.length > 0 ? (
+        <CommonCard>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <span style={{ fontSize: 13.5, fontWeight: 700 }}>{t('未挂载的模型映射')}</span>
+              <TonalChip tone='warning'>{dangling.length}</TonalChip>
+            </div>
+            {!removeAllConfirm ? (
+              <button
+                type='button'
+                className='fc-btn is-danger is-sm is-pill'
+                style={{ flexShrink: 0 }}
+                disabled={danglingBusy}
+                onClick={() => {
+                  setRemoveAllConfirm(true)
+                  setDanglingConfirm('')
+                }}
+              >
+                {t('删除全部未挂载映射')}
+              </button>
+            ) : null}
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', lineHeight: 1.55 }}>
+            {t('这些映射指向的上游模型已不在当前清单里，挂不到任何模型行上：它们不会出现在 /v1/models，用对应别名发请求也会失败。删除后该对外名即可重新使用。')}
+          </div>
+          {removeAllConfirm ? (
+            <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--fc-danger)', fontWeight: 600, lineHeight: 1.55 }}>
+                {t('确定删除此区域列出的全部 {n} 条未挂载映射？此操作不可撤销，不会删除正常挂载的映射或模型。', {
+                  n: dangling.length,
+                })}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type='button'
+                  className='fc-btn is-sm'
+                  style={{ flex: 1 }}
+                  disabled={danglingBusy}
+                  onClick={() => setRemoveAllConfirm(false)}
+                >
+                  {t('取消')}
+                </button>
+                <button
+                  type='button'
+                  className='fc-btn is-danger is-sm'
+                  style={{ flex: 1 }}
+                  disabled={danglingBusy}
+                  onClick={() => void handleRemoveAllDangling()}
+                >
+                  {danglingBusy ? t('删除中…') : t('确认删除')}
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {dangling.map((m, idx) => {
+            const key = danglingMappingKey(m)
+            const isDefault = isDanglingDefault(m)
+            const state = danglingState(m)
+            const confirming = danglingConfirm === key
+            return (
+              <div
+                key={`${key}-${idx}`}
+                style={{
+                  borderTop: '1px solid var(--fc-border, rgba(128,128,128,0.18))',
+                  paddingTop: 8,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)' }}>
+                      {m.provider ? providerDisplayName(m.provider) : t('全部提供商')}
+                    </div>
+                    <div
+                      className='fc-mono'
+                      style={{ fontSize: 12.5, fontWeight: 700, wordBreak: 'break-all', marginTop: 2 }}
+                    >
+                      {isDefault ? m.alias : `${m.alias} → ${m.target}`}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                      {isDefault ? <TonalChip>{t('默认绑定')}</TonalChip> : null}
+                      <TonalChip tone={state === 'offline' ? 'danger' : 'warning'}>
+                        {state === 'offline' ? t('目标已下线') : t('未接入')}
+                      </TonalChip>
+                    </div>
+                  </div>
+                  {!confirming ? (
+                    <button
+                      type='button'
+                      className='fc-btn is-danger is-sm is-pill'
+                      disabled={danglingBusy}
+                      aria-label={t('删除未挂载的映射')}
+                      title={t('删除未挂载的映射')}
+                      onClick={() => {
+                        setDanglingConfirm(key)
+                        setRemoveAllConfirm(false)
+                      }}
+                    >
+                      <GlyphIcon name='trash' size={14} />
+                    </button>
+                  ) : null}
+                </div>
+                {confirming ? (
+                  <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontSize: 12.5, color: 'var(--fc-danger)', fontWeight: 600, lineHeight: 1.55 }}>
+                      {t('确定删除映射「{alias} → {target}」？它指向的上游模型已不在清单里。', {
+                        alias: String(m.alias || ''),
+                        target: String(m.target || ''),
+                      })}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type='button'
+                        className='fc-btn is-sm'
+                        style={{ flex: 1 }}
+                        disabled={danglingBusy}
+                        onClick={() => setDanglingConfirm('')}
+                      >
+                        {t('取消')}
+                      </button>
+                      <button
+                        type='button'
+                        className='fc-btn is-danger is-sm'
+                        style={{ flex: 1 }}
+                        disabled={danglingBusy}
+                        onClick={() => void handleRemoveDangling(m)}
+                      >
+                        {danglingBusy ? t('删除中…') : t('确认删除')}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )
+          })}
+        </CommonCard>
+      ) : null}
+
       <SectionHeader title={`当前映射 (${filteredMappings.length})`} />
 
       {filteredMappings.length === 0 ? (
@@ -547,12 +439,11 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
                 </div>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                {m.dangling ? <TonalChip tone='warning'>目标未挂载</TonalChip> : null}
                 <button
                   type='button'
                   className='fc-btn is-danger is-sm is-pill'
                   disabled={busy}
-                  onClick={() => void handleRemove(m)}
+                  onClick={() => void requestRemove(m)}
                 >
                   <GlyphIcon name='trash' size={14} />
                 </button>
@@ -571,6 +462,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         onSelect={setTarget}
         onClose={() => setTargetPickerOpen(false)}
       />
+      {confirmDialog}
     </BottomSheet>
   )
 }
@@ -634,6 +526,7 @@ export function KeyEditorSheet({
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, string[]>>({})
   const [busy, setBusy] = useState(false)
   const [resetting, setResetting] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   useEffect(() => {
     fetchKeys()
@@ -686,6 +579,13 @@ export function KeyEditorSheet({
 
   const handleResetUsage = async () => {
     if (!item?.id || busy || resetting) return
+    const ok = await confirm({
+      title: t('清零用量？'),
+      message: t('将把这把 API Key 的累计 Token 与请求数统计清零，此操作不可恢复。'),
+      confirmLabel: t('清零用量'),
+      danger: true,
+    })
+    if (!ok) return
     setResetting(true)
     try {
       const updated = await resetKeyUsage(item.id)
@@ -1120,6 +1020,7 @@ export function KeyEditorSheet({
         resetting={resetting}
         onResetUsage={isEdit ? () => void handleResetUsage() : undefined}
       />
+      {confirmDialog}
     </BottomSheet>
   )
 }

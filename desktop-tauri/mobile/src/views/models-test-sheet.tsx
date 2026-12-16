@@ -196,7 +196,7 @@ export function ModelTestSheet({ model, onClose }: { model: ManageModel; onClose
       ? DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT
       : proto === 'images_edits'
         ? DEFAULT_MOBILE_IMAGE_EDIT_PROMPT
-        : isEmbedding ? '你好' : isRerank ? '人工智能' : isDecision ? '订单破损，请尽快退款' : '你好，请用一句话回答1+1等于几？'
+        : isEmbedding ? t('你好') : isRerank ? t('人工智能') : isDecision ? t('订单破损，请尽快退款') : t('你好，请用一句话回答1+1等于几？')
   )
 
   const [protocol, setProtocol] = useState<ProtocolType>(() => initialProtocol)
@@ -344,7 +344,7 @@ export function ModelTestSheet({ model, onClose }: { model: ManageModel; onClose
             if (outcome?.result) {
               return { ...slot, state: 'done', finishedAt: Date.now(), result: outcome.result }
             }
-            const transportError = errText(outcome?.error ?? error ?? '请求失败')
+            const transportError = errText(outcome?.error ?? error ?? t('请求失败'))
             if (isModelTestAdminRequired(outcome?.error ?? error)) setAdminRequired(true)
             return { ...slot, state: 'done', finishedAt: Date.now(), transportError }
           }))
@@ -358,11 +358,11 @@ export function ModelTestSheet({ model, onClose }: { model: ManageModel; onClose
           if (value?.result) {
             return { ...initialSlots[index], state: 'done', finishedAt, result: value.result }
           }
-          const transportError = errText(value?.error ?? '请求失败')
+          const transportError = errText(value?.error ?? t('请求失败'))
           if (isModelTestAdminRequired(value?.error)) setAdminRequired(true)
           return { ...initialSlots[index], state: 'done', finishedAt, transportError }
         }
-        const transportError = errText(outcome && !outcome.ok ? outcome.error : '请求失败')
+        const transportError = errText(outcome && !outcome.ok ? outcome.error : t('请求失败'))
         return { ...initialSlots[index], state: 'done', finishedAt, transportError }
       })
       setSlots(finalSlots)

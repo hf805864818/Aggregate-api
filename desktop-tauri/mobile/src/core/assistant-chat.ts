@@ -6,6 +6,10 @@
  * 图片生成抽屉与 node --test 单测共用。
  */
 
+import type { ToolPlan } from './assistant-tool-policy'
+
+export type { ToolPlan } from './assistant-tool-policy'
+
 export type ToolCallRecord = {
   id: string
   name: string
@@ -212,6 +216,36 @@ export function assistantFiles(value: unknown): AssistantTextFile[] {
     size: Number.isFinite(file.size) ? Number(file.size) : file.text.length,
     text: file.text,
   }))
+}
+
+/** 最近一条带文本附件的用户消息里的文件（与桌面端 ui-shared/assistant-files 同口径）。 */
+export function assistantFileContext(messages: Array<{ role?: unknown; files?: unknown }>): AssistantTextFile[] {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role !== 'user') continue
+    const files = assistantFiles(message.files)
+    if (files.length) return files
+  }
+  return []
+}
+
+/**
+ * 最近一组图片引用：用户上传的 data URL，或图片工具返回的 assistant-image:ID。
+ * 口径与桌面端 ui-shared/assistant-image-tools 的 imageContext 一致。
+ */
+export function assistantImageContext(messages: Array<{ role?: unknown; images?: unknown }>): string[] {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role === 'user' && Array.isArray(message.images)) {
+      const urls = message.images.filter((image): image is string => typeof image === 'string' && Boolean(image))
+      if (urls.length) return urls
+    }
+    if (Array.isArray(message?.images)) {
+      const assets = imageAssets(message.images)
+      if (assets.length) return assets.map(image => `assistant-image:${image.id}`)
+    }
+  }
+  return []
 }
 
 export function formatFileSize(bytes: number): string {
@@ -430,12 +464,24 @@ export type ReplayToolItem = {
   kind: 'tool'
   id: string
   call: ToolCallRecord
-  state: 'done' | 'failed' | 'cancelled'
+  state: 'done' | 'failed' | 'cancelled' | 'running' | 'confirm'
+  plan?: ToolPlan
   summary?: string
   detail: string
   error?: string
   auto?: boolean
   images: AssistantImageAsset[]
+}
+
+/** 当前回合里正在执行 / 待确认的工具卡片状态（不进 wire 消息，完成后落成 role:"tool"）。 */
+export type LiveToolState = {
+  state: ReplayToolItem['state']
+  plan?: ToolPlan
+  summary?: string
+  detail?: string
+  error?: string
+  auto?: boolean
+  images?: AssistantImageAsset[]
 }
 
 export type ReplayItem =
@@ -467,6 +513,7 @@ export function replayMessages(
   messages: ChatMessage[],
   model: string | null,
   streamingId?: string,
+  liveTools?: Record<string, LiveToolState> | Map<string, LiveToolState>,
 ): ReplayItem[] {
   const results = new Map<string, ChatMessage>()
   for (const message of messages) {
@@ -514,6 +561,22 @@ export function replayMessages(
       })
     }
     for (const call of message.toolCalls || []) {
+      const live = liveTools instanceof Map ? liveTools.get(call.id) : liveTools?.[call.id]
+      if (live) {
+        items.push({
+          kind: 'tool',
+          id: call.id || `tool-${messageIndex}-${items.length}`,
+          call,
+          state: live.state,
+          ...(live.plan ? { plan: live.plan } : {}),
+          summary: live.summary,
+          detail: live.detail || '',
+          error: live.error,
+          auto: live.auto,
+          images: live.images || [],
+        })
+        continue
+      }
       const result = results.get(call.id)
       const state = inferToolState(result)
       items.push({

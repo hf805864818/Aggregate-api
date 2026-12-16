@@ -56,6 +56,7 @@ import {
   logSummary,
 } from '../../../ui-shared/logs'
 import {
+  apiBase,
   baseLabel,
   isPackaged,
   normalizeBase,
@@ -78,6 +79,8 @@ import {
   TonalChip,
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { useConfirm } from '../ui/confirm-dialog'
+import { InsecureHttpNotice } from '../ui/security-notice'
 import {
   LOG_TIME_PRESETS,
   activeLogFilterCount,
@@ -226,6 +229,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
           onChange={e => setAddress(e.target.value)}
           placeholder='例如 192.168.1.10:3065 或 https://gw.example.com'
         />
+        <InsecureHttpNotice base={address} />
 
         <div style={{ display: 'flex', gap: 8 }}>
           {editId ? (
@@ -292,6 +296,7 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
   } | null>(null)
   const [error, setError] = useState('')
   const alive = useRef(true)
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   useEffect(() => {
     alive.current = true
@@ -385,6 +390,13 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
 
   const handleExport = async () => {
     if (busyAction) return
+    const allowed = await confirm({
+      title: t('导出运行日志？'),
+      message: t('日志可能包含账号名、API Key、请求内容等敏感信息，请勿外传或公开分享。'),
+      confirmLabel: t('导出'),
+      danger: true,
+    })
+    if (!allowed) return
     setBusyAction('export')
     try {
       const res = await downloadLogsText({
@@ -418,9 +430,13 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
     const message = active
       ? t('确定清空当前筛选出的 {count} 条日志？清空后无法恢复。', { count })
       : t('确定清空全部 {count} 条运行日志？清空后无法恢复。', { count })
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (!window.confirm(message)) return
-    }
+    const allowed = await confirm({
+      title: active ? t('清空当前筛选的日志？') : t('清空全部运行日志？'),
+      message,
+      confirmLabel: t('清空'),
+      danger: true,
+    })
+    if (!allowed) return
     setBusyAction('clear')
     try {
       await clearLogs(clearLogQuery(filters))
@@ -439,6 +455,55 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
 
   const activeCount = activeLogFilterCount(filters)
   const hasFilter = activeCount > 0
+
+  const handleCopyExport = async () => {
+    if (!exportResult) return
+    const allowed = await confirm({
+      title: t('复制全部日志？'),
+      message: t('日志可能包含账号名、API Key、请求内容等敏感信息，复制后会进入系统剪贴板，请勿外传。'),
+      confirmLabel: t('复制全部'),
+      danger: true,
+    })
+    if (!allowed) return
+    const ok = await copyText(exportResult.text)
+    store.toast(
+      ok ? t('已复制全部日志') : t('复制失败，请手动选择复制'),
+      ok ? 'success' : 'danger',
+    )
+  }
+
+  const handleShareExport = async () => {
+    if (!exportResult) return
+    const allowed = await confirm({
+      title: t('分享运行日志？'),
+      message: t('日志可能包含账号名、API Key、请求内容等敏感信息，请勿外传或公开分享。'),
+      confirmLabel: t('分享'),
+      danger: true,
+    })
+    if (!allowed) return
+    if (
+      typeof navigator === 'undefined' ||
+      typeof navigator.share !== 'function' ||
+      typeof File === 'undefined'
+    ) {
+      store.toast(t('当前设备不支持文件分享，已取消分享日志全文'), 'info')
+      return
+    }
+    const file = new File([exportResult.text], exportResult.filename, {
+      type: 'application/x-ndjson;charset=utf-8',
+    })
+    try {
+      if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) {
+        store.toast(t('当前设备不支持文件分享，已取消分享日志全文'), 'info')
+        return
+      }
+      await navigator.share({ files: [file], title: exportResult.filename })
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        store.toast(t('当前设备不支持文件分享，已取消分享日志全文'), 'info')
+      }
+    }
+  }
 
   return (
     <BottomSheet
@@ -597,21 +662,15 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
                   >
                     {exportResult.filename}
                   </div>
+                  <div style={{ fontSize: 11.5, lineHeight: 1.45, color: 'var(--fc-warning)' }}>
+                    {t('日志可能包含账号名、API Key、请求内容等敏感信息，请勿外传或公开分享。')}
+                  </div>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <button
                     type='button'
                     className='fc-btn is-tonal is-sm is-pill'
-                    onClick={() => {
-                      void copyText(exportResult.text).then(ok => {
-                        store.toast(
-                          ok
-                            ? t('已复制全部日志')
-                            : t('复制失败，请手动选择复制'),
-                          ok ? 'success' : 'danger',
-                        )
-                      })
-                    }}
+                    onClick={() => void handleCopyExport()}
                   >
                     {t('复制全部')}
                   </button>
@@ -630,11 +689,7 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
                     <button
                       type='button'
                       className='fc-btn is-tonal is-sm is-pill'
-                      onClick={() => {
-                        void navigator
-                          .share({ title: exportResult.filename, text: exportResult.text })
-                          .catch(() => {})
-                      }}
+                      onClick={() => void handleShareExport()}
                     >
                       {t('分享')}
                     </button>
@@ -756,6 +811,7 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           )
         })
       )}
+      {confirmDialog}
     </BottomSheet>
   )
 }
@@ -1244,6 +1300,7 @@ export function PasswordSheet({ onClose }: { onClose: () => void }) {
       }
     >
       <CommonCard>
+        <InsecureHttpNotice base={apiBase()} />
         <input
           type='password'
           className='fc-input'

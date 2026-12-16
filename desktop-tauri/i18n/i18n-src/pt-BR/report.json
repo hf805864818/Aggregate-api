@@ -294,5 +294,11 @@
   "跟随筛选": "Seguir filtro",
   "输出速度": "Velocidade de saída",
   "近 1 年 · 按天（每列 1 周）": "Último ano · diário (1 semana por coluna)",
-  "连续活跃": "Sequência ativa"
+  "连续活跃": "Sequência ativa",
+  "读取报表失败": "Falha ao ler o relatório",
+  "补充指标": "Métricas adicionais",
+  "缓存表现与活跃度": "Desempenho de cache e atividade",
+  "完整报表 →": "Relatório completo →",
+  "{tokens} Token · {requests} 次 · {cost}": "{tokens} Token · {requests} vezes · {cost}",
+  "{date} · {tokens} Token · {requests} 次请求": "{date} · {tokens} Token · {requests} requisições"
 }

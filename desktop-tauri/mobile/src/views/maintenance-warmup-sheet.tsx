@@ -372,8 +372,8 @@ export function MaintenanceWarmupSheet({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <span style={{ fontSize: 13, fontWeight: 700 }}>{t('预热提示词')}</span>
-                  {draft.prompt !== '你好' ? (
-                    <button type='button' className='fc-btn is-sm' onClick={() => patchDraft({ prompt: '你好' })}>
+                  {draft.prompt !== t('你好') ? (
+                    <button type='button' className='fc-btn is-sm' onClick={() => patchDraft({ prompt: t('你好') })}>
                       {t('恢复默认')}
                     </button>
                   ) : null}
@@ -381,7 +381,7 @@ export function MaintenanceWarmupSheet({
                 <input
                   className='fc-input'
                   value={draft.prompt}
-                  placeholder='你好'
+                  placeholder={t('你好')}
                   onChange={e => patchDraft({ prompt: e.target.value })}
                 />
                 {draft.scheduleMode !== 'on_reset' ? (

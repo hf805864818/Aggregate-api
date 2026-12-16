@@ -302,6 +302,7 @@
   "要改配置的话，桌面端的助手支持完整对话与工具调用。": "",
   "计划": "Plan",
   "设置模型映射 ID": "Set model mapping ID",
+  "该工具在当前版本不可用，未执行。": "This tool is unavailable in the current version and was not executed.",
   "请先上传参考图片，或先生成一张图片": "Upload a reference image or generate an image first",
   "请先填写提示词": "Enter a prompt first",
   "请先选择图片模型": "Select an image model first",
