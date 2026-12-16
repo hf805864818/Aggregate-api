@@ -53,6 +53,14 @@ import {
   setActiveServer,
   type ServerEntry,
 } from './servers'
+import {
+  computeKeyboardHeight,
+  computeScrollIntoViewDelta,
+  computeVisibleBand,
+  FOCUS_SCROLL_PADDING,
+  findScrollableAncestor,
+  isEditableTarget,
+} from './keyboard-shift'
 
 export type TabId = 'dashboard' | 'checkin' | 'scheduled' | 'accounts' | 'chat' | 'models' | 'routing' | 'keys' | 'settings'
 export type ThemeMode = 'system' | 'light' | 'dark'
@@ -1074,15 +1082,7 @@ if (typeof window !== 'undefined') {
 
   const isTextInput = (el: EventTarget | null): boolean => {
     if (!(el instanceof HTMLElement)) return false
-    if (el.isContentEditable) return true
-    if (el.tagName === 'TEXTAREA') return true
-    if (el.tagName === 'INPUT') {
-      const type = (el as HTMLInputElement).type.toLowerCase()
-      return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'file', 'color'].includes(
-        type,
-      )
-    }
-    return false
+    return isEditableTarget(el)
   }
 
   const setDockPrehide = (hide: boolean) => {
@@ -1098,14 +1098,111 @@ if (typeof window !== 'undefined') {
   // 两条来源：① visualViewport 收缩量（键盘压缩视口的 WebView）；
   // ② body 压缩量（capacitor.config.ts plugins.Keyboard.resize: 'body' 时
   //    Capacitor 只缩 body、视口不变，visualViewport 看不出键盘高度）。
+  // A2A-KEYBOARD-SCROLL-FIX：改走 keyboard-shift.ts 的 computeKeyboardHeight ——
+  // 它同样先看 visualViewport、再回落 body 压缩量，但**不再减 visualViewport.offsetTop**
+  // （WebKit 为露出输入框把可见区上移时 offsetTop > 0，减掉会把键盘高度算小）。
+  const readKeyboardHeight = () =>
+    computeKeyboardHeight({
+      layoutHeight: window.innerHeight,
+      visualHeight: window.visualViewport ? window.visualViewport.height : undefined,
+      docClientHeight: document.documentElement.clientHeight,
+      bodyClientHeight: document.body?.clientHeight ?? 0,
+    })
+
   const updateKeyboardHeight = () => {
+    const kb = readKeyboardHeight()
+    document.documentElement.style.setProperty('--fc-keyboard-height', `${kb}px`)
+    // iOS Capacitor `resize:'body'`：visualViewport 没缩（webView 视口不缩），键盘
+    // 高度来自 body 压缩量 —— body 压缩会把 #root 里的 .fc-app-shell 一起缩到
+    // 键盘上方，此时常规页面不需要再补 padding（见 flclash.css 的
+    // :not(.keyboard-body-resize) 规则）；fixed 覆盖层不受影响，仍按变量补。
     const vv = window.visualViewport
-    let kb = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0
-    if (kb <= 0) {
-      const bodyH = document.body?.clientHeight ?? 0
-      kb = Math.max(0, document.documentElement.clientHeight - bodyH)
+    const bodyResized = kb > 0 && (!vv || vv.height >= window.innerHeight - 1)
+    document.documentElement.classList.toggle('keyboard-body-resize', bodyResized)
+    return kb
+  }
+
+  // A2A-KEYBOARD-SCROLL-FIX：键盘弹起 / 聚焦输入框后，把这个输入框滚到「键盘
+  // 上沿之上的可见区」。固定定位的容器（bottom-sheet 的 .fc-sheet-backdrop、
+  // 整屏 fixed 覆盖层的 .fc-app-shell）不随 WKWebView 的原生页面滚动移动，
+  // 只能自己滚动最近的可滚动祖先（.fc-sheet-body / .fc-scroll-body / 聊天记录
+  // 列表等）。容器底部已由 CSS 按 --fc-keyboard-height 加了可滚动余量。
+  const isScrollableNode = (node: HTMLElement): boolean => {
+    if (node.scrollHeight <= node.clientHeight + 1) return false
+    const overflowY = window.getComputedStyle(node).overflowY
+    return overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay'
+  }
+
+  const ensureFocusedVisible = () => {
+    const active = document.activeElement
+    if (!(active instanceof HTMLElement) || !isTextInput(active)) return
+    const rect = active.getBoundingClientRect()
+    if (rect.width === 0 && rect.height === 0) return
+    const host = findScrollableAncestor<HTMLElement>(active.parentElement, isScrollableNode)
+    if (!host) return
+    const vv = window.visualViewport
+    // iOS resize:'body' 时 visualViewport 不缩（webView 视口不缩、只改 body 高度），
+    // 所以可见下沿要取「visualViewport 收缩后的下沿」与「layoutHeight - 键盘高度」
+    // 二者较小值；见 keyboard-shift.ts 的 computeVisibleBand。
+    const band = computeVisibleBand({
+      layoutHeight: window.innerHeight,
+      visualHeight: vv ? vv.height : undefined,
+      visualOffsetTop: vv ? vv.offsetTop : undefined,
+      keyboardHeight: readKeyboardHeight(),
+    })
+    const hostRect = host.getBoundingClientRect()
+    const delta = computeScrollIntoViewDelta({
+      elTop: rect.top,
+      elBottom: rect.bottom,
+      containerTop: hostRect.top,
+      containerBottom: hostRect.bottom,
+      viewportTop: band.top,
+      viewportBottom: band.bottom,
+      scrollTop: host.scrollTop,
+      scrollHeight: host.scrollHeight,
+      clientHeight: host.clientHeight,
+      padding: FOCUS_SCROLL_PADDING,
+    })
+    if (delta !== 0) host.scrollTop += delta
+  }
+
+  let scrollRaf = 0
+  const focusScrollTimers = new Set<ReturnType<typeof setTimeout>>()
+  const cancelFocusScroll = () => {
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf)
+      scrollRaf = 0
     }
-    document.documentElement.style.setProperty('--fc-keyboard-height', `${Math.round(kb)}px`)
+    for (const timer of focusScrollTimers) clearTimeout(timer)
+    focusScrollTimers.clear()
+  }
+  // 重新读键盘高度（写 --fc-keyboard-height）并让聚焦输入框保持可见。
+  // iOS `resize:'body'` 的 Capacitor Keyboard 是**在动画结束后才把
+  // document.body.style.height 改成 screenHeight - keyboardHeight**（见
+  // @capacitor/keyboard Keyboard.m 的 setKeyboardHeight:delay: → _updateFrame），
+  // 而且 window.resize / visualViewport.resize 都不会因此触发，所以必须按时间点
+  // 重读，不能只在 keyboardWillShow 那一刻算一次。
+  const refreshKeyboardLayout = () => {
+    if (!document.documentElement.classList.contains('keyboard-open')) return
+    updateKeyboardHeight()
+    ensureFocusedVisible()
+  }
+
+  // 键盘弹起有一段动画（iOS ~250ms）、抽屉抬升也有 transition，所以在若干
+  // 时间点各补一次，确保最终落点仍在可见区且 --fc-keyboard-height 是最新值。
+  const scheduleEnsureFocusedVisible = (delays: readonly number[] = [0, 60, 150, 320, 600]) => {
+    cancelFocusScroll()
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0
+      refreshKeyboardLayout()
+    })
+    for (const delay of delays) {
+      const timer = setTimeout(() => {
+        focusScrollTimers.delete(timer)
+        refreshKeyboardLayout()
+      }, delay)
+      focusScrollTimers.add(timer)
+    }
   }
 
   const setKeyboardOpen = (open: boolean) => {
@@ -1117,8 +1214,11 @@ if (typeof window !== 'undefined') {
     document.documentElement.classList.toggle('keyboard-open', open)
     if (open) {
       updateKeyboardHeight()
+      scheduleEnsureFocusedVisible()
     } else {
+      cancelFocusScroll()
       document.documentElement.style.setProperty('--fc-keyboard-height', '0px')
+      document.documentElement.classList.remove('keyboard-body-resize')
     }
   }
 
@@ -1142,6 +1242,7 @@ if (typeof window !== 'undefined') {
     if (isTextInput(ev.target)) {
       setDockPrehide(true)
       setKeyboardOpen(true)
+      scheduleEnsureFocusedVisible()
     }
   })
 
@@ -1161,6 +1262,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('keyboardDidShow', () => {
     nativeKeyboardOpen = true
     setKeyboardOpen(true)
+    scheduleEnsureFocusedVisible()
   })
   window.addEventListener('keyboardWillHide', () => {
     nativeKeyboardOpen = false
@@ -1183,6 +1285,9 @@ if (typeof window !== 'undefined') {
     } else if (maxViewportHeight > 0 && h >= maxViewportHeight * 0.92 && nativeKeyboardOpen) {
       nativeKeyboardOpen = false
       setKeyboardOpen(false)
+    } else if (document.documentElement.classList.contains('keyboard-open')) {
+      // 键盘高度变化（候选词条 / 回车键切换 / 键盘动画中）时要重新对齐可见区。
+      scheduleEnsureFocusedVisible([0, 80])
     }
   }
   window.addEventListener('resize', checkHeightResize)

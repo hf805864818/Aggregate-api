@@ -279,7 +279,7 @@ export function AgentConfigView({ onClose }: { onClose: () => void }) {
     ) : undefined
 
     return (
-      <div className='fc-app-shell' style={{ position: 'fixed', inset: 0, zIndex: 60, background: 'var(--fc-bg)' }}>
+      <div className='fc-app-shell fc-fixed-overlay' style={{ position: 'fixed', inset: 0, zIndex: 60, background: 'var(--fc-bg)' }}>
         <CommonScaffold
           title={t('Agent 配置')}
           badge={clients.length > 0 ? <TonalChip tone='primary'>{clients.length}</TonalChip> : undefined}
