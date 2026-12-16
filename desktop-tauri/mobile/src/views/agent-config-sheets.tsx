@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { t } from '../core/i18n'
+import { confirmNative } from '../core/agent-confirm'
 import {
   AGENT_MODEL_LIMIT,
   blankModel,
@@ -48,11 +49,6 @@ import { GlyphIcon } from '../ui/icons'
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-function confirmNative(message: string): boolean {
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') return window.confirm(message)
-  return true
 }
 
 function SelectInput<T extends string>({

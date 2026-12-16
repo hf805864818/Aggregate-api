@@ -2,11 +2,14 @@
 //
 // 跑法：
 //   node --test desktop-tauri/mobile/test/accounts-transfer.test.mjs
-// 或被测模块不 import React / 网络 / i18n，Node 24 可直接加载 .ts。
+// 被测模块不 import React / 网络（i18n 为纯函数），注册 ts-resolve-hook 后可加载 .ts。
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { register } from 'node:module'
 
-import {
+register('./ts-resolve-hook.mjs', import.meta.url)
+
+const {
   ALL_ACCOUNTS_EXPORT_FILE,
   TransferError,
   ccSwitchCreatePayload,
@@ -24,7 +27,7 @@ import {
   prepareImportFiles,
   previewImport,
   stripBom,
-} from '../src/core/accounts-transfer.ts'
+} = await import('../src/core/accounts-transfer.ts')
 
 test('parse_import_document_shapes', async t => {
   await t.test('标准导出文件（顶层 accounts + customProviders）', () => {

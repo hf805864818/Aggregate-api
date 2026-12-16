@@ -37,6 +37,7 @@ import {
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { useConfirm } from '../ui/confirm-dialog'
 
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -64,8 +65,8 @@ export function ModelsProviderSheet({
   const [showCreate, setShowCreate] = useState(focus === 'create')
   const [showAddModel, setShowAddModel] = useState(focus === 'add-model')
   const [editingId, setEditingId] = useState('')
-  const [deletingId, setDeletingId] = useState('')
   const [busy, setBusy] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   // 新建 / 编辑自定义提供商
   const [name, setName] = useState('')
@@ -155,7 +156,6 @@ export function ModelsProviderSheet({
     const cp = customById.get(item.id)
     if (!cp) return
     setEditingId(item.id)
-    setDeletingId('')
     setName(cp.name || item.label)
     setProtocol(cp.protocol || 'chat_completions')
     setBaseUrl(cp.baseUrl || '')
@@ -251,7 +251,6 @@ export function ModelsProviderSheet({
         name: cp?.name || label,
         n: removedAccounts,
       }), 'success')
-      setDeletingId('')
       setEditingId('')
       await loadAll()
       void store.refresh(true)
@@ -260,6 +259,20 @@ export function ModelsProviderSheet({
     } finally {
       setBusy(false)
     }
+  }
+
+  const requestDelete = async (item: ProviderRailItem, accountsCount: number) => {
+    const label = customById.get(item.id)?.name || item.label
+    const ok = await confirm({
+      title: t('删除自定义提供商？'),
+      message: t('将删除自定义提供商「{name}」，并同时删除其下 {n} 个账号及其凭据，此操作不可恢复。', {
+        name: label,
+        n: accountsCount,
+      }),
+      confirmLabel: t('删除'),
+      danger: true,
+    })
+    if (ok) await handleDelete(item)
   }
 
   const handleAddModel = async () => {
@@ -638,35 +651,15 @@ export function ModelsProviderSheet({
                         <GlyphIcon name='edit' size={13} />
                         <span>{t('编辑')}</span>
                       </button>
-                      {deletingId === item.id ? (
-                        <>
-                          <button
-                            type='button'
-                            className='fc-btn is-sm is-pill'
-                            disabled={busy}
-                            onClick={() => setDeletingId('')}
-                          >
-                            {t('取消')}
-                          </button>
-                          <button
-                            type='button'
-                            className='fc-btn is-danger is-sm is-pill'
-                            disabled={busy}
-                            onClick={() => void handleDelete(item)}
-                          >
-                            {busy ? t('删除中…') : t('确认删除')}
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type='button'
-                          className='fc-btn is-danger is-sm is-pill'
-                          onClick={() => setDeletingId(item.id)}
-                        >
-                          <GlyphIcon name='trash' size={13} />
-                          <span>{t('删除')}</span>
-                        </button>
-                      )}
+                      <button
+                        type='button'
+                        className='fc-btn is-danger is-sm is-pill'
+                        disabled={busy}
+                        onClick={() => void requestDelete(item, accountsCount)}
+                      >
+                        <GlyphIcon name='trash' size={13} />
+                        <span>{t('删除')}</span>
+                      </button>
                     </div>
                   )}
                 </RecordCard>
@@ -722,6 +715,7 @@ export function ModelsProviderSheet({
         }}
         onClose={() => setModelProtocolPickerOpen(false)}
       />
+      {confirmDialog}
     </BottomSheet>
   )
 }

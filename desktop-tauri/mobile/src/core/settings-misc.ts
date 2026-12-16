@@ -436,6 +436,18 @@ export function logsExportFilename(now: Date | number = Date.now()): string {
   return `agent2api-logs-${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}T${pad(date.getUTCHours())}-${pad(date.getUTCMinutes())}-${pad(date.getUTCSeconds())}-${pad(date.getUTCMilliseconds(), 3)}Z.jsonl`
 }
 
+/** 日志导出文件名净化：与备份文件名同口径，去掉路径分隔符 / 控制字符 / 保留字符。 */
+export function sanitizeLogExportFilename(raw: string, fallback: string = logsExportFilename()): string {
+  const base = String(raw || '').split(/[\\/]/).pop() || ''
+  const cleaned = base
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '_')
+    .trim()
+    .replace(/^\.+/, '')
+  if (!cleaned) return fallback
+  return cleaned.length > 180 ? cleaned.slice(cleaned.length - 180) : cleaned
+}
+
 export type LogStatsCounts = { total: number; info: number; warn: number; error: number; debug: number }
 
 export function normalizeLogStats(raw: unknown): LogStatsCounts {

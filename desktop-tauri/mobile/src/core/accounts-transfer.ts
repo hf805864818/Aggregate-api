@@ -10,8 +10,10 @@
  *     同口径合并多个 .json → POST /api/accounts/import（服务端固定 merge 语义：
  *     同提供商 + 同业务身份命中更新，未命中新增，桌面端实时登录态跳过）。
  *
- * 本文件不依赖 React / 网络 / i18n，便于 `node --test` 直接跑。
+ * 本文件不依赖 React / 网络，仅通过纯函数 `./i18n` 取文案，便于 `node --test` 直接跑。
  */
+
+import { t } from './i18n'
 
 export type JsonObject = Record<string, unknown>
 
@@ -58,7 +60,7 @@ export type TransferErrorCode =
   | 'empty-file'
 
 /**
- * 带错误码的本地错误：界面按 code 取本地化文案，纯逻辑模块不依赖 i18n。
+ * 带错误码的本地错误：界面按 code 取本地化文案，message 也走 t() 本地化。
  * message 只作日志 / 测试的可读兜底。
  */
 export class TransferError extends Error {
@@ -158,7 +160,7 @@ function parseImportText(file: ImportTextFile): ImportDocument {
     parsed = JSON.parse(stripBom(file.text))
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
-    throw new TransferError('not-json', `文件不是有效 JSON: ${detail}`, detail)
+    throw new TransferError('not-json', t('文件不是有效 JSON：{reason}', { reason: detail }), detail)
   }
   return parseImportDocument(parsed)
 }

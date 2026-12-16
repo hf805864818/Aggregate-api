@@ -15,6 +15,7 @@ import { activateProfile, createProfile, type ProfileKind } from '../core/profil
 import { openModePicker } from '../core/onboarding'
 import { store, useStore } from '../core/store'
 import { DashboardCard, SegmentedControl } from '../ui/components'
+import { InsecureHttpNotice } from '../ui/security-notice'
 import { GlyphIcon } from '../ui/icons'
 import { useReloadSoon } from '../ui/useReloadSoon'
 
@@ -437,6 +438,7 @@ export function ProfileOnboardingView() {
                   autoCapitalize='off'
                   autoCorrect='off'
                 />
+                <InsecureHttpNotice base={address} />
                 <input
                   type='password'
                   className='fc-input fc-mono'

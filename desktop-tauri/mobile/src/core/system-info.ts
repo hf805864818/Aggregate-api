@@ -172,10 +172,10 @@ export function deploymentLabel(value: string | null | undefined, t: Translate):
   return DEPLOYMENT_LABELS[key] ? t(DEPLOYMENT_LABELS[key]) : textValue(value)
 }
 
-/** 安装包形态：dmg / AppImage 在桌面端也是原样展示、不走翻译键。 */
+/** 安装包形态：dmg 走翻译键；AppImage 原样展示。 */
 export function installerLabel(value: string | null | undefined, t: Translate): string {
   const key = String(value || '')
-  if (key === 'dmg') return 'macOS 安装包（dmg）'
+  if (key === 'dmg') return t('macOS 安装包（dmg）')
   if (key === 'appimage') return 'AppImage'
   return INSTALLER_LABELS[key] ? t(INSTALLER_LABELS[key]) : textValue(value)
 }

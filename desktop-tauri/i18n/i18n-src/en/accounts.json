@@ -1572,7 +1572,7 @@
   "已保存提供商连接设置": "Provider connection settings saved",
   "已创建「{name}」并添加账号": "Created \"{name}\" and added an account",
   "已存在同名分组「{name}」": "A group named \"{name}\" already exists",
-  "已开启无需鉴权，可留空": "No-auth is enabled; leave blank",
+  "已开启无需鉴权，可留空": "No authentication required is enabled; leave blank",
   "已恢复默认规则": "Default rules restored",
   "已更新转发行为": "Forwarding behavior updated",
   "已添加到「{name}」": "Added to \"{name}\"",
@@ -1610,7 +1610,7 @@
   "蓝色": "Blue",
   "覆盖该账号的转发速度与切号默认档位（Fast 约 2×、Ultrafast 约 6× 消耗）。": "Overrides this account's forwarding speed and switch-account default tier (Fast ~2×, Ultrafast ~6× consumption).",
   "该提供商未申报余额查询能力，可仅填写查询设置。": "This provider has not declared balance-query support; only query settings can be set.",
-  "请填写 API Key，或开启「该上游无需鉴权」": "Enter an API Key or enable \"This upstream requires no authentication\"",
+  "请填写 API Key，或开启「该上游无需鉴权」": "Enter an API Key, or enable \"No authentication required for this upstream\"",
   "请输入分组名称": "Enter a group name",
   "读取代理列表失败": "Failed to load proxy list",
   "账号备注名称（选填）": "Account note name (optional)",
@@ -1766,5 +1766,10 @@
   "预热启动失败": "Failed to start warmup",
   "预热状态": "Warmup status",
   "预热记录": "Warmup record",
-  "额度与积分明细 · {name}": "Quota & credit details · {name}"
+  "额度与积分明细 · {name}": "Quota & credit details · {name}",
+  "查询余额失败": "Balance query failed",
+  "已更新账号出站代理": "Account outbound proxy updated",
+  "其他订阅": "Other subscription",
+  "{label}：{value} {unit}": "{label}: {value} {unit}",
+  "阈值必须是非负数字": "The threshold must be a non-negative number"
 }

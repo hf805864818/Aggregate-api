@@ -22,6 +22,37 @@ function isAbortError(error: unknown): boolean {
   )
 }
 
+export const MAX_IMPORT_FILES = 20
+export const MAX_IMPORT_FILE_BYTES = 8 * 1024 * 1024
+export const MAX_IMPORT_ACCOUNTS = 5000
+
+export type ImportSelectionLimitError =
+  | { code: 'too_many_files'; max: number }
+  | { code: 'file_too_large'; name: string; maxBytes: number }
+
+/** 读文件前用 File.size / 文件数拦截，避免大文件或多文件把 WebView 读爆。 */
+export function importSelectionLimitError(
+  files: ReadonlyArray<{ name?: string; size: number }>,
+): ImportSelectionLimitError | null {
+  if (files.length > MAX_IMPORT_FILES) {
+    return { code: 'too_many_files', max: MAX_IMPORT_FILES }
+  }
+  for (const file of files) {
+    if (Number(file.size) > MAX_IMPORT_FILE_BYTES) {
+      return {
+        code: 'file_too_large',
+        name: String(file.name || ''),
+        maxBytes: MAX_IMPORT_FILE_BYTES,
+      }
+    }
+  }
+  return null
+}
+
+export function importAccountLimitExceeded(count: number): boolean {
+  return Number.isFinite(count) && count > MAX_IMPORT_ACCOUNTS
+}
+
 /** 选中的文件读成文本：优先 File.text()，老 WebView 回退 FileReader。 */
 export async function readPickedFileText(file: File): Promise<string> {
   if (typeof file.text === 'function') return file.text()

@@ -44,6 +44,7 @@ import {
   TonalChip,
 } from '../ui/components'
 import { CloudSyncSheet } from './CloudSyncSheet'
+import { InsecureHttpNotice } from '../ui/security-notice'
 
 /**
  * 手机端「设置 → 数据」总面板（G-22 + S-12）。
@@ -1509,6 +1510,7 @@ export function DataSettingsSheet({ onClose }: { onClose: () => void }) {
         }
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <InsecureHttpNotice base={server?.base || ''} />
           <div
             style={{
               background: 'var(--fc-primary-soft)',
@@ -1706,6 +1708,7 @@ export function DataSettingsSheet({ onClose }: { onClose: () => void }) {
                 name: serverLabel,
               })}
             </DangerNote>
+            <InsecureHttpNotice base={server?.base || ''} />
             <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <span style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
                 {t('备份文件')}

@@ -2,7 +2,7 @@
  * 手机端助手图片的浏览器侧辅助：File → data URL、按需降采样、下载生成图。
  * 纯计算（尺寸 / 阈值判定）在 assistant-chat.ts；这里只包 DOM API。
  */
-import { imageScaleDimensions, shouldReencodeImage } from './assistant-chat'
+import { MAX_IMAGE_BYTES, imageScaleDimensions, shouldReencodeImage } from './assistant-chat'
 
 export function readAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -24,6 +24,9 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 
 /** 与桌面端 assistant-images.ts 同口径：GIF 不重编码，其余长边 ≤1600 / data URL ≤1.2M 字符。 */
 export async function prepareImage(file: File): Promise<string> {
+  if (Number(file.size) > MAX_IMAGE_BYTES) {
+    throw new Error(`图片超过 ${MAX_IMAGE_BYTES / 1024 / 1024} MB 上限`)
+  }
   const raw = await readAsDataUrl(file)
   if (file.type === 'image/gif') return raw
   const image = await loadImage(raw)

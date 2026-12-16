@@ -15,6 +15,7 @@ import {
   streamAssistantChat,
   summarizeAssistantSession,
   type AssistantConfig,
+  type AssistantImageAsset,
   type AssistantImageRequest,
   type AssistantSessionSummary,
   type AssistantTextFile,
@@ -22,12 +23,15 @@ import {
   type GatewayKey,
   type ManageModel,
   type ToolCallRecord,
+  type ToolOutcome,
 } from '../core/api'
 import {
   MAX_IMAGES,
   MAX_IMAGE_BYTES,
   MAX_TEXT_FILES,
   MAX_TEXT_FILE_BYTES,
+  assistantFileContext,
+  assistantImageContext,
   assistantTitle,
   filterSessions,
   formatFileSize,
@@ -35,8 +39,19 @@ import {
   normalizeTextFileContent,
   planAttachmentBatch,
   replayMessages,
+  type LiveToolState,
   type SkippedAttachment,
+  type ToolPlan,
 } from '../core/assistant-chat'
+import { classifyToolCall, parseToolArguments } from '../core/assistant-tool-policy'
+import {
+  MOBILE_EXECUTABLE_TOOL_IDS,
+  errorText,
+  mobileToolById as runtimeToolById,
+  mobileToolDefinitions,
+  toolPlanFor,
+  type MobileToolContext,
+} from '../core/assistant-tools'
 import { prepareImage } from '../core/assistant-media'
 import { copyText, formatRelativeTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
@@ -63,6 +78,8 @@ const QUICK_PROMPTS = [
   '帮我写一段简洁的 TypeScript 防抖工具代码',
   '总结一下如何在不同大模型之间设计高可用故障转移',
 ]
+
+const MAX_TOOL_ROUNDS = 12
 
 function skippedToast(item: SkippedAttachment): void {
   switch (item.reason) {
@@ -98,6 +115,8 @@ export function ChatView() {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
+  const [liveTools, setLiveTools] = useState<Record<string, LiveToolState>>({})
+  const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null)
 
   const [pendingImages, setPendingImages] = useState<string[]>([])
   const [pendingFiles, setPendingFiles] = useState<AssistantTextFile[]>([])
@@ -111,6 +130,7 @@ export function ChatView() {
   const [modelSearch, setModelSearch] = useState('')
 
   const abortRef = useRef<AbortController | null>(null)
+  const pendingConfirmRef = useRef<{ callId: string; resolve: (run: boolean) => void } | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -156,11 +176,10 @@ export function ChatView() {
 
   const activeKeyObj = keys.find(k => k.id === selectedKeyId) || keys[0]
 
-  const lastMessage = messages[messages.length - 1]
-  const streamingId = streaming && lastMessage?.role === 'assistant' ? lastMessage.id : undefined
+  const streamingId = streamingMessageId || undefined
   const replayItems = useMemo(
-    () => replayMessages(messages, selectedModel || null, streamingId),
-    [messages, selectedModel, streamingId],
+    () => replayMessages(messages, selectedModel || null, streamingId, liveTools),
+    [messages, selectedModel, streamingId, liveTools],
   )
 
   const filteredModels = models.filter(m => {
@@ -176,9 +195,20 @@ export function ChatView() {
     [historyList, historySearch],
   )
 
-  const startNewChat = () => {
+  const stopActiveTurn = () => {
     abortRef.current?.abort()
+    if (pendingConfirmRef.current) {
+      const pending = pendingConfirmRef.current
+      pendingConfirmRef.current = null
+      pending.resolve(false)
+    }
     setStreaming(false)
+    setStreamingMessageId(null)
+    setLiveTools({})
+  }
+
+  const startNewChat = () => {
+    stopActiveTurn()
     setSessionId(`chat_${Date.now().toString(36)}`)
     setSessionTitle(t('新对话'))
     setMessages([])
@@ -224,6 +254,7 @@ export function ChatView() {
   }
 
   const loadHistorySession = async (id: string) => {
+    stopActiveTurn()
     try {
       const detail = await getAssistantSession(id)
       setSessionId(detail.id)
@@ -313,6 +344,22 @@ export function ChatView() {
     }
   }
 
+  const resolveToolConfirm = (callId: string, run: boolean) => {
+    const pending = pendingConfirmRef.current
+    if (!pending || pending.callId !== callId) return
+    pendingConfirmRef.current = null
+    pending.resolve(run)
+  }
+
+  const stopStreaming = () => {
+    abortRef.current?.abort()
+    const pending = pendingConfirmRef.current
+    if (pending) {
+      pendingConfirmRef.current = null
+      pending.resolve(false)
+    }
+  }
+
   const handleSend = async (promptText?: string) => {
     const text = (promptText ?? input).trim()
     const images = [...pendingImages]
@@ -328,22 +375,12 @@ export function ChatView() {
       ...(files.length ? { files } : {}),
       createdAt: now,
     }
-    const assistantMsgId = `a_${now + 1}`
-    const assistantPlaceholder: ChatMessage = {
-      id: assistantMsgId,
-      role: 'assistant',
-      content: '',
-      reasoning: '',
-      model: selectedModel || undefined,
-      createdAt: Date.now(),
-    }
 
     const nextHistory = [...messages, userMsg]
     const isFirst = messages.length === 0
     const nextTitle = isFirst
       ? (assistantTitle([userMsg]) || t('新对话')).slice(0, 40)
       : sessionTitle
-    setMessages([...nextHistory, assistantPlaceholder])
     if (!promptText) setInput('')
     setPendingImages([])
     setPendingFiles([])
@@ -352,58 +389,301 @@ export function ChatView() {
     const controller = new AbortController()
     abortRef.current = controller
     setStreaming(true)
+    setStreamingMessageId(null)
+    setLiveTools({})
 
-    let accContent = ''
-    let accReasoning = ''
-    let calls: ToolCallRecord[] = []
+    const configSnapshot = config
+    const tools = mobileToolDefinitions(configSnapshot?.tools)
+    const apiKey = activeKeyObj?.key || ''
+    let wire: ChatMessage[] = nextHistory
+    let persistWarned = false
+
+    const persist = async (list: ChatMessage[]) => {
+      try {
+        await saveAssistantSession(
+          sessionId,
+          list,
+          selectedModel || null,
+          nextTitle,
+          configSnapshot?.reasoning ?? null,
+        )
+      } catch (err) {
+        if (persistWarned) return
+        persistWarned = true
+        store.toast(
+          t('这条会话没能存进历史：{message}', { message: err instanceof Error ? err.message : String(err) }),
+          'danger',
+        )
+      }
+    }
+
+    const updateLive = (callId: string, state: LiveToolState | null) => {
+      setLiveTools(prev => {
+        if (!state) {
+          if (!(callId in prev)) return prev
+          const next = { ...prev }
+          delete next[callId]
+          return next
+        }
+        return { ...prev, [callId]: state }
+      })
+    }
 
     try {
-      await streamAssistantChat({
-        apiKey: activeKeyObj?.key || '',
-        messages: nextHistory,
-        model: selectedModel || null,
-        reasoning: config?.reasoning || null,
-        signal: controller.signal,
-        onEvent: event => {
-          if (event.type === 'delta') {
-            if (event.content) accContent += event.content
-            if (event.reasoning) accReasoning += event.reasoning
-            setMessages(prev =>
-              prev.map(m =>
-                m.id === assistantMsgId
-                  ? { ...m, content: accContent, reasoning: accReasoning }
-                  : m,
-              ),
-            )
-          } else if (event.type === 'toolCalls') {
-            calls = event.calls
+      setMessages(wire)
+      let round = 0
+      while (!controller.signal.aborted) {
+        if (round >= MAX_TOOL_ROUNDS) {
+          const notice: ChatMessage = {
+            id: `notice_${Date.now().toString(36)}`,
+            role: 'assistant',
+            content: t('这一轮来回已达 {n} 次上限，我先停下等你指示（可以换个说法，或拆成几步让我做）。', { n: MAX_TOOL_ROUNDS }),
+            model: selectedModel || undefined,
+            createdAt: Date.now(),
           }
-        },
-      })
-
-      const finalMessages: ChatMessage[] = [
-        ...nextHistory,
-        {
-          id: assistantMsgId,
+          wire = [...wire, notice]
+          setMessages(wire)
+          await persist(wire)
+          break
+        }
+        round += 1
+        const assistantId = `a_${Date.now().toString(36)}_${round}`
+        const assistantPlaceholder: ChatMessage = {
+          id: assistantId,
           role: 'assistant',
-          content: accContent || t('已完成响应'),
+          content: '',
+          reasoning: '',
+          model: selectedModel || undefined,
+          createdAt: Date.now(),
+        }
+        setStreamingMessageId(assistantId)
+        setMessages([...wire, assistantPlaceholder])
+
+        let accContent = ''
+        let accReasoning = ''
+        let calls: ToolCallRecord[] = []
+        try {
+          await streamAssistantChat({
+            apiKey,
+            messages: wire,
+            model: selectedModel || null,
+            reasoning: configSnapshot?.reasoning || null,
+            tools,
+            signal: controller.signal,
+            onEvent: event => {
+              if (event.type === 'delta') {
+                if (event.content) accContent += event.content
+                if (event.reasoning) accReasoning += event.reasoning
+                setMessages(prev =>
+                  prev.map(m =>
+                    m.id === assistantId
+                      ? { ...m, content: accContent, reasoning: accReasoning }
+                      : m,
+                  ),
+                )
+              } else if (event.type === 'toolCalls') {
+                calls = event.calls
+              }
+            },
+          })
+        } catch (err) {
+          if (controller.signal.aborted) break
+          const errMsg = err instanceof Error ? err.message : t('请求失败')
+          setStreamingMessageId(null)
+          const failedText = accContent ? `${accContent}\n\n[${errMsg}]` : `${t('请求失败')}：${errMsg}`
+          const failedMessage: ChatMessage = {
+            id: assistantId,
+            role: 'assistant',
+            content: failedText,
+            ...(accReasoning ? { reasoning: accReasoning } : {}),
+            model: selectedModel || undefined,
+            createdAt: Date.now(),
+          }
+          wire = [...wire, failedMessage]
+          setMessages(wire)
+          break
+        }
+        setStreamingMessageId(null)
+
+        const assistantMsg: ChatMessage = {
+          id: assistantId,
+          role: 'assistant',
+          content: accContent || (calls.length ? '' : t('已完成响应')),
           reasoning: accReasoning || undefined,
           model: selectedModel || undefined,
           ...(calls.length ? { toolCalls: calls } : {}),
           createdAt: Date.now(),
-        },
-      ]
-      setMessages(finalMessages)
-      try {
-        await saveAssistantSession(
-          sessionId,
-          finalMessages,
-          selectedModel || null,
-          nextTitle,
-          config?.reasoning ?? null,
-        )
-        if (activeKeyObj?.key) {
-          void summarizeAssistantSession(sessionId, activeKeyObj.key)
+        }
+        wire = [...wire, assistantMsg]
+        if (calls.length) {
+          setLiveTools(prev => {
+            const next = { ...prev }
+            for (const call of calls) next[call.id] = { state: 'running' }
+            return next
+          })
+        }
+        setMessages(wire)
+        await persist(wire)
+        if (!calls.length) break
+
+        type CollectedTool = {
+          call: ToolCallRecord
+          content: string
+          outcome?: ToolOutcome
+          images?: AssistantImageAsset[]
+        }
+        const collected: CollectedTool[] = []
+        let stopped = false
+
+        for (const call of calls) {
+          if (controller.signal.aborted || stopped) {
+            updateLive(call.id, { state: 'cancelled' })
+            collected.push({
+              call,
+              content: '用户已停止，未执行这次操作。',
+              outcome: { state: 'cancelled' },
+            })
+            continue
+          }
+
+          const tool = runtimeToolById(call.name)
+          const args = parseToolArguments(call.arguments)
+          const decision = classifyToolCall({
+            tool: tool ? { id: tool.id, kind: tool.kind } : null,
+            enabled: configSnapshot?.tools,
+            executable: MOBILE_EXECUTABLE_TOOL_IDS,
+            mode: configSnapshot?.mode,
+            args,
+          })
+
+          if (decision.action === 'fail') {
+            const meta = mobileToolById(call.name)
+            const label = meta ? t(meta.label) : (tool?.label || call.name)
+            let error: string
+            let content: string
+            if (decision.code === 'unknown') {
+              error = t('未知工具「{name}」：它在设置里可能刚被取消勾选，或这一版助手还不认识它。', { name: call.name })
+              content = `未知工具 ${call.name}，未执行。`
+            } else if (decision.code === 'not_executable') {
+              error = t('该工具在当前版本不可用，未执行。')
+              content = error
+            } else {
+              error = t('工具「{name}」未获授权，未执行。', { name: label })
+              content = error
+            }
+            updateLive(call.id, { state: 'failed', detail: '', error })
+            collected.push({ call, content, outcome: { state: 'failed', error } })
+            continue
+          }
+
+          if (!tool) {
+            const error = t('未知工具「{name}」：它在设置里可能刚被取消勾选，或这一版助手还不认识它。', { name: call.name })
+            updateLive(call.id, { state: 'failed', detail: '', error })
+            collected.push({ call, content: `未知工具 ${call.name}，未执行。`, outcome: { state: 'failed', error } })
+            continue
+          }
+
+          if (decision.action === 'confirm') {
+            const plan = toolPlanFor(tool, args)
+            updateLive(call.id, { state: 'confirm', plan })
+            const run = await new Promise<boolean>(resolve => {
+              pendingConfirmRef.current = { callId: call.id, resolve }
+            })
+            if (controller.signal.aborted) {
+              updateLive(call.id, { state: 'cancelled' })
+              collected.push({
+                call,
+                content: '用户已停止，未执行这次操作。',
+                outcome: { state: 'cancelled' },
+              })
+              stopped = true
+              continue
+            }
+            if (!run) {
+              updateLive(call.id, { state: 'cancelled' })
+              collected.push({
+                call,
+                content: '用户取消了这次操作，没有做任何改动。',
+                outcome: { state: 'cancelled' },
+              })
+              continue
+            }
+          }
+
+          const auto = decision.action === 'run' ? decision.auto : false
+          updateLive(call.id, { state: 'running', ...(auto ? { auto: true } : {}) })
+          try {
+            const contextMessages = [
+              ...wire,
+              ...collected
+                .filter(item => item.images?.length)
+                .map(item => ({ role: 'tool', images: item.images })),
+            ]
+            const context: MobileToolContext = {
+              session: sessionId,
+              images: assistantImageContext(contextMessages),
+              files: assistantFileContext(wire),
+              confirmed: true,
+              apiKey: apiKey || undefined,
+              apiKeyName: activeKeyObj?.name,
+              signal: controller.signal,
+            }
+            const result = await tool.run(args, context)
+            updateLive(call.id, {
+              state: 'done',
+              summary: result.summary,
+              detail: result.text,
+              ...(result.images?.length ? { images: result.images } : {}),
+              ...(auto ? { auto: true } : {}),
+            })
+            collected.push({
+              call,
+              content: result.text,
+              ...(result.images?.length ? { images: result.images } : {}),
+              outcome: { state: 'done', summary: result.summary, ...(auto ? { auto: true } : {}) },
+            })
+          } catch (err) {
+            if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+              updateLive(call.id, { state: 'cancelled' })
+              collected.push({
+                call,
+                content: '用户已停止，未继续执行这次操作。',
+                outcome: { state: 'cancelled' },
+              })
+              stopped = true
+              continue
+            }
+            const message = errorText(err)
+            updateLive(call.id, { state: 'failed', error: message, ...(auto ? { auto: true } : {}) })
+            collected.push({
+              call,
+              content: t('工具执行失败：{message}', { message }),
+              outcome: { state: 'failed', error: message },
+            })
+          }
+        }
+
+        const stamp = Date.now()
+        const toolMessages: ChatMessage[] = collected.map((item, index) => ({
+          id: `t_${stamp.toString(36)}_${round}_${index}`,
+          role: 'tool',
+          toolCallId: item.call.id,
+          content: item.content,
+          ...(item.images?.length ? { images: item.images } : {}),
+          ...(item.outcome ? { outcome: item.outcome } : {}),
+          createdAt: stamp,
+        }))
+        wire = [...wire, ...toolMessages]
+        setMessages(wire)
+        setLiveTools({})
+        await persist(wire)
+        if (stopped || controller.signal.aborted) break
+      }
+
+      if (!controller.signal.aborted) {
+        await persist(wire)
+        if (apiKey && wire.some(message => message.role === 'assistant' && message.content)) {
+          void summarizeAssistantSession(sessionId, apiKey)
             .then(summary => {
               if (!summary?.title) return
               setSessionTitle(summary.title)
@@ -419,30 +699,19 @@ export function ChatView() {
               )
             })
         }
-      } catch (err) {
-        store.toast(
-          t('这条会话没能存进历史：{message}', { message: err instanceof Error ? err.message : String(err) }),
-          'danger',
-        )
       }
-    } catch (err) {
-      if (controller.signal.aborted) return
-      const errMsg = err instanceof Error ? err.message : t('请求失败')
-      setMessages(prev =>
-        prev.map(m =>
-          m.id === assistantMsgId
-            ? { ...m, content: accContent ? `${accContent}\n\n[${errMsg}]` : `${t('请求失败')}：${errMsg}` }
-            : m,
-        ),
-      )
     } finally {
+      if (pendingConfirmRef.current) pendingConfirmRef.current = null
       setStreaming(false)
+      setStreamingMessageId(null)
+      setLiveTools({})
       abortRef.current = null
     }
   }
 
   const handleFork = async (messageId: string) => {
     if (streaming) return
+    stopActiveTurn()
     try {
       await saveAssistantSession(
         sessionId,
@@ -531,7 +800,7 @@ export function ChatView() {
         id: `t_${Date.now()}`,
         role: 'tool',
         toolCallId: callId,
-        content: `工具执行失败：${message}`,
+        content: t('工具执行失败：{message}', { message }),
         outcome: { state: 'failed', error: message },
         createdAt: Date.now(),
       }
@@ -582,7 +851,7 @@ export function ChatView() {
         id: `t_${Date.now() + 2}`,
         role: 'tool',
         toolCallId: callId,
-        content: `工具执行失败：${message}`,
+        content: t('工具执行失败：{message}', { message }),
         outcome: { state: 'failed', error: message },
         createdAt: Date.now(),
       }
@@ -815,7 +1084,11 @@ export function ChatView() {
             if (item.kind === 'tool') {
               return (
                 <div key={`tool-${item.id}`} style={{ display: 'flex', justifyContent: 'flex-start' }}>
-                  <AssistantToolCard item={item} />
+                  <AssistantToolCard
+                    item={item}
+                    onConfirm={run => resolveToolConfirm(item.call.id, run)}
+                    confirmDisabled={false}
+                  />
                 </div>
               )
             }
@@ -1084,7 +1357,7 @@ export function ChatView() {
             <button
               type='button'
               onPointerDown={e => e.preventDefault()}
-              onClick={() => abortRef.current?.abort()}
+              onClick={stopStreaming}
               style={{
                 width: 38,
                 height: 38,

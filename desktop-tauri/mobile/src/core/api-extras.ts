@@ -7,6 +7,7 @@ import {
   resolveUrl,
 } from './client'
 import { markNetworkFailure, markNetworkSuccess } from './network'
+import { t } from './i18n'
 import { serverIdentity } from './servers'
 import {
   AssistantStreamAccumulator,
@@ -87,7 +88,7 @@ export async function getAssistantSession(id: string): Promise<AssistantSessionD
     `/api/assistant/sessions/${encodeURIComponent(id)}`,
   )
   const session = data?.session
-  if (!session) throw new Error('会话响应不完整')
+  if (!session) throw new Error(t('会话响应不完整'))
   return { ...session, messages: parseAssistantMessages(session.messages) }
 }
 
@@ -135,7 +136,7 @@ export async function summarizeAssistantSession(
     `/api/assistant/sessions/${encodeURIComponent(id)}/title`,
     { method: 'POST', apiKey },
   )
-  if (!data?.session) throw new Error('会话响应不完整')
+  if (!data?.session) throw new Error(t('会话响应不完整'))
   return data.session
 }
 
@@ -146,11 +147,11 @@ export async function forkAssistantSession(id: string, messageId: string): Promi
     { method: 'POST', body: { id: newId, messageId } },
   )
   const session = data?.session
-  if (!session) throw new Error('会话响应不完整')
+  if (!session) throw new Error(t('会话响应不完整'))
   return { ...session, messages: parseAssistantMessages(session.messages) }
 }
 
-const INCOMPLETE_RESPONSE = '模型响应未完整结束，请重试；未执行其中的工具调用。'
+const INCOMPLETE_RESPONSE = () => t('模型响应未完整结束，请重试；未执行其中的工具调用。')
 
 export async function streamAssistantChat(options: {
   apiKey: string
@@ -234,7 +235,7 @@ export async function streamAssistantChat(options: {
 
   if (response.headers.get('content-type')?.includes('application/json')) {
     const chunk = await response.json().catch(() => null)
-    emit(acc.ingestCompletion(chunk, INCOMPLETE_RESPONSE))
+    emit(acc.ingestCompletion(chunk, INCOMPLETE_RESPONSE()))
     return
   }
 
@@ -252,9 +253,9 @@ export async function streamAssistantChat(options: {
     try {
       chunk = JSON.parse(data)
     } catch {
-      throw new Error(INCOMPLETE_RESPONSE)
+      throw new Error(INCOMPLETE_RESPONSE())
     }
-    emit(acc.ingestChunk(chunk, INCOMPLETE_RESPONSE))
+    emit(acc.ingestChunk(chunk, INCOMPLETE_RESPONSE()))
   }
   try {
     while (!doneSeen) {
@@ -274,7 +275,7 @@ export async function streamAssistantChat(options: {
     await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
-  emit(acc.complete(INCOMPLETE_RESPONSE))
+  emit(acc.complete(INCOMPLETE_RESPONSE()))
 }
 
 /* ─── 助手图片生成 / 编辑 ────────────────────────────────── */
@@ -310,7 +311,7 @@ async function callAssistantImages(
     apiKey: options.apiKey,
   })
   const assets = imageAssets(response?.data)
-  if (!assets.length) throw new Error('图片工具没有返回可显示的图片')
+  if (!assets.length) throw new Error(t('图片工具没有返回可显示的图片'))
   return assets
 }
 

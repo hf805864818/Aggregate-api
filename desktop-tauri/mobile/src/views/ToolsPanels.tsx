@@ -57,6 +57,9 @@ import {
 } from '../core/tools-api'
 import { BottomSheet, CommonSwitch, EmptyBlock, TonalChip } from '../ui/components'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
+import { AdminLockCard } from '../ui/admin-lock'
+import { useConfirm } from '../ui/confirm-dialog'
+import { useCanWrite } from '../ui/useCanWrite'
 import { CodeChip, ErrorBox, Field, FieldBlock, NoticeBox, ToolCard } from './ToolsUi'
 
 function messageOf(error: unknown): string {
@@ -90,6 +93,10 @@ export function WebSearchPanel() {
   const [busyProvider, setBusyProvider] = useState('')
   const [editing, setEditing] = useState<SearchProviderRow | null>(null)
   const [picker, setPicker] = useState<'fetch' | 'policy' | null>(null)
+  const [denied, setDenied] = useState(false)
+  const canWrite = useCanWrite()
+  const editable = canWrite && !denied
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -105,8 +112,14 @@ export function WebSearchPanel() {
         long_query_policy: saved?.long_query_policy || 'truncate',
       })
       setMaxGlobalDraft(String(saved?.max_global_sources ?? 200))
+      setDenied(false)
     } catch (failure) {
-      setError(isDenied(failure) ? t('这些设置需要管理员会话或管理员 Key') : messageOf(failure))
+      if (isDenied(failure)) {
+        setDenied(true)
+        setError('')
+      } else {
+        setError(messageOf(failure))
+      }
     } finally {
       if (!silent) setLoading(false)
     }
@@ -117,6 +130,7 @@ export function WebSearchPanel() {
   }, [load])
 
   const saveProviders = async () => {
+    if (!editable) return
     const checked = validateProviderSelection(selection, maxGlobalDraft)
     if (!checked.ok) {
       setError(checked.error)
@@ -138,6 +152,7 @@ export function WebSearchPanel() {
   }
 
   const toggleProvider = async (provider: SearchProviderRow, enabled: boolean) => {
+    if (!editable) return
     setBusyProvider(provider.provider)
     setError('')
     try {
@@ -151,6 +166,7 @@ export function WebSearchPanel() {
   }
 
   const testProviderRow = async (provider: SearchProviderRow) => {
+    if (!editable) return
     setTesting(provider.provider)
     setError('')
     setNotice('')
@@ -174,12 +190,16 @@ export function WebSearchPanel() {
   }
 
   const clearKey = async (provider: SearchProviderRow) => {
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      const ok = window.confirm(
-        t('确定清除提供商 {name} 的全部 API Key？清除后该提供商将不可用，直到重新保存新密钥。', { name: provider.display_name }),
-      )
-      if (!ok) return
-    }
+    if (!editable) return
+    const ok = await confirm({
+      title: t('清除提供商密钥？'),
+      message: t('确定清除提供商 {name} 的全部 API Key？清除后该提供商将不可用，直到重新保存新密钥。', {
+        name: provider.display_name,
+      }),
+      confirmLabel: t('清除密钥'),
+      danger: true,
+    })
+    if (!ok) return
     setBusyProvider(provider.provider)
     setError('')
     setNotice('')
@@ -201,6 +221,13 @@ export function WebSearchPanel() {
       </ToolCard>
     )
   }
+  if (denied) {
+    return (
+      <ToolCard title={t('上游提供商配置')}>
+        <AdminLockCard onLogin={() => store.openAuth()} />
+      </ToolCard>
+    )
+  }
 
   const selected = new Set(selection.search_providers)
   const readySelected = providers.filter(provider => selected.has(provider.provider) && providerReady(provider))
@@ -219,6 +246,7 @@ export function WebSearchPanel() {
 
   return (
     <>
+      {editable ? null : <AdminLockCard onLogin={() => store.openAuth()} />}
       <ToolCard title={t('上游提供商配置')}>
         <div style={{ fontSize: 12, color: 'var(--fc-text-tertiary)', lineHeight: 1.55 }}>
           {t('配置搜索与抓取所使用的上游提供商。调用方不再传递 provider，运行时始终使用这里保存的设置。')}
@@ -236,6 +264,7 @@ export function WebSearchPanel() {
                   key={provider.provider}
                   type='button'
                   className={`fc-btn is-sm is-pill ${active ? 'is-primary' : 'is-tonal'}`}
+                  disabled={!editable}
                   onClick={() =>
                     setSelection(current => ({
                       ...current,
@@ -256,6 +285,7 @@ export function WebSearchPanel() {
           <PickerTrigger
             valueLabel={fetchLabel}
             placeholder={t('请选择提供商')}
+            disabled={!editable}
             onClick={() => setPicker('fetch')}
             ariaLabel={t('批量网页抓取提供商')}
           />
@@ -268,6 +298,7 @@ export function WebSearchPanel() {
             min={20}
             max={1000}
             value={maxGlobalDraft}
+            disabled={!editable}
             onChange={event => setMaxGlobalDraft(event.currentTarget.value)}
           />
         </Field>
@@ -275,13 +306,14 @@ export function WebSearchPanel() {
         <FieldBlock label={t('搜索词超长处理')} hint={t('超出提供商字数限制（如 Kiro 200 字、Tavily 400 字、Firecrawl 500 字）时的策略。')}>
           <PickerTrigger
             valueLabel={LONG_QUERY_POLICY_LABEL[policy]}
+            disabled={!editable}
             onClick={() => setPicker('policy')}
             ariaLabel={t('搜索词超长处理')}
           />
         </FieldBlock>
 
         <div>
-          <button type='button' className='fc-btn is-primary' disabled={saving} onClick={() => void saveProviders()}>
+          <button type='button' className='fc-btn is-primary' disabled={saving || !editable} onClick={() => void saveProviders()}>
             {saving ? t('保存中…') : t('保存能力配置')}
           </button>
         </div>
@@ -314,7 +346,7 @@ export function WebSearchPanel() {
                 </TonalChip>
                 <CommonSwitch
                   checked={provider.enabled}
-                  disabled={busyProvider === provider.provider || (provider.available === false && !provider.enabled)}
+                  disabled={!editable || busyProvider === provider.provider || (provider.available === false && !provider.enabled)}
                   onChange={next => void toggleProvider(provider, next)}
                 />
               </span>
@@ -362,13 +394,13 @@ export function WebSearchPanel() {
               </span>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              <button type='button' className='fc-btn is-tonal is-sm is-pill' onClick={() => setEditing(provider)}>
+              <button type='button' className='fc-btn is-tonal is-sm is-pill' disabled={!editable} onClick={() => setEditing(provider)}>
                 {t('编辑')}
               </button>
               <button
                 type='button'
                 className='fc-btn is-tonal is-sm is-pill'
-                disabled={!provider.configured || testing === provider.provider}
+                disabled={!editable || !provider.configured || testing === provider.provider}
                 onClick={() => void testProviderRow(provider)}
               >
                 {testing === provider.provider ? t('测试中…') : t('测试连接')}
@@ -377,7 +409,7 @@ export function WebSearchPanel() {
                 <button
                   type='button'
                   className='fc-btn is-danger is-sm is-pill'
-                  disabled={!provider.configured || busyProvider === provider.provider}
+                  disabled={!editable || !provider.configured || busyProvider === provider.provider}
                   onClick={() => void clearKey(provider)}
                 >
                   {t('清除密钥')}
@@ -421,6 +453,7 @@ export function WebSearchPanel() {
           }}
         />
       ) : null}
+      {confirmDialog}
     </>
   )
 }
@@ -651,6 +684,10 @@ export function VisionPanel() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [picker, setPicker] = useState<'provider' | 'model' | 'reasoning' | 'key' | null>(null)
+  const [denied, setDenied] = useState(false)
+  const canWrite = useCanWrite()
+  const editable = canWrite && !denied
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -671,8 +708,14 @@ export function VisionPanel() {
           ? stored.api_key_id
           : (visionResult.keys || [])[0]?.id || '',
       )
+      setDenied(false)
     } catch (failure) {
-      setError(isDenied(failure) ? t('这些设置需要管理员会话或管理员 Key') : messageOf(failure))
+      if (isDenied(failure)) {
+        setDenied(true)
+        setError('')
+      } else {
+        setError(messageOf(failure))
+      }
     } finally {
       if (!silent) setLoading(false)
     }
@@ -692,6 +735,7 @@ export function VisionPanel() {
   ]
 
   const save = async () => {
+    if (!editable) return
     if (!provider || !model) {
       setError(t('请选择提供商与上游模型'))
       return
@@ -716,6 +760,7 @@ export function VisionPanel() {
   }
 
   const test = async () => {
+    if (!editable) return
     setTesting(true)
     setError('')
     setNotice('')
@@ -731,6 +776,14 @@ export function VisionPanel() {
   }
 
   const clear = async () => {
+    if (!editable) return
+    const ok = await confirm({
+      title: t('清除视觉模型配置？'),
+      message: t('确定清除视觉模型配置？清除后调用方会收到“未配置”错误，需要重新选择并保存。'),
+      confirmLabel: t('清除配置'),
+      danger: true,
+    })
+    if (!ok) return
     setError('')
     setNotice('')
     try {
@@ -752,9 +805,17 @@ export function VisionPanel() {
       </ToolCard>
     )
   }
+  if (denied) {
+    return (
+      <ToolCard title={t('视觉模型配置')}>
+        <AdminLockCard onLogin={() => store.openAuth()} />
+      </ToolCard>
+    )
+  }
 
   return (
     <>
+      {editable ? null : <AdminLockCard onLogin={() => store.openAuth()} />}
       <ToolCard
         title={t('视觉模型配置')}
         actions={
@@ -762,13 +823,13 @@ export function VisionPanel() {
             <button
               type='button'
               className='fc-btn is-tonal is-sm is-pill'
-              disabled={!config?.configured || testing}
+              disabled={!editable || !config?.configured || testing}
               onClick={() => void test()}
             >
               {testing ? t('测试中…') : t('测试连接')}
             </button>
             {config?.configured ? (
-              <button type='button' className='fc-btn is-danger is-sm is-pill' disabled={saving} onClick={() => void clear()}>
+              <button type='button' className='fc-btn is-danger is-sm is-pill' disabled={saving || !editable} onClick={() => void clear()}>
                 {t('清除配置')}
               </button>
             ) : null}
@@ -803,6 +864,7 @@ export function VisionPanel() {
           <PickerTrigger
             valueLabel={providerOptions.find(option => option.value === provider)?.label || ''}
             placeholder={t('请选择提供商')}
+            disabled={!editable}
             onClick={() => setPicker('provider')}
             ariaLabel={t('上游提供商')}
           />
@@ -811,7 +873,7 @@ export function VisionPanel() {
           <PickerTrigger
             valueLabel={model}
             placeholder={provider ? t('请选择模型') : t('请先选择提供商')}
-            disabled={!provider}
+            disabled={!editable || !provider}
             onClick={() => setPicker('model')}
             ariaLabel={t('上游模型')}
           />
@@ -819,6 +881,7 @@ export function VisionPanel() {
         <FieldBlock label={t('思考等级')} hint={t('可选。留空时不传，由模型映射的「思考覆盖」决定。')}>
           <PickerTrigger
             valueLabel={reasoning || t('不指定')}
+            disabled={!editable}
             onClick={() => setPicker('reasoning')}
             ariaLabel={t('思考等级')}
           />
@@ -834,12 +897,13 @@ export function VisionPanel() {
                 : keyOptions.find(option => option.value === keyId)?.label || ''
             }
             placeholder={t('请选择 API Key')}
+            disabled={!editable}
             onClick={() => setPicker('key')}
             ariaLabel={t('内部调用 API Key')}
           />
         </FieldBlock>
         <div>
-          <button type='button' className='fc-btn is-primary' disabled={saving} onClick={() => void save()}>
+          <button type='button' className='fc-btn is-primary' disabled={saving || !editable} onClick={() => void save()}>
             {saving ? t('保存中…') : t('保存')}
           </button>
         </div>
@@ -893,6 +957,7 @@ export function VisionPanel() {
         onSelect={setKeyId}
         onClose={() => setPicker(null)}
       />
+      {confirmDialog}
     </>
   )
 }
@@ -1005,12 +1070,17 @@ export function ImageGenerationPanel() {
   const [jobsLoading, setJobsLoading] = useState(true)
   const [jobsError, setJobsError] = useState('')
   const [busyJob, setBusyJob] = useState('')
+  const [denied, setDenied] = useState(false)
+  const canWrite = useCanWrite()
+  const editable = canWrite && !denied
+  const { confirm, dialog: confirmDialog } = useConfirm()
 
   const loadConfig = useCallback(async () => {
     setError('')
     const result = await fetchImageConfig()
     setView(result)
     setDraft(result.config || result.defaults)
+    setDenied(false)
   }, [])
 
   const loadJobs = useCallback(async () => {
@@ -1021,7 +1091,12 @@ export function ImageGenerationPanel() {
       setJobs(result.jobs || [])
       setStorage(result.storage || null)
     } catch (failure) {
-      setJobsError(isDenied(failure) ? t('这些设置需要管理员会话或管理员 Key') : messageOf(failure))
+      if (isDenied(failure)) {
+        setDenied(true)
+        setJobsError('')
+      } else {
+        setJobsError(messageOf(failure))
+      }
     } finally {
       setJobsLoading(false)
     }
@@ -1032,7 +1107,14 @@ export function ImageGenerationPanel() {
     setLoading(true)
     loadConfig()
       .catch(failure => {
-        if (alive) setError(isDenied(failure) ? t('这些设置需要管理员会话或管理员 Key') : messageOf(failure))
+        if (alive) {
+          if (isDenied(failure)) {
+            setDenied(true)
+            setError('')
+          } else {
+            setError(messageOf(failure))
+          }
+        }
       })
       .finally(() => {
         if (alive) setLoading(false)
@@ -1044,7 +1126,7 @@ export function ImageGenerationPanel() {
   }, [loadConfig, loadJobs])
 
   const save = async () => {
-    if (!draft || imageConfigSaveBlocked(draft)) return
+    if (!draft || imageConfigSaveBlocked(draft) || !editable) return
     setBusy(true)
     setError('')
     setNotice('')
@@ -1061,10 +1143,14 @@ export function ImageGenerationPanel() {
   }
 
   const clearConfig = async () => {
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      const ok = window.confirm(t('确定清除图片生成配置？清除后需重新选择生图模型。'))
-      if (!ok) return
-    }
+    if (!editable) return
+    const ok = await confirm({
+      title: t('清除图片生成配置？'),
+      message: t('确定清除图片生成配置？清除后需重新选择生图模型。'),
+      confirmLabel: t('清除配置'),
+      danger: true,
+    })
+    if (!ok) return
     setBusy(true)
     setError('')
     setNotice('')
@@ -1080,6 +1166,7 @@ export function ImageGenerationPanel() {
   }
 
   const check = async () => {
+    if (!editable) return
     setBusy(true)
     setError('')
     setNotice('')
@@ -1109,10 +1196,14 @@ export function ImageGenerationPanel() {
   }
 
   const removeJob = async (jobId: string) => {
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      const ok = window.confirm(t('确定删除该生成任务及其结果文件？'))
-      if (!ok) return
-    }
+    if (!editable) return
+    const ok = await confirm({
+      title: t('删除生成任务？'),
+      message: t('确定删除该生成任务及其结果文件？'),
+      confirmLabel: t('删除'),
+      danger: true,
+    })
+    if (!ok) return
     setBusyJob(jobId)
     setError('')
     try {
@@ -1186,18 +1277,26 @@ export function ImageGenerationPanel() {
       </ToolCard>
     )
   }
+  if (denied) {
+    return (
+      <ToolCard title={t('图片生成配置')}>
+        <AdminLockCard onLogin={() => store.openAuth()} />
+      </ToolCard>
+    )
+  }
 
   return (
     <>
+      {editable ? null : <AdminLockCard onLogin={() => store.openAuth()} />}
       <ToolCard
         title={t('图片生成配置')}
         actions={
           <>
-            <button type='button' className='fc-btn is-tonal is-sm is-pill' disabled={busy} onClick={() => void check()}>
+            <button type='button' className='fc-btn is-tonal is-sm is-pill' disabled={busy || !editable} onClick={() => void check()}>
               {t('检查配置')}
             </button>
             {view?.config ? (
-              <button type='button' className='fc-btn is-danger is-sm is-pill' disabled={busy} onClick={() => void clearConfig()}>
+              <button type='button' className='fc-btn is-danger is-sm is-pill' disabled={busy || !editable} onClick={() => void clearConfig()}>
                 {t('清除配置')}
               </button>
             ) : null}
@@ -1220,7 +1319,7 @@ export function ImageGenerationPanel() {
               target={draft.generation}
               editingMode={false}
               view={view}
-              disabled={busy}
+              disabled={busy || !editable}
               onChange={generation => setDraft(current => (current ? { ...current, generation } : current))}
               onPick={(target, field) => setPicker({ target, field })}
             />
@@ -1235,7 +1334,7 @@ export function ImageGenerationPanel() {
               <span style={{ fontSize: 13, fontWeight: 600 }}>{t('参考图编辑')}</span>
               <CommonSwitch
                 checked={Boolean(draft.editing)}
-                disabled={busy}
+                disabled={busy || !editable}
                 onChange={checked =>
                   setDraft(current => (current ? { ...current, editing: checked ? emptyImageTarget() : null } : current))
                 }
@@ -1246,7 +1345,7 @@ export function ImageGenerationPanel() {
                 target={draft.editing}
                 editingMode
                 view={view}
-                disabled={busy}
+                disabled={busy || !editable}
                 onChange={editing => setDraft(current => (current ? { ...current, editing } : current))}
                 onPick={(target, field) => setPicker({ target, field })}
               />
@@ -1263,7 +1362,7 @@ export function ImageGenerationPanel() {
                   min={1}
                   max={10}
                   value={draft.max_images}
-                  disabled={busy}
+                  disabled={busy || !editable}
                   onChange={event => setNumber('max_images', event.currentTarget.value)}
                 />
               </Field>
@@ -1274,7 +1373,7 @@ export function ImageGenerationPanel() {
                   min={1}
                   max={8}
                   value={draft.max_concurrency}
-                  disabled={busy}
+                  disabled={busy || !editable}
                   onChange={event => setNumber('max_concurrency', event.currentTarget.value)}
                 />
               </Field>
@@ -1285,7 +1384,7 @@ export function ImageGenerationPanel() {
                   min={1}
                   max={168}
                   value={draft.retention_hours}
-                  disabled={busy}
+                  disabled={busy || !editable}
                   onChange={event => setNumber('retention_hours', event.currentTarget.value)}
                 />
               </Field>
@@ -1296,7 +1395,7 @@ export function ImageGenerationPanel() {
                   min={64}
                   max={4096}
                   value={draft.storage_mb}
-                  disabled={busy}
+                  disabled={busy || !editable}
                   onChange={event => setNumber('storage_mb', event.currentTarget.value)}
                 />
               </Field>
@@ -1308,7 +1407,7 @@ export function ImageGenerationPanel() {
               <button
                 type='button'
                 className='fc-btn is-primary'
-                disabled={busy || imageConfigSaveBlocked(draft)}
+                disabled={busy || !editable || imageConfigSaveBlocked(draft)}
                 onClick={() => void save()}
               >
                 {busy ? t('保存中…') : t('保存')}
@@ -1373,7 +1472,7 @@ export function ImageGenerationPanel() {
                     <button
                       type='button'
                       className='fc-btn is-danger is-sm is-pill'
-                      disabled={busyJob === jobId}
+                      disabled={busyJob === jobId || !editable}
                       onClick={() => void removeJob(jobId)}
                     >
                       {t('删除任务')}
@@ -1401,6 +1500,7 @@ export function ImageGenerationPanel() {
         onSelect={applyPick}
         onClose={() => setPicker(null)}
       />
+      {confirmDialog}
     </>
   )
 }

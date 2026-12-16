@@ -469,7 +469,7 @@ export function TaskScriptEditorSheet({
                       <input
                         className='fc-input fc-mono'
                         value={optionsToText(field.options)}
-                        placeholder='value1=选项 1, value2=选项 2'
+                        placeholder={t('value1=选项 1, value2=选项 2')}
                         onChange={e => updateField(index, { options: textToOptions(e.target.value) })}
                       />
                     ) : null}

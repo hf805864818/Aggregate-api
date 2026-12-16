@@ -28,7 +28,9 @@ import {
 } from '../core/data-settings'
 import { formatDateTime } from '../core/format'
 import { t } from '../core/i18n'
+import { apiBase } from '../core/servers'
 import { pushBackHandler, store } from '../core/store'
+import { InsecureHttpNotice } from '../ui/security-notice'
 import {
   BottomSheet,
   CommonCard,
@@ -608,6 +610,7 @@ export function CloudSyncSheet({ onBack }: { onBack: () => void }) {
                         />
                       </Field>
                       <Field label={t('密码')}>
+                        <InsecureHttpNotice base={apiBase()} />
                         <input
                           className='fc-input'
                           type='password'
@@ -681,6 +684,7 @@ export function CloudSyncSheet({ onBack }: { onBack: () => void }) {
                         />
                       </Field>
                       <Field label={t('Secret Access Key')}>
+                        <InsecureHttpNotice base={apiBase()} />
                         <input
                           className='fc-input'
                           type='password'
@@ -760,6 +764,7 @@ export function CloudSyncSheet({ onBack }: { onBack: () => void }) {
                       '用于加密上云的账号密钥。请自己记牢 —— 它不保存到云端，换机下载时必须输入同一个密码，否则账号数据无法解密。',
                     )}
                   >
+                    <InsecureHttpNotice base={apiBase()} />
                     <input
                       className='fc-input'
                       type='password'
@@ -985,6 +990,7 @@ export function CloudSyncSheet({ onBack }: { onBack: () => void }) {
             {t('导入前会把本机的 account.key 改名备份（account.key.bak-时间戳），不会直接删除。')}
           </div>
           <Field label={t('同步密码')}>
+            <InsecureHttpNotice base={apiBase()} />
             <input
               className='fc-input'
               type='password'

@@ -9,6 +9,8 @@
  * 服务端 `store_crud.rs` 的 INITIAL_SETTING_KEYS 逐字一致。
  */
 
+import { t } from './i18n'
+
 export type UsageScheduleMode = 'global' | 'fixed'
 
 export type UsageQuerySettings = {
@@ -387,9 +389,9 @@ export function makeLimiterGroup(input: {
   target?: 'models' | 'account'
   join?: 'and' | 'or'
 }): { group: LimiterGroup; error?: undefined } | { error: string; group?: undefined } {
-  if (typeof input.threshold === 'string' && !input.threshold.trim()) return { error: '阈值必须是非负数字' }
+  if (typeof input.threshold === 'string' && !input.threshold.trim()) return { error: t('阈值必须是非负数字') }
   const threshold = Number(input.threshold)
-  if (!Number.isFinite(threshold) || threshold < 0) return { error: '阈值必须是非负数字' }
+  if (!Number.isFinite(threshold) || threshold < 0) return { error: t('阈值必须是非负数字') }
   const metric = input.metric && LIMITER_METRICS.has(input.metric) ? input.metric : 'remaining'
   const comparison = input.comparison && LIMITER_COMPARISONS.has(input.comparison) ? input.comparison : 'lt'
   const group: LimiterGroup = {

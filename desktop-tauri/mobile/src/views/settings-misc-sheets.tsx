@@ -4,6 +4,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { ApiError } from '../core/client'
 import { copyText } from '../core/format'
 import { locale, t } from '../core/i18n'
 import { openExternalUrl } from '../core/servers'
@@ -54,6 +55,8 @@ import {
   TonalChip,
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { AdminLockCard } from '../ui/admin-lock'
+import { useCanWrite } from '../ui/useCanWrite'
 import type {
   PluginProviderDocumentation,
   ProviderCapabilityKey,
@@ -83,6 +86,8 @@ export function CaptchaSheet({ onClose }: { onClose: () => void }) {
   const [saved, setSaved] = useState<CaptchaSettings | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [denied, setDenied] = useState(false)
+  const canWrite = useCanWrite()
   const [editingTurnstile, setEditingTurnstile] = useState(false)
   const [siteKey, setSiteKey] = useState('')
   const [secretKey, setSecretKey] = useState('')
@@ -112,9 +117,19 @@ export function CaptchaSheet({ onClose }: { onClose: () => void }) {
     setError('')
     try {
       const next = await fetchCaptchaSettings()
-      if (alive.current) accept(next)
+      if (alive.current) {
+        setDenied(false)
+        accept(next)
+      }
     } catch (failure) {
-      if (alive.current) setError(errorText(failure))
+      if (alive.current) {
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setError('')
+        } else {
+          setError(errorText(failure))
+        }
+      }
     } finally {
       if (alive.current) setBusy(false)
     }
@@ -136,12 +151,21 @@ export function CaptchaSheet({ onClose }: { onClose: () => void }) {
     try {
       const next = await saveCaptchaSettings(patch)
       if (alive.current) {
+        setDenied(false)
         accept(next, resetForm)
         store.toast(t('机器人校验设置已保存'), 'success')
       }
       return true
     } catch (failure) {
       const message = errorText(failure)
+      if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+        if (alive.current) {
+          setDenied(true)
+          setError('')
+          setFormError('')
+        }
+        return false
+      }
       if (throwOnError) {
         if (alive.current) setFormError(message)
       } else if (alive.current) {
@@ -156,7 +180,8 @@ export function CaptchaSheet({ onClose }: { onClose: () => void }) {
   const provider: CaptchaProvider = saved?.captchaProvider || 'altcha'
   const turnstileReady = saved ? turnstileConfigured(saved) : false
   const providerChoice: CaptchaProvider = editingTurnstile ? 'turnstile' : provider
-  const locked = busy || !saved
+  const editable = canWrite && !denied
+  const locked = busy || !saved || !editable
 
   async function selectProvider(next: CaptchaProvider) {
     if (locked || next === providerChoice) return
@@ -212,6 +237,10 @@ export function CaptchaSheet({ onClose }: { onClose: () => void }) {
         </button>
       }
     >
+      {!editable ? (
+        <AdminLockCard onLogin={() => { onClose(); store.openAuth() }} />
+      ) : (
+      <>
       <CommonCard>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
           <div style={{ minWidth: 0 }}>
@@ -391,6 +420,8 @@ export function CaptchaSheet({ onClose }: { onClose: () => void }) {
       <div style={{ fontSize: 11.5, lineHeight: 1.55, color: 'var(--fc-text-tertiary)' }}>
         {t('仅影响面板登录与注册，不影响 API Key 调用。保存后生效，已登录会话不会退出。')}
       </div>
+      </>
+      )}
     </BottomSheet>
   )
 }
@@ -403,6 +434,8 @@ export function BrandingSheet({ onClose }: { onClose: () => void }) {
   const [logo, setLogo] = useState<string | null | undefined>(undefined)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [denied, setDenied] = useState(false)
+  const canWrite = useCanWrite()
   const fileRef = useRef<HTMLInputElement | null>(null)
   const alive = useRef(true)
   const [loading, setLoading] = useState(true)
@@ -420,11 +453,19 @@ export function BrandingSheet({ onClose }: { onClose: () => void }) {
     try {
       const next = await fetchBranding()
       if (!alive.current) return
+      setDenied(false)
       setSaved(next)
       setName(next.displayName)
       setLogo(undefined)
     } catch (failure) {
-      if (alive.current) setError(errorText(failure))
+      if (alive.current) {
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setError('')
+        } else {
+          setError(errorText(failure))
+        }
+      }
     } finally {
       if (alive.current) setLoading(false)
     }
@@ -468,7 +509,14 @@ export function BrandingSheet({ onClose }: { onClose: () => void }) {
       }
       if (alive.current) setLogo(data)
     } catch (failure) {
-      if (alive.current) setError(errorText(failure))
+      if (alive.current) {
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setDenied(true)
+          setError('')
+        } else {
+          setError(errorText(failure))
+        }
+      }
     } finally {
       if (alive.current) setBusy(false)
     }
@@ -503,7 +551,8 @@ export function BrandingSheet({ onClose }: { onClose: () => void }) {
 
   const previewName = name.trim() || DEFAULT_BRANDING_NAME
   const previewLogoUrl = logo === undefined ? saved?.logoUrl || null : logo
-  const locked = busy || loading || !saved
+  const editable = canWrite && !denied
+  const locked = busy || loading || !saved || !editable
 
   return (
     <BottomSheet
@@ -540,6 +589,7 @@ export function BrandingSheet({ onClose }: { onClose: () => void }) {
       <div style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--fc-text-secondary)' }}>
         {t('自定义网站和应用界面中显示的名称与 Logo。')}
       </div>
+      {!editable ? <AdminLockCard onLogin={() => { onClose(); store.openAuth() }} /> : null}
       <CommonCard>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
           <div

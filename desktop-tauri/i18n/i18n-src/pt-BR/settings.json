@@ -1898,7 +1898,6 @@
   "音频常驻已开启": "Áudio em segundo plano ativado",
   "页面没能自动重新加载，请手动刷新。": "A página não recarregou automaticamente — atualize manualmente.",
   "模型测试需要管理员 Key": "O teste de modelo exige uma chave de administrador",
-  "到「网关 Key」页新建一把 Key 并把角色选为「管理员」，或把现有 Key 的角色改成「管理员」后再测。": "Crie uma chave na página Gateway Key e defina a função como Administrador, ou altere uma chave existente para a função Administrador e teste novamente.",
   "去换 Key": "Trocar chave",
   "本机网关没起来": "O gateway local não iniciou",
   "App 启动时自动启动": "Iniciar automaticamente ao abrir o app",
@@ -1997,5 +1996,6 @@
   "已复制全部日志": "Todos os logs copiados",
   "复制全部": "Copiar tudo",
   "分享": "Compartilhar",
-  "暂无运行日志": "Nenhum log de execução"
+  "暂无运行日志": "Nenhum log de execução",
+  "macOS 安装包（dmg）": "Instalador do macOS (dmg)"
 }

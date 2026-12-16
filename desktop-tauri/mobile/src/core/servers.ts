@@ -56,6 +56,28 @@ export function normalizeBase(raw: string): string {
   return scheme === 'https' ? `https://${host}` : `http://${host}:3065`
 }
 
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return (
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '0:0:0:0:0:0:0:1' ||
+    /^127\./.test(normalized)
+  )
+}
+
+/** 非回环明文 http:// 地址（含省略协议时被 normalizeBase 补成 http 的地址）。 */
+export function isInsecureHttpBase(raw: string): boolean {
+  const base = normalizeBase(raw)
+  if (!base) return false
+  try {
+    const parsed = new URL(base)
+    return parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
 export function baseLabel(base: string): string {
   return base.replace(/^http:\/\//, '')
 }

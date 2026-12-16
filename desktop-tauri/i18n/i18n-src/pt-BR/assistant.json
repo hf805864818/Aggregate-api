@@ -302,6 +302,7 @@
   "要改配置的话，桌面端的助手支持完整对话与工具调用。": "Para mudar configs, o assistente do desktop faz conversa e ferramentas.",
   "计划": "Plano",
   "设置模型映射 ID": "Definir ID de mapeamento do modelo",
+  "该工具在当前版本不可用，未执行。": "Esta ferramenta não está disponível na versão atual e não foi executada.",
   "请先上传参考图片，或先生成一张图片": "Envie uma imagem de referência ou gere uma imagem primeiro",
   "请先填写提示词": "Informe um prompt primeiro",
   "请先选择图片模型": "Selecione um modelo de imagem primeiro",
