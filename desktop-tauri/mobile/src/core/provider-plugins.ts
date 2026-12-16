@@ -86,6 +86,8 @@ export type ProviderPlugin = {
   /** 一句话说明（服务端字段叫 `description`，桌面端也这么显示）。 */
   summary: string
   source: ProviderPluginSource
+  /** 目录条目自带的来源种类（服务端把启用自定义源条目并进官方目录时会带 `custom_source`）。 */
+  sourceKind?: string
   /** 自定义源的名字（`source === 'custom_source'` 时有值）。 */
   sourceName: string
   /** 自定义源的 id，用于区分同名源；其它来源为空串。 */
@@ -296,6 +298,7 @@ function fromCatalogEntry(
     // 来源取「这一条是从哪层目录读出来的」，不信条目自带的 `sourceKind`：
     // 服务端把三层目录分开给，调用点已经知道答案，条目里的字段只是冗余。
     source,
+    sourceKind: text(raw.sourceKind),
     sourceName,
     sourceId,
     installed: false,
@@ -341,6 +344,7 @@ function fromInstalledPack(raw: unknown): ProviderPlugin | null {
     installMode: '',
     summary: text(raw.description),
     source: source.source,
+    sourceKind: '',
     sourceName: source.sourceName,
     sourceId: source.sourceId,
     installed: true,
@@ -455,6 +459,7 @@ export function fromScriptRecommendation(raw: unknown): ProviderPlugin | null {
     installMode: 'script',
     summary: scriptSummary(raw.summary),
     source: 'magpie',
+    sourceKind: '',
     sourceName: '',
     sourceId: '',
     installed: false,
@@ -504,6 +509,7 @@ function fromScriptPackage(raw: unknown): ProviderPlugin | null {
     installMode: 'script',
     summary: metadataSummary,
     source: 'magpie',
+    sourceKind: '',
     sourceName: '',
     sourceId: '',
     installed: true,
@@ -730,6 +736,7 @@ export function mergeProviderPlugins(storeRaw: unknown, installedRaw: unknown): 
       // 下架或换了层，磁盘上那份记录才知道它当初装自哪里。`local` 表示
       // 安装记录里没有来源（手工放进去的包），这时保留目录给的来源。
       source: pack.source === 'local' ? existing.source : pack.source,
+      sourceKind: pack.source === 'local' ? existing.sourceKind : '',
       sourceName: pack.sourceName || existing.sourceName,
       sourceId: pack.sourceId || existing.sourceId,
       installed: true,
