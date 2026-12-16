@@ -39,9 +39,20 @@ export function providerSourceBucket(source: ProviderPluginSource): Exclude<Prov
   return 'custom'
 }
 
+export function providerSourceOf(item: {
+  source: ProviderPluginSource
+  sourceId?: string
+  sourceKind?: string
+}): ProviderPluginSource {
+  if (item.source === 'official' && (item.sourceKind === 'custom_source' || item.sourceId)) {
+    return 'custom_source'
+  }
+  return item.source
+}
+
 /** 这条插件是不是命中当前筛选。 */
 export function matchesProviderSourceFilter(item: ProviderPlugin, filter: ProviderSourceFilter): boolean {
-  return filter === 'all' || providerSourceBucket(item.source) === filter
+  return filter === 'all' || providerSourceBucket(providerSourceOf(item)) === filter
 }
 
 /** 筛出当前分段要显示的条目（顺序原样保留：已装在前、其余按目录顺序）。 */
@@ -58,6 +69,6 @@ export function filterProviderPlugins(
  */
 export function countProviderSources(list: readonly ProviderPlugin[]): ProviderSourceCounts {
   const counts: ProviderSourceCounts = { all: list.length, official: 0, community: 0, magpie: 0, custom: 0 }
-  for (const item of list) counts[providerSourceBucket(item.source)] += 1
+  for (const item of list) counts[providerSourceBucket(providerSourceOf(item))] += 1
   return counts
 }
