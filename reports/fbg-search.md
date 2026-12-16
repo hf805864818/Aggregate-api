@@ -68,7 +68,7 @@
 
 ## 6. REST 提交与 CI
 
-- 分支 `fix/plugin-store-search`，提交 `4af0853c382de51bd29c8dfb1ab6083c790b6695`（parent = main `f3cc9f458fd5e1b6fdfe20683a5d0b80acdf18ff`，tree `827cbf7af8499b64ff241c5f4827b4f4b315ebba`）。
+- 分支 `fix/plugin-store-search`：代码提交 `f45ce0bfbfee19194a63e86a0550157aad7e4061`（parent = main `f3cc9f458fd5e1b6fdfe20683a5d0b80acdf18ff`，tree `827cbf7af8499b64ff241c5f4827b4f4b315ebba`），其后为报告更新提交（HEAD）。
 - REST：blob → tree（base_tree = main tree `eec7b114…`）→ commit → 建 ref。
 - CI（workflow_dispatch，ref = fix/plugin-store-search）：
   - `i18n-check` — run **49817221516** · success
