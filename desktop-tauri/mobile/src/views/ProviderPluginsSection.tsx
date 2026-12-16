@@ -3,9 +3,13 @@ import type { ChangeEvent, CSSProperties } from 'react'
 import { t } from '../core/i18n'
 import {
   countProviderSources,
-  filterProviderPlugins,
   type ProviderSourceFilter,
 } from '../core/provider-plugin-filter'
+import {
+  countSearchMatchesEverywhere,
+  normalizeProviderSearchQuery,
+  searchProviderPlugins,
+} from '../core/provider-plugin-search'
 import {
   describeProviderActionError,
   describeProviderInstallFailureText,
@@ -37,7 +41,7 @@ import {
 } from '../core/plugins-file-install'
 import { describePluginStoreError, type PluginStoreFailure } from '../core/plugin-store'
 import { store } from '../core/store'
-import { CommonSwitch, EmptyBlock, ListGroup, ListItem, SegmentedControl, TonalChip } from '../ui/components'
+import { CommonSwitch, EmptyBlock, ListGroup, ListItem, SearchField, SegmentedControl, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { showsClineHeaders, showsZcodeCaptchaPool } from '../core/plugins-pack-admin-model'
 import {
@@ -272,6 +276,14 @@ export function ProviderPluginsSection({
     rememberedSourceFilter = next
     setSourceFilter(next)
   }, [])
+  /**
+   * 搜索词（手机端此前漏了搜索框，桌面端有 —— `plugins-toolbar.tsx` 的
+   * `SearchInput` + `plugins-rows.ts` 的 `searchText`）。
+   *
+   * 与来源分段做 AND：先按当前分段过、再按搜索词过（桌面 `filterAndSortRows`
+   * 同序）。不跨页签记忆：切到别处再回来回到空搜索，和桌面刷新页面一致。
+   */
+  const [searchQuery, setSearchQuery] = useState('')
   const [busy, setBusy] = useState<BusyState>(null)
   const [actionError, setActionError] = useState<PluginStoreFailure | null>(null)
   const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
@@ -330,10 +342,24 @@ export function ProviderPluginsSection({
     [items, selectedId],
   )
 
-  /** 分段条数（官方 / 社区 / 自定义 + 全部）。 */
+  /** 分段条数（官方 / 社区 / 自定义 + 全部）。搜索不改变分段条数 —— 筛选条始终是全量口径。 */
   const sourceCounts = useMemo(() => countProviderSources(items), [items])
-  /** 当前分段要画的条目。详情不受影响：详情按 id 在**全量** `items` 里找。 */
-  const visibleItems = useMemo(() => filterProviderPlugins(items, sourceFilter), [items, sourceFilter])
+  /** 归一化后的搜索词（去空白 + 小写）；空串表示没在搜。 */
+  const normalizedQuery = useMemo(() => normalizeProviderSearchQuery(searchQuery), [searchQuery])
+  /**
+   * 当前分段 + 搜索词要画的条目。详情不受影响：详情按 id 在**全量** `items` 里找。
+   * 搜索覆盖全量 `items`（官方目录 / 社区 wasm / Magpie 推荐 / 自定义源），
+   * 「全部」分段下即跨全部数据源。
+   */
+  const visibleItems = useMemo(
+    () => searchProviderPlugins(items, sourceFilter, searchQuery),
+    [items, sourceFilter, searchQuery],
+  )
+  /** 当前分段内 0 命中、但其它分段有匹配时，空态给「查看全部」出口。 */
+  const searchMatchesEverywhere = useMemo(
+    () => (normalizedQuery ? countSearchMatchesEverywhere(items, searchQuery) : 0),
+    [items, normalizedQuery, searchQuery],
+  )
 
   /** 目录加载。`silent` 用于动作完成后的重拉：不把整屏切回 loading。 */
   const load = useCallback(async (signal?: AbortSignal, silent = false) => {
@@ -641,6 +667,25 @@ export function ProviderPluginsSection({
   /* ─── 渲染：来源分段筛选 + 入口行 + 文件安装状态 ─────── */
 
   /**
+   * 搜索框：带搜索图标与清除按钮（`SearchField` 自带），实时过滤当前列表。
+   *
+   * 目录为空时不画（没有可搜的东西）；与来源分段同条件。改搜索词不重置分段，
+   * 改分段不重置搜索词 —— 两个状态相互独立、AND 组合。
+   */
+  const renderSearch = () => {
+    if (items.length === 0) return null
+    return (
+      <div className='fc-plugin-search'>
+        <SearchField
+          value={searchQuery}
+          onChange={setSearchQuery}
+          placeholder={t('搜索插件')}
+        />
+      </div>
+    )
+  }
+
+  /**
    * `全部 | 官方 n | 社区 n | Magpie n | 自定义 n`。
    *
    * 条数直接写在分段标签上：这是用户唯一一眼能看出「我想要的插件到底在不在这一层」
@@ -823,6 +868,39 @@ export function ProviderPluginsSection({
       )
     }
     // 目录里有东西、只是当前这一格没有：给这一格自己的空态，并留一个「看全部」出口。
+    if (visibleItems.length === 0 && normalizedQuery) {
+      // 搜索词非空：这是「搜索没命中」，不是「这一格没东西」—— 空态说的是换词 / 清词。
+      // 当前分段之外有匹配时，再给一个「查看全部」出口（保留搜索词，切回全部即可看到）。
+      const elsewhere = sourceFilter !== 'all' && searchMatchesEverywhere > 0
+      return (
+        <EmptyBlock
+          icon='search'
+          title={t('没有匹配的插件')}
+          description={t('试试更换搜索词，或切换到其他来源查看。')}
+          action={
+            <>
+              {elsewhere ? (
+                <button
+                  type='button'
+                  className='fc-btn is-tonal is-sm is-pill'
+                  onClick={() => changeSourceFilter('all')}
+                >
+                  {t('查看全部 {count}', { count: sourceCounts.all })}
+                </button>
+              ) : null}
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                style={elsewhere ? { marginLeft: 8 } : undefined}
+                onClick={() => setSearchQuery('')}
+              >
+                {t('清除搜索')}
+              </button>
+            </>
+          }
+        />
+      )
+    }
     if (visibleItems.length === 0) {
       const copy = filterEmptyCopy(sourceFilter)
       // Magpie 桶的三态：正在拉取 / 拉取失败（可重试）/ 真的还没有条目。
@@ -1283,6 +1361,7 @@ export function ProviderPluginsSection({
       ) : (
         <>
           {renderEntry()}
+          {renderSearch()}
           {renderSourceFilter()}
           {renderList()}
         </>
