@@ -4,6 +4,7 @@ import { t } from '../core/i18n'
 import {
   countProviderSources,
   filterProviderPlugins,
+  providerSourceOf,
   type ProviderSourceFilter,
 } from '../core/provider-plugin-filter'
 import {
@@ -198,6 +199,10 @@ function busyLabel(kind: ProviderAction): string {
 
 /** 来源角标文案：官方 / 社区 / Magpie（按档位）/ 自定义源名 / 本地 / GitHub。 */
 function sourceLabel(item: ProviderPlugin): string {
+  // 服务端 `catalog` 可能把启用自定义源的条目并进官方目录（见 providerSourceOf），
+  // 那些条目 source 落成 'official' 但自带 sourceKind / sourceId，按源名显示。
+  const bucketSource = providerSourceOf(item)
+  if (bucketSource !== item.source) return item.sourceName || t('自定义')
   switch (item.source) {
     case 'official':
       return t('官方')
