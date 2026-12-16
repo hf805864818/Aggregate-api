@@ -39,6 +39,7 @@ export function ConfirmDialog({
   const matched = !requirement || typed.trim() === requirement.trim()
   const dialog = (
     <div
+      className='fc-confirm-backdrop'
       style={{
         position: 'fixed',
         inset: 0,
