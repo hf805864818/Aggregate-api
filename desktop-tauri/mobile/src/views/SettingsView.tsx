@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { compactRequestsDb, fetchGatewayConfig, fetchStorageInfo, saveGatewayConfig, type StorageSummary } from '../core/api'
 import {
   fetchPluginCapacity,
@@ -7,8 +7,10 @@ import {
   savePluginSettings,
   type PluginCapacitySnapshot,
   type PluginSettings,
+  type PluginSettingsPatch,
   type UpdateProxyState,
 } from '../core/api-plugin-settings'
+import { proxyDisplayLabel } from '../core/plugins-settings-model'
 import { logout } from '../core/auth'
 import { ApiError, probe, readPanelAuth } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
@@ -17,6 +19,14 @@ import { resolveCanWrite } from '../core/plugin-store'
 import { isChineseUnits, type UnitsPreference } from '../core/units'
 import { baseLabel, nativePlatform, openExternalUrl, serverIdentity } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
+import { fetchPanelAccount } from '../core/settings-misc-api'
+import {
+  OFFICIAL_WEBSITE_URL,
+  SOURCE_REPO_URL,
+  setAccountListPref,
+  type PanelAccount,
+} from '../core/settings-misc'
+import { useAccountListPrefs } from '../core/settings-account-prefs'
 import { store, useStore, type ThemeMode } from '../core/store'
 import {
   APP_VERSION,
@@ -97,6 +107,7 @@ export function SettingsView() {
     sessionError,
     mobileUpdate,
     revision,
+    sheet,
   } = useStore()
   const currentLocale = rawLocale()
   /**
@@ -142,6 +153,8 @@ export function SettingsView() {
   const [newAccountsDisabledBusy, setNewAccountsDisabledBusy] = useState(false)
   const [langPickerOpen, setLangPickerOpen] = useState(false)
   const [storage, setStorage] = useState<StorageSummary | null>(null)
+  const [panelAccount, setPanelAccount] = useState<PanelAccount | null>(null)
+  const accountPrefs = useAccountListPrefs()
   const [compacting, setCompacting] = useState(false)
   const [probing, setProbing] = useState(false)
   const [gatewayVer, setGatewayVer] = useState<string>('')
@@ -152,6 +165,9 @@ export function SettingsView() {
   const [updateProxy, setUpdateProxy] = useState<UpdateProxyState | null>(null)
   const [pluginError, setPluginError] = useState('')
   const [pluginSaving, setPluginSaving] = useState(false)
+  /** 从插件设置弹层（检查计划 / 运行容量 / 出网代理 / Bun）返回后重读一次。 */
+  const [pluginReload, setPluginReload] = useState(0)
+  const previousSheetKind = useRef<string | null>(null)
   /**
    * 这一节对当前身份**不开放**（读路径 403）。
    *
@@ -236,6 +252,31 @@ export function SettingsView() {
     return () => controller.abort()
   }, [revision, server?.base])
 
+  // 弹层关闭时重读插件设置：弹层里改过的值（容量 / 检查计划 / 出网代理 / Bun）
+  // 必须立刻反映到这一节的副标题上，不能等切服务器或刷新会话。
+  useEffect(() => {
+    const kind = sheet?.kind ?? null
+    const previous = previousSheetKind.current
+    previousSheetKind.current = kind
+    if (previous && previous.startsWith('plugin-') && !kind) {
+      setPluginReload(value => value + 1)
+    }
+  }, [sheet])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const id = serverIdentity()
+    if (!server?.base) return
+    fetchPanelAccount(controller.signal)
+      .then(info => {
+        if (serverIdentity() === id) setPanelAccount(info)
+      })
+      .catch(() => {
+        if (serverIdentity() === id) setPanelAccount(null)
+      })
+    return () => controller.abort()
+  }, [revision, server?.base, session])
+
   /**
    * 插件设置 / 运行容量 / 更新出网线路：三条只读来源并行取。
    *
@@ -276,7 +317,7 @@ export function SettingsView() {
       if (proxyRes.status === 'fulfilled') setUpdateProxy(proxyRes.value)
     })
     return () => controller.abort()
-  }, [revision, server?.base])
+  }, [revision, server?.base, pluginReload])
 
   /**
    * 写插件设置：面板会话或 `role=admin` 的 Key 都行，服务端 `write_denied` 是同一道闸。
@@ -285,7 +326,7 @@ export function SettingsView() {
    * 用户界面能点、请求发不出去。
    */
   const applyPluginSettings = async (
-    patch: { autoUpdate: boolean } | { stable: boolean; beta: boolean },
+    patch: PluginSettingsPatch,
     successText: string,
   ) => {
     // 没读到当前值就写，等于拿「界面上显示的默认档」覆盖真实配置
@@ -295,7 +336,11 @@ export function SettingsView() {
     try {
       const saved = await savePluginSettings(patch)
       setPluginSettings(saved)
-      store.toast(successText, 'success')
+      if (saved.saved === false) {
+        store.toast(t('设置已生效，但写入磁盘失败（重启后会恢复原设置）'), 'danger')
+      } else {
+        store.toast(successText, 'success')
+      }
     } catch (err) {
       store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
     } finally {
@@ -437,7 +482,7 @@ export function SettingsView() {
   const capacityLimit = pluginCapacity?.effective?.conversations
   const capacityLabel =
     typeof capacityLimit === 'number' ? t('对话并发 {n}', { n: capacityLimit }) : '—'
-  const egressLabel = updateProxy?.proxy?.label || t('直连')
+  const egressLabel = proxyDisplayLabel(updateProxy?.proxy ?? null, t)
   const channelFollowsApp = pluginSettings?.channelMode === 'follow'
   const checkFollowsApp = pluginSettings?.checkMode === 'follow'
   /**
@@ -549,6 +594,33 @@ export function SettingsView() {
           }
           onClick={adminSession ? undefined : () => store.openAuth()}
         />
+        <ListItem
+          icon='shield'
+          title={t('管理员账号')}
+          subtitle={
+            panelAccount
+              ? panelAccount.registered
+                ? t('用户名：{username}', { username: panelAccount.username || '—' })
+                : t('尚未注册管理员')
+              : t('查看管理员用户名与重置管理员说明')
+          }
+          trailing={
+            panelAccount?.registered ? (
+              <TonalChip tone={panelAccount.loginEnabled ? 'success' : 'neutral'}>
+                {panelAccount.loginEnabled ? t('已启用登录') : t('已关闭登录')}
+              </TonalChip>
+            ) : null
+          }
+          chevron
+          onClick={() => store.openSheet({ kind: 'admin-account' })}
+        />
+        <ListItem
+          icon='shield'
+          title={t('机器人校验')}
+          subtitle={t('登录 / 注册的 ALTCHA 或 Cloudflare Turnstile 校验')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'captcha' })}
+        />
       </ListGroup>
 
       <ProfileSettingsSection />
@@ -597,14 +669,31 @@ export function SettingsView() {
         </div>
 
         {pluginEditable ? (
-          <SegmentedControl
-            inCard
-            options={channelOptions}
-            value={channelChoice}
-            onChange={next =>
-              void applyPluginSettings(channelPatchOf(next), t('插件设置已保存'))
-            }
-          />
+          <>
+            <SegmentedControl
+              inCard
+              options={channelOptions}
+              value={channelChoice}
+              onChange={next =>
+                void applyPluginSettings(channelPatchOf(next), t('插件设置已保存'))
+              }
+            />
+            {channelFollowsApp ? null : (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <span style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+                  {t('单独设置')}
+                </span>
+                <button
+                  type='button'
+                  className='fc-btn is-tonal is-sm is-pill'
+                  disabled={pluginSaving}
+                  onClick={() => void applyPluginSettings({ channelMode: 'follow' }, t('插件设置已保存'))}
+                >
+                  {t('改为跟随软件')}
+                </button>
+              </div>
+            )}
+          </>
         ) : (
           <div style={{ fontSize: 13, color: 'var(--fc-text-secondary)' }}>{channelLabel}</div>
         )}
@@ -667,14 +756,17 @@ export function SettingsView() {
       </CommonCard>
 
       {/*
-        只读三行：手机上既没有对应对象（本机进程 / Clash 监听器 / 定时器都在网关那侧），
-        误改代价也高，所以只展示当前值并标注要回桌面端改。
+        写能力入口（N-16 + S-88）：检查计划 / 运行容量上限 / 出网代理 / Bun 运行环境。
+        点开对应底部弹层；弹层内按当前身份再判一次读写（只读 Key 读 403 时画锁定态），
+        关闭后由上面的 `pluginReload` 重读本节副标题。
       */}
       <ListGroup>
         <ListItem
           icon='clock'
           title={t('检查计划')}
-          subtitle={`${checkPlanLabel} · ${t('需在桌面端修改')}`}
+          subtitle={checkPlanLabel}
+          chevron
+          onClick={() => store.openSheet({ kind: 'plugin-check' })}
           trailing={
             checkFollowsApp ? <TonalChip tone='neutral'>{t('跟随软件')}</TonalChip> : null
           }
@@ -682,12 +774,23 @@ export function SettingsView() {
         <ListItem
           icon='activity'
           title={t('运行容量上限')}
-          subtitle={`${capacityLabel} · ${t('需在桌面端修改')}`}
+          subtitle={capacityLabel}
+          chevron
+          onClick={() => store.openSheet({ kind: 'plugin-capacity' })}
         />
         <ListItem
           icon='globe'
           title={t('当前出网代理')}
-          subtitle={`${egressLabel} · ${t('需在桌面端修改')}`}
+          subtitle={egressLabel}
+          chevron
+          onClick={() => store.openSheet({ kind: 'plugin-proxy' })}
+        />
+        <ListItem
+          icon='terminal'
+          title={t('Bun 运行环境')}
+          subtitle={t('第三方脚本插件使用的 Bun 运行时')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'plugin-bun' })}
         />
       </ListGroup>
 
@@ -842,6 +945,13 @@ export function SettingsView() {
 
       <ListGroup>
         <ListItem
+          icon='globe'
+          title={t('品牌设置')}
+          subtitle={t('自定义网站和应用界面中显示的名称与 Logo')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'branding' })}
+        />
+        <ListItem
           icon='link'
           title={t('使用系统浏览器时不自动打开')}
           subtitle={t('仅生成只读授权链接供复制，不自动跳转浏览器')}
@@ -873,6 +983,32 @@ export function SettingsView() {
           chevron
           onClick={() => store.openSheet({ kind: 'nav-customizer' })}
         />
+        <ListItem
+          icon='accounts'
+          title={t('积分合计只统计当前筛选出来的账号')}
+          subtitle={t('分组头部的可用合计按当前筛选 / 搜索后可见的账号计算，不受分页影响')}
+          trailing={
+            <CommonSwitch
+              checked={accountPrefs.groupTotalFiltered}
+              onChange={next => {
+                setAccountListPref('groupTotalFiltered', next)
+              }}
+            />
+          }
+        />
+        <ListItem
+          icon='eye-off'
+          title={t('隐藏账号名（显示成星号）')}
+          subtitle={t('账号列表中的名称与邮箱显示为星号')}
+          trailing={
+            <CommonSwitch
+              checked={accountPrefs.namesHidden}
+              onChange={next => {
+                setAccountListPref('namesHidden', next)
+              }}
+            />
+          }
+        />
       </ListGroup>
 
       <PickerSheet
@@ -899,6 +1035,45 @@ export function SettingsView() {
           subtitle={t('编辑替换词表、匹配方式、消息角色、应用提供商与恢复默认词表')}
           chevron
           onClick={() => store.openSheet({ kind: 'sanitize' })}
+        />
+      </ListGroup>
+
+      <SectionHeader title={t('文档与帮助')} />
+      <ListGroup>
+        <ListItem
+          icon='cube'
+          title={t('提供商能力适配表')}
+          subtitle={t('各提供商的 LLM 请求、Token 续期、余额查询、签到等能力支持情况')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'provider-docs' })}
+        />
+        <ListItem
+          icon='globe'
+          title={t('访问官网')}
+          subtitle='agent2api.dev'
+          chevron
+          onClick={() => void openExternalUrl(OFFICIAL_WEBSITE_URL)}
+        />
+        <ListItem
+          icon='spark'
+          title={t('开源仓库')}
+          subtitle='github.com/aimod-cc/Agent2API'
+          chevron
+          onClick={() => void openExternalUrl(SOURCE_REPO_URL)}
+        />
+        <ListItem
+          icon='edit'
+          title={t('反馈与需求')}
+          subtitle={t('问题反馈、功能建议与请求提供商 / 模型支持')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'about-links', section: 'feedback' })}
+        />
+        <ListItem
+          icon='chat'
+          title={t('加入交流群')}
+          subtitle={t('QQ 群与 Telegram 群')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'about-links', section: 'community' })}
         />
       </ListGroup>
 

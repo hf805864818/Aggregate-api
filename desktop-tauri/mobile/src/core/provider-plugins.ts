@@ -111,8 +111,15 @@ export type ProviderPlugin = {
   /** 目录这一条自身报错（拉不到 release / 校验失败），`reason` 是原因。 */
   error: boolean
   reason: string
-  /** 包声明的提供商（一个包可以带多个提供商）。 */
-  providers: Array<{ id: string; label: string }>
+  /**
+   * 包声明的提供商（一个包可以带多个提供商）。
+   * 已装包里带启停 / 加载态 / 被接管标记；仅目录条目时 `enabled=true` 只是占位。
+   */
+  providers: Array<{ id: string; label: string; enabled: boolean; loaded: boolean; overriddenBy: string }>
+  /** 包声明的联网域名白名单（`wasmOrigins`）。 */
+  origins: string[]
+  /** 插件协议版本（已装包才有，目录条目为 0）。 */
+  protocol: number
   /** 包声明的宿主能力（`requires` / `wasmRequires`），详情页的权限清单。 */
   permissions: PluginPermission[]
   installedAt: number
@@ -148,8 +155,8 @@ export type ProviderOperation = {
   error: string
 }
 
-/** 安装 / 更新 / 启停 / 卸载 —— 四个动作，失败文案要能说清是哪一个。 */
-export type ProviderAction = 'install' | 'update' | 'toggle' | 'uninstall'
+/** 安装 / 更新 / 启停 / 包内单提供商启停 / 卸载 —— 失败文案要能说清是哪一个。 */
+export type ProviderAction = 'install' | 'update' | 'toggle' | 'provider' | 'uninstall'
 
 /* ─── 归一化 ───────────────────────────────────────────── */
 
@@ -247,6 +254,25 @@ function isProviderEntry(category: string): boolean {
   return category !== 'scheduled_task' && category !== 'local_collector'
 }
 
+/** 提供商列表归一：目录条目只有 id/label；已装包额外带 enabled / loaded / overriddenBy。 */
+function normalizeProviderEntries(raw: unknown, installed: boolean): ProviderPlugin['providers'] {
+  if (!Array.isArray(raw)) return []
+  const out: ProviderPlugin['providers'] = []
+  for (const entry of raw) {
+    const id = typeof entry === 'string' ? text(entry) : isObject(entry) ? text(entry.id) : ''
+    if (!id) continue
+    const object = isObject(entry) ? entry : {}
+    out.push({
+      id,
+      label: text(object.label) || id,
+      enabled: installed ? flag(object.enabled) : true,
+      loaded: installed ? flag(object.loaded) : false,
+      overriddenBy: installed ? text(object.overriddenBy) || text(object.overridden_by) : '',
+    })
+  }
+  return out
+}
+
 /** 目录条目：官方目录 / 社区目录 / 自定义源共用一套形状（`StorePlugin`）。 */
 function fromCatalogEntry(
   raw: unknown,
@@ -259,16 +285,7 @@ function fromCatalogEntry(
   if (!id) return null
   const category = text(raw.category)
   if (!isProviderEntry(category)) return null
-  const providers = Array.isArray(raw.providers)
-    ? raw.providers
-        .map(entry => {
-          if (!isObject(entry)) return null
-          const providerId = text(entry.id)
-          if (!providerId) return null
-          return { id: providerId, label: text(entry.label) || providerId }
-        })
-        .filter((entry): entry is { id: string; label: string } => entry !== null)
-    : []
+  const providers = normalizeProviderEntries(raw.providers, false)
   return {
     id,
     name: text(raw.name) || id,
@@ -297,6 +314,8 @@ function fromCatalogEntry(
     error: flag(raw.error),
     reason: text(raw.reason),
     providers,
+    origins: stringList(raw.origins ?? raw.wasmOrigins),
+    protocol: 0,
     permissions: normalizePermissions(raw.requires),
     installedAt: 0,
     supportState: '',
@@ -313,16 +332,7 @@ function fromInstalledPack(raw: unknown): ProviderPlugin | null {
   const id = text(raw.id)
   if (!id) return null
   const source = readSource(raw.source)
-  const providers = Array.isArray(raw.providers)
-    ? raw.providers
-        .map(entry => {
-          if (!isObject(entry)) return null
-          const providerId = text(entry.id)
-          if (!providerId) return null
-          return { id: providerId, label: text(entry.label) || providerId }
-        })
-        .filter((entry): entry is { id: string; label: string } => entry !== null)
-    : []
+  const providers = normalizeProviderEntries(raw.providers, true)
   return {
     id,
     name: text(raw.name) || id,
@@ -347,6 +357,8 @@ function fromInstalledPack(raw: unknown): ProviderPlugin | null {
     error: false,
     reason: '',
     providers,
+    origins: stringList(raw.wasmOrigins ?? raw.origins),
+    protocol: count(raw.protocol),
     // 已装包的能力清单以包内 `wasm.json` 为准（服务端 `wasmRequires`）；
     // 目录那条可能只是「作者写的」，装完以实际声明覆盖。
     permissions: normalizePermissions(stringList(raw.wasmRequires)),
@@ -422,9 +434,12 @@ function scriptReinstallSource(packName: string, raw: unknown): string {
  */
 export function fromScriptRecommendation(raw: unknown): ProviderPlugin | null {
   if (!isObject(raw)) return null
-  const providers = Array.isArray(raw.providers)
-    ? raw.providers.map(entry => text(entry)).filter(Boolean).map(id => ({ id, label: id }))
-    : []
+  const providers = normalizeProviderEntries(
+    Array.isArray(raw.providers)
+      ? raw.providers.map(entry => (isObject(entry) ? entry : { id: text(entry) }))
+      : [],
+    false,
+  )
   const providerVerified = flag(raw.providerVerified)
   const name = text(raw.name)
   const installSource = text(raw.source) || name
@@ -458,6 +473,8 @@ export function fromScriptRecommendation(raw: unknown): ProviderPlugin | null {
     error: installable === false,
     reason: unavailableReason,
     providers,
+    origins: [],
+    protocol: 0,
     permissions: [],
     installedAt: 0,
     supportState: '',
@@ -476,16 +493,7 @@ function fromScriptPackage(raw: unknown): ProviderPlugin | null {
   const source = readScriptPackSource(raw.source)
   const repository = isObject(raw.repository) ? '' : text(raw.repository)
   const repositoryUrl = text(raw.repositoryUrl) || (repository ? `https://github.com/${repository}` : '')
-  const providers = Array.isArray(raw.providers)
-    ? raw.providers
-        .map(entry => {
-          if (!isObject(entry)) return null
-          const providerId = text(entry.id)
-          if (!providerId) return null
-          return { id: providerId, label: text(entry.label) || providerId }
-        })
-        .filter((entry): entry is { id: string; label: string } => entry !== null)
-    : []
+  const providers = normalizeProviderEntries(raw.providers, true)
   const metadataSummary = scriptSummary(raw.summary)
   const packName = text(raw.name) || id
   return {
@@ -512,6 +520,8 @@ function fromScriptPackage(raw: unknown): ProviderPlugin | null {
     error: Boolean(text(raw.error)),
     reason: text(raw.error),
     providers,
+    origins: [],
+    protocol: 0,
     permissions: [],
     installedAt: count(raw.installedAt),
     supportState: '',
@@ -610,6 +620,8 @@ function mergeScriptPlugins(
         verified: pack.item.verified || item.verified,
         icon: pack.item.icon || item.icon,
         providers: pack.item.providers.length ? pack.item.providers : item.providers,
+        origins: pack.item.origins.length ? pack.item.origins : item.origins,
+        protocol: pack.item.protocol || item.protocol,
         installedAt: pack.item.installedAt,
       })
       continue
@@ -727,6 +739,8 @@ export function mergeProviderPlugins(storeRaw: unknown, installedRaw: unknown): 
       homepage: existing.homepage || pack.homepage,
       notes: existing.notes,
       providers: pack.providers.length ? pack.providers : existing.providers,
+      origins: pack.origins.length ? pack.origins : existing.origins,
+      protocol: pack.protocol || existing.protocol,
       permissions: pack.permissions.length ? pack.permissions : existing.permissions,
       installedAt: pack.installedAt,
       supportState: pack.supportState,
@@ -1011,6 +1025,20 @@ export async function setProviderPluginEnabled(
   signal?: AbortSignal,
 ): Promise<void> {
   await apiCall<unknown>('/api/plugins/enable', { method: 'POST', body: { id, enabled }, signal })
+}
+
+/** 包内某个提供商单独启停（`POST /api/plugins/provider`）。 */
+export async function setProviderEnabled(
+  packId: string,
+  providerId: string,
+  enabled: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  await apiCall<unknown>('/api/plugins/provider', {
+    method: 'POST',
+    body: { id: packId, provider: providerId, enabled },
+    signal,
+  })
 }
 
 /** 卸载（删目录 + 清注册表）。 */
