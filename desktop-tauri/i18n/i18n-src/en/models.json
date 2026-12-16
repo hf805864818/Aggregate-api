@@ -718,7 +718,6 @@
   "确定删除选中的 <strong>{count}</strong> 个模型登记？删除后 <code>/v1/models</code> 不再广告它们、请求也会被拒。": "Delete the <strong>{count}</strong> selected model registrations? After deletion, <code>/v1/models</code> will no longer advertise them and requests to them will be rejected.",
   "确定移除自定义模型「<strong>{id}</strong>」？这条登记会被<b>直接移除</b>，之后 <code>/v1/models</code> 不再广告它、请求它也会被拒。": "Remove the custom model “<strong>{id}</strong>”? This registration will be <b>removed directly</b>, after which <code>/v1/models</code> will no longer advertise it and requests to it will be rejected.",
   "确认桌面端还在运行，再重试一次。": "Make sure the desktop app is still running, then try again.",
-  "确认清理": "Confirm cleanup",
   "确认清理 ({n})": "Confirm cleanup ({n})",
   "确认清理失效模型？": "Clean up stale models?",
   "确认移除": "Confirm remove",
@@ -999,5 +998,9 @@
   "：": ": ",
   "：这里的模型不会出现在其他家，别名也只在这一家内生效。改名称 / 协议 / Base URL 在账号页该家账号的「设置」→ 提供商一栏；整家不要了，鼠标移到左栏这家上点 × 删除（连同名下账号）。": ": the models here won't appear under other providers, and aliases take effect only within this provider. To change the name / protocol / Base URL, use the “Settings” → Provider section of this provider's account on the Accounts page; to remove the whole provider, hover over it in the left rail and click × to delete it (along with its accounts).",
   "；其中 {keys} 由 models.dev 补齐": "; {keys} filled in by models.dev",
-  "；首个失败：{error}": "; first failure: {error}"
+  "；首个失败：{error}": "; first failure: {error}",
+  "人工智能": "Artificial intelligence",
+  "订单破损，请尽快退款": "The order was damaged. Please refund as soon as possible.",
+  "你好，请用一句话回答1+1等于几？": "Hello, please answer in one sentence: what is 1+1?",
+  "确认清理失效模型": "Confirm cleanup"
 }

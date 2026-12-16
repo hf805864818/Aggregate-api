@@ -270,7 +270,7 @@ export function AccountDetailSheet({
         store.toast('已更新余额信息', 'success')
       }
     } catch (err) {
-      store.toast(err instanceof Error ? err.message : '查询余额失败', 'danger')
+      store.toast(err instanceof Error ? err.message : t('查询余额失败'), 'danger')
     } finally {
       setUsageBusy(false)
     }
@@ -351,7 +351,7 @@ export function AccountDetailSheet({
       const snap = await fetchUsageSnapshot(undefined, [account.id])
       setLimiterSnapshot(snap)
     } catch (err) {
-      store.toast(err instanceof Error ? err.message : '查询余额失败', 'danger')
+      store.toast(err instanceof Error ? err.message : t('查询余额失败'), 'danger')
     } finally {
       setLimiterRefreshing(false)
     }
@@ -980,7 +980,7 @@ export function AccountDetailSheet({
                 }
                 await runAction('proxy', async () => {
                   await updateAccountPatch(account.id, { proxy: parsed.value })
-                  store.toast('已更新账号出站代理', 'success')
+                  store.toast(t('已更新账号出站代理'), 'success')
                 })
                 setProxySheetOpen(false)
               }}

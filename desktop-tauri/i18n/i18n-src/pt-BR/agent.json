@@ -1,7 +1,7 @@
 {
   "/model 菜单（可选）": "Menu /model (opcional)",
   "API Key 在 Zed 中管理": "A API Key é gerenciada no Zed",
-  "Agent 配置": "Configuração de agentes",
+  "Agent 配置": "Configuração de Agent",
   "Claude Code 按 Opus / Sonnet / Haiku / 子 Agent 分档请求模型；这里把每档指向网关目录里的模型，留空表示不改写该档。": "O Claude Code solicita modelos por faixa (Opus / Sonnet / Haiku / subagente). Aponte cada faixa para um modelo do catálogo do gateway; deixe em branco para não alterar essa faixa.",
   "Claude Code 支持多模型菜单和逐模型思考等级；上下文及输入能力由客户端识别，不把自动压缩阈值冒充上下文窗口。": "O Claude Code oferece um menu com vários modelos e esforço de raciocínio por modelo. O cliente reconhece o contexto e os recursos de entrada; o limite de compactação automática não é tratado como janela de contexto.",
   "Claude Code 的 Opus / Sonnet / Haiku / 子 Agent 四档默认都指向上面选的模型；要让某一档用别的模型，在这里单独改。": "As quatro faixas do Claude Code (Opus / Sonnet / Haiku / subagente) apontam por padrão para o modelo escolhido acima. Para dar outro modelo a uma faixa, altere aqui.",

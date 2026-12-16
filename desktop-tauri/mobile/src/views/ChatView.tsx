@@ -531,7 +531,7 @@ export function ChatView() {
         id: `t_${Date.now()}`,
         role: 'tool',
         toolCallId: callId,
-        content: `工具执行失败：${message}`,
+        content: t('工具执行失败：{message}', { message }),
         outcome: { state: 'failed', error: message },
         createdAt: Date.now(),
       }
@@ -582,7 +582,7 @@ export function ChatView() {
         id: `t_${Date.now() + 2}`,
         role: 'tool',
         toolCallId: callId,
-        content: `工具执行失败：${message}`,
+        content: t('工具执行失败：{message}', { message }),
         outcome: { state: 'failed', error: message },
         createdAt: Date.now(),
       }

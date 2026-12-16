@@ -718,7 +718,6 @@
   "确定删除选中的 <strong>{count}</strong> 个模型登记？删除后 <code>/v1/models</code> 不再广告它们、请求也会被拒。": "Excluir os <strong>{count}</strong> registros de modelo selecionados? Depois da exclusão, o <code>/v1/models</code> deixa de anunciá-los e as requisições serão recusadas.",
   "确定移除自定义模型「<strong>{id}</strong>」？这条登记会被<b>直接移除</b>，之后 <code>/v1/models</code> 不再广告它、请求它也会被拒。": "Remover o modelo personalizado “<strong>{id}</strong>”? Este registro será <b>removido diretamente</b>; depois disso, o <code>/v1/models</code> deixa de anunciá-lo e as requisições a ele serão recusadas.",
   "确认桌面端还在运行，再重试一次。": "Confirme que o app desktop ainda está em execução e tente novamente.",
-  "确认清理": "Confirmar limpeza",
   "确认清理 ({n})": "Confirmar limpeza ({n})",
   "确认清理失效模型？": "Limpar modelos inválidos?",
   "确认移除": "Confirmar remoção",
@@ -999,5 +998,9 @@
   "：": ":",
   "：这里的模型不会出现在其他家，别名也只在这一家内生效。改名称 / 协议 / Base URL 在账号页该家账号的「设置」→ 提供商一栏；整家不要了，鼠标移到左栏这家上点 × 删除（连同名下账号）。": ": os modelos daqui não aparecem em outros provedores e os aliases só valem dentro deste. Para alterar nome / protocolo / Base URL, use “Configurações” → campo do provedor nas contas desta família, na página de contas; se não quiser mais o provedor inteiro, passe o mouse sobre ele na barra lateral esquerda e clique em × para excluir (junto com as contas dele).",
   "；其中 {keys} 由 models.dev 补齐": "; {keys} preenchido(s) pelo models.dev",
-  "；首个失败：{error}": "; primeira falha: {error}"
+  "；首个失败：{error}": "; primeira falha: {error}",
+  "人工智能": "Inteligência artificial",
+  "订单破损，请尽快退款": "O pedido chegou danificado. Solicito reembolso o quanto antes.",
+  "你好，请用一句话回答1+1等于几？": "Olá, responda em uma frase: quanto é 1+1?",
+  "确认清理失效模型": "Confirmar limpeza"
 }

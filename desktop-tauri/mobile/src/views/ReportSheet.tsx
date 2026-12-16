@@ -345,7 +345,11 @@ function TrendSection({ summary, loading, error }: { summary: ReportSummary | nu
               <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                 <span>{selectedRow.date}</span>
                 <span className='fc-mono'>
-                  {formatNumber(selectedRow.tokens)} Token · {formatNumber(selectedRow.requests)} 次 · {formatCost(selectedRow.costUsd, pricing.currency, pricing.exchangeRate)}
+                  {t('{tokens} Token · {requests} 次 · {cost}', {
+                    tokens: formatNumber(selectedRow.tokens),
+                    requests: formatNumber(selectedRow.requests),
+                    cost: formatCost(selectedRow.costUsd, pricing.currency, pricing.exchangeRate),
+                  })}
                 </span>
               </div>
             ) : data.length > 0 && view.hasData ? (
@@ -609,7 +613,7 @@ function DistSection({ summary, loading, error }: { summary: ReportSummary | nul
 
 function heatValueText(metric: HeatMetric, cell: HeatCell, currency: 'usd' | 'cny', rate: number): string {
   if (metric === 'cost') return formatCost(cell.costUsd, currency, rate)
-  if (metric === 'requests') return `${formatNumber(cell.requests)} 次`
+  if (metric === 'requests') return t('{n} 次请求', { n: formatNumber(cell.requests) })
   return `${formatCompact(cell.tokens)} Token`
 }
 
