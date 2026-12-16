@@ -79,9 +79,9 @@ export type ProxyPoolPayload = {
 
 export type ProxyTestResult = {
   success?: boolean
-  status?: unknown
+  status?: number | string | null
   ip?: string
-  durationMs?: unknown
+  durationMs?: number
   error?: string
   /** 结果没能落库时的原因（测试结论仍然有效） */
   saveError?: string

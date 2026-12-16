@@ -31,6 +31,7 @@ import {
   TonalIconButton,
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { PluginCollectorsSection } from './PluginCollectorsSection'
 import { ProviderPluginsSection, type ProviderWriteProps } from './ProviderPluginsSection'
 
 /**
@@ -92,7 +93,7 @@ type ActionKind = PluginStoreAction
  *   · `provider` —— 提供商插件（`/api/plugins*`，桌面「插件页 → 提供商插件」）；
  *   · `tasks`    —— 定时任务插件（`/api/plugin-store/*`，手机端原有那一栏）。
  */
-type PluginSource = 'provider' | 'tasks'
+type PluginSource = 'provider' | 'tasks' | 'collectors'
 
 type BusyState = { id: string; kind: ActionKind } | null
 
@@ -153,6 +154,10 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   const [providerReload, setProviderReload] = useState(0)
   /** 返回键 → 提供商插件栏清掉选中项回到列表（计数器变一次清一次）。 */
   const [providerReset, setProviderReset] = useState(0)
+  /** 用量采集栏（服务器侧 local-collectors）：详情标题 / 刷新 / 返回与提供商插件同一套。 */
+  const [collectorDetailName, setCollectorDetailName] = useState<string | null>(null)
+  const [collectorReload, setCollectorReload] = useState(0)
+  const [collectorReset, setCollectorReset] = useState(0)
   /**
    * 远端源这一跳的失败原因（服务端 `remoteError`）。
    *
@@ -1018,10 +1023,16 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   const sourceOptions = [
     { id: 'provider' as const, label: t('提供商插件') },
     { id: 'tasks' as const, label: t('定时任务插件') },
+    { id: 'collectors' as const, label: t('用量采集') },
   ]
 
   /** 列表态 = 当前来源没有打开详情。分段控件只在列表态出现（详情页留给内容）。 */
-  const atListLevel = source === 'provider' ? !providerDetailName : !selectedId
+  const atListLevel =
+    source === 'provider'
+      ? !providerDetailName
+      : source === 'collectors'
+        ? !collectorDetailName
+        : !selectedId
 
   const changeSource = (next: PluginSource) => {
     if (next === source) return
@@ -1030,6 +1041,9 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       // 切回提供商插件时回到列表：别停在上一轮打开的那个插件上。
       setProviderDetailName(null)
       setProviderReset(token => token + 1)
+    } else if (next === 'collectors') {
+      setCollectorDetailName(null)
+      setCollectorReset(token => token + 1)
     } else {
       setSelectedId(null)
     }
@@ -1045,6 +1059,15 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       if (providerDetailName) {
         setProviderDetailName(null)
         setProviderReset(token => token + 1)
+        return
+      }
+      onClose()
+      return
+    }
+    if (source === 'collectors') {
+      if (collectorDetailName) {
+        setCollectorDetailName(null)
+        setCollectorReset(token => token + 1)
         return
       }
       onClose()
@@ -1073,12 +1096,15 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
   /** 顶部刷新：提供商插件栏重拉目录，定时任务商店重拉自己的目录。 */
   const refreshCurrent = () => {
     if (source === 'provider') setProviderReload(token => token + 1)
+    else if (source === 'collectors') setCollectorReload(token => token + 1)
     else void loadCatalog()
   }
 
   const title =
     source === 'provider'
       ? providerDetailName || t('插件商店')
+      : source === 'collectors'
+        ? collectorDetailName || t('插件商店')
       : selectedItem || detail
         ? detail?.name || selectedItem?.name || t('插件商店')
         : t('插件商店')
@@ -1128,6 +1154,16 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
             locked={locked}
             onGoLogin={goLogin}
             onDetailName={setProviderDetailName}
+          />
+        </div>
+        <div hidden={source !== 'collectors'}>
+          <PluginCollectorsSection
+            reloadToken={collectorReload}
+            resetToken={collectorReset}
+            writeProps={writeProps}
+            locked={locked}
+            onGoLogin={goLogin}
+            onDetailName={setCollectorDetailName}
           />
         </div>
         <div hidden={source !== 'tasks'}>

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { t } from './core/i18n'
 import { isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
 import { runBackHandler, store, useStore } from './core/store'
@@ -7,6 +7,7 @@ import { ProfileHintBanner } from './ui/ProfileHintBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
 import { AccountsBatchSheet } from './views/AccountsBatchSheet'
+import { AccountsGroupSettingsSheet, AccountsGroupsSheet } from './views/accounts-groups'
 import { AccountsTransferSheet } from './views/accounts-transfer-sheet'
 import { AddAccountSheet } from './views/CheckinAndAddSheets'
 import { AccountsView } from './views/AccountsView'
@@ -14,10 +15,14 @@ import { AuthGateView, ServerSetupView } from './views/AuthView'
 import { ChatView } from './views/ChatView'
 import { CheckinView } from './views/CheckinView'
 import { DashboardView } from './views/DashboardView'
-import { KeyEditorSheet, ModelMappingSheet, ModelTestSheet } from './views/ForwardingSheets'
+import { KeyEditorSheet, ModelMappingSheet } from './views/ForwardingSheets'
 import { KeyCcSwitchSheet } from './views/KeyCcSwitchSheet'
 import { DocsView } from './views/DocsView'
 import { SystemInfoView } from './views/SystemInfoView'
+import { ModelConfigSheet } from './views/models-config-sheet'
+import { ModelsFetchSheet } from './views/models-fetch-sheet'
+import { ModelsProviderSheet } from './views/models-provider-sheet'
+import { ModelTestSheet } from './views/models-test-sheet'
 import { KeysView } from './views/KeysView'
 import { ModelFingerprintSheet } from './views/models-fingerprint'
 import { ModelsView } from './views/ModelsView'
@@ -46,15 +51,49 @@ import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PluginStoreView } from './views/PluginStoreView'
 import { AgentConfigView } from './views/agent-config-view'
+import { hasPanelSession, resolveCanWrite } from './core/plugin-store'
+import {
+  PluginBunRuntimeSheet,
+  PluginCapacitySheet,
+  PluginCheckPlanSheet,
+  PluginProxySheet,
+} from './views/PluginSettingsSheets'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
 import { ToolsView } from './views/ToolsView'
 import { MobileClaimVerificationNotice } from './views/MobileClaimVerificationNotice'
 import { MobileTaskCaptchaNotice } from './views/MobileTaskCaptchaNotice'
+import {
+  AboutLinksSheet,
+  AdminAccountSheet,
+  BrandingSheet,
+  CaptchaSheet,
+  ProviderDocsSheet,
+} from './views/settings-misc-sheets'
 
 function ActiveSheetHost() {
   const { sheet } = useStore()
+  /**
+   * 插件设置弹层的写权限，与设置页 `canWritePluginSettings` 同一判据：
+   * 面板会话或 `role=admin` 的 Key（`resolveCanWrite` 带 60 秒缓存）。
+   * 先按「有面板会话」画，探测回来再解锁；弹层自身的读 403 仍由锁定态兜底。
+   */
+  const [canWritePluginSettings, setCanWritePluginSettings] = useState(hasPanelSession())
+  useEffect(() => {
+    if (!sheet || !sheet.kind.startsWith('plugin-')) return
+    let alive = true
+    void resolveCanWrite()
+      .then(next => {
+        if (alive) setCanWritePluginSettings(next)
+      })
+      .catch(() => {
+        if (alive) setCanWritePluginSettings(hasPanelSession())
+      })
+    return () => {
+      alive = false
+    }
+  }, [sheet])
   if (!sheet) return null
   const close = () => store.closeSheet()
 
@@ -64,7 +103,13 @@ function ActiveSheetHost() {
     case 'nav-customizer':
       return <NavCustomizerSheet onClose={close} />
     case 'add-account':
-      return <AddAccountSheet defaultProvider={sheet.defaultProvider} onClose={close} />
+      return (
+        <AddAccountSheet
+          defaultProvider={sheet.defaultProvider}
+          initialTab={sheet.initialTab}
+          onClose={close}
+        />
+      )
     case 'account-detail':
       return <AccountDetailSheet account={sheet.account} onClose={close} />
     case 'accounts-batch':
@@ -75,10 +120,32 @@ function ActiveSheetHost() {
           onClose={close}
         />
       )
+    case 'accounts-groups':
+      return <AccountsGroupsSheet onClose={close} />
+    case 'accounts-group-settings':
+      return (
+        <AccountsGroupSettingsSheet
+          provider={sheet.provider}
+          label={sheet.label}
+          onClose={close}
+        />
+      )
     case 'accounts-transfer':
       return <AccountsTransferSheet onClose={close} />
     case 'model-test':
       return <ModelTestSheet model={sheet.model} onClose={close} />
+    case 'model-config':
+      return <ModelConfigSheet model={sheet.model} onClose={close} />
+    case 'models-fetch':
+      return <ModelsFetchSheet providerId={sheet.providerId} customProviderId={sheet.customProviderId} onClose={close} />
+    case 'models-providers':
+      return (
+        <ModelsProviderSheet
+          focus={sheet.focus}
+          onSelectProvider={sheet.onSelectProvider}
+          onClose={close}
+        />
+      )
     case 'model-fingerprint':
       return <ModelFingerprintSheet initialModel={sheet.model} models={sheet.models} onClose={close} />
     case 'model-mappings':
@@ -125,6 +192,16 @@ function ActiveSheetHost() {
       return <DataSettingsSheet onClose={close} />
     case 'proxies':
       return <ProxiesSheet onClose={close} />
+    case 'captcha':
+      return <CaptchaSheet onClose={close} />
+    case 'branding':
+      return <BrandingSheet onClose={close} />
+    case 'admin-account':
+      return <AdminAccountSheet onClose={close} />
+    case 'provider-docs':
+      return <ProviderDocsSheet onClose={close} />
+    case 'about-links':
+      return <AboutLinksSheet section={sheet.section} onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':
@@ -139,6 +216,14 @@ function ActiveSheetHost() {
     case 'mcp-skills':
       // 整屏覆盖层（同商店）：MCP & Skills 列表 → 详情 / 各配置面板。
       return <ToolsView onClose={close} />
+    case 'plugin-check':
+      return <PluginCheckPlanSheet editable={canWritePluginSettings} onClose={close} />
+    case 'plugin-capacity':
+      return <PluginCapacitySheet editable={canWritePluginSettings} onClose={close} />
+    case 'plugin-proxy':
+      return <PluginProxySheet editable={canWritePluginSettings} onClose={close} />
+    case 'plugin-bun':
+      return <PluginBunRuntimeSheet editable={canWritePluginSettings} onClose={close} />
     case 'pricing':
       return (
         <PricingSheet

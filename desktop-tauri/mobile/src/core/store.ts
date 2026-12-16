@@ -74,16 +74,21 @@ const NAV_TABS_KEY = 'agent2api.mobile.navTabs'
 
 export type SheetState =
   | { kind: 'servers' }
-  | { kind: 'add-account'; defaultProvider?: string }
+  | { kind: 'add-account'; defaultProvider?: string; initialTab?: 'plugin' | 'preset' | 'custom' }
   | { kind: 'account-detail'; account: Account }
   // 账号批量操作面板：accounts 是本次选中的账号；allAccounts 是当前已加载的账号列表，
   // 供「全部启用中的账号将被禁用/删除」的兜底提醒判断存活账号（与桌面 confirmOperation 同口径）。
   | { kind: 'accounts-batch'; accounts: Account[]; allAccounts: Account[] }
+  | { kind: 'accounts-groups' }
+  | { kind: 'accounts-group-settings'; provider: string; label?: string }
   // 账号导出 / 导入 / cc-switch 导入（设置 → 应用更新与数据安全）：单抽屉内分三段。
   | { kind: 'accounts-transfer' }
   | { kind: 'model-test'; model: ManageModel }
   | { kind: 'model-fingerprint'; model?: ManageModel; models?: ManageModel[] }
   | { kind: 'model-mappings' }
+  | { kind: 'model-config'; model: ManageModel }
+  | { kind: 'models-fetch'; providerId?: string; customProviderId?: string }
+  | { kind: 'models-providers'; focus?: 'custom' | 'create' | 'add-model'; onSelectProvider?: (provider: string) => void }
   | { kind: 'key-editor'; item?: GatewayKey }
   | { kind: 'key-cc-switch'; item: GatewayKey }
   | { kind: 'docs' }
@@ -121,6 +126,17 @@ export type SheetState =
   | { kind: 'proxies' }
   // MCP & Skills（设置 → 工具服务）：整屏覆盖层，列表 → 详情两级都在 ToolsView 内部。
   | { kind: 'mcp-skills' }
+  // 插件设置写能力（设置 → 插件）：检查计划 / 运行容量 / 出网代理 / Bun 运行环境。
+  | { kind: 'plugin-check' }
+  | { kind: 'plugin-capacity' }
+  | { kind: 'plugin-proxy' }
+  | { kind: 'plugin-bun' }
+  // 设置杂项：机器人校验 / 品牌 / 管理员账号 / 提供商能力表 / 反馈与交流群
+  | { kind: 'captcha' }
+  | { kind: 'branding' }
+  | { kind: 'admin-account' }
+  | { kind: 'provider-docs' }
+  | { kind: 'about-links'; section: 'feedback' | 'community' }
   | null
 
 export type ToastItem = {

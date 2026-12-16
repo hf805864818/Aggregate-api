@@ -35,6 +35,15 @@ import {
   type CredentialUploadItem,
 } from '../../../ui-shared/plugin-credential-analysis'
 import { AddCustomProviderForm } from './AddCustomProviderForm'
+import { AddAccountSettingsPanel } from './accounts-add-settings'
+import { CcSwitchImportPanel } from './accounts-cc-switch'
+import { proxyErrorText } from './accounts-proxy-form'
+import {
+  buildAddAccountSettingsPayload,
+  initialAddAccountSettingsDraft,
+  type AddAccountSettingsDraft,
+} from '../core/accounts-settings'
+import { initialProxyDraft, readProxyDraft, type ProxyDraft } from '../core/accounts-proxy'
 import { MobileCredentialField, type MobileCredentialSpec } from './MobileCredentialField'
 import { MobileInteractionPanel } from './MobileInteractionPanel'
 import { MobileSmsLogin } from './MobileSmsLogin'
@@ -234,9 +243,11 @@ export function CheckinSheet({ onClose }: { onClose: () => void }) {
 
 export function AddAccountSheet({
   defaultProvider,
+  initialTab = 'plugin',
   onClose,
 }: {
   defaultProvider?: string
+  initialTab?: 'plugin' | 'preset' | 'custom'
   onClose: () => void
 }) {
   const { session } = useStore()
@@ -251,11 +262,15 @@ export function AddAccountSheet({
    * （手机端实测故障）。现拉那一份才知道「插件已经 ready」。
    */
   const [liveProviders, setLiveProviders] = useState<ProviderSummary[] | null>(null)
-  const providers = useMemo(
-    () => selectableProviders(mergeProviderSummaries(session?.accounts?.providers, liveProviders)),
+  const providerSummaries = useMemo(
+    () => mergeProviderSummaries(session?.accounts?.providers, liveProviders),
     [session?.accounts?.providers, liveProviders],
   )
-  const [addTab, setAddTab] = useState<'plugin' | 'preset' | 'custom'>('plugin')
+  const providers = useMemo(
+    () => selectableProviders(providerSummaries),
+    [providerSummaries],
+  )
+  const [addTab, setAddTab] = useState<'plugin' | 'preset' | 'custom' | 'import'>(initialTab)
 
   const [selectedProvider, setSelectedProvider] = useState(
     () => defaultProvider || providers[0]?.id || 'codebuddy',
@@ -273,6 +288,9 @@ export function AddAccountSheet({
   const [statusMsg, setStatusMsg] = useState('')
   const [providerPickerOpen, setProviderPickerOpen] = useState(false)
   const [selectFieldOpen, setSelectFieldOpen] = useState('')
+  const [addSettings, setAddSettings] = useState<AddAccountSettingsDraft>(() => initialAddAccountSettingsDraft())
+  const [proxyDraft, setProxyDraft] = useState<ProxyDraft>(() => initialProxyDraft())
+  const [balanceQueryValues, setBalanceQueryValues] = useState<Record<string, string>>({})
   const [noAutoOpen, setNoAutoOpen] = useLoginNoAutoOpen()
   const activeFlowRef = useRef('')
 
@@ -373,7 +391,16 @@ export function AddAccountSheet({
     }
   }, [oauthFlowToken, loginFlow?.pollIntervalMs, onClose])
 
+  useEffect(() => {
+    setAddSettings(initialAddAccountSettingsDraft())
+    setProxyDraft(initialProxyDraft())
+    setBalanceQueryValues({})
+  }, [selectedProvider])
+
   const currentMethod = methods[methodIdx]
+  const selectedProviderSummary = providerSummaries.find(item => item.id === selectedProvider)
+  const addUaEditable = selectedProviderSummary?.userAgentOverridable === true
+  const addSupportsUsage = session?.accountFeatures?.[selectedProvider]?.usage !== false
   const methodIndex = currentMethod?.methodIndex ?? currentMethod?.index ?? methodIdx
   const methodKind = currentMethod?.type || currentMethod?.kind || ''
   const rawPrompts: DynamicLoginField[] = currentMethod?.prompts || currentMethod?.fields || currentMethod?.inputs || []
@@ -449,6 +476,20 @@ export function AddAccountSheet({
 
   const handleDirectSubmit = async () => {
     if (busy || methodUnavailableReason) return
+    const parsedProxy = readProxyDraft(proxyDraft)
+    if (!parsedProxy.ok) {
+      store.toast(proxyErrorText(parsedProxy.error), 'danger')
+      return
+    }
+    const builtSettings = buildAddAccountSettingsPayload(addSettings, {
+      uaEditable: addUaEditable,
+      supportsUsage: addSupportsUsage,
+      proxy: parsedProxy.value,
+    })
+    if (builtSettings.error) {
+      store.toast(t(builtSettings.error, { max: 300, min: 30 }), 'danger')
+      return
+    }
     setBusy(true)
     try {
       const payloadInputs: Record<string, string> = {}
@@ -522,6 +563,7 @@ export function AddAccountSheet({
               inputs: itemInputs,
               ...(trimmedPassword ? { bundlePassword: trimmedPassword } : {}),
               ...buildFileFields(item, itemInputs),
+              ...builtSettings.payload,
             })
             if (res?.batch) {
               const imported = (res.added ?? 0) + (res.updated ?? 0)
@@ -567,6 +609,7 @@ export function AddAccountSheet({
         inputs: payloadInputs,
         ...(trimmedPassword ? { bundlePassword: trimmedPassword } : {}),
         ...buildFileFields(singleItem, payloadInputs),
+        ...builtSettings.payload,
       })
       store.toast(t('账号添加成功'), 'success')
       void store.refresh(true)
@@ -589,6 +632,7 @@ export function AddAccountSheet({
             { id: 'plugin', label: t('插件登录') },
             { id: 'preset', label: t('API 模板') },
             { id: 'custom', label: t('自建 API') },
+            { id: 'import', label: t('导入') },
           ]}
           value={addTab}
           onChange={next => {
@@ -599,7 +643,9 @@ export function AddAccountSheet({
         />
       }
     >
-      {addTab !== 'plugin' ? (
+      {addTab === 'import' ? (
+        <CcSwitchImportPanel onDone={handleClose} />
+      ) : addTab !== 'plugin' ? (
         <AddCustomProviderForm mode={addTab} onSuccess={handleClose} />
       ) : (
         <>
@@ -890,6 +936,18 @@ export function AddAccountSheet({
           </>
         )}
       </CommonCard>
+
+          <AddAccountSettingsPanel
+            draft={addSettings}
+            onChange={setAddSettings}
+            proxyDraft={proxyDraft}
+            onProxyDraftChange={setProxyDraft}
+            uaEditable={addUaEditable}
+            provider={selectedProvider}
+            supportsUsage={addSupportsUsage}
+            balanceQueryValues={balanceQueryValues}
+            onBalanceQueryValuesChange={setBalanceQueryValues}
+          />
 
           {loginFlow && !isSmsMethod ? (
             <MobileInteractionPanel
