@@ -68,8 +68,12 @@
 
 ## 6. REST 提交与 CI
 
-- REST：blob → tree（`base_tree` = main `f3cc9f45` 的 tree `eec7b114…`）→ commit → 建 ref `refs/heads/fix/plugin-store-search`。
-- CI：push 后触发 `compile-check` / `frontend-artifacts` / `i18n-check`（以及既有 push 触发的工作流），run 号见交付回报。
+- 分支 `fix/plugin-store-search`，提交 `4af0853c382de51bd29c8dfb1ab6083c790b6695`（parent = main `f3cc9f458fd5e1b6fdfe20683a5d0b80acdf18ff`，tree `827cbf7af8499b64ff241c5f4827b4f4b315ebba`）。
+- REST：blob → tree（base_tree = main tree `eec7b114…`）→ commit → 建 ref。
+- CI（workflow_dispatch，ref = fix/plugin-store-search）：
+  - `i18n-check` — run **49817221516** · success
+  - `frontend-artifacts` — run **49817215729** · success
+  - `compile-check` — run **49817206247** · success
 
 ## 7. 真机验证点（iPhone，3.6.11-oem.1 之后的构建）
 
