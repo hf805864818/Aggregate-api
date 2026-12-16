@@ -15,6 +15,9 @@ import { ChatView } from './views/ChatView'
 import { CheckinView } from './views/CheckinView'
 import { DashboardView } from './views/DashboardView'
 import { KeyEditorSheet, ModelMappingSheet, ModelTestSheet } from './views/ForwardingSheets'
+import { KeyCcSwitchSheet } from './views/KeyCcSwitchSheet'
+import { DocsView } from './views/DocsView'
+import { SystemInfoView } from './views/SystemInfoView'
 import { KeysView } from './views/KeysView'
 import { ModelFingerprintSheet } from './views/models-fingerprint'
 import { ModelsView } from './views/ModelsView'
@@ -32,9 +35,12 @@ import {
   ServersSheet,
 } from './views/SettingsSheets'
 import { ClientIdentificationSheet } from './views/ClientIdentificationSheet'
+import { GatewayAdvancedSheet } from './views/GatewayAdvancedSheet'
 import { PromptRulesSheet } from './views/PromptRulesSheet'
 import { ReportSheet } from './views/ReportSheet'
 import { ProxiesSheet } from './views/ProxiesSheet'
+import { PrivacySheet } from './views/PrivacySheet'
+import { SanitizeSheet } from './views/SanitizeSheet'
 import { DataSettingsSheet } from './views/DataSettingsSheet'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
@@ -79,6 +85,12 @@ function ActiveSheetHost() {
       return <ModelMappingSheet onClose={close} />
     case 'key-editor':
       return <KeyEditorSheet item={sheet.item} onClose={close} />
+    case 'key-cc-switch':
+      return <KeyCcSwitchSheet item={sheet.item} onClose={close} />
+    case 'docs':
+      return <DocsView onClose={close} />
+    case 'system-info':
+      return <SystemInfoView onClose={close} />
     case 'requests':
       return <RequestsSheet onClose={close} />
     case 'routing-trace':
@@ -99,10 +111,16 @@ function ActiveSheetHost() {
       return <UsageScheduleSheet onClose={close} />
     case 'client-identification':
       return <ClientIdentificationSheet onClose={close} />
+    case 'gateway-advanced':
+      return <GatewayAdvancedSheet onClose={close} />
     case 'prompt-rules':
       return <PromptRulesSheet onClose={close} />
     case 'report':
       return <ReportSheet onClose={close} />
+    case 'privacy':
+      return <PrivacySheet onClose={close} />
+    case 'sanitize':
+      return <SanitizeSheet onClose={close} />
     case 'data-settings':
       return <DataSettingsSheet onClose={close} />
     case 'proxies':

@@ -85,10 +85,17 @@ export type SheetState =
   | { kind: 'model-fingerprint'; model?: ManageModel; models?: ManageModel[] }
   | { kind: 'model-mappings' }
   | { kind: 'key-editor'; item?: GatewayKey }
+  | { kind: 'key-cc-switch'; item: GatewayKey }
+  | { kind: 'docs' }
+  | { kind: 'system-info' }
   | { kind: 'requests' }
   | { kind: 'routing-trace'; request?: { id?: string; ts?: number; model?: string }; fromRequests?: boolean }
   | { kind: 'logs' }
   | { kind: 'forwarding-config' }
+  // 设置 → 安全：隐私脱敏完整规则编辑器（S-08）
+  | { kind: 'privacy' }
+  // 设置 → 安全：关键词替换完整规则编辑器（S-09）
+  | { kind: 'sanitize' }
   | { kind: 'usage-schedule' }
   | { kind: 'nav-customizer' }
   | { kind: 'password' }
@@ -102,6 +109,8 @@ export type SheetState =
   | { kind: 'agent-config' }
   // 客户端识别（设置 → 网关）：底部抽屉里再叠编辑抽屉，两级都走本组件。
   | { kind: 'client-identification' }
+  // 网关转发增强（设置 → 网关）：心跳保活 / 图片压缩 / models.dev / 网页工具调用。
+  | { kind: 'gateway-advanced' }
   // 系统提示词（设置 → 监控与转发）：底部抽屉里再叠规则/正文/网关编辑抽屉，两级都走本组件。
   | { kind: 'prompt-rules' }
   // 统计报表整屏页（KPI 之外的维度/趋势/热力图/缓存/积分/来源透视）。

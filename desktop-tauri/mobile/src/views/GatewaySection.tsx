@@ -93,6 +93,13 @@ export function GatewaySection() {
           chevron
           onClick={() => store.openSheet({ kind: 'client-identification' })}
         />
+        <ListItem
+          icon='sliders'
+          title={t('网关转发增强')}
+          subtitle={t('心跳保活、图片压缩、models.dev 元数据与网页工具调用')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'gateway-advanced' })}
+        />
       </ListGroup>
       <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', padding: '0 4px' }}>
         {t('访问时请使用目标设备能连接到的地址；这里显示的本机地址不代表公网可达。')}

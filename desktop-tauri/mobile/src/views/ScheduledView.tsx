@@ -36,6 +36,8 @@ import {
 } from '../ui/components'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
 import { ScheduledTaskForm } from './ScheduledTaskForm'
+import { MaintenanceView } from './maintenance-page'
+import { TaskPluginPanel } from './task-plugin-panel'
 import {
   defaultValuesForPlugin,
   formatTaskProxyAddress,
@@ -48,6 +50,8 @@ import {
   type TaskJob,
   type TaskJobRun,
   type TaskPlugin,
+  type TaskPluginStoreItem,
+  type TaskPluginUpdate,
   type TaskProxyOption,
 } from '../../../ui-shared/task-plugins-types'
 
@@ -131,11 +135,14 @@ type CronPreviewState =
 export function ScheduledView() {
   const { server, revision, navTabs } = useStore()
   const [plugins, setPlugins] = useState<TaskPlugin[]>([])
+  const [storeItems, setStoreItems] = useState<TaskPluginStoreItem[]>([])
+  const [updates, setUpdates] = useState<TaskPluginUpdate[]>([])
   const [jobs, setJobs] = useState<TaskJob[]>([])
   const [proxies, setProxies] = useState<TaskProxyOption[]>([])
   const [loading, setLoading] = useState(true)
   const [keyword, setKeyword] = useState('')
   const [busyJobId, setBusyJobId] = useState('')
+  const [pageTab, setPageTab] = useState<'jobs' | 'plugins' | 'maintenance'>('jobs')
 
   // 详情 / 编辑抽屉
   const [draft, setDraft] = useState<MobileJobDraft | null>(null)
@@ -165,6 +172,8 @@ export function ScheduledView() {
       ])
       if (serverIdentity() !== id) return
       setPlugins(pluginsRes.plugins || [])
+      setStoreItems(pluginsRes.store || [])
+      setUpdates(pluginsRes.updates || [])
       setJobs(jobsRes.jobs || [])
       setProxies(jobsRes.proxies || [])
     } catch (err) {
@@ -227,7 +236,7 @@ export function ScheduledView() {
 
   const openCreate = () => {
     if (enabledPlugins.length === 0) {
-      store.toast(t('请先在桌面端或网页端安装并启用定时任务插件'), 'info')
+      store.toast(t('请先在「插件」页签安装并启用定时任务插件'), 'info')
       return
     }
     setActionOutcome(null)
@@ -472,24 +481,51 @@ export function ScheduledView() {
     return items
   }, [proxies, draft?.proxyId])
 
+  if (pageTab === 'maintenance') {
+    return <MaintenanceView onBack={() => setPageTab('jobs')} />
+  }
+
   return (
     <CommonScaffold
       title={t('定时任务')}
       badge={<TonalChip tone='primary'>{jobs.length}</TonalChip>}
       onBack={isSubPage ? () => store.returnFromSubPage() : undefined}
       actions={
-        <>
+        pageTab === 'jobs' ? (
+          <>
+            <TonalIconButton icon='refresh' title={t('刷新')} onClick={() => void loadData()} />
+            <TonalIconButton icon='plus' primary label={t('新建')} onClick={openCreate} />
+          </>
+        ) : (
           <TonalIconButton icon='refresh' title={t('刷新')} onClick={() => void loadData()} />
-          <TonalIconButton icon='plus' primary label={t('新建')} onClick={openCreate} />
-        </>
+        )
       }
       stickyHeader={
-        jobs.length > 3 ? (
-          <SearchField value={keyword} onChange={setKeyword} placeholder={t('搜索任务名称或插件…')} />
-        ) : undefined
+        <>
+          <SegmentedControl
+            value={pageTab}
+            onChange={setPageTab}
+            options={[
+              { id: 'jobs', label: t('任务') },
+              { id: 'plugins', label: t('插件') },
+              { id: 'maintenance', label: t('自动维护') },
+            ]}
+          />
+          {pageTab === 'jobs' && jobs.length > 3 ? (
+            <SearchField value={keyword} onChange={setKeyword} placeholder={t('搜索任务名称或插件…')} />
+          ) : null}
+        </>
       }
     >
-      {loading ? (
+      {pageTab === 'plugins' ? (
+        <TaskPluginPanel
+          plugins={plugins}
+          storeItems={storeItems}
+          updates={updates}
+          jobs={jobs}
+          onReload={loadData}
+        />
+      ) : loading ? (
         <CommonCard>
           <div style={{ textAlign: 'center', padding: '18px 0', fontSize: 13, color: 'var(--fc-text-secondary)' }}>
             {t('正在加载定时任务…')}
@@ -503,7 +539,7 @@ export function ScheduledView() {
             jobs.length === 0
               ? (enabledPlugins.length > 0
                 ? t('已安装 {count} 个定时任务插件，点击右上角「新建」即可开始。', { count: enabledPlugins.length })
-                : t('先在桌面端或网页端的「定时任务 → 任务插件」安装或创建脚本插件，再回到这里创建与操作。'))
+                : t('先在「插件」页签安装或编写脚本插件，再回到这里创建与操作。'))
               : t('尝试换一个关键词搜索。')
           }
           action={

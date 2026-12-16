@@ -8,29 +8,38 @@ import {
 } from './client'
 import { markNetworkFailure, markNetworkSuccess } from './network'
 import { serverIdentity } from './servers'
+import {
+  AssistantStreamAccumulator,
+  SseFrameBuffer,
+  imageAssets,
+  parseAssistantMessages,
+  toWireMessages,
+  type AssistantImageAsset,
+  type AssistantStreamEvent,
+  type AssistantTextFile,
+  type ChatMessage,
+  type ToolCallRecord,
+  type ToolOutcome,
+} from './assistant-chat'
+
+export type {
+  AssistantImageAsset,
+  AssistantStreamEvent,
+  AssistantTextFile,
+  ChatMessage,
+  ToolCallRecord,
+  ToolOutcome,
+}
 
 /* ─── 对话（AI 助手） ────────────────────────────────────── */
-
-export type ToolCallRecord = {
-  id: string
-  name: string
-  arguments: string
-}
-
-export type ChatMessage = {
-  id: string
-  role: 'user' | 'assistant' | 'tool'
-  content: string
-  reasoning?: string
-  toolCalls?: ToolCallRecord[]
-  toolCallId?: string
-  createdAt?: number
-}
 
 export type AssistantConfig = {
   model?: string | null
   apiKeyId?: string | null
   reasoning?: string | null
+  titleModel?: string | null
+  titlePrompt?: string
+  defaultTitlePrompt?: string
   mode?: 'confirm' | 'full'
   systemPromptEnabled?: boolean
   systemPrompt?: string
@@ -41,8 +50,10 @@ export type AssistantSessionSummary = {
   id: string
   title: string
   model: string | null
+  reasoning?: string | null
   createdAt: number
   updatedAt: number
+  titleGenerated?: boolean
 }
 
 export type AssistantSessionDetail = AssistantSessionSummary & {
@@ -72,10 +83,12 @@ export async function listAssistantSessions(signal?: AbortSignal): Promise<Assis
 }
 
 export async function getAssistantSession(id: string): Promise<AssistantSessionDetail> {
-  const data = await apiCall<{ session: AssistantSessionDetail }>(
+  const data = await apiCall<{ session: AssistantSessionDetail & { messages?: unknown } }>(
     `/api/assistant/sessions/${encodeURIComponent(id)}`,
   )
-  return data.session
+  const session = data?.session
+  if (!session) throw new Error('会话响应不完整')
+  return { ...session, messages: parseAssistantMessages(session.messages) }
 }
 
 export async function saveAssistantSession(
@@ -83,6 +96,7 @@ export async function saveAssistantSession(
   messages: ChatMessage[],
   model?: string | null,
   title?: string,
+  reasoning?: string | null,
 ): Promise<AssistantSessionSummary> {
   const fallbackTitle =
     title ||
@@ -93,7 +107,13 @@ export async function saveAssistantSession(
     '新对话'
   const data = await apiCall<{ session: AssistantSessionSummary }>('/api/assistant/sessions', {
     method: 'POST',
-    body: { id, title: fallbackTitle, messages, model: model || null },
+    body: {
+      id,
+      title: fallbackTitle,
+      messages,
+      model: model || null,
+      reasoning: reasoning || null,
+    },
   })
   return data.session
 }
@@ -102,21 +122,50 @@ export async function deleteAssistantSession(id: string): Promise<void> {
   await apiCall(`/api/assistant/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
+export async function deleteAllAssistantSessions(): Promise<number> {
+  const data = await apiCall<{ removed?: unknown }>('/api/assistant/sessions', { method: 'DELETE' })
+  return Number(data?.removed) || 0
+}
+
+export async function summarizeAssistantSession(
+  id: string,
+  apiKey: string,
+): Promise<AssistantSessionSummary> {
+  const data = await apiCall<{ session?: AssistantSessionSummary }>(
+    `/api/assistant/sessions/${encodeURIComponent(id)}/title`,
+    { method: 'POST', apiKey },
+  )
+  if (!data?.session) throw new Error('会话响应不完整')
+  return data.session
+}
+
+export async function forkAssistantSession(id: string, messageId: string): Promise<AssistantSessionDetail> {
+  const newId = `chat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  const data = await apiCall<{ session?: AssistantSessionDetail & { messages?: unknown } }>(
+    `/api/assistant/sessions/${encodeURIComponent(id)}/fork`,
+    { method: 'POST', body: { id: newId, messageId } },
+  )
+  const session = data?.session
+  if (!session) throw new Error('会话响应不完整')
+  return { ...session, messages: parseAssistantMessages(session.messages) }
+}
+
+const INCOMPLETE_RESPONSE = '模型响应未完整结束，请重试；未执行其中的工具调用。'
+
 export async function streamAssistantChat(options: {
   apiKey: string
   messages: ChatMessage[]
   model?: string | null
   reasoning?: string | null
+  tools?: Array<Record<string, unknown>>
   signal?: AbortSignal
-  onDelta: (delta: { content?: string; reasoning?: string }) => void
+  onDelta?: (delta: { content?: string; reasoning?: string }) => void
+  onEvent?: (event: AssistantStreamEvent) => void
 }): Promise<void> {
-  const wireMessages = options.messages.map(m => ({
-    role: m.role,
-    content: m.content || '',
-  }))
-  const body: Record<string, unknown> = { messages: wireMessages }
+  const body: Record<string, unknown> = { messages: toWireMessages(options.messages) }
   if (options.model) body.model = options.model
   if (options.reasoning) body.reasoning = options.reasoning
+  if (options.tools?.length) body.tools = options.tools
 
   const identity = serverIdentity()
   const target = resolveUrl('/api/assistant/chat')
@@ -173,57 +222,126 @@ export async function streamAssistantChat(options: {
     throw new ApiError(message || `HTTP ${response.status}`, response.status)
   }
 
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-
-  while (true) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split(/\r?\n/)
-    buffer = lines.pop() || ''
-    for (const rawLine of lines) {
-      const line = rawLine.trim()
-      if (!line.startsWith('data:')) continue
-      const dataText = line.slice(5).trim()
-      if (!dataText || dataText === '[DONE]') continue
-      try {
-        const chunk = JSON.parse(dataText) as {
-          error?: { message?: string } | string
-          choices?: Array<{
-            delta?: {
-              content?: string
-              reasoning_content?: string
-              reasoning?: string
-            }
-          }>
-        }
-        if (chunk.error) {
-          const errMsg =
-            typeof chunk.error === 'string'
-              ? chunk.error
-              : chunk.error.message || '上游流式返回错误'
-          throw new ApiError(errMsg, 500)
-        }
-        const delta = chunk.choices?.[0]?.delta
-        if (delta) {
-          const content = typeof delta.content === 'string' ? delta.content : undefined
-          const reasoning =
-            typeof delta.reasoning_content === 'string'
-              ? delta.reasoning_content
-              : typeof delta.reasoning === 'string'
-                ? delta.reasoning
-                : undefined
-          if (content || reasoning) {
-            options.onDelta({ content, reasoning })
-          }
-        }
-      } catch (err) {
-        if (err instanceof ApiError) throw err
+  const acc = new AssistantStreamAccumulator()
+  const emit = (events: AssistantStreamEvent[]) => {
+    for (const event of events) {
+      if (event.type === 'delta') {
+        options.onDelta?.({ content: event.content, reasoning: event.reasoning })
       }
+      options.onEvent?.(event)
     }
   }
+
+  if (response.headers.get('content-type')?.includes('application/json')) {
+    const chunk = await response.json().catch(() => null)
+    emit(acc.ingestCompletion(chunk, INCOMPLETE_RESPONSE))
+    return
+  }
+
+  const buffer = new SseFrameBuffer()
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let doneSeen = false
+  const handleData = (data: string) => {
+    if (data === '[DONE]') {
+      acc.markDone()
+      doneSeen = true
+      return
+    }
+    let chunk: unknown
+    try {
+      chunk = JSON.parse(data)
+    } catch {
+      throw new Error(INCOMPLETE_RESPONSE)
+    }
+    emit(acc.ingestChunk(chunk, INCOMPLETE_RESPONSE))
+  }
+  try {
+    while (!doneSeen) {
+      const { value, done } = await reader.read()
+      if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (done) {
+        for (const frame of buffer.flush()) handleData(frame)
+        break
+      }
+      const text = decoder.decode(value, { stream: true })
+      for (const frame of buffer.push(text)) {
+        if (doneSeen) break
+        handleData(frame)
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+  emit(acc.complete(INCOMPLETE_RESPONSE))
+}
+
+/* ─── 助手图片生成 / 编辑 ────────────────────────────────── */
+
+export type AssistantImageRequest = {
+  prompt: string
+  model: string
+  n?: number
+  size?: string
+  quality?: string
+  output_format?: string
+  images?: Array<{ image_url: string }>
+}
+
+async function callAssistantImages(
+  operation: 'generations' | 'edits',
+  options: {
+    session: string
+    request: AssistantImageRequest
+    apiKey: string
+    confirmed?: boolean
+    signal?: AbortSignal
+  },
+): Promise<AssistantImageAsset[]> {
+  const response = await apiCall<{ data?: unknown }>(`/api/assistant/images/${operation}`, {
+    method: 'POST',
+    body: {
+      session: options.session,
+      confirmed: options.confirmed !== false,
+      request: options.request,
+    },
+    signal: options.signal,
+    apiKey: options.apiKey,
+  })
+  const assets = imageAssets(response?.data)
+  if (!assets.length) throw new Error('图片工具没有返回可显示的图片')
+  return assets
+}
+
+export function generateAssistantImages(options: {
+  session: string
+  request: AssistantImageRequest
+  apiKey: string
+  confirmed?: boolean
+  signal?: AbortSignal
+}): Promise<AssistantImageAsset[]> {
+  return callAssistantImages('generations', options)
+}
+
+export function editAssistantImages(options: {
+  session: string
+  request: AssistantImageRequest
+  apiKey: string
+  confirmed?: boolean
+  signal?: AbortSignal
+}): Promise<AssistantImageAsset[]> {
+  return callAssistantImages('edits', options)
+}
+
+export async function loadAssistantImage(id: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await fetch(resolveUrl(`/api/assistant/images/files/${encodeURIComponent(id)}`), {
+    method: 'GET',
+    headers: authHeaders({ Accept: 'image/*' }),
+    signal,
+  })
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  return response.blob()
 }
 
 /* ─── 请求日志与运行日志 ─────────────────────────────────── */
@@ -528,21 +646,53 @@ export type LogEntry = {
 export type LogPage = {
   entries?: LogEntry[]
   total?: number
+  matched?: number
+  grouped?: number
+  lastId?: number
+  byLevel?: Record<string, number>
+  categories?: Record<string, string>
+  debugEnabled?: boolean
+}
+
+/** 直接按查询串读取日志（与 `/api/logs?...` 同形，供 log-filters 的 buildLogQuery 使用）。 */
+export function fetchLogsByQuery(query: string, signal?: AbortSignal): Promise<LogPage> {
+  return apiCall<LogPage>(`/api/logs?${query}`, { signal })
 }
 
 export function fetchLogs(
-  params: { level?: string; keyword?: string; limit?: number },
+  params: {
+    level?: string
+    category?: string
+    keyword?: string
+    start?: number
+    end?: number
+    limit?: number
+    offset?: number
+    aggregate?: boolean
+    view?: 'important' | 'all' | 'debug'
+  },
   signal?: AbortSignal,
 ): Promise<LogPage> {
   const query = new URLSearchParams()
   query.set('limit', String(params.limit || 60))
+  if (params.offset) query.set('offset', String(params.offset))
   if (params.level && params.level !== 'all') query.set('level', params.level)
+  if (params.category) query.set('category', params.category)
   if (params.keyword?.trim()) query.set('keyword', params.keyword.trim())
+  if (typeof params.start === 'number' && Number.isFinite(params.start)) query.set('start', String(params.start))
+  if (typeof params.end === 'number' && Number.isFinite(params.end)) query.set('end', String(params.end))
+  if (params.aggregate) query.set('aggregate', '1')
+  if (params.view) query.set('view', params.view)
   return apiCall<LogPage>(`/api/logs?${query.toString()}`, { signal })
 }
 
-export function clearLogs(): Promise<unknown> {
-  return apiCall('/api/logs', { method: 'DELETE' })
+/**
+ * `DELETE /api/logs?<query>`：服务端要求无筛选清空必须显式带 `all=1`，
+ * 带筛选时只删命中条目。`query` 为空默认全量清空（all=1）。
+ */
+export function clearLogs(query = 'all=1'): Promise<unknown> {
+  const suffix = query.trim() || 'all=1'
+  return apiCall(`/api/logs?${suffix}`, { method: 'DELETE' })
 }
 
 /* ─── 转发参数、存储、调试、密码 ─────────────────────────── */
@@ -644,6 +794,110 @@ export function saveTimeoutSettings(patch: {
   bodyTimeoutSeconds?: number
 }): Promise<unknown> {
   return apiCall('/api/timeouts', { method: 'PUT', body: patch })
+}
+
+/* ─── 网关细项：排队 / 心跳保活 / 图片压缩 / models.dev / 网页工具 ── */
+
+export type QueueSettings = {
+  queueMaxWaits?: number
+  queueWaitSeconds?: number
+}
+
+export function fetchQueueSettings(signal?: AbortSignal): Promise<QueueSettings> {
+  return apiCall<QueueSettings>('/api/queue', { signal })
+}
+
+export function saveQueueSettings(patch: {
+  queueMaxWaits?: number
+  queueWaitSeconds?: number
+}): Promise<QueueSettings> {
+  return apiCall<QueueSettings>('/api/queue', { method: 'PUT', body: patch })
+}
+
+export type StreamKeepaliveState = {
+  enabled: boolean
+  seconds: number
+  saved?: boolean
+  defaultSeconds?: number
+  minSeconds?: number
+  maxSeconds?: number
+}
+
+export function fetchStreamKeepalive(signal?: AbortSignal): Promise<StreamKeepaliveState> {
+  return apiCall<StreamKeepaliveState>('/api/stream-keepalive', { signal })
+}
+
+export function saveStreamKeepalive(patch: {
+  enabled?: boolean
+  seconds?: number
+}): Promise<StreamKeepaliveState> {
+  return apiCall<StreamKeepaliveState>('/api/stream-keepalive', { method: 'PUT', body: patch })
+}
+
+export type ImageCompressSettings = {
+  imageCompressEnabled: boolean
+  imageCompressMaxEdge: number
+  imageCompressQuality: number
+  imageCompressThresholdKb: number
+}
+
+export function fetchImageCompress(signal?: AbortSignal): Promise<ImageCompressSettings> {
+  return apiCall<ImageCompressSettings>('/api/image-compress', { signal })
+}
+
+export function saveImageCompress(
+  patch: Partial<ImageCompressSettings>,
+): Promise<ImageCompressSettings> {
+  return apiCall<ImageCompressSettings>('/api/image-compress', { method: 'PUT', body: patch })
+}
+
+export type ModelsMetadataState = {
+  modelsDevEnabled: boolean
+  source?: string
+  updatedAt?: number
+  count?: number
+}
+
+export type ModelsMetadataRefreshResponse = {
+  result?: { status?: string; message?: string; count?: number; refreshedAt?: number }
+  status?: ModelsMetadataState
+}
+
+export function fetchModelsMetadata(signal?: AbortSignal): Promise<ModelsMetadataState> {
+  return apiCall<ModelsMetadataState>('/api/models/metadata', { signal })
+}
+
+export function saveModelsMetadata(enabled: boolean): Promise<ModelsMetadataState> {
+  return apiCall<ModelsMetadataState>('/api/models/metadata', {
+    method: 'PUT',
+    body: { modelsDevEnabled: enabled },
+  })
+}
+
+export function refreshModelsMetadata(): Promise<ModelsMetadataRefreshResponse> {
+  return apiCall<ModelsMetadataRefreshResponse>('/api/models/metadata/refresh', { method: 'POST' })
+}
+
+export type WebToolProvider = {
+  id: string
+  label: string
+  models: unknown[]
+}
+
+export type WebToolEmulationSettings = {
+  enabled: boolean
+  providers: WebToolProvider[]
+}
+
+export function fetchWebToolEmulation(signal?: AbortSignal): Promise<WebToolEmulationSettings> {
+  return apiCall<WebToolEmulationSettings>('/api/web-tool-emulation', { signal })
+}
+
+export function saveWebToolEmulation(enabled: boolean): Promise<WebToolEmulationSettings> {
+  return apiCall<WebToolEmulationSettings>('/api/web-tool-emulation', {
+    method: 'PUT',
+    body: { enabled },
+  })
 }
 
 export function saveCompatSwitch(

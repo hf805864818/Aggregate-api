@@ -7,18 +7,38 @@ import {
   clearLogs,
   fetchDebugMode,
   fetchForwardingBundle,
+  fetchQueueSettings,
   fetchLogs,
+  fetchLogsByQuery,
   saveAutoContinue,
   saveCompatSwitch,
   saveDebugMode,
   savePrivacyQuickSettings,
+  saveQueueSettings,
   saveRetrySettings,
   saveTimeoutSettings,
   type ForwardingBundle,
   type LogEntry,
 } from '../core/api'
 import { probe } from '../core/client'
-import { formatDateTime } from '../core/format'
+import {
+  formatCompact,
+  formatDateTime,
+  formatDuration,
+  providerDisplayName,
+} from '../core/format'
+import { formatCost, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
+import {
+  QUEUE_FIELDS,
+  RETRY_FIELDS,
+  TIMEOUT_FIELDS,
+  draftsFromValues,
+  formatNumericError,
+  initialDrafts,
+  normalizeBoundedSettings,
+  validateBoundedDrafts,
+  type BoundedField,
+} from '../core/gateway-settings'
 import { t } from '../core/i18n'
 import {
   logContext,
@@ -46,6 +66,19 @@ import {
   TonalChip,
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
+import { SearchField } from '../ui/components'
+import {
+  LOG_TIME_PRESETS,
+  activeLogFilterCount,
+  buildLogQuery,
+  clearLogQuery,
+  hasServerLogFilters,
+  readLogFilters,
+  saveLogFilters,
+  type LogFilterState,
+  type LogLevelFilter,
+  type LogTimePreset,
+} from '../core/log-filters'
 
 /* ─── 1. 服务器管理抽屉 ──────────────────────────────────── */
 
@@ -215,33 +248,52 @@ export { RequestsSheet } from './RequestsSheet'
 
 /* ─── 3. 运行日志抽屉 ────────────────────────────────────── */
 
-type LogLevelFilter = 'all' | 'info' | 'warn' | 'error'
-
 const LOG_LEVELS: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'info', label: 'INFO' },
-  { id: 'warn', label: 'WARN' },
-  { id: 'error', label: 'ERROR' },
+  { id: 'all', label: '全部级别' },
+  { id: 'info', label: '信息及以上' },
+  { id: 'warn', label: '警告及以上' },
+  { id: 'error', label: '仅错误' },
 ]
 
+const LOG_TIME_LABELS: Record<LogTimePreset, string> = {
+  today: '今天',
+  yesterday: '昨天',
+  '7': '7 天',
+  '30': '30 天',
+  month: '本月',
+  all: '全部',
+  custom: '自定义',
+}
+
 export function LogsSheet({ onClose }: { onClose: () => void }) {
-  const [level, setLevel] = useState<LogLevelFilter>('all')
+  const [filters, setFilters] = useState<LogFilterState>(() => readLogFilters())
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [debugMode, setDebugMode] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
 
-  const load = async (lvl = level) => {
+  const load = async (next: LogFilterState = filters) => {
+    setLoading(true)
+    setError('')
     try {
-      const page = await fetchLogs({ level: lvl, limit: 60 })
+      const page = await fetchLogsByQuery(buildLogQuery(next, { limit: 60 }))
       setLogs(page.entries || [])
-    } catch {
-      /* ignore */
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
     }
   }
 
   useEffect(() => {
-    void load(level)
+    saveLogFilters(filters)
+    const timer = setTimeout(() => {
+      void load(filters)
+    }, 250)
+    return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [level])
+  }, [filters])
 
   useEffect(() => {
     fetchDebugMode()
@@ -249,10 +301,37 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
       .catch(() => {})
   }, [])
 
+  const patchFilters = (patch: Partial<LogFilterState>) => {
+    setFilters(prev => ({ ...prev, ...patch }))
+  }
+
+  const resetFilters = () => {
+    setFilters({ ...readLogFilters(), level: 'all', keyword: '', preset: 'all', customStart: '', customEnd: '' })
+  }
+
+  const handleClear = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const filtered = hasServerLogFilters(filters)
+      await clearLogs(clearLogQuery(filters))
+      store.toast(filtered ? t('已清空当前筛选的日志') : t('运行日志已清空'), 'success')
+      setLogs([])
+      void load(filters)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('操作失败：{error}', { error: String(err) }), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const activeCount = activeLogFilterCount(filters)
+  const hasFilter = activeCount > 0
+
   return (
     <BottomSheet
       open
-      title='运行日志'
+      title={t('运行日志')}
       onClose={onClose}
       fixedHeader={
         <>
@@ -278,7 +357,76 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
               }
             />
           </ListGroup>
-          <ConnectedButtonGroup options={LOG_LEVELS} value={level} onChange={setLevel} />
+          <SearchField
+            value={filters.keyword}
+            onChange={keyword => patchFilters({ keyword })}
+            placeholder={t('搜索插件、消息、提供商或账号…')}
+            inSheet
+          />
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }} role='group' aria-label={t('按最低级别筛选')}>
+            {LOG_LEVELS.map(item => (
+              <button
+                key={item.id}
+                type='button'
+                className={`fc-btn is-sm is-pill ${filters.level === item.id ? 'is-primary' : ''}`}
+                aria-pressed={filters.level === item.id}
+                onClick={() => patchFilters({ level: item.id })}
+              >
+                {t(item.label)}
+              </button>
+            ))}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
+                {t('时间范围')}
+              </span>
+              {hasFilter ? (
+                <button
+                  type='button'
+                  className='fc-btn is-sm is-pill'
+                  onClick={resetFilters}
+                >
+                  {t('清除筛选')}
+                </button>
+              ) : null}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }} role='group' aria-label={t('事件日志时间范围')}>
+              {LOG_TIME_PRESETS.map(preset => (
+                <button
+                  key={preset}
+                  type='button'
+                  className={`fc-btn is-sm is-pill ${filters.preset === preset ? 'is-primary' : ''}`}
+                  aria-pressed={filters.preset === preset}
+                  onClick={() => patchFilters({ preset })}
+                >
+                  {t(LOG_TIME_LABELS[preset])}
+                </button>
+              ))}
+            </div>
+            {filters.preset === 'custom' ? (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)' }}>{t('开始日期')}</span>
+                  <input
+                    type='date'
+                    className='fc-input'
+                    value={filters.customStart}
+                    onChange={event => patchFilters({ customStart: event.target.value })}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)' }}>{t('结束日期')}</span>
+                  <input
+                    type='date'
+                    className='fc-input'
+                    value={filters.customEnd}
+                    onChange={event => patchFilters({ customEnd: event.target.value })}
+                  />
+                </label>
+              </div>
+            ) : null}
+          </div>
         </>
       }
       actions={
@@ -286,32 +434,37 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           <button
             type='button'
             className='fc-btn is-sm is-pill'
-            onClick={() => void load()}
+            disabled={loading}
+            onClick={() => void load(filters)}
           >
-            刷新
+            {loading ? t('读取中…') : t('刷新')}
           </button>
           {logs.length > 0 ? (
             <button
               type='button'
               className='fc-btn is-danger is-sm is-pill'
-              onClick={async () => {
-                try {
-                  await clearLogs()
-                  setLogs([])
-                  store.toast('已清空运行日志', 'success')
-                } catch (err) {
-                  store.toast(err instanceof Error ? err.message : '清理失败', 'danger')
-                }
-              }}
+              disabled={busy}
+              onClick={() => void handleClear()}
             >
-              清空
+              {t('清空')}
             </button>
           ) : null}
         </>
       }
     >
+      {error ? (
+        <div role='status' style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12.5, color: 'var(--fc-danger)' }}>
+          <span style={{ wordBreak: 'break-word' }}>{t('读取日志失败')}: {error}</span>
+          <button type='button' className='fc-btn is-sm is-pill' onClick={() => void load(filters)}>
+            {t('重试')}
+          </button>
+        </div>
+      ) : null}
       {logs.length === 0 ? (
-        <EmptyBlock icon='terminal' title='暂无运行日志' />
+        <EmptyBlock
+          icon='terminal'
+          title={loading ? t('正在加载日志…') : hasFilter ? t('没有符合筛选条件的日志') : t('暂无日志')}
+        />
       ) : (
         logs.map((entry, idx) => {
           const lvl = (entry.level || 'info').toLowerCase()
@@ -375,49 +528,187 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
 
 /* ─── 4. 转发与超时参数抽屉 ──────────────────────────────── */
 
+function forwardingFieldLabel(key: string): string {
+  switch (key) {
+    case 'retryCount':
+      return t('同一账号重试次数')
+    case 'retryCrossProviderCount':
+      return t('切换账号重试次数')
+    case 'retryIntervalSeconds':
+      return t('重试间隔')
+    case 'connectTimeoutSeconds':
+      return t('连接中超时')
+    case 'headersTimeoutSeconds':
+      return t('等待响应超时')
+    case 'streamIdleTimeoutSeconds':
+      return t('流式响应空闲超时')
+    case 'bodyTimeoutSeconds':
+      return t('非流式响应超时')
+    case 'queueMaxWaits':
+      return t('排队等待次数')
+    case 'queueWaitSeconds':
+      return t('排队等待秒数')
+    default:
+      return key
+  }
+}
+
+function forwardingFieldUnit(key: string): string {
+  if (key === 'retryCount' || key === 'retryCrossProviderCount' || key === 'queueMaxWaits') {
+    return t('次')
+  }
+  return t('秒')
+}
+
+function forwardingFieldHint(key: string): string {
+  switch (key) {
+    case 'retryCount':
+      return t(
+        '在同一个账号上原地重发几次（不含首发；整条请求共用一份，用完后换来的账号只发一次就继续换）。可填 0–10，0 表示失败立即换号。',
+      )
+    case 'retryCrossProviderCount':
+      return t(
+        '失败后最多再换几个账号试（填 N = 最多换 N 个，首发那个不算）。换到同一家名下另一个账号、或换到另一家，都各算一次；换满仍失败就返回错误。可填 0–100，0 表示失败立即报错。',
+      )
+    case 'retryIntervalSeconds':
+      return t('两次重试之间的等待时间，两项共用，可填 0–300 秒。')
+    case 'connectTimeoutSeconds':
+      return t('建立上游 TCP/TLS 连接或代理隧道的最大等待时间（秒），默认 30 秒，范围 1~3600。')
+    case 'headersTimeoutSeconds':
+      return t('请求发出后等待上游响应头的最大时间（秒），默认 300 秒，范围 1~3600。')
+    case 'streamIdleTimeoutSeconds':
+      return t('流式响应相邻数据之间允许的最大空闲时间（秒），收到新数据后重新计时，默认 300 秒，范围 1~3600。')
+    case 'bodyTimeoutSeconds':
+      return t('读取完整非流式响应体允许的最大时间（秒），默认 300 秒，范围 1~3600。')
+    case 'queueMaxWaits':
+      return t(
+        '上游模型繁忙时会先排队（回一句「建议 N 秒后再来」）：网关等一会儿再发同一请求，最多等几次。默认 2 次，可填 0–10；填 0 表示不等待，排队直接返回 503 并说明「不是登录态或额度问题」。',
+      )
+    default:
+      return t(
+        '每次等待的时长，默认 0 = 跟随上游建议（实测 9~30 秒，上游没给建议时用 15 秒）。可填 0–120 秒强制一个固定时长。',
+      )
+  }
+}
+
+function ForwardingNumberField({
+  field,
+  drafts,
+  disabled,
+  onChange,
+}: {
+  field: BoundedField
+  drafts: Record<string, string>
+  disabled: boolean
+  onChange: (key: string, value: string) => void
+}) {
+  const label = forwardingFieldLabel(field.key)
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span style={{ flex: 1, fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>{label}</span>
+        <input
+          type='number'
+          className='fc-input'
+          style={{ width: 110 }}
+          min={field.min}
+          max={field.max}
+          aria-label={label}
+          value={drafts[field.key] ?? String(field.defaultValue)}
+          disabled={disabled}
+          onChange={e => onChange(field.key, e.target.value)}
+        />
+        <span style={{ minWidth: 24, fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+          {forwardingFieldUnit(field.key)}
+        </span>
+      </div>
+      <div style={{ fontSize: 11, lineHeight: 1.45, color: 'var(--fc-text-tertiary)' }}>
+        {forwardingFieldHint(field.key)}
+      </div>
+    </div>
+  )
+}
+
 export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
   const [bundle, setBundle] = useState<ForwardingBundle | null>(null)
-  const [retryCount, setRetryCount] = useState('2')
-  const [crossRetryCount, setCrossRetryCount] = useState('1')
-  const [connectTimeout, setConnectTimeout] = useState('15')
-  const [streamIdleTimeout, setStreamIdleTimeout] = useState('120')
+  const [drafts, setDrafts] = useState<Record<string, string>>(() =>
+    initialDrafts([...RETRY_FIELDS, ...TIMEOUT_FIELDS, ...QUEUE_FIELDS]),
+  )
+  const [loaded, setLoaded] = useState(false)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    fetchForwardingBundle()
-      .then(b => {
+    let cancelled = false
+    Promise.all([fetchForwardingBundle(), fetchQueueSettings().catch(() => ({}))])
+      .then(([b, queue]) => {
+        if (cancelled) return
         setBundle(b)
-        if (b.retry.retryCount !== undefined) setRetryCount(String(b.retry.retryCount))
-        if (b.retry.retryCrossProviderCount !== undefined) {
-          setCrossRetryCount(String(b.retry.retryCrossProviderCount))
-        }
-        if (b.timeouts.connectTimeoutSeconds !== undefined) {
-          setConnectTimeout(String(b.timeouts.connectTimeoutSeconds))
-        }
-        if (b.timeouts.streamIdleTimeoutSeconds !== undefined) {
-          setStreamIdleTimeout(String(b.timeouts.streamIdleTimeoutSeconds))
-        }
+        // 从服务端响应回填全量数值；缺失项回落服务端默认值（超时 30/300/300/300，
+        // 重试 3/32/5，排队 2/0）—— 不再用旧硬编码 15/120 静默改掉服务端设置。
+        setDrafts(
+          draftsFromValues({
+            ...normalizeBoundedSettings(b.retry, RETRY_FIELDS),
+            ...normalizeBoundedSettings(b.timeouts, TIMEOUT_FIELDS),
+            ...normalizeBoundedSettings(queue, QUEUE_FIELDS),
+          }),
+        )
       })
       .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoaded(true)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
+
+  const setDraft = (key: string, value: string) => {
+    setDrafts(cur => ({ ...cur, [key]: value }))
+  }
 
   const handleSaveNumbers = async () => {
     if (busy) return
+    const retry = validateBoundedDrafts(drafts, RETRY_FIELDS)
+    if (!retry.ok) {
+      store.toast(
+        formatNumericError(t, forwardingFieldLabel(retry.field.key), retry.field, retry.reason, retry.text),
+        'danger',
+      )
+      return
+    }
+    const timeouts = validateBoundedDrafts(drafts, TIMEOUT_FIELDS)
+    if (!timeouts.ok) {
+      store.toast(
+        formatNumericError(t, forwardingFieldLabel(timeouts.field.key), timeouts.field, timeouts.reason, timeouts.text),
+        'danger',
+      )
+      return
+    }
+    const queue = validateBoundedDrafts(drafts, QUEUE_FIELDS)
+    if (!queue.ok) {
+      store.toast(
+        formatNumericError(t, forwardingFieldLabel(queue.field.key), queue.field, queue.reason, queue.text),
+        'danger',
+      )
+      return
+    }
     setBusy(true)
     try {
-      await Promise.all([
-        saveRetrySettings({
-          retryCount: Math.max(0, Number(retryCount) || 0),
-          retryCrossProviderCount: Math.max(0, Number(crossRetryCount) || 0),
-        }),
-        saveTimeoutSettings({
-          connectTimeoutSeconds: Math.max(1, Number(connectTimeout) || 15),
-          streamIdleTimeoutSeconds: Math.max(5, Number(streamIdleTimeout) || 120),
-        }),
+      const [savedRetry, savedTimeouts, savedQueue] = await Promise.all([
+        saveRetrySettings(retry.values),
+        saveTimeoutSettings(timeouts.values),
+        saveQueueSettings(queue.values),
       ])
-      store.toast('已保存重试与超时设置', 'success')
+      setDrafts(
+        draftsFromValues({
+          ...normalizeBoundedSettings(savedRetry, RETRY_FIELDS),
+          ...normalizeBoundedSettings(savedTimeouts, TIMEOUT_FIELDS),
+          ...normalizeBoundedSettings(savedQueue, QUEUE_FIELDS),
+        }),
+      )
+      store.toast(t('已保存'), 'success')
     } catch (err) {
-      store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+      store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
     } finally {
       setBusy(false)
     }
@@ -426,59 +717,62 @@ export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
   return (
     <BottomSheet
       open
-      title='转发与超时参数'
+      title={t('转发与超时参数')}
       onClose={onClose}
       footer={
         <button
           type='button'
           className='fc-btn is-primary'
           style={{ width: '100%' }}
-          disabled={busy}
+          disabled={busy || !loaded}
           onClick={handleSaveNumbers}
         >
-          {busy ? '保存中…' : '保存重试与超时数值'}
+          {busy ? t('保存中…') : t('保存重试、超时与排队设置')}
         </button>
       }
     >
-      <SectionHeader title='重试与超时（秒）' />
+      <SectionHeader title={t('重试')} />
       <CommonCard>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-          <div>
-            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>同提供商重试次数</span>
-            <input
-              type='number'
-              className='fc-input'
-              value={retryCount}
-              onChange={e => setRetryCount(e.target.value)}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {RETRY_FIELDS.map(field => (
+            <ForwardingNumberField
+              key={field.key}
+              field={field}
+              drafts={drafts}
+              disabled={busy || !loaded}
+              onChange={setDraft}
             />
-          </div>
-          <div>
-            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>跨提供商重试次数</span>
-            <input
-              type='number'
-              className='fc-input'
-              value={crossRetryCount}
-              onChange={e => setCrossRetryCount(e.target.value)}
+          ))}
+        </div>
+      </CommonCard>
+
+      <SectionHeader title={t('请求超时')} />
+      <CommonCard>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {TIMEOUT_FIELDS.map(field => (
+            <ForwardingNumberField
+              key={field.key}
+              field={field}
+              drafts={drafts}
+              disabled={busy || !loaded}
+              onChange={setDraft}
             />
-          </div>
-          <div>
-            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>连接超时 (秒)</span>
-            <input
-              type='number'
-              className='fc-input'
-              value={connectTimeout}
-              onChange={e => setConnectTimeout(e.target.value)}
+          ))}
+        </div>
+      </CommonCard>
+
+      <SectionHeader title={t('排队等待')} />
+      <CommonCard>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {QUEUE_FIELDS.map(field => (
+            <ForwardingNumberField
+              key={field.key}
+              field={field}
+              drafts={drafts}
+              disabled={busy || !loaded}
+              onChange={setDraft}
             />
-          </div>
-          <div>
-            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>流式空闲超时 (秒)</span>
-            <input
-              type='number'
-              className='fc-input'
-              value={streamIdleTimeout}
-              onChange={e => setStreamIdleTimeout(e.target.value)}
-            />
-          </div>
+          ))}
         </div>
       </CommonCard>
 
@@ -615,6 +909,28 @@ export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
                 } catch (err) {
                   setBundle(prev)
                   store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+                }
+              }}
+            />
+          }
+        />
+        <ListItem
+          icon='spark'
+          title={t('第三方模型回答完自动折叠过程')}
+          subtitle={t('给 Codex 的响应补阶段标记，回答完后像官方模型一样把推理与命令过程折叠起来')}
+          trailing={
+            <CommonSwitch
+              checked={Boolean(bundle?.reasoningCollapse)}
+              disabled={!bundle}
+              onChange={async next => {
+                const prev = bundle
+                setBundle(cur => (cur ? { ...cur, reasoningCollapse: next } : cur))
+                try {
+                  await saveCompatSwitch('reasoning-collapse', next)
+                  store.toast(t('已更新'), 'success')
+                } catch (err) {
+                  setBundle(prev)
+                  store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
                 }
               }}
             />
