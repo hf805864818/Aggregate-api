@@ -1766,5 +1766,6 @@
   "预热启动失败": "Failed to start warmup",
   "预热状态": "Warmup status",
   "预热记录": "Warmup record",
-  "额度与积分明细 · {name}": "Quota & credit details · {name}"
+  "额度与积分明细 · {name}": "Quota & credit details · {name}",
+  "{label}：{value} {unit}": "{label}: {value} {unit}"
 }

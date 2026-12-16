@@ -1896,7 +1896,6 @@
   "音频常驻已开启": "Audio keep-alive enabled",
   "页面没能自动重新加载，请手动刷新。": "The page did not reload automatically — please refresh manually.",
   "模型测试需要管理员 Key": "Model testing requires an admin key",
-  "到「网关 Key」页新建一把 Key 并把角色选为「管理员」，或把现有 Key 的角色改成「管理员」后再测。": "Create a key on the Gateway Key page and set its role to Admin, or change an existing key to the Admin role, then test again.",
   "去换 Key": "Change key",
   "本机网关没起来": "The local gateway did not start",
   "App 启动时自动启动": "Start automatically on launch",

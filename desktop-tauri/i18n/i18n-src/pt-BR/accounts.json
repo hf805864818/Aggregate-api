@@ -1773,5 +1773,6 @@
   "预热启动失败": "Falha ao iniciar o aquecimento",
   "预热状态": "Status do aquecimento",
   "预热记录": "Registro de aquecimento",
-  "额度与积分明细 · {name}": "Cota e detalhes de créditos · {name}"
+  "额度与积分明细 · {name}": "Cota e detalhes de créditos · {name}",
+  "{label}：{value} {unit}": "{label}: {value} {unit}"
 }
