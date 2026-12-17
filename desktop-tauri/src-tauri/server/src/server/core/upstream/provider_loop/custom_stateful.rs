@@ -6,7 +6,7 @@ use crate::server::core::providers::custom::forward as custom_forward;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use super::super as upstream;
+use crate::server::core::upstream as upstream;
 use super::budget::{RetryBudget, MAX_ROTATE_EXIT_RETRIES};
 use super::helpers::{attach_slot, cap_cleared, frame_policy_of, limit_model_label, model_of};
 use upstream::connections::ConnectionGuard;

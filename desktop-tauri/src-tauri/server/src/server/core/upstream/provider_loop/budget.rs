@@ -8,7 +8,7 @@ use crate::server::core::providers::adapter::UpstreamErrorClass;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use super::super as upstream;
+use crate::server::core::upstream as upstream;
 use upstream::{account_display, account_label, rotate, RouteTarget, UpstreamService};
 
 /// 上游一次请求的失败（已分类 + 已构好给客户端的错误）。

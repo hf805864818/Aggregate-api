@@ -9,7 +9,7 @@ use crate::server::errors::GatewayError;
 #[cfg(test)]
 use crate::server::logging;
 
-use super::super as upstream;
+use crate::server::core::upstream as upstream;
 #[cfg(test)]
 use super::budget::{OutboundFailure, RetryBudget};
 #[cfg(test)]
