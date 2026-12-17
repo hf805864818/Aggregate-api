@@ -35,9 +35,12 @@
 
 - 本地 lib：`cargo check -p agent2api-server --lib --locked --config /tmp/cargo_real.toml` → `Finished dev profile`。
 - 本地 tests：`cargo check -p agent2api-server --tests --locked --config /tmp/cargo_real.toml` → `Finished dev profile`（修复 `native_gateway_tests/cases.rs` 三处 `Harness::key` 缺 role 参数后通过）。
-- CI（head `53380ed5e9d2f8af2070be1a31205558ae9488f4`）：
-  - `compile-check` run **50084440709**：success（security gates + cargo check (host)）；前一提交 `6c384d9db3c1` 的 run 50081926253 亦为 success。
-  - `rust-tests` run **50084447951**：状态见最终提交/报告更新（ubuntu / windows / 覆盖率三 job）。
+- CI（最终 head `99aecdc5385965d353ba108f04e302780572714f`）：
+  - `compile-check` run **50090487548**：success（security gates + cargo check (host)）。
+  - `rust-tests` run **50090504004**：success（服务端测试 ubuntu-latest / windows-latest / 服务端覆盖率报告 三 job 全绿）。
+- 首轮 rust-tests（run 50084447951，head 53380ed5）暴露并修复两类运行时问题：
+  1. `config::init` 在持有 `plugin_task_grants` 更新锁期间调用 `normalize_api_key_roles()` 导致自锁，隔离测试子进程全部超时；改为块作用域内释放锁后再归一化。
+  2. `core/plugin_host/rpc.rs` 丢失 OEM 的 `A2A-SMS-502-FIX`（`login.*` 未归类业务失败回 400 而非 502），已补回，对应 `rpc_tests` 通过。
 
 ## 备注
 
