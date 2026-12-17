@@ -89,12 +89,12 @@ mod hq_tests {
     fn prelude_defines_required_globals_and_bridges() {
         let p = HOST_PRELUDE;
         for needle in [
-            "__a2a_send", "__a2a_take", "__a2a_deliver", "__a2a_register_shims", "__a2a_user_import",
-            "globalThis.Buffer", "globalThis.URL", "globalThis.Headers", "globalThis.Request",
-            "globalThis.Response", "globalThis.ReadableStream", "globalThis.TextEncoder", "globalThis.TextDecoder",
-            "globalThis.AbortController", "globalThis.AbortSignal", "globalThis.DOMException", "globalThis.EventTarget",
-            "globalThis.Event", "globalThis.MessageEvent", "globalThis.Blob", "globalThis.console", "globalThis.process",
-            "globalThis.setTimeout", "globalThis.clearTimeout", "globalThis.structuredClone", "globalThis.atob", "globalThis.btoa",
+            "__a2a_send", "__a2a_take", "__a2a_deliver", "__a2a_register", "__a2a_user_import", "__a2a_require",
+            "g.Buffer", "g.URL", "g.Headers", "g.Request",
+            "g.Response", "g.ReadableStream", "g.TextEncoder", "g.TextDecoder",
+            "g.AbortController", "g.AbortSignal", "g.DOMException", "g.EventTarget",
+            "g.Event", "g.MessageEvent", "g.Blob", "g.console", "g.process",
+            "g.setTimeout", "g.clearTimeout", "g.structuredClone", "g.atob", "g.btoa",
             "node:crypto", "node:fs/promises", "node:path", "node:url", "node:os", "node:events", "node:async_hooks",
             "node:child_process", "node:http2", "node:net", "node:tls", "node:stream", "node:fs",
         ] {
@@ -125,7 +125,8 @@ mod imp {
 #[cfg(target_os = "ios")]
 pub mod bridges {
     use base64::Engine as _;
-    use sha2::{Digest, Sha256, Sha512, Sha1};
+    use sha2::{Digest, Sha256, Sha512};
+    use sha1::Sha1;
     use hmac::{Hmac, Mac};
     use std::path::{Path, PathBuf};
 
@@ -460,7 +461,7 @@ mod imp {
                             let code = format!("globalThis.__a2a_deliver({});", serde_json::to_string(&json).unwrap_or_else(|_| "\"\"".into()));
                             #[allow(deprecated)]
                             async_with!(ctx => |js| {
-                                if let Err(e) = js.eval::<(), _>(&code) {
+                                if let Err(e) = js.eval::<(), _>(code.as_str()) {
                                     let _ = event_tx.send(LoopEvent::Fatal(format!("投递帧失败：{e}")));
                                 }
                             }).await;
@@ -475,7 +476,7 @@ mod imp {
     }
 
     /// 把 Rust 桥函数挂到 QuickJS 全局（__a2a_fs / __a2a_digest / __a2a_hmac / __a2a_random / __a2a_uuid / __a2a_user_load）。
-    async fn install_bridges(ctx: &AsyncContext<'_>, env: &EngineEnv, _err: &Arc<StdMutex<Option<String>>>) -> Option<String> {
+    async fn install_bridges(ctx: &AsyncContext, env: &EngineEnv, _err: &Arc<StdMutex<Option<String>>>) -> Option<String> {
         let allowed = env.allowed_roots.clone();
         let mut out_err: Option<String> = None;
         #[allow(deprecated)]
