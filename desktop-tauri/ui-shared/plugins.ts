@@ -341,7 +341,10 @@ export type ScriptUpdatesState = {
 }
 
 export type ScriptBunMode = 'managed' | 'system' | 'custom'
-export type ScriptBunEffectiveSource = 'env' | ScriptBunMode
+/** `embedded`：iOS 本机内嵌网关的内置 QuickJS 引擎（A2A-BUN-IOS-FIX），不经 Bun。 */
+export type ScriptBunEffectiveSource = 'env' | ScriptBunMode | 'embedded'
+/** 脚本插件宿主引擎（`script/bun.rs::snapshot()["engine"]`）；旧服务端无字段按 Bun 走。 */
+export type ScriptBunEngine = 'bun' | 'qjs' | 'unavailable'
 
 export type ScriptRuntimeState = {
   version: string
@@ -351,6 +354,9 @@ export type ScriptRuntimeState = {
   mode?: ScriptBunMode
   customPath?: string
   effectiveSource?: ScriptBunEffectiveSource
+  engine?: ScriptBunEngine
+  engineLabel?: string
+  bundledBun?: boolean
   envVar?: string
   envPath?: string
   detectedSystemPath?: string
@@ -495,6 +501,8 @@ type PluginTranslate = (key: string, params?: Record<string, string | number>) =
 
 /** 格式化脚本插件 Bun 运行时徽标：区分托管下载、环境变量、系统本机与自定义路径。 */
 export function formatBunRuntimeBadge(runtime: ScriptRuntimeState, t: PluginTranslate): string {
+  if (runtime.engine === 'qjs') return runtime.engineLabel?.trim() || t('内置脚本引擎 · QuickJS')
+  if (runtime.engine === 'unavailable') return runtime.engineLabel?.trim() || t('脚本插件运行环境不可用')
   const source = runtime.effectiveSource || 'managed'
   const detected = runtime.detectedVersion?.trim()
   if (source === 'env') {

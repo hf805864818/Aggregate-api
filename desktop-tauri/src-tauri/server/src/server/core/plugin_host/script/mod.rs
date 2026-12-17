@@ -2,6 +2,8 @@
 
 mod bun;
 mod bun_config;
+/// A2A-BUN-IOS-FIX：iOS 本机内嵌网关的进程内 QuickJS 引擎宿主（无 Bun 可执行文件时替代）。
+pub(super) mod host_qjs;
 mod catalog;
 mod distribution;
 mod dependencies;

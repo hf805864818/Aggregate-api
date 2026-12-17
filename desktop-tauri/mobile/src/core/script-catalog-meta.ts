@@ -84,3 +84,44 @@ export function readScriptCatalogStatus(payload: unknown): ScriptCatalogRefreshS
     error: text(payload.marketError),
   }
 }
+
+/** `scripts.runtime` 子集（只取界面需要的字段，归一规则见 `plugins-bun-model.ts::normalizeBunRuntime`）。 */
+export type ScriptRuntimeSummary = {
+  engine?: 'bun' | 'qjs' | 'unavailable'
+  engineLabel?: string
+  installed: boolean
+  version: string
+  effectiveSource?: string
+  error: string
+  bundledBun?: boolean
+}
+
+/**
+ * 读 `GET /api/plugins?scope=installed` 的 `scripts.runtime`。
+ *
+ * 旧服务端没有 `engine` / `bundledBun` 字段 → 返回的 `engine` 为 `undefined`，调用方按 Bun 原口径走。
+ * `engine === 'qjs'` 是 iOS 本机内嵌网关：脚本宿主由 App 内置 QuickJS 执行，不需要 Bun。
+ */
+export function readScriptRuntime(installedRaw: unknown): ScriptRuntimeSummary | null {
+  const installed = isObject(installedRaw) ? installedRaw : {}
+  const scripts = isObject(installed.scripts) ? installed.scripts : {}
+  const raw = scripts.runtime
+  if (!isObject(raw)) return null
+  const engineRaw = raw.engine
+  const engine = engineRaw === 'bun' || engineRaw === 'qjs' || engineRaw === 'unavailable' ? engineRaw : undefined
+  const errorRaw = raw.error
+  return {
+    engine,
+    engineLabel: text(raw.engineLabel) || undefined,
+    installed: raw.installed === true,
+    version: text(raw.version),
+    effectiveSource: text(raw.effectiveSource) || undefined,
+    error: typeof errorRaw === 'string' && errorRaw.trim() ? errorRaw.trim() : '',
+    bundledBun: raw.bundledBun === false ? false : undefined,
+  }
+}
+
+/** 是否 iOS 内置脚本引擎（QuickJS）模式。 */
+export function isEmbeddedScriptRuntime(runtime: ScriptRuntimeSummary | null | undefined): boolean {
+  return runtime?.engine === 'qjs'
+}

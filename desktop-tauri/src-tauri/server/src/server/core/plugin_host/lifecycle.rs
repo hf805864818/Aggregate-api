@@ -97,6 +97,12 @@ impl Host {
         if let Some(attempt) = &self.options.startup { attempt.phase(super::startup::Phase::Starting); }
         if self.options.wasm.is_some() { return self.start_wasm().await; }
         if !self.options.script { return Err(super::support::LEGACY_REASON.to_string()); }
+        // A2A-BUN-IOS-FIX：iOS 本机内嵌网关的脚本宿主由进程内 QuickJS 引擎执行，
+        // 不 spawn 外部可执行文件（沙盒禁止 fork/exec，且没有 aarch64-apple-ios 的 Bun）。
+        // 只有脚本宿主（`HOST_ID`）走这条；其它脚本包在 iOS 上本就不可用。
+        if self.options.embedded_engine {
+            return super::script::host_qjs::start(self).await;
+        }
         if let Some(old) = self.current_run() {
             {
                 let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());

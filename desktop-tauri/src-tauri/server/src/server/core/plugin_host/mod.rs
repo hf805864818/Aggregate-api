@@ -396,8 +396,14 @@ pub struct Host {
 }
 
 /// 子进程与它的管道。
+///
+/// A2A-BUN-IOS-FIX：`Inbox` 是进程内引擎（iOS QuickJS）专用的帧入口 —— 帧由
+/// `script::host_qjs` 写进来、由 `Host::recv_frame` 取走。子进程模式下 `inbox`
+/// 恒为 `None`（帧从 stdout 读），`stdin` 为 `None`（帧写往子进程 stdin）。
 struct Inner {
-    stdin: Arc<Mutex<tokio::process::ChildStdin>>,
+    stdin: Option<Arc<Mutex<tokio::process::ChildStdin>>>,
+    inbox: Option<Arc<Mutex<tokio::sync::mpsc::UnboundedReceiver<proto::Frame>>>>,
+    inbox_tx: Option<tokio::sync::mpsc::UnboundedSender<proto::Frame>>,
     run: Arc<process::ProcessRun>,
 }
 
@@ -453,6 +459,19 @@ pub(crate) struct StreamCall {
 const CALLBACK_FORBIDDEN: &str = "forbidden";
 
 impl Host {
+    /// 建一个宿主，但**不**走子进程：脚本宿主由进程内 QuickJS 引擎执行（A2A-BUN-IOS-FIX）。
+    ///
+    /// iOS 沙盒禁止 fork/exec 外部可执行文件、也没有 aarch64-apple-ios 的 Bun；此时
+    /// `options.exe` 只是占位标识（`bun::embedded_engine_id()`）。此构造把 `script`
+    /// 置为真、`embedded_engine` 置为真，`lifecycle::spawn` 看到它后交给
+    /// `script::host_qjs` 起内置引擎，而不是 `Command::new(options.exe)`。
+    pub fn new_embedded_engine(options: HostOptions, callbacks: Arc<dyn GatewayCallbacks>) -> Self {
+        let mut options = options;
+        options.script = true;
+        options.embedded_engine = true;
+        Self::new(options, callbacks)
+    }
+
     /// 建一个宿主（不启动进程）。
     pub fn new(options: HostOptions, callbacks: Arc<dyn GatewayCallbacks>) -> Self {
         Self {
@@ -658,6 +677,10 @@ impl Host {
         if self.options.wasm.is_some() {
             return self.call_wasm_with_cancel(method, params, timeout, cancel).await;
         }
+        // A2A-BUN-IOS-FIX：进程内引擎（iOS QuickJS）同样「写一帧 → 等应答」，但帧入口是
+        // `host_qjs` 的 inbox 而不是 stdin。这里只决定帧怎么送：把 `write_for_run` 换成
+        // 往 inbox 投递，其余 pending 表 / 超时 / 回调全复用。
+        let embedded = self.options.is_embedded_engine();
         let lease = if matches!(method, proto::methods::gateway::INIT | proto::methods::gateway::SHUTDOWN | proto::methods::gateway::ABORT) {
             None
         } else {
@@ -683,7 +706,12 @@ impl Host {
             params: Some(params),
             ..Default::default()
         };
-        if let Err(e) = self.write_for_run(frame, run).await {
+        let written = if embedded {
+            self.send_embedded_frame(frame).await.map_err(|e| e.to_string())
+        } else {
+            self.write_for_run(frame, run).await
+        };
+        if let Err(e) = written {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&id);
             }
@@ -754,6 +782,10 @@ impl Host {
                 .ok_or_else(process::disconnected)?;
             inner.stdin.clone()
         };
+        let Some(stdin) = stdin else {
+            // 进程内引擎没有 stdin 管道：调用方不该走这里（`host_qjs` 直通），兜底报断开。
+            return Err(process::disconnected());
+        };
         let mut stdin = stdin.lock_owned().await;
         // write_all 可能已经写出半帧；调用方取消不能打断共享管道的帧边界。
         tokio::spawn(async move {
@@ -764,6 +796,74 @@ impl Host {
         }).await.map_err(|error| std::io::Error::other(format!("插件写入任务未完成：{error}")))?
     }
 
+    /// A2A-BUN-IOS-FIX：进程内引擎（iOS QuickJS）专用构造。`Host::new_embedded_engine`
+    /// 建好 Host 后由 `script::host_qjs::start` 调它：把这一代 `ProcessRun` 与帧入口
+    /// 装进 `inner` / `active`，之后 `call` / `open_stream` 与子进程模式共用同一套
+    /// pending / streams 表，`recv_frame` 取到帧后走 `settle` / `handle_event`。
+    pub(super) async fn attach_embedded(
+        &self,
+        run: Arc<process::ProcessRun>,
+        inbox_tx: tokio::sync::mpsc::UnboundedSender<proto::Frame>,
+        inbox_rx: tokio::sync::mpsc::UnboundedReceiver<proto::Frame>,
+    ) {
+        {
+            let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
+            *self.active.lock().unwrap_or_else(|error| error.into_inner()) = Some(run.clone());
+            self.running.store(true, Ordering::Release);
+            self.ready.store(false, Ordering::Release);
+        }
+        *self.inner.lock().await = Some(Inner {
+            stdin: None,
+            inbox: Some(Arc::new(Mutex::new(inbox_rx))),
+            inbox_tx: Some(inbox_tx),
+            run,
+        });
+    }
+
+    /// A2A-BUN-IOS-FIX：进程内引擎模式下读一帧（等宿主发来的帧）。
+    /// 只有 `host_qjs` 的读循环用；子进程模式读的是 stdout，不走这里。
+    pub(super) async fn recv_embedded_frame(&self) -> Option<proto::Frame> {
+        let inbox = {
+            let guard = self.inner.lock().await;
+            guard.as_ref().and_then(|inner| inner.inbox.clone())
+        }?;
+        let mut guard = inbox.lock().await;
+        guard.recv().await
+    }
+
+    /// 应答插件发来的回调：子进程模式写往那一代的 stdin，进程内引擎投回 inbox。
+    /// （`serve_callback` 在两种模式下共用同一段授权 / 分发逻辑，只有「回帧」这一步不同。）
+    pub(super) async fn reply_to_plugin(&self, frame: proto::Frame, run: Arc<process::ProcessRun>) {
+        if self.options.is_embedded_engine() {
+            let _ = self.send_embedded_frame(frame).await;
+        } else {
+            let _ = self.write_for_run(frame, run).await;
+        }
+    }
+
+    /// A2A-BUN-IOS-FIX：往进程内引擎的帧入口投一帧（`call_coded_with_cancel` / `open_stream` 用）。
+    pub(super) async fn send_embedded_frame(&self, frame: proto::Frame) -> Result<(), String> {
+        let inbox_tx = {
+            let guard = self.inner.lock().await;
+            guard.as_ref().and_then(|inner| inner.inbox_tx.clone())
+        };
+        let tx = inbox_tx.ok_or_else(|| "插件进程不可用".to_string())?;
+        tx.send(frame).map_err(|_| "插件进程不可用".to_string())
+    }
+
+    /// A2A-BUN-IOS-FIX：把一帧交给 Host 的 settle / handle_event（进程内引擎投递入口）。
+    pub(super) fn dispatch_embedded_frame(&self, frame: proto::Frame) {
+        match frame.kind() {
+            proto::FrameKind::Reply | proto::FrameKind::Error => self.settle(frame),
+            proto::FrameKind::Event => self.handle_event(frame),
+            proto::FrameKind::Request => {
+                // 脚本宿主不会反向发起 Request（那是 wasm 的宿主回调）—— 忽略。
+                let _ = frame;
+            }
+            proto::FrameKind::Unknown => {}
+        }
+    }
+
 
     /// 发起流式调用；head、chunk 和最终应答共用专属通道，保持帧顺序。
     pub(crate) async fn open_stream(
@@ -772,6 +872,7 @@ impl Host {
         params: serde_json::Value,
     ) -> Result<StreamCall, String> {
         if self.options.wasm.is_some() { return self.open_wasm_stream(params).await; }
+        let embedded = self.options.is_embedded_engine();
         let lease = self.activity.acquire().ok_or_else(|| "插件正在切换或已关闭".to_string())?;
         self.ensure().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -799,7 +900,11 @@ impl Host {
         };
         let host = self.clone();
         let write = crate::spawn_task(async move {
-            let result = host.write_for_run(frame, run).await;
+            let result = if embedded {
+                host.send_embedded_frame(frame).await.map_err(|e| std::io::Error::other(e))
+            } else {
+                host.write_for_run(frame, run).await
+            };
             let _ = written.send(result.is_ok());
             result
         }).await.map_err(|error| std::io::Error::other(format!("插件写入任务中断：{error}")))

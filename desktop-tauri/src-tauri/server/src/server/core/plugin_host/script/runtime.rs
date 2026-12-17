@@ -367,6 +367,9 @@ async fn prepare_inner(
         );
     }
     let script = super::storage::host_files()?;
+    // A2A-BUN-IOS-FIX：iOS 内置 QuickJS 引擎时 `executable` 是占位标识（`<embedded>/...`），
+    // 不是真实可执行文件，不能交给 `Host` 去 `Command::new`；host_qjs 接管启动。
+    let embedded_engine = !executable.exists();
     let native_registry = plugin_host::PackRegistry::load();
     let native_owners = plugin_host::ownership::owners(&native_registry);
     let mut reserved: std::collections::HashSet<String> = native_owners.keys().cloned().collect();
@@ -421,7 +424,11 @@ async fn prepare_inner(
         ..HostOptions::new(executable)
     };
     let callbacks = Arc::new(StoreCallbacks::new(store.clone()));
-    let host = Arc::new(Host::new(options, callbacks.clone()));
+    let host = Arc::new(if embedded_engine {
+        Host::new_embedded_engine(options, callbacks.clone())
+    } else {
+        Host::new(options, callbacks.clone())
+    });
     attempt.attach(&host);
     plugin_host::runtime::install_pack(
         super::HOST_ID,

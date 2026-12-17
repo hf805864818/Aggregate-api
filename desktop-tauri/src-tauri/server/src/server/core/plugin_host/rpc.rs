@@ -87,12 +87,20 @@ pub struct HostOptions {
     /// 而那是**宿主**才知道的事实（见 `HostEnv.loopback_port`）。
     pub loopback_port: u16,
     pub script: bool,
+    /// A2A-BUN-IOS-FIX：脚本宿主由进程内 QuickJS 执行、不 spawn 子进程（iOS 本机内嵌网关）。
+    /// `exe` 为此模式下只是占位标识，`Host::ensure` 走 `script::host_qjs` 分支。
+    pub embedded_engine: bool,
     pub wasm: Option<super::wasm::manifest::Options>,
     pub init_payload: Value,
     pub startup: Option<super::startup::Attempt>,
 }
 
 impl HostOptions {
+    /// A2A-BUN-IOS-FIX：这个宿主是否由进程内引擎（iOS QuickJS）执行、没有子进程可通信。
+    pub fn is_embedded_engine(&self) -> bool {
+        self.embedded_engine || self.exe.to_string_lossy().starts_with("<embedded>/")
+    }
+
     /// 最简构造。
     pub fn new(exe: impl Into<std::path::PathBuf>) -> Self {
         Self {
@@ -107,6 +115,7 @@ impl HostOptions {
             init_timeout: Duration::from_secs(60),
             loopback_port: 0,
             script: false,
+            embedded_engine: false,
             wasm: None,
             init_payload: Value::Null,
             startup: None,
