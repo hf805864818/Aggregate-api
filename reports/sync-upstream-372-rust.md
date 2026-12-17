@@ -33,8 +33,11 @@
 
 ## 验证与 CI
 
-- 本地：`cargo check -p agent2api-server --lib --locked --config /tmp/cargo_real.toml` → `Finished dev profile`，exit 0。
-- CI：compile-check / rust-tests run 号见下方（提交后回填）。
+- 本地 lib：`cargo check -p agent2api-server --lib --locked --config /tmp/cargo_real.toml` → `Finished dev profile`。
+- 本地 tests：`cargo check -p agent2api-server --tests --locked --config /tmp/cargo_real.toml` → `Finished dev profile`（修复 `native_gateway_tests/cases.rs` 三处 `Harness::key` 缺 role 参数后通过）。
+- CI（head `53380ed5e9d2f8af2070be1a31205558ae9488f4`）：
+  - `compile-check` run **50084440709**：success（security gates + cargo check (host)）；前一提交 `6c384d9db3c1` 的 run 50081926253 亦为 success。
+  - `rust-tests` run **50084447951**：状态见最终提交/报告更新（ubuntu / windows / 覆盖率三 job）。
 
 ## 备注
 
