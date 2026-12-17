@@ -11,6 +11,7 @@ use crate::server::{
     access::{self, local_session},
     api::model_access,
     core::{
+        key_scope::KeyScope,
         plugin_host::wasm::desktop_launch::{
             self,
             operations::{PrepareSelection, Selection},
@@ -88,25 +89,7 @@ fn parse_limited<T: for<'de> Deserialize<'de>>(body: &Bytes, max_bytes: usize) -
 }
 
 fn source(peer: SocketAddr, headers: &HeaderMap) -> Result<Caller, String> {
-    // A2A-PLATFORM S-07-IMPL
-    // 「本机专属」的判据从「TCP 对端是回环」改成「**真实来源**是回环」：
-    // 同机反代一装，公网请求的 TCP 对端恒为 127.0.0.1，只判对端等于把这个
-    // 端点直接挂在公网上（S-07 的原始洞）。真实来源见 `access::client_origin`
-    // —— 只有对端命中 `AGENT2API_TRUSTED_PROXIES` 时才读 `X-Forwarded-For`，
-    // 且取最右一跳（最左可被客户端伪造），缺失/解析失败回落到对端。
-    //
-    // 另外**经过可信代理时要求 `X-Forwarded-Proto: https`**：反代到本机的
-    // 这一段若是明文 HTTP，浏览器↔代理之间没有不可篡改的绑定，摸到代理的人
-    // 就能把「本机专属」当公网入口用；TLS 必须终止在可信代理上，缺头或不是
-    // https 一律按不可信处理（fail-safe）。远程切号那条路（`require_remote_desktop`）
-    // 判的是会话与来源域，不受这一位影响。
-    let origin = access::client_origin(peer, headers);
-    // A2A-PLATFORM S-07-IMPL：仅当请求确实经过代理（带 XFF）时才要求 XFP。
-    let forwarded_via_proxy =
-        origin.via_trusted_proxy && headers.contains_key("x-forwarded-for");
-    let local_gate = origin.is_loopback()
-        && (!forwarded_via_proxy || access::forwarded_proto_is_https(headers));
-    if local_gate && crate::server::core::update::desktop_shell() {
+    if peer.ip().is_loopback() && crate::server::core::update::desktop_shell() {
         let mut values = headers.get_all("x-panel-token").iter();
         if let Some(token) = values.next().and_then(|value| value.to_str().ok()) {
             if values.next().is_none()
@@ -125,8 +108,12 @@ fn source(peer: SocketAddr, headers: &HeaderMap) -> Result<Caller, String> {
             return Ok(Caller::Remote(RemoteCaller::PanelAdmin));
         }
         if let Ok(model_access) = model_access::authenticate(headers, "") {
-            if !crate::server::core::key_scope::effective_role(model_access.scope.as_ref()).is_admin() {
-                return Err("只读 API Key（role=user）不能执行远程服务器切号，请使用管理员登录或 role=admin 的 Key".into());
+            if model_access
+                .scope
+                .as_ref()
+                .is_some_and(KeyScope::is_restricted)
+            {
+                return Err("受限 API Key 不能执行远程服务器切号，请使用管理员登录".into());
             }
             let key_tag = format!(
                 "{}:{}:{}",
@@ -145,7 +132,7 @@ fn source(peer: SocketAddr, headers: &HeaderMap) -> Result<Caller, String> {
         }
         return Err("远程服务器切号需要管理员登录会话或不受限 API Key".into());
     }
-    if !local_gate || !crate::server::core::update::desktop_shell() {
+    if !peer.ip().is_loopback() || !crate::server::core::update::desktop_shell() {
         return Err("本机启动仅允许当前桌面应用操作，网页和手机不可用".into());
     }
     Err("本机启动需要原桌面管理会话".into())

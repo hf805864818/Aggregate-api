@@ -225,6 +225,8 @@
   "账号导入": "Importação de conta",
   "账号待验证": "Conta aguardando verificação",
   "账号管理操作": "Ação de gerenciamento de conta",
+  "账号资格受限": "",
+  "账号需重新登录": "",
   "运行日志已清空": "Logs de execução limpos",
   "部分插件暂不可用。请在插件页查看异常插件的加载诊断。": "Alguns plugins estão indisponíveis. Abra a página Plugins para consultar os diagnósticos de carregamento.",
   "重要事件": "Eventos importantes",
@@ -232,7 +234,5 @@
   "错误 {n}": "Erros {n}",
   "阅读模式": "Modo de leitura",
   "阅读模式，列表保持不动": "Modo de leitura: lista fixa",
-  "附加数据": "Dados adicionais",
-  "已清空当前筛选的日志": "Logs correspondentes ao filtro atual foram limpos",
-  "运行日志": "Logs de execução"
+  "附加数据": "Dados adicionais"
 }

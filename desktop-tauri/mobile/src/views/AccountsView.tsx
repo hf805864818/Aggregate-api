@@ -1,13 +1,9 @@
-﻿import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
-  fetchAccountConnections,
-  fetchAccountSorting,
   fetchAccounts,
   fetchCustomProviders,
-  fetchProviderGroups,
   fetchUsageSnapshot,
   queryAccounts,
-  reorderAccounts,
   refreshExpiringAccounts,
   setAccountEnabled,
   type Account,
@@ -16,52 +12,12 @@ import {
   type AccountStatusFilter,
   type UsageRow,
 } from '../core/api'
-import {
-  ALL_GROUP_FILTER,
-  UNGROUPED_FILTER,
-  groupAccountsForView,
-  groupProviderCounts,
-  normalizeGroupFilter,
-  providerGroupColorHex,
-  type AccountSorting,
-  type ProviderGroupsSettings,
-} from '../core/accounts-groups'
-import { formatRelativeTime, formatUsageNumber, providerDisplayName, syncProviderLabels } from '../core/format'
+import { formatRelativeTime, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
-import { limiterBadgeOf, type LimiterSnapshot } from '../core/account-limiter'
 import { serverIdentity } from '../core/servers'
-import { useAccountListPrefs } from '../core/settings-account-prefs'
-import {
-  displayAccountName,
-  selectGroupTotalAccounts,
-  summarizeGroupBalance,
-  type UsageBalanceInput,
-} from '../core/settings-misc'
 import { usageDisplayOf } from '../core/usage'
 import { store, useStore } from '../core/store'
 import {
-  ACCOUNT_PAGE_SIZES,
-  dailyBurnChipText,
-  isAllPageSize,
-  moveInGroupQueue,
-  normalizeAccountViewPrefs,
-  parseConnectionCounts,
-  parseDailyBurnSnapshot,
-  queryPageSizeOf,
-  readAccountViewPrefs,
-  saveAccountViewPrefs,
-  updateCollapsedGroup,
-  type AccountViewPrefs,
-  type DailyBurnSummary,
-} from '../core/accounts-view'
-import {
-  hiddenBrokenCount,
-  normalizeHiddenSummary,
-} from '../core/accounts-hidden'
-import type { HiddenAccountsSummary } from '../../../ui-shared/plugins'
-import {
-  BottomSheet,
-  CommonCard,
   CommonScaffold,
   CommonSwitch,
   EmptyBlock,
@@ -78,11 +34,8 @@ import {
   DEFAULT_ACCOUNT_FILTERS,
   type AccountFilters,
 } from './AccountsFilterSheet'
-import { AccountsHiddenSheet } from './AccountsHiddenSheet'
-import { AccountsWarmupBanner, AccountsWarmupSheet, WarmupRecordSheet } from './AccountsWarmupSheet'
-import { CreditDetailSheet } from './AccountUsageSheets'
 
-const MAX_AUTO_PAGES = 50
+const PAGE_SIZE = 50
 
 const QUICK_FILTERS: ReadonlyArray<{ id: AccountStatusFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -121,8 +74,7 @@ export function accountTitle(acc: Account): string {
 }
 
 export function AccountsView() {
-  const { server, session, revision, navTabs, sheet } = useStore()
-  const accountPrefs = useAccountListPrefs()
+  const { server, session, revision, navTabs } = useStore()
   const [accounts, setAccounts] = useState<Account[]>(() => session?.accounts?.accounts || [])
   const [counts, setCounts] = useState<AccountQueryCounts | null>(null)
   const [groups, setGroups] = useState<AccountQueryGroup[]>([])
@@ -133,7 +85,6 @@ export function AccountsView() {
     () => session?.accounts?.currentAccountIds || {},
   )
   const [usageMap, setUsageMap] = useState<Record<string, UsageRow>>({})
-  const [limiterSnapshot, setLimiterSnapshot] = useState<LimiterSnapshot>({})
   const [keyword, setKeyword] = useState('')
   const [filters, setFilters] = useState<AccountFilters>(DEFAULT_ACCOUNT_FILTERS)
   const [filterOpen, setFilterOpen] = useState(false)
@@ -141,51 +92,6 @@ export function AccountsView() {
   const [refreshingTokens, setRefreshingTokens] = useState(false)
   const [matchedTotal, setMatchedTotal] = useState<number | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [selectionMode, setSelectionMode] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
-  const [providerGroups, setProviderGroups] = useState<ProviderGroupsSettings>({ groups: [], assignments: {} })
-  const [sorting, setSorting] = useState<AccountSorting | null>(null)
-  const [groupFilter, setGroupFilter] = useState<string>(ALL_GROUP_FILTER)
-  const [prefs, setPrefs] = useState<AccountViewPrefs>(() => readAccountViewPrefs())
-  const [viewSheetOpen, setViewSheetOpen] = useState(false)
-  const [sortMode, setSortMode] = useState(false)
-  const [queueIds, setQueueIds] = useState<string[]>([])
-  const [queueAccounts, setQueueAccounts] = useState<Account[]>([])
-  const [sortingBusy, setSortingBusy] = useState(false)
-  const [connections, setConnections] = useState<Record<string, number>>({})
-  const [dailyBurn, setDailyBurn] = useState<Record<string, DailyBurnSummary>>({})
-  const [hidden, setHidden] = useState<HiddenAccountsSummary>(() =>
-    normalizeHiddenSummary(session?.accounts?.hiddenAccounts),
-  )
-  const [hiddenOpen, setHiddenOpen] = useState(false)
-  const [warmupOpen, setWarmupOpen] = useState(false)
-  const [warmupAccountIds, setWarmupAccountIds] = useState<string[]>([])
-  const [recordRunId, setRecordRunId] = useState('')
-  const [recordOpen, setRecordOpen] = useState(false)
-  const [burnDetailAccount, setBurnDetailAccount] = useState<Account | null>(null)
-  const [clockNow, setClockNow] = useState(() => Date.now())
-  const longPressTimer = useRef<number | null>(null)
-  const longPressStart = useRef<{ x: number; y: number } | null>(null)
-  const longPressFired = useRef(false)
-  const prevSheetKind = useRef<string | null>(null)
-
-  // 批量操作面板关闭后退出多选并清空选择（成功完成 / 用户取消都一致）。
-  useEffect(() => {
-    const prev = prevSheetKind.current
-    const next = sheet?.kind ?? null
-    prevSheetKind.current = next
-    if (prev === 'accounts-batch' && next !== 'accounts-batch') {
-      setSelectionMode(false)
-      setSelectedIds(new Set())
-    }
-  }, [sheet])
-
-  useEffect(
-    () => () => {
-      if (longPressTimer.current !== null) window.clearTimeout(longPressTimer.current)
-    },
-    [],
-  )
 
   const queryPayload = (offset: number) => ({
     q: keyword.trim() || undefined,
@@ -194,55 +100,18 @@ export function AccountsView() {
     expiry: filters.expiry,
     usage: filters.usage,
     offset,
-    pageSize: queryPageSizeOf(prefs),
+    pageSize: PAGE_SIZE,
   })
 
   const loadAccounts = async (signal?: AbortSignal) => {
     const id = serverIdentity()
     if (!server?.base) return
     try {
-      const [qFirst, customRes, baseRes, groupRes, sortingRes] = await Promise.all([
+      const [qRes, customRes] = await Promise.all([
         queryAccounts(queryPayload(0), signal).catch(() => null),
         fetchCustomProviders(signal).catch(() => null),
-        fetchAccounts(signal).catch(() => null),
-        fetchProviderGroups(signal).catch(() => null),
-        fetchAccountSorting(signal).catch(() => null),
       ])
-      if (serverIdentity() !== id) return
-      if (groupRes) {
-        setProviderGroups({
-          groups: Array.isArray(groupRes.groups) ? groupRes.groups : [],
-          assignments: groupRes.assignments && typeof groupRes.assignments === 'object' ? groupRes.assignments : {},
-        })
-      }
-      if (sortingRes) setSorting(sortingRes)
-      if (baseRes?.hiddenAccounts) {
-        setHidden(normalizeHiddenSummary(baseRes.hiddenAccounts))
-      } else if (session?.accounts?.hiddenAccounts) {
-        setHidden(normalizeHiddenSummary(session.accounts.hiddenAccounts))
-      }
-      let qRes = qFirst
-      // 「全部」分页大小：首屏拿第 0 页后继续按 200 / 页拉完剩余匹配账号。
-      if (qFirst?.accounts && isAllPageSize(prefs)) {
-        let list = qFirst.accounts
-        const total = typeof qFirst.displayTotal === 'number'
-          ? qFirst.displayTotal
-          : typeof qFirst.total === 'number'
-            ? qFirst.total
-            : list.length
-        let guard = 0
-        while (list.length < total && guard < MAX_AUTO_PAGES) {
-          guard++
-          const next = await queryAccounts({ ...queryPayload(list.length), pageSize: 200 }, signal)
-            .catch(() => null)
-          if (!next?.accounts?.length) break
-          const seen = new Set(list.map(item => item.id))
-          const appended = next.accounts.filter(item => !seen.has(item.id))
-          if (!appended.length) break
-          list = [...list, ...appended]
-        }
-        qRes = { ...qFirst, accounts: list }
-      }
+      const baseRes = qRes?.accounts ? null : await fetchAccounts(signal).catch(() => null)
       if (serverIdentity() !== id) return
       if (qRes?.providers) syncProviderLabels(qRes.providers)
       if (baseRes?.providers) syncProviderLabels(baseRes.providers)
@@ -344,45 +213,11 @@ export function AccountsView() {
           if (row.id) next[row.id] = row
         }
         setUsageMap(next)
-        setDailyBurn(parseDailyBurnSnapshot(snap).dailyBurn)
-        setLimiterSnapshot(snap)
       })
       .catch(() => {})
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revision, server?.base, keyword, filters, prefs.pageSize])
-
-  // N-05：实时连接数（此刻正在使用该账号的请求数），显示开关打开时轮询。
-  useEffect(() => {
-    if (!prefs.showConnections || !server?.base) {
-      setConnections({})
-      return
-    }
-    let alive = true
-    const controller = new AbortController()
-    const load = async () => {
-      try {
-        const res = await fetchAccountConnections(controller.signal)
-        if (alive) setConnections(parseConnectionCounts(res))
-      } catch {
-        /* 下一次轮询重试 */
-      }
-    }
-    void load()
-    const timer = window.setInterval(() => {
-      void load()
-    }, 4000)
-    return () => {
-      alive = false
-      controller.abort()
-      window.clearInterval(timer)
-    }
-  }, [prefs.showConnections, server?.base, revision])
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setClockNow(Date.now()), 15_000)
-    return () => window.clearInterval(timer)
-  }, [])
+  }, [revision, server?.base, keyword, filters])
 
   const [breakerNow, setBreakerNow] = useState(() => Date.now())
   const hasActiveBreaker = useMemo(
@@ -401,9 +236,7 @@ export function AccountsView() {
     return accounts.filter(acc => {
       if (filters.status === 'enabled' && acc.enabled === false) return false
       if (filters.status === 'disabled' && acc.enabled !== false) return false
-      if (filters.status === 'limited' && !(isAccountRateLimited(acc) || Boolean(limiterBadgeOf(acc, limiterSnapshot)))) {
-        return false
-      }
+      if (filters.status === 'limited' && !isAccountRateLimited(acc)) return false
       if (filters.status === 'relogin' && !acc.needsRelogin) return false
       if (filters.providers.length > 0 && !filters.providers.includes((acc.provider || '').toLowerCase())) {
         return false
@@ -421,241 +254,18 @@ export function AccountsView() {
         acc.id.toLowerCase().includes(q)
       )
     })
-  }, [accounts, counts, keyword, filters, limiterSnapshot])
+  }, [accounts, counts, keyword, filters])
 
-  const grouped = useMemo(
-    () => groupAccountsForView(filtered, { sorting, groups: providerGroups, groupFilter }),
-    [filtered, sorting, providerGroups, groupFilter],
-  )
-
-  useEffect(() => {
-    const normalized = normalizeGroupFilter(groupFilter, providerGroups)
-    if (normalized !== groupFilter) setGroupFilter(normalized)
-  }, [providerGroups, groupFilter])
-
-  const groupFilterChips = useMemo(() => {
-    if (!providerGroups.groups.length) return []
-    const providerIds = new Set<string>()
-    for (const acc of accounts) providerIds.add(acc.provider || 'workbuddy')
-    for (const g of groups) {
-      const gid = g.id || g.provider
-      if (gid) providerIds.add(gid)
+  const grouped = useMemo(() => {
+    const map = new Map<string, Account[]>()
+    for (const acc of filtered) {
+      const key = (acc.provider || 'other').toLowerCase()
+      const list = map.get(key) || []
+      list.push(acc)
+      map.set(key, list)
     }
-    const counts = groupProviderCounts(providerGroups, [...providerIds])
-    const chips: Array<{ id: string; label: string; count: number; color?: string }> = [
-      { id: ALL_GROUP_FILTER, label: t('全部分组'), count: counts[ALL_GROUP_FILTER] || 0 },
-      ...providerGroups.groups.map(group => ({
-        id: group.id,
-        label: group.name,
-        count: counts[group.id] || 0,
-        color: providerGroupColorHex(group.color),
-      })),
-    ]
-    if ((counts[UNGROUPED_FILTER] || 0) > 0) {
-      chips.push({ id: UNGROUPED_FILTER, label: t('未分组'), count: counts[UNGROUPED_FILTER] || 0 })
-    }
-    return chips
-  }, [providerGroups, accounts, groups])
-
-  const selectedAccounts = useMemo(
-    () => accounts.filter(acc => selectedIds.has(acc.id)),
-    [accounts, selectedIds],
-  )
-  const filteredIdSet = useMemo(() => new Set(filtered.map(acc => acc.id)), [filtered])
-  const hiddenSelectedCount = useMemo(
-    () => selectedAccounts.filter(acc => !filteredIdSet.has(acc.id)).length,
-    [selectedAccounts, filteredIdSet],
-  )
-  const allFilteredSelected = filtered.length > 0 && filtered.every(acc => selectedIds.has(acc.id))
-
-  const clearLongPress = () => {
-    if (longPressTimer.current !== null) {
-      window.clearTimeout(longPressTimer.current)
-      longPressTimer.current = null
-    }
-    longPressStart.current = null
-  }
-
-  const enterSelection = (initialId?: string) => {
-    clearLongPress()
-    setSelectionMode(true)
-    setSelectedIds(initialId ? new Set([initialId]) : new Set())
-  }
-
-  const exitSelection = () => {
-    clearLongPress()
-    setSelectionMode(false)
-    setSelectedIds(new Set())
-  }
-
-  const toggleSelected = (id: string) => {
-    setSelectedIds(prev => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
-  const selectAllFiltered = () => {
-    setSelectedIds(prev => {
-      const next = new Set(prev)
-      for (const acc of filtered) next.add(acc.id)
-      return next
-    })
-  }
-
-  const clearSelection = () => setSelectedIds(new Set())
-
-  const openBatchSheet = () => {
-    if (!selectedAccounts.length) return
-    store.openSheet({ kind: 'accounts-batch', accounts: selectedAccounts, allAccounts: accounts })
-  }
-
-  /* ─── N-05：视图偏好 / 折叠 / 排序 ─────────────────────── */
-
-  const updatePrefs = (patch: Partial<AccountViewPrefs>) => {
-    setPrefs(prev => {
-      const next = normalizeAccountViewPrefs({ ...prev, ...patch })
-      saveAccountViewPrefs(next)
-      return next
-    })
-  }
-
-  const collapsedSet = useMemo(() => new Set(prefs.collapsedGroups), [prefs.collapsedGroups])
-  const providerKeys = useMemo(() => grouped.map(section => section.provider), [grouped])
-
-  const toggleCollapse = (provider: string) => {
-    updatePrefs({ collapsedGroups: updateCollapsedGroup(prefs.collapsedGroups, provider) })
-  }
-
-  const toggleAllCollapse = () => {
-    const allCollapsed = providerKeys.length > 0 && providerKeys.every(p => collapsedSet.has(p))
-    updatePrefs({ collapsedGroups: allCollapsed ? [] : providerKeys })
-  }
-
-  const exitSortMode = () => {
-    setSortMode(false)
-    setQueueIds([])
-    setQueueAccounts([])
-  }
-
-  const enterSortMode = async () => {
-    if (sortingBusy) return
-    setSortingBusy(true)
-    try {
-      const res = await fetchAccounts()
-      const list = [...(res.accounts || [])].sort(
-        (left, right) => (Number(left.priority) || 0) - (Number(right.priority) || 0),
-      )
-      setQueueAccounts(list)
-      setQueueIds(list.map(item => item.id))
-      setSortMode(true)
-      setViewSheetOpen(false)
-      if (!list.length) {
-        store.toast(t('当前没有可排序的账号'), 'info')
-      }
-    } catch (err) {
-      store.toast(err instanceof Error ? err.message : t('读取账号顺序失败'), 'danger')
-    } finally {
-      setSortingBusy(false)
-    }
-  }
-
-  const handleMoveAccount = async (acc: Account, direction: 'up' | 'down') => {
-    if (sortingBusy || !queueIds.length) return
-    const providerKey = (acc.provider || 'other').toLowerCase()
-    const groupIds = queueAccounts
-      .filter(item => (item.provider || 'other').toLowerCase() === providerKey)
-      .map(item => item.id)
-    const nextQueue = moveInGroupQueue(queueIds, groupIds, acc.id, direction)
-    if (!nextQueue) {
-      store.toast(direction === 'up' ? t('已在分组内最前') : t('已在分组内最后'), 'info')
-      return
-    }
-    setSortingBusy(true)
-    try {
-      await reorderAccounts(nextQueue)
-      setQueueIds(nextQueue)
-      setQueueAccounts(prev => {
-        const byId = new Map(prev.map(item => [item.id, item]))
-        return nextQueue.map(id => byId.get(id)).filter((item): item is Account => Boolean(item))
-      })
-      store.toast(t('已调整账号顺序'), 'success')
-      await loadAccounts()
-      void store.refresh(true)
-    } catch (err) {
-      store.toast(err instanceof Error ? err.message : t('调整顺序失败'), 'danger')
-    } finally {
-      setSortingBusy(false)
-    }
-  }
-
-  /* ─── N-06 / S-124：隐藏账号与预热入口 ─────────────────── */
-
-  const refreshHidden = async () => {
-    const res = await fetchAccounts()
-    if (res?.hiddenAccounts) setHidden(normalizeHiddenSummary(res.hiddenAccounts))
-  }
-
-  const openWarmup = () => {
-    const enabledIds = accounts.filter(acc => acc.enabled !== false).map(acc => acc.id)
-    if (!enabledIds.length) {
-      const fallback = (session?.accounts?.accounts || [])
-        .filter(acc => acc.enabled !== false)
-        .map(acc => acc.id)
-      if (!fallback.length) {
-        store.toast(t('没有可预热的启用账号'), 'info')
-        return
-      }
-      setWarmupAccountIds(fallback)
-    } else {
-      setWarmupAccountIds(enabledIds)
-    }
-    setWarmupOpen(true)
-  }
-
-  const handleHiddenOpenPlugins = () => {
-    setHiddenOpen(false)
-    store.openSheet({ kind: 'plugin-store' })
-  }
-
-  const handleHiddenOpenTemplate = () => {
-    setHiddenOpen(false)
-    store.openSheet({ kind: 'add-account', initialTab: 'preset' })
-  }
-
-  const onCardPointerDown = (event: ReactPointerEvent, acc: Account) => {
-    if (selectionMode) return
-    const target = event.target as HTMLElement | null
-    if (target?.closest('button, a, input, select, textarea')) return
-    clearLongPress()
-    longPressFired.current = false
-    longPressStart.current = { x: event.clientX, y: event.clientY }
-    longPressTimer.current = window.setTimeout(() => {
-      longPressTimer.current = null
-      longPressFired.current = true
-      enterSelection(acc.id)
-    }, 480)
-  }
-
-  const onCardPointerMove = (event: ReactPointerEvent) => {
-    if (!longPressStart.current) return
-    if (
-      Math.hypot(event.clientX - longPressStart.current.x, event.clientY - longPressStart.current.y) > 10
-    ) {
-      clearLongPress()
-    }
-  }
-
-  const onCardClick = (acc: Account) => {
-    if (longPressFired.current) {
-      longPressFired.current = false
-      return
-    }
-    if (selectionMode) toggleSelected(acc.id)
-    else store.openSheet({ kind: 'account-detail', account: acc })
-  }
+    return Array.from(map.entries())
+  }, [filtered])
 
   const handleToggle = async (acc: Account, next: boolean) => {
     setBusyId(acc.id)
@@ -700,118 +310,14 @@ export function AccountsView() {
     return map
   }, [groups])
   const hasMore = matchedTotal !== null && accounts.length < matchedTotal
-  /**
-   * 分组头「可用合计」：口径由本地偏好 `groupTotalFiltered` 决定 ——
-   * 默认整组（偏好关闭）用会话里的整份账号池按提供商取全组成员；
-   * 开启后只统计当前筛选 / 搜索后可见的行（分页不参与）。
-   */
-  const allAccountsPool = useMemo(() => {
-    const sessionAccounts = session?.accounts?.accounts
-    return Array.isArray(sessionAccounts) && sessionAccounts.length > 0
-      ? sessionAccounts
-      : accounts
-  }, [session, accounts])
-  const groupBalanceMap = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof summarizeGroupBalance> & { totalMembers: number }>()
-    for (const section of grouped) {
-      const provider = section.provider
-      const list = section.accounts
-      const key = provider.toLowerCase()
-      const allInGroup = allAccountsPool.filter(
-        acc => (acc.provider || 'other').toLowerCase() === key,
-      )
-      const members = selectGroupTotalAccounts(
-        list,
-        allInGroup.length > 0 ? allInGroup : list,
-        accountPrefs.groupTotalFiltered,
-      )
-      const balance = summarizeGroupBalance(
-        members,
-        usageMap as Record<string, UsageBalanceInput | undefined>,
-      )
-      const totalMembers = Math.max(
-        allInGroup.length,
-        list.length,
-        groupMatchedMap.get(provider) ?? 0,
-      )
-      map.set(provider, { ...balance, totalMembers })
-    }
-    return map
-  }, [grouped, allAccountsPool, accountPrefs.groupTotalFiltered, usageMap, groupMatchedMap])
 
-  const stickyHeader = selectionMode ? (
-    <div className='fc-batch-select-head'>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-        <span className='fc-batch-select-count'>
-          {t('已选 {count} 个', { count: selectedAccounts.length })}
-        </span>
-        {hiddenSelectedCount > 0 ? (
-          <span className='fc-batch-select-hint'>
-            {t('含 {count} 个筛选外', { count: hiddenSelectedCount })}
-          </span>
-        ) : null}
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
-        <button
-          type='button'
-          className='fc-filter-pill'
-          disabled={allFilteredSelected}
-          onClick={selectAllFiltered}
-        >
-          {t('全选')}
-        </button>
-        <button
-          type='button'
-          className='fc-filter-pill'
-          disabled={selectedAccounts.length === 0}
-          onClick={clearSelection}
-        >
-          {t('清空')}
-        </button>
-      </div>
-    </div>
-  ) : (
+  const stickyHeader = (
     <>
       <SearchField
         value={keyword}
         onChange={setKeyword}
         placeholder={t('搜索账号名称、邮箱或提供商…')}
       />
-      <div className='fc-filter-bar'>
-        <button
-          type='button'
-          className='fc-filter-pill'
-          onClick={() => store.openSheet({ kind: 'accounts-groups' })}
-        >
-          <GlyphIcon name='sliders' size={14} />
-          <span>{t('分组与排序')}</span>
-        </button>
-        {groupFilterChips.map(chip => {
-          const active = groupFilter === chip.id
-          return (
-            <button
-              key={chip.id}
-              type='button'
-              className={`fc-filter-pill ${active ? 'is-active' : ''}`}
-              onClick={() => setGroupFilter(chip.id)}
-            >
-              {chip.color ? (
-                <span
-                  style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: 999,
-                    background: chip.color,
-                    display: 'inline-block',
-                  }}
-                />
-              ) : null}
-              <span>{chip.label}</span>
-              <span style={{ opacity: 0.72 }}>{chip.count}</span>
-            </button>
-          )
-        })}
-      </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
         <div className='fc-filter-bar' style={{ flex: 1, minWidth: 0 }}>
           {QUICK_FILTERS.map(opt => {
@@ -840,57 +346,6 @@ export function AccountsView() {
           <span>{t('筛选')}</span>
           {advCount > 0 ? <span className='fc-filter-badge'>{advCount}</span> : null}
         </button>
-        <button
-          type='button'
-          className='fc-filter-pill'
-          style={{ flex: 'none' }}
-          disabled={filtered.length === 0}
-          onClick={() => enterSelection()}
-        >
-          <GlyphIcon name='check' size={14} />
-          <span>{t('批量')}</span>
-        </button>
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-        <button
-          type='button'
-          className={`fc-filter-pill ${sortMode ? 'is-active' : ''}`}
-          disabled={sortingBusy}
-          onClick={() => {
-            if (sortMode) exitSortMode()
-            else void enterSortMode()
-          }}
-        >
-          <GlyphIcon name='arrow-up' size={14} />
-          <span>{sortMode ? t('完成排序') : t('排序')}</span>
-        </button>
-        <button
-          type='button'
-          className='fc-filter-pill'
-          onClick={() => setViewSheetOpen(true)}
-        >
-          <GlyphIcon name='eye' size={14} />
-          <span>{t('显示设置')}</span>
-        </button>
-        <button
-          type='button'
-          className='fc-filter-pill'
-          disabled={sortingBusy}
-          onClick={openWarmup}
-        >
-          <GlyphIcon name='bolt' size={14} />
-          <span>{t('预热')}</span>
-        </button>
-        {hidden.total > 0 ? (
-          <button
-            type='button'
-            className={`fc-filter-pill ${hiddenBrokenCount(hidden) > 0 ? 'is-active' : ''}`}
-            onClick={() => setHiddenOpen(true)}
-          >
-            <GlyphIcon name='eye-off' size={14} />
-            <span>{t('未显示账号 {n}', { n: hidden.total })}</span>
-          </button>
-        ) : null}
       </div>
     </>
   )
@@ -902,10 +357,7 @@ export function AccountsView() {
       onBack={navTabs.includes('accounts') ? undefined : () => store.returnFromSubPage()}
       stickyHeader={stickyHeader}
       actions={
-        selectionMode ? (
-          <TonalIconButton icon='close' label={t('取消')} onClick={exitSelection} />
-        ) : (
-          <>
+        <>
           <TonalIconButton
             icon='calendar'
             onClick={() => store.setTab('checkin')}
@@ -923,16 +375,9 @@ export function AccountsView() {
             primary
             onClick={() => store.openSheet({ kind: 'add-account' })}
           />
-          </>
-        )
+        </>
       }
     >
-      <AccountsWarmupBanner
-        onOpenRecord={runId => {
-          setRecordRunId(runId)
-          setRecordOpen(true)
-        }}
-      />
       {grouped.length === 0 ? (
         <EmptyBlock
           icon='accounts'
@@ -944,25 +389,14 @@ export function AccountsView() {
           }
           action={
             totalCount === 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
-                <button
-                  type='button'
-                  className='fc-btn is-primary is-pill'
-                  onClick={() => store.openSheet({ kind: 'add-account' })}
-                >
-                  <GlyphIcon name='plus' size={16} />
-                  <span>{t('添加第一个账号')}</span>
-                </button>
-                {hidden.total > 0 ? (
-                  <button
-                    type='button'
-                    className='fc-btn is-sm is-tonal'
-                    onClick={() => setHiddenOpen(true)}
-                  >
-                    {t('查看未显示的 {n} 个账号', { n: hidden.total })}
-                  </button>
-                ) : null}
-              </div>
+              <button
+                type='button'
+                className='fc-btn is-primary is-pill'
+                onClick={() => store.openSheet({ kind: 'add-account' })}
+              >
+                <GlyphIcon name='plus' size={16} />
+                <span>{t('添加第一个账号')}</span>
+              </button>
             ) : (
               <button
                 type='button'
@@ -978,147 +412,25 @@ export function AccountsView() {
           }
         />
       ) : (
-        grouped.map(section => {
-          const provider = section.provider
-          const list = section.accounts
-          const groupMeta = section.group
-          const collapsed = collapsedSet.has(provider)
-          const groupBalance = groupBalanceMap.get(provider)
-          const showGroupBalance = Boolean(
-            groupBalance &&
-              groupBalance.totalMembers > 1 &&
-              (groupBalance.sum !== null || groupBalance.unlimited > 0),
-          )
-          const balanceAmount = !groupBalance
-            ? '—'
-            : groupBalance.unlimited > 0
-              ? '∞'
-              : groupBalance.sum !== null
-                ? formatUsageNumber(groupBalance.sum)
-                : '—'
-          const balanceUnit =
-            groupBalance?.additive && groupBalance.unit && groupBalance.unit !== '积分'
-              ? groupBalance.unit
-              : ''
-          const balanceNote =
-            groupBalance &&
-            groupBalance.unlimited === 0 &&
-            groupBalance.counted < groupBalance.total
-              ? t('计入 {counted}/{total}', {
-                  counted: groupBalance.counted,
-                  total: groupBalance.total,
-                })
-              : ''
-          const balanceTitle = groupBalance
-            ? accountPrefs.groupTotalFiltered
-              ? t('当前筛选下 {n} 个账号的可用余额之和（随筛选、搜索变化，不受分页影响）', {
-                  n: groupBalance.total,
-                })
-              : t('本组 {n} 个账号的可用余额之和，按整组统计（不受筛选、搜索影响）', {
-                  n: groupBalance.total,
-                })
-            : ''
-          return (
+        grouped.map(([provider, list]) => (
           <div
             key={provider}
-            className='fc-account-group'
             style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
           >
             <SectionHeader
-              title={
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                  {groupMeta ? (
-                    <span
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: 999,
-                        flex: 'none',
-                        background: providerGroupColorHex(groupMeta.color),
-                      }}
-                    />
-                  ) : null}
-                  <span>{providerDisplayName(provider)}</span>
-                  {groupMeta ? (
-                    <span
-                      style={{
-                        fontSize: 11,
-                        fontWeight: 600,
-                        color: 'var(--fc-text-tertiary)',
-                        padding: '1px 6px',
-                        borderRadius: 999,
-                        background: 'var(--fc-card)',
-                        border: '1px solid var(--fc-line)',
-                      }}
-                    >
-                      {groupMeta.name}
-                    </span>
-                  ) : null}
-                </span>
-              }
+              title={providerDisplayName(provider)}
               trailing={
-                <span
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    flexWrap: 'wrap',
-                    justifyContent: 'flex-end',
-                  }}
-                >
-                  {showGroupBalance ? (
-                    <span
-                      title={balanceTitle}
-                      style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)' }}
-                    >
-                      {t('可用合计')}{' '}
-                      <b style={{ color: 'var(--fc-text)' }}>{balanceAmount}</b>
-                      {balanceUnit ? ` ${balanceUnit}` : ''}
-                      {balanceNote ? ` · ${balanceNote}` : ''}
-                    </span>
-                  ) : null}
-                  <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
-                    {hasMore && (groupMatchedMap.get(provider) ?? 0) > list.length
-                      ? t('{shown} / {total} 个', { shown: list.length, total: groupMatchedMap.get(provider) ?? list.length })
-                      : t('{n} 个', { n: list.length })}
-                  </span>
-                  <button
-                    type='button'
-                    className='fc-tonal-icon-btn'
-                    style={{ width: 28, height: 28, background: 'var(--fc-card)' }}
-                    aria-label={t('分组设置')}
-                    title={t('分组设置')}
-                    onClick={() =>
-                      store.openSheet({
-                        kind: 'accounts-group-settings',
-                        provider,
-                        label: providerDisplayName(provider),
-                      })
-                    }
-                  >
-                    <GlyphIcon name='sliders' size={14} />
-                  </button>
-                  <button
-                    type='button'
-                    className='fc-tonal-icon-btn'
-                    style={{ width: 28, height: 28, background: 'var(--fc-card)' }}
-                    aria-expanded={!collapsed}
-                    aria-label={collapsed ? t('展开分组') : t('折叠分组')}
-                    title={collapsed ? t('展开分组') : t('折叠分组')}
-                    onClick={() => toggleCollapse(provider)}
-                  >
-                    <GlyphIcon name={collapsed ? 'chevron-right' : 'chevron-down'} size={15} />
-                  </button>
+                <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
+                  {hasMore && (groupMatchedMap.get(provider) ?? 0) > list.length
+                    ? t('{shown} / {total} 个', { shown: list.length, total: groupMatchedMap.get(provider) ?? list.length })
+                    : t('{n} 个', { n: list.length })}
                 </span>
               }
             />
-            {collapsed ? null : list.map(acc => {
+            {list.map(acc => {
               const title = accountTitle(acc)
-              const shownTitle = displayAccountName(title, accountPrefs.namesHidden)
               const enabled = acc.enabled !== false
-              const selected = selectedIds.has(acc.id)
               const limited = isAccountRateLimited(acc)
-              const limiterBadge = limiterBadgeOf(acc, limiterSnapshot)
               const isPrimary =
                 currentId === acc.id ||
                 (acc.provider ? currentByProvider[acc.provider] === acc.id : false)
@@ -1135,17 +447,10 @@ export function AccountsView() {
               const expiresAt = acc.accessTokenExpiresAt || acc.tokenExpiresAt || acc.expiresAt
 
               return (
-                <div
+                <RecordCard
                   key={acc.id}
-                  className={`fc-batch-card-wrap ${selectionMode && selected ? 'is-selected' : ''}`}
-                  onPointerDown={event => onCardPointerDown(event, acc)}
-                  onPointerMove={onCardPointerMove}
-                  onPointerUp={clearLongPress}
-                  onPointerLeave={clearLongPress}
-                  onPointerCancel={clearLongPress}
-                  onContextMenu={event => event.preventDefault()}
+                  onClick={() => store.openSheet({ kind: 'account-detail', account: acc })}
                 >
-                <RecordCard onClick={() => onCardClick(acc)}>
                   <div
                     style={{
                       display: 'flex',
@@ -1167,7 +472,7 @@ export function AccountsView() {
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div
                           style={{
-                            fontSize: prefs.compact ? 14 : 15,
+                            fontSize: 15,
                             fontWeight: 700,
                             color: 'var(--fc-text)',
                             overflow: 'hidden',
@@ -1175,7 +480,7 @@ export function AccountsView() {
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          {shownTitle}
+                          {title}
                         </div>
                         <div
                           style={{
@@ -1188,27 +493,18 @@ export function AccountsView() {
                           }}
                         >
                           {acc.email && acc.email !== title
-                            ? displayAccountName(acc.email, accountPrefs.namesHidden)
+                            ? acc.email
                             : providerDisplayName(acc.provider)}
                           {acc.editionLabel ? ` · ${acc.editionLabel}` : ''}
                         </div>
                       </div>
                     </div>
 
-                    {selectionMode ? (
-                      <span
-                        className={`fc-select-dot ${selected ? 'is-selected' : ''}`}
-                        aria-hidden='true'
-                      >
-                        {selected ? <GlyphIcon name='check' size={14} /> : null}
-                      </span>
-                    ) : (
-                      <CommonSwitch
-                        checked={enabled}
-                        disabled={busyId === acc.id}
-                        onChange={next => void handleToggle(acc, next)}
-                      />
-                    )}
+                    <CommonSwitch
+                      checked={enabled}
+                      disabled={busyId === acc.id}
+                      onChange={next => void handleToggle(acc, next)}
+                    />
                   </div>
 
                   <div
@@ -1234,84 +530,16 @@ export function AccountsView() {
                       if (enabled) return <TonalChip tone='success'>就绪</TonalChip>
                       return <TonalChip>已停用</TonalChip>
                     })()}
-                    {prefs.showConnections && (connections[acc.id] || 0) > 0 ? (
-                      <TonalChip tone='primary'>
-                        {t('连接 {n}', { n: connections[acc.id] })}
-                      </TonalChip>
-                    ) : null}
-                    {prefs.showDailyBurn && dailyBurn[acc.id] ? (
-                      <button
-                        type='button'
-                        className='fc-chip tone-primary'
-                        style={{ border: 0, cursor: 'pointer', font: 'inherit', fontSize: 12 }}
-                        onClick={event => {
-                          event.stopPropagation()
-                          setBurnDetailAccount(acc)
-                        }}
-                      >
-                        {dailyBurnChipText(dailyBurn[acc.id])}
-                      </button>
-                    ) : null}
-                    {limiterBadge ? (
-                      <span title={limiterBadge.title}>
-                        <TonalChip tone='warning'>{limiterBadge.label}</TonalChip>
-                      </span>
-                    ) : null}
                     {usageText ? <TonalChip tone={usageTone}>{usageText}</TonalChip> : null}
                     {expiresAt ? (
                       <TonalChip>令牌 {formatRelativeTime(expiresAt)}</TonalChip>
                     ) : null}
                   </div>
-                  {sortMode ? (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        marginTop: 8,
-                        paddingTop: 8,
-                        borderTop: '1px solid var(--fc-inset)',
-                      }}
-                    >
-                      <span style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
-                        {t('调整分组内顺序')}
-                      </span>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type='button'
-                          className='fc-btn is-sm is-tonal'
-                          disabled={sortingBusy}
-                          onClick={event => {
-                            event.stopPropagation()
-                            void handleMoveAccount(acc, 'up')
-                          }}
-                        >
-                          <GlyphIcon name='arrow-up' size={14} />
-                          <span>{t('上移')}</span>
-                        </button>
-                        <button
-                          type='button'
-                          className='fc-btn is-sm is-tonal'
-                          disabled={sortingBusy}
-                          onClick={event => {
-                            event.stopPropagation()
-                            void handleMoveAccount(acc, 'down')
-                          }}
-                        >
-                          <GlyphIcon name='arrow-down' size={14} />
-                          <span>{t('下移')}</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
                 </RecordCard>
-                </div>
               )
             })}
           </div>
-          )
-        })
+        ))
       )}
 
       {hasMore ? (
@@ -1330,33 +558,6 @@ export function AccountsView() {
         </div>
       ) : null}
 
-      {hidden.total > 0 ? (
-        <div
-          className='fc-common-card'
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            padding: '10px 12px',
-          }}
-        >
-          <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-            {t('共有 {n} 个账号暂未显示', { n: hidden.total })}
-          </span>
-          <button
-            type='button'
-            className='fc-btn is-sm is-tonal'
-            style={{ flex: 'none' }}
-            onClick={() => setHiddenOpen(true)}
-          >
-            {t('查看')}
-          </button>
-        </div>
-      ) : null}
-
-      {selectionMode ? <div style={{ height: 56, flex: 'none' }} aria-hidden='true' /> : null}
-
       <AccountsFilterSheet
         open={filterOpen}
         filters={filters}
@@ -1366,182 +567,6 @@ export function AccountsView() {
         onReset={() => setFilters(DEFAULT_ACCOUNT_FILTERS)}
         onClose={() => setFilterOpen(false)}
       />
-
-      <BottomSheet
-        open={viewSheetOpen}
-        title={t('列表显示设置')}
-        onClose={() => setViewSheetOpen(false)}
-        footer={
-          <button
-            type='button'
-            className='fc-btn is-primary'
-            style={{ width: '100%' }}
-            onClick={() => setViewSheetOpen(false)}
-          >
-            {t('完成')}
-          </button>
-        }
-      >
-        <CommonCard>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('显示内容')}</div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-            <div>
-              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('显示连接数')}</div>
-              <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
-                {t('在账号卡片上显示此刻正在使用该账号的请求数')}
-              </div>
-            </div>
-            <CommonSwitch
-              checked={prefs.showConnections}
-              onChange={showConnections => updatePrefs({ showConnections })}
-            />
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-            <div>
-              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('显示今日消耗')}</div>
-              <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
-                {t('显示今日实测消耗积分，点击可查看明细与采样记录')}
-              </div>
-            </div>
-            <CommonSwitch
-              checked={prefs.showDailyBurn}
-              onChange={showDailyBurn => updatePrefs({ showDailyBurn })}
-            />
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-            <div>
-              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('紧凑视图')}</div>
-              <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
-                {t('缩小卡片标题字号，在一屏内显示更多账号')}
-              </div>
-            </div>
-            <CommonSwitch checked={prefs.compact} onChange={compact => updatePrefs({ compact })} />
-          </div>
-        </CommonCard>
-
-        <CommonCard>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('每页数量')}</div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {ACCOUNT_PAGE_SIZES.map(size => {
-              const active = prefs.pageSize === size
-              return (
-                <button
-                  key={String(size)}
-                  type='button'
-                  className={`fc-filter-pill ${active ? 'is-active' : ''}`}
-                  onClick={() => updatePrefs({ pageSize: size })}
-                >
-                  {size === 'all' ? t('全部') : t('{n} 条', { n: size })}
-                </button>
-              )
-            })}
-          </div>
-          <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
-            {prefs.pageSize === 'all'
-              ? t('将自动连续分页加载全部匹配账号（每批 200 个）')
-              : t('每页加载 {n} 个账号，加载更多按相同数量继续', { n: prefs.pageSize })}
-          </div>
-        </CommonCard>
-
-        <CommonCard>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('分组折叠')}</div>
-          <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
-            {t('点击分组标题可折叠或展开该提供商；折叠状态会保留')}
-          </div>
-          <button
-            type='button'
-            className='fc-btn is-sm'
-            disabled={providerKeys.length === 0}
-            onClick={toggleAllCollapse}
-          >
-            {providerKeys.length > 0 && providerKeys.every(p => collapsedSet.has(p))
-              ? t('展开全部分组')
-              : t('折叠全部分组（只留组头）')}
-          </button>
-        </CommonCard>
-
-        <CommonCard>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('账号排序')}</div>
-          <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
-            {t('排序模式下用卡片上的「上移 / 下移」调整同分组内顺序，保存到网关账号队列。')}
-          </div>
-          <button
-            type='button'
-            className={`fc-btn is-sm ${sortMode ? 'is-primary' : ''}`}
-            disabled={sortingBusy}
-            onClick={() => {
-              if (sortMode) {
-                exitSortMode()
-                setViewSheetOpen(false)
-              } else {
-                void enterSortMode()
-              }
-            }}
-          >
-            {sortingBusy ? t('读取中…') : sortMode ? t('完成排序') : t('开始调整顺序')}
-          </button>
-        </CommonCard>
-      </BottomSheet>
-
-      <AccountsHiddenSheet
-        open={hiddenOpen}
-        hidden={hidden}
-        onClose={() => setHiddenOpen(false)}
-        onRefreshHidden={refreshHidden}
-        onChanged={() => {
-          void loadAccounts()
-          void store.refresh(true)
-        }}
-        onOpenPlugins={handleHiddenOpenPlugins}
-        onOpenTemplate={handleHiddenOpenTemplate}
-      />
-
-      <AccountsWarmupSheet
-        open={warmupOpen}
-        accountIds={warmupAccountIds}
-        onClose={() => setWarmupOpen(false)}
-        onFinished={() => {
-          void loadAccounts()
-        }}
-      />
-
-      <WarmupRecordSheet
-        open={recordOpen}
-        runId={recordRunId}
-        onClose={() => setRecordOpen(false)}
-        onOpenScheduled={() => store.setTab('scheduled')}
-      />
-
-      <CreditDetailSheet
-        open={Boolean(burnDetailAccount)}
-        title={
-          burnDetailAccount
-            ? t('额度与积分明细 · {name}', { name: accountTitle(burnDetailAccount) })
-            : ''
-        }
-        row={burnDetailAccount ? usageMap[burnDetailAccount.id] || null : null}
-        dailyBurn={burnDetailAccount ? dailyBurn[burnDetailAccount.id] || null : null}
-        now={clockNow}
-        onClose={() => setBurnDetailAccount(null)}
-      />
-
-      {selectionMode ? (
-        <div className='fc-batch-bar'>
-          <div className='fc-batch-bar-inner'>
-            <span className='fc-batch-bar-count'>
-              {t('已选 {count} 个', { count: selectedAccounts.length })}
-            </span>
-            <button
-              type='button'
-              className='fc-btn is-primary is-sm is-pill'
-              disabled={selectedAccounts.length === 0}
-              onClick={openBatchSheet}
-            >
-              {t('批量操作')}
-            </button>
-          </div>
-        </div>
-      ) : null}
     </CommonScaffold>
   )
 }

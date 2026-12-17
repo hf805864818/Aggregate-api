@@ -225,6 +225,8 @@
   "账号导入": "Account import",
   "账号待验证": "Account pending verification",
   "账号管理操作": "Account management action",
+  "账号资格受限": "",
+  "账号需重新登录": "",
   "运行日志已清空": "Runtime logs cleared",
   "部分插件暂不可用。请在插件页查看异常插件的加载诊断。": "Some plugins are unavailable. Open the Plugins page to view their loading diagnostics.",
   "重要事件": "Important events",
@@ -232,7 +234,5 @@
   "错误 {n}": "Errors {n}",
   "阅读模式": "Reading mode",
   "阅读模式，列表保持不动": "Reading mode: list stays in place",
-  "附加数据": "Additional data",
-  "已清空当前筛选的日志": "Cleared logs matching the current filter",
-  "运行日志": "Runtime logs"
+  "附加数据": "Additional data"
 }

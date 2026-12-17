@@ -8,15 +8,10 @@ import {
   startOauthLoginUrl,
 } from '../core/auth'
 import { probe, storeApiKey, url } from '../core/client'
-import { markSetupPending, openModePicker } from '../core/onboarding'
 import { apiBase, baseLabel, isPackaged, normalizeBase, openExternalUrl, serverIdentity } from '../core/servers'
-import { t } from '../core/i18n'
-import { resumePendingLocalProfile } from '../core/local-profile-flow'
 import { store, useStore } from '../core/store'
 import { CommonCard, DashboardCard, ListGroup, ListItem, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
-import { InsecureHttpNotice } from '../ui/security-notice'
-import { useReloadSoon } from '../ui/useReloadSoon'
 
 function TurnstileFrame({
   endpointUrl,
@@ -135,18 +130,6 @@ export function ServerSetupView() {
   const [address, setAddress] = useState('')
   const [busy, setBusy] = useState(false)
 
-  /**
-   * 退出地址表单，回到「本机 / 网关服务器」二选一。
-   *
-   * 这一页是门禁里的死角：`setupPending` 一旦置位、又没有服务器，App 只会渲染它；
-   * 以前没有返回按钮，Android 返回键也没接，用户误点一次「用网关服务器」就出不来。
-   * 取消要同时清掉 `setupPending` 并硬打开首装页 —— 只清一个会掉回主界面或又弹回本页。
-   */
-  const cancel = () => {
-    markSetupPending(false)
-    openModePicker()
-  }
-
   const handleConnect = async () => {
     const normalized = normalizeBase(address)
     if (!normalized) {
@@ -157,8 +140,6 @@ export function ServerSetupView() {
     try {
       const check = await probe(normalized)
       store.upsertServer({ name: name.trim(), base: normalized }, true)
-      // 地址已经交出结果：清掉「待填」中间态，否则 App 的门禁会继续把这一页顶在最前面。
-      markSetupPending(false)
       if (check.ok) {
         store.toast(`已连接网关 (${check.latencyMs ?? 1} ms)`, 'success')
       } else {
@@ -178,12 +159,6 @@ export function ServerSetupView() {
         }}
       >
         <div style={{ margin: 'auto 0', width: '100%' }}>
-          <div style={{ display: 'flex', justifyContent: 'flex-start', marginBottom: 12 }}>
-            <button type='button' className='fc-btn is-sm is-pill' disabled={busy} onClick={cancel}>
-              <GlyphIcon name='arrow-left' size={14} />
-              <span>{t('返回')}</span>
-            </button>
-          </div>
           <DashboardCard
             icon='server'
             title='连接到 Agent2API 网关'
@@ -203,7 +178,6 @@ export function ServerSetupView() {
               onChange={e => setAddress(e.target.value)}
               placeholder='例如 192.168.1.10:3065 或 https://gw.example.com'
             />
-            <InsecureHttpNotice base={address} />
 
             <button
               type='button'
@@ -221,27 +195,8 @@ export function ServerSetupView() {
   )
 }
 
-/**
- * 登录 / 首次建号页。
- *
- * 两种进入方式共用这一份 UI：
- *   · `authLost` 非空 —— 凭证失守后的拦截，仍给一条「返回」：iOS 没有系统返回键，
- *     不给退路就只剩「登录或杀进程」；
- *   · 设置页「登录管理面板」—— 用户主动补登管理员会话，可取消（`onClose`）。
- * 不要为第二种另写表单：账号 / 密码 / 验证码 / 第三方登录四条链路都在这一个组件里。
- */
-export function AuthGateView({
-  mode,
-  onClose,
-  closeLabel,
-}: {
-  mode: 'login' | 'key'
-  onClose?: () => void
-  /** 左上角那枚按钮的文案：主动补登用「关闭」，401 拦截用「返回」。 */
-  closeLabel?: string
-}) {
+export function AuthGateView({ mode }: { mode: 'login' | 'key' }) {
   const { server, packaged } = useStore()
-  const { reloadStuck, reload } = useReloadSoon()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [apiKey, setApiKey] = useState('')
@@ -249,9 +204,9 @@ export function AuthGateView({
   const [statusKnown, setStatusKnown] = useState(false)
   const [provider, setProvider] = useState<'altcha' | 'turnstile'>('altcha')
   const [turnstileReset, setTurnstileReset] = useState(0)
-  const [captchaState, setCaptchaState] = useState<
-    'idle' | 'solving' | 'ready' | 'off' | 'failed' | 'blocked'
-  >('idle')
+  const [captchaState, setCaptchaState] = useState<'idle' | 'solving' | 'ready' | 'off' | 'failed'>(
+    'idle',
+  )
   const [captcha, setCaptcha] = useState<string | null>(null)
   const [progress, setProgress] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -296,26 +251,6 @@ export function AuthGateView({
       if (status.captchaProvider === 'turnstile') {
         setProvider('turnstile')
         setTurnstileReset(v => v + 1)
-        /**
-         * 手机壳里 Turnstile 走不通 —— 不是网速问题，是两道硬门：
-         *
-         *   1. 服务端 `config/captcha.rs` 的 `validate()` 要求 Turnstile 配一份
-         *      主机名白名单，而 iOS / Android WebView 的 origin 是
-         *      `capacitor://localhost`（Android 是 `https://localhost`）—— 它既
-         *      不是宿主的真实域名，也不该被列进允许清单；
-         *   2. Cloudflare 侧按「渲染 Turnstile 的页面的 hostname」校验，
-         *      同样认不出 `capacitor://localhost`。
-         *
-         * 所以这里不渲染 `TurnstileFrame`，直接把状态置成 `blocked` 并给出
-         * 「手机上仅支持 ALTCHA」的说明。**不要**把它当成 failed：失败意味着
-         * 「再试一次可能行」，这里重试多少次都一样，只会让人一直转圈。
-         * 提交按钮因为 `captchaState !== 'ready'` 自动保持禁用，不会发出一次
-         * 注定被网关拒掉的登录。
-         */
-        if (packaged) {
-          setCaptchaState('blocked')
-          return
-        }
         return
       }
       if (status.captchaProvider && status.captchaProvider !== 'altcha') {
@@ -361,50 +296,11 @@ export function AuthGateView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, server?.base])
 
-  /**
-   * 登录成功后的收尾（密码登录与第三方登录共用）。
-   *
-   * 特殊路径：首装向导里选「本机」时，建档要管理面板会话（`POST /api/profiles`
-   * 无会话必 401），所以向导只把「待续跑」记进 store 就把人送来这里。登录成功后
-   * 在这里把 `createProfile(kind=local) → activateProfile → connectToGateway` 补完，
-   * 用户不用回向导再点一次，也不会出现「向导重挂、形态重置、档案仍为空」的循环。
-   *
-   * 续跑失败时同样清掉待续跑状态并退出登录页：此时会话已在，回向导重试不会被 401
-   * 打断；留着状态反而会在下一次登录时被意外续上。
-   */
-  const finishLogin = async () => {
-    const pending = store.getState().pendingLocalProfile
-    if (!pending) {
-      store.setAuthLost(null)
-      // 主动打开的那一路（设置页「登录管理面板」）登完就退回原页面；强制拦截那一路
-      // 本来就没人设 authPrompt，这里是个空操作。
-      store.closeAuth()
-      store.toast('登录成功', 'success')
-      await store.refresh(true)
-      return
-    }
-    await store.refresh(true)
-    try {
-      const outcome = await resumePendingLocalProfile()
-      store.setAuthLost(null)
-      // 续跑成功后关掉登录覆盖层：这一步以前漏了，`authPrompt` 会一直盖在
-      // 向导 / 主界面上，用户停在登录页以为没生效（重载被 WebView 吞掉时尤其明显）。
-      store.closeAuth()
-      store.toast(t('已连接到该网关，正在重新加载'), 'success')
-      if (outcome?.kind === 'switched') reload()
-    } catch (err) {
-      store.clearPendingLocalProfile()
-      store.setAuthLost(null)
-      store.toast(err instanceof Error ? err.message : String(err), 'danger')
-    }
-  }
-
   const handleSubmit = async () => {
     if (mode === 'key') {
       if (!apiKey.trim()) return
       storeApiKey(apiKey.trim())
       store.setAuthLost(null)
-      store.closeAuth()
       await store.refresh(true)
       return
     }
@@ -419,24 +315,16 @@ export function AuthGateView({
       captcha,
     })
     if (serverIdentity() !== id) return
+    setBusy(false)
     if ('error' in res) {
-      setBusy(false)
       setError(res.error)
       void prepareCaptcha({ preserveError: true })
       return
     }
     clearTimeout(expiryRef.current)
-    if (store.getState().pendingLocalProfile) {
-      // 续跑期间保持 busy：登录按钮不能再点第二次（会重复建档 / 重复激活）。
-      try {
-        await finishLogin()
-      } finally {
-        setBusy(false)
-      }
-      return
-    }
-    setBusy(false)
-    await finishLogin()
+    store.setAuthLost(null)
+    store.toast('登录成功', 'success')
+    await store.refresh(true)
   }
 
   const handleOauthLogin = async (oauthProvider: 'google' | 'github' | 'oidc') => {
@@ -462,8 +350,9 @@ export function AuthGateView({
             setError(auth.error)
             return
           }
-          // 与密码登录共用同一段收尾：有待续跑的本机接入就接着建档，否则只关登录页。
-          await finishLogin()
+          store.setAuthLost(null)
+          store.toast('登录成功', 'success')
+          await store.refresh(true)
           return
         }
         setError(res.error || '第三方登录失败')
@@ -485,14 +374,6 @@ export function AuthGateView({
           paddingTop: 'calc(var(--fc-safe-top) + 20px)',
         }}
       >
-        {onClose ? (
-          <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
-            <button type='button' className='fc-btn is-sm is-pill' onClick={onClose}>
-              <GlyphIcon name='arrow-left' size={14} />
-              <span>{closeLabel || t('关闭')}</span>
-            </button>
-          </div>
-        ) : null}
         <ListGroup>
           <ListItem
             icon='server'
@@ -549,21 +430,7 @@ export function AuthGateView({
               />
 
               {captchaState !== 'off' ? (
-                captchaState === 'blocked' ? (
-                  <div
-                    className='fc-inner-block'
-                    style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}
-                  >
-                    <span style={{ color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
-                      {t('手机上仅支持 ALTCHA')}
-                    </span>
-                    <span style={{ color: 'var(--fc-text-tertiary)' }}>
-                      {t(
-                        '当前网关开启了 Cloudflare Turnstile，手机 App 里无法完成校验。请联系管理员改用 ALTCHA，或在电脑浏览器里登录。',
-                      )}
-                    </span>
-                  </div>
-                ) : provider === 'turnstile' ? (
+                provider === 'turnstile' ? (
                   <TurnstileFrame
                     endpointUrl={url('/api/panel/turnstile')}
                     resetKey={turnstileReset}
@@ -611,12 +478,6 @@ export function AuthGateView({
                 {error}
               </div>
             </CommonCard>
-          ) : null}
-
-          {reloadStuck ? (
-            <div style={{ fontSize: 12.5, color: 'var(--fc-warning)' }}>
-              {t('页面没能自动重新加载，请手动刷新。')}
-            </div>
           ) : null}
 
           <button

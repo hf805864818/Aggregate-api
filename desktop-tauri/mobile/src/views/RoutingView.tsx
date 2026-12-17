@@ -26,10 +26,7 @@ import {
 import { ProviderAvatar } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
 import { RoutingErrorsPanel } from './RoutingErrorsPanel'
-import { RoutingGroupsSheet } from './RoutingGroupsSheet'
-import { RoutingModelRoutesSheet } from './RoutingModelRoutesSheet'
 import { RoutingParallelPanel } from './RoutingParallelPanel'
-import { RoutingCompactSheet, RoutingTitleSheet, RoutingVisionSheet } from './RoutingSpecialSheets'
 import { RoutingStickySheet } from './RoutingStickySheet'
 
 type RoutingTab = 'strategy' | 'queue' | 'parallel' | 'errors'
@@ -68,11 +65,6 @@ export function RoutingView() {
   const [stickySheetOpen, setStickySheetOpen] = useState(false)
   const [errorsNonce, setErrorsNonce] = useState(0)
   const [parallelNonce, setParallelNonce] = useState(0)
-  const [groupsOpen, setGroupsOpen] = useState(false)
-  const [modelRoutesOpen, setModelRoutesOpen] = useState(false)
-  const [compactOpen, setCompactOpen] = useState(false)
-  const [titleOpen, setTitleOpen] = useState(false)
-  const [visionOpen, setVisionOpen] = useState(false)
 
   const [breakerThreshold, setBreakerThreshold] = useState('3')
   const [breakerTimeout, setBreakerTimeout] = useState('60')
@@ -276,49 +268,6 @@ export function RoutingView() {
               </div>
             </CommonCard>
 
-            <SectionHeader title={t('路由分组与模型路由')} />
-            <ListGroup>
-              <ListItem
-                icon='route'
-                title={t('自定义路由组')}
-                subtitle={t('组合多个模型为统一入口，管理参与成员、优先级与账号顺序')}
-                chevron
-                onClick={() => setGroupsOpen(true)}
-              />
-              <ListItem
-                icon='sliders'
-                title={t('模型独立路由')}
-                subtitle={t('为单个模型设置参与范围、策略与账号消耗顺序')}
-                chevron
-                onClick={() => setModelRoutesOpen(true)}
-              />
-            </ListGroup>
-
-            <SectionHeader title={t('特殊请求路由')} />
-            <ListGroup>
-              <ListItem
-                icon='filter'
-                title={t('压缩上下文路由')}
-                subtitle={t('把压缩请求改写到指定模型，按新模型自己的路由选号')}
-                chevron
-                onClick={() => setCompactOpen(true)}
-              />
-              <ListItem
-                icon='edit'
-                title={t('标题生成路由')}
-                subtitle={t('将客户端标题生成请求分流到指定模型')}
-                chevron
-                onClick={() => setTitleOpen(true)}
-              />
-              <ListItem
-                icon='image'
-                title={t('图片兼容')}
-                subtitle={t('为不支持图片的模型配置辅助识图或整体接管')}
-                chevron
-                onClick={() => setVisionOpen(true)}
-              />
-            </ListGroup>
-
             <ListGroup>
               <ListItem
                 icon='history'
@@ -326,13 +275,6 @@ export function RoutingView() {
                 subtitle={t('可检查或解除当前已绑定账号的会话')}
                 chevron
                 onClick={() => setStickySheetOpen(true)}
-              />
-              <ListItem
-                icon='activity'
-                title={t('路由回放与执行追踪')}
-                subtitle={t('回放历史请求的候选账号、淘汰原因与时间线')}
-                chevron
-                onClick={() => store.openSheet({ kind: 'routing-trace' })}
               />
             </ListGroup>
 
@@ -580,18 +522,6 @@ export function RoutingView() {
         onClose={() => setStickySheetOpen(false)}
         onChanged={() => void loadRouting()}
       />
-
-      <RoutingGroupsSheet open={groupsOpen} onClose={() => setGroupsOpen(false)} />
-
-      <RoutingModelRoutesSheet
-        open={modelRoutesOpen}
-        onClose={() => setModelRoutesOpen(false)}
-        onSaved={() => void loadRouting()}
-      />
-
-      <RoutingCompactSheet open={compactOpen} onClose={() => setCompactOpen(false)} />
-      <RoutingTitleSheet open={titleOpen} onClose={() => setTitleOpen(false)} />
-      <RoutingVisionSheet open={visionOpen} onClose={() => setVisionOpen(false)} />
     </CommonScaffold>
   )
 }

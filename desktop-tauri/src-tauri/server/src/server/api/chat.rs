@@ -336,7 +336,7 @@ pub async fn chat_completions(
             // fallback_error 记进请求日志的「错误」列（含被 Key 白名单拒绝、
             // 模型不可用这类网关自己的判定）—— 运行日志页不再为每一次失败的
             // 请求写一行。
-            logging::console_line("[Model]", &format!("❌ {}", logging::redact_text(&error.message)));
+            logging::console_line("[Model]", &format!("❌ {}", error.message));
             let status = i64::from(error.http_status().as_u16());
             let message = error.message.clone();
             record_entry(
@@ -406,6 +406,21 @@ pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -
         return json_response(anthropic_models_view(&body));
     }
     raw_json(body)
+}
+
+/// GET /claude-desktop/v1/models —— Claude Desktop 3P 专用模型发现入口。
+/// 与 `/v1/models` 共用可选 Key 鉴权与 `KeyScope` 过滤，并将非 Claude 角色模型无状态编码为
+/// Claude Desktop 认可的安全路由 ID，避免触发客户端 fail-all 校验拒收整组模型。
+pub async fn list_claude_desktop_models(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    let scope = if headers.contains_key("x-api-key") || headers.contains_key(axum::http::header::AUTHORIZATION) {
+        match super::model_access::authenticate(&headers, "") {
+            Ok(access) => access.scope,
+            Err(error) => return error.payload_response(),
+        }
+    } else { None };
+    let body = crate::server::core::providers::catalog::models_response(state.store(), scope.as_ref());
+    spawn_catalog_refresh(&state);
+    json_response(crate::server::core::claude_desktop_models::desktop_models_view(&body))
 }
 
 /// 把聚合目录的 OpenAI 形态转成 Anthropic 原生列表形态。

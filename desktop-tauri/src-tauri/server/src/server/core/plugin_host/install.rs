@@ -641,6 +641,14 @@ pub fn uninstall(id: &str) -> Result<(), String> {
         })?;
     }
     registry.save()?;
+    let removed_providers: Vec<String> = pack
+        .manifest_providers
+        .iter()
+        .map(|item| item.id.0.clone())
+        .collect();
+    if !removed_providers.is_empty() {
+        crate::server::config::remove_plugin_sanitize_overrides(&removed_providers);
+    }
     logging::log("Plugin", &format!("插件包「{id}」已卸载"));
     Ok(())
 }
@@ -739,8 +747,7 @@ mod tests {
     #[test]
     fn rejects_legacy_native_manifest() {
         let err = validate_manifest(&manifest(1), 1).unwrap_err();
-        // A2A-PLATFORM S-11：文案改成可执行建议，断言用稳定子串。
-        assert!(err.contains("旧式本地原生包"), "旧原生包应给出停用提示: {err}");
+        assert!(err.contains("旧原生提供商插件已停止支持"), "旧原生包应给出停用提示: {err}");
     }
 
     #[test]

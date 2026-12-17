@@ -42,3 +42,15 @@
 - 键盘显隐状态机：`desktop-tauri/mobile/src/core/store.ts`（`keyboardWillShow/DidShow/WillHide/DidHide` 窗口事件 + `visualViewport` 高度兜底，`keyboard-open` / `dock-prehide` 两个根类）。
 - 底栏与键盘态样式：`desktop-tauri/mobile/src/ui/flclash.css`（`.keyboard-open .fc-dock-wrap { display:none }`、`.fc-dock-wrap` 的 `bottom: calc(var(--fc-safe-bottom) + 12px)`）。
 - 这些文件上游也在改（见 `UPSTREAM-MAP.md` S2 移动端清单），同步按普通三方合并即可；只有上表三处是「ours 必赢」。
+
+
+## 2026-12 上游同步笔记（v3.7.2 · sync/upstream-v3.7.2-shell）
+
+- 本轮同步基线：main `3c49e025`（3.6.12-oem.1）→ 上游 aimod-cc/Agent2API v3.7.2；分支 `sync/upstream-v3.7.2-shell`。版本号保持 3.6.12-oem.1 不动。
+- 本文件作为「OEM 必赢区」整份保留；上游没有同名文件，若上游同步脚本按 `del` 清单删除，要按本表重新拷回。
+- `.githooks/pre-commit` 的空提交守卫属「ours 必赢」：上游版本没有该守卫，本同步保留 ours（带守卫）。
+- `docs/install*.md` / `docs/README*.md` / `docs/plugin-development.md` / `docs/provider-plugins.md` 保留 ours：与 `docs/plugin-mirror.md` 及 OEM 文案相关；上游 v3.7.2 的 install 文档会移除 `AGENT2API_PLUGIN_MIRROR` 行，且 README 多语改写了 OEM 描述，故不动。
+- `desktop-tauri/ui/m.html` 的 viewport `A2A-KEYBOARD-ZOOM-FIX` 注释块按表 #1 保留（上游仅删注释，属性仍在）；`desktop-tauri/ui/m/mobile.js` 内嵌版本串 `3.6.12-oem.1` 保留（上游为 3.7.2）。该产物最终由 mobile 代理的 `npm run build` 重建，重建后应回写 `3.6.12-oem.1`。
+- `AGENTS.md` 保留 OEM 同步保护段落且并入上游新增的 AI 落款约定。
+- `.github/workflows`：保留全部 OEM 专用流转（android-build / ios-* / release / retry-ipa / compile-check / i18n-check / lockfile / rebuild-artifacts 等）；仅 `frontend-artifacts.yml`、`rust-tests.yml` 取上游 v3.7.2 新版（前者新增 i18n check 与 ui-islands test 两步，后者恢复 macos-15-intel 矩阵）。
+- 注意：`desktop-tauri/src-tauri/server/**` 与 `desktop-tauri/mobile/**`、`i18n-src/**` 不在本代理范围（另由 server / mobile 代理处理），本分支按上游 v3.7.2 的状态写入这些目录的 diff 章节，若合并到 main 时与其它代理分支冲突，以各域代理为准。

@@ -87,55 +87,9 @@ export function hasStoredCredential(): boolean {
   return Boolean(readApiKey() || auth?.access)
 }
 
-/**
- * 本机有没有**管理面板会话**（登录 / 注册返回的 access token）。
- *
- * 与 `hasStoredCredential()` 的区别：网关 Key 只能证明「能调模型」，管理接口
- * （`/api/profiles` 的写路径）要的是会话或 `role=admin` 的 Key。首装向导要判的
- * 正是「现在能不能直接建档」，而不是「有没有任何凭据」—— 拿 user Key 时前者为
- * 假，后者为真，混用会得到一次 403。
- */
-export function hasPanelSession(): boolean {
-  return Boolean(readPanelAuth()?.access)
-}
-
 let onAuthLost: ((mode: 'login' | 'key') => void) | null = null
 export function setAuthLostHandler(handler: ((mode: 'login' | 'key') => void) | null): void {
   onAuthLost = handler
-}
-
-/**
- * 本机网关的能力令牌（A2A-PLATFORM S-14）。
- *
- * 只在 iOS 内嵌形态有值：宿主（`AppDelegate.swift` 的 `LocalGatewayCapability`）
- * 在 documentStart 把网关进程内存里那枚令牌写进 `window.__A2A_CAPABILITY__`。
- * **不读也不写 localStorage，不进日志** —— 它和 API Key 同级，写出去就等于泄漏。
- *
- * 桌面壳 / Android / 网页上恒为空串：那几个形态的网关不要求这个头
- * （开关是 server crate `http.rs` 的 `AGENT2API_LOCAL_CAPABILITY_REQUIRED`，
- * 只有 iOS native 侧会设）。
- */
-function localCapability(): string {
-  if (typeof window === 'undefined') return ''
-  const value = (window as Window & { __A2A_CAPABILITY__?: unknown }).__A2A_CAPABILITY__
-  return typeof value === 'string' ? value : ''
-}
-
-/**
- * 当前服务器地址是不是回环。
- *
- * 令牌只对**本机**网关有意义：手机端「添加服务器」里那台局域网网关是另一个
- * 进程、另一枚令牌（它根本不要求这个头），把本机的令牌发给它只是白送凭据。
- */
-function isLoopbackTarget(): boolean {
-  const base = apiBase()
-  if (!base) return false
-  try {
-    const host = new URL(base).hostname
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
-  } catch {
-    return false
-  }
 }
 
 function buildHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -147,10 +101,6 @@ function buildHeaders(extra?: Record<string, string>): Record<string, string> {
     headers['x-panel-token'] = auth.access
     headers.Authorization = `Bearer ${auth.access}`
   }
-  // A2A-PLATFORM S-14：iOS 内嵌网关的「无 Key + 回环」那一档不再无条件放行，
-  // 额外要求这枚只有 App 自己拿得到的令牌（服务端常量时间比较）。
-  const capability = isLoopbackTarget() ? localCapability() : ''
-  if (capability) headers['x-a2a-capability'] = capability
   return headers
 }
 
@@ -293,13 +243,7 @@ async function requestApi<T>(
 
   if (response.status === 401 && !init.quiet) {
     const type = readErrorType(payload)
-    if (type === CAPABILITY_REQUIRED_TYPE || isCapabilityPayload(payload)) {
-      // 能力令牌缺失是**本机宿主与网关之间**的事（`http.rs::capability_denied_response`）：
-      // 令牌由宿主在 documentStart 写进 `window.__A2A_CAPABILITY__`，登录页既拿不到也补不上。
-      // 所以这里既不 `clearPanelAuth()` 也不 `onAuthLost()` —— 那会把人送进登录页，
-      // 登录一遍回来仍是 401，看起来像「登录彻底坏了」。文案交给调用方（商店等）去说，
-      // 用户该做的是重启本机网关 / App。
-    } else if (type === 'panel_login_required') {
+    if (type === 'panel_login_required') {
       const refreshed = retry && (await tryRefresh())
       requireCurrentServer(identity)
       if (refreshed && !noAuthReplay) return requestApi<T>(path, init, identity, false)
@@ -310,28 +254,6 @@ async function requestApi<T>(
     } else if (type === 'invalid_api_key' && init.apiKey === undefined) {
       onAuthLost?.('key')
     }
-  }
-
-  /**
-   * 403 `management_access_denied`：拿 `role=user` 的 Key 去调管理面写接口。
-   *
-   * 服务端（`http.rs` 的 `require_api_key`）只有在「没有管理面板会话」且
-   * 「Key 不是 admin」时才回这一条，把 `/api/*` 的写操作挡在门外 —— 而
-   * `/api/profiles` 读与 `/api/plugin-store/*` 读是白名单，不会落到这里。
-   *
-   * 以前这条 403 会被当成普通失败往外抛，界面显示服务端那句
-   * 「该 API Key 是只读角色（role=user）……」，用户看到的是「操作失败」，
-   * 不知道该做什么 —— 其实下一步很清楚：**去登录**（登录后同一个操作就能成）。
-   * 所以没有面板会话时直接转成「引导登录」的整页门禁，而不是一条错误提示。
-   *
-   * 两个边界：
-   *   · `quiet` 的请求不升级（与上面 401 同一口径）——那类请求的注释就写着
-   *     「这条读失败不该把界面顶成硬门禁」，`refreshProfiles` 正靠它；
-   *   · 已经有面板会话时不动：那说明是 Key 本身的角色不够（会话没生效或已过期
-   *     但还没被 401 发现），把人再送去登录只会绕回同一页。
-   */
-  if (response.status === 403 && !init.quiet && readErrorCode(payload) === 'management_access_denied') {
-    if (!hasPanelSession()) onAuthLost?.('login')
   }
 
   const envelope = payload as { success?: boolean; data?: unknown; error?: unknown } | null
@@ -347,31 +269,6 @@ async function requestApi<T>(
   return (envelope && 'data' in envelope ? envelope.data : envelope) as T
 }
 
-/**
- * 401 的第二类：**本机能力令牌缺失 / 不符**。
- *
- * `http.rs::capability_denied_response` 把类型钉成这个字面量，状态 401
- * （`/api/panel/setup` 那条路线是 403，靠正文识别）。它与「会话过期」只共享
- * 状态码，处理方式相反：令牌由宿主写进页面，登录补不上，只能重启本机网关 / App。
- * 因此全局 401 拦截必须把它排除在 `onAuthLost` 之外（见 `requestApi`）。
- * `core/plugin-store.ts` 也读这个常量，别在两处各写一个字面量。
- */
-export const CAPABILITY_REQUIRED_TYPE = 'capability_required'
-
-/** 正文里像不像能力令牌问题（老服务端没给 type、或给的是字符串 error 时兜底）。 */
-function isCapabilityPayload(payload: unknown): boolean {
-  const error = (payload as { error?: unknown } | null)?.error
-  const message =
-    typeof error === 'string'
-      ? error
-      : error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
-        ? (error as { message: string }).message
-        : ''
-  if (!message) return false
-  const lowered = message.toLowerCase()
-  return lowered.includes(CAPABILITY_REQUIRED_TYPE) || lowered.includes('capability') || message.includes('能力令牌')
-}
-
 function readErrorType(payload: unknown): string {
   const error = (payload as { error?: unknown } | null)?.error
   if (error && typeof error === 'object' && 'type' in error) {
@@ -379,43 +276,6 @@ function readErrorType(payload: unknown): string {
     return typeof type === 'string' ? type : ''
   }
   return ''
-}
-
-/**
- * 读 `error.code`（服务端 `GatewayError::with_code(...)` 写的那一格）。
- *
- * 与 `error.type` 是两套东西：`type` 是按状态码分的大类
- * （`errors.rs` 的 `error_type()`：401 → `authentication_error`、
- * 其它 4xx → `invalid_request_error`），`code` 才是这一条的具体原因。
- * `management_access_denied` 只出现在 `code` 里，按 `type` 判会永远判不到。
- */
-function readErrorCode(payload: unknown): string {
-  const error = (payload as { error?: unknown } | null)?.error
-  if (error && typeof error === 'object' && 'code' in error) {
-    const code = (error as { code?: unknown }).code
-    return typeof code === 'string' ? code : ''
-  }
-  return ''
-}
-
-/**
- * raw fetch（二进制 / multipart / 文本）与 `apiCall` 统一的 401/403 收口。
- * 会话续期失败或只读 Key 触发管理面拒绝时，与全局请求同一出口：
- * 清面板会话并交给 `onAuthLost` 引导登录 / 处理 Key 丢失。
- */
-export function handleRawAuthFailure(status: number, payload: unknown): void {
-  if (status === 401) {
-    const type = readErrorType(payload)
-    if (type === CAPABILITY_REQUIRED_TYPE || isCapabilityPayload(payload)) return
-    if (type === 'panel_login_required') {
-      clearPanelAuth()
-      onAuthLost?.('login')
-    } else if (type === 'invalid_api_key') {
-      onAuthLost?.('key')
-    }
-  } else if (status === 403 && readErrorCode(payload) === 'management_access_denied') {
-    if (!hasPanelSession()) onAuthLost?.('login')
-  }
 }
 
 function errorMessage(error: unknown, status: number): string {

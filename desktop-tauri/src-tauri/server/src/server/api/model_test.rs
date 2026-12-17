@@ -71,7 +71,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{json, Value};
 
-use crate::server::core::key_scope::{self, KeyRole, KeyScope};
+use crate::server::core::key_scope::KeyScope;
 use crate::server::core::protocol::{anthropic, gemini, responses};
 use crate::server::core::upstream::ProxyOverride;
 use crate::server::core::providers::{catalog, images as image_models};
@@ -858,91 +858,12 @@ struct TestOutcome {
     images: Vec<Value>,
 }
 
-/// 模型测试的第一道闸：只有**管理员身份**能发起真实测试。
-///
-/// 这条接口会**真打上游、消耗额度**，命中的账号还会被清运行期熔断（见
-/// `run_model_test` 收尾），属于管理面操作，不能像 `/v1/*` 那样对
-/// `role=user` 的网关 Key 开放。`http.rs` 把本路径移出 `is_model_endpoint`
-/// 是路由层的第一道拦截；这里再判一次。
-///
-/// ── 「管理员身份」有两条来路（`role.is_admin() || admin_session`）──────
-/// 判据与 `http.rs` 的 `require_api_key` 同一套：那里 `panel_session` 为真时
-/// 直接放行管理面，**不再看 Key 角色** —— 于是「管理员会话 + role=user Key」
-/// 这一组合能穿过路由层进到本 handler。若这里仍只认 Key 角色，桌面端默认
-/// 路径（新建 Key 默认 `role=user`，开启局域网时自动补的「默认」Key 也是
-/// `user`）就会撞上一个文案写着「仅允许管理员会话…」、实际却只认 Key 角色的
-/// 403 —— 文案与实现不一致，用户照着文案无从修起。
-///
-/// 会话由 `access::session_valid` 判（与 `http.rs` 同一函数、同一份 cookie /
-/// 头候选集合），**不是**本模块自己另写一套判定。纯会话不带 Key 仍会在
-/// `authenticate_call` 得 401：模型测试必须点名一把 Key，好让
-/// `authorize_model_test` 按它的 `allowedAccounts / allowedModels /
-/// allowedProviders` 收口 —— 会话放宽的是**角色闸门**，不是作用域闸门。
-fn ensure_model_test_admin(
-    role: KeyRole,
-    admin_session: bool,
-) -> Result<(), errors::GatewayError> {
-    if role.is_admin() || admin_session {
-        return Ok(());
-    }
-    Err(errors::GatewayError::with_status(
-        403,
-        "模型测试会真实调用上游并消耗额度，仅允许管理员会话或 role=admin 的网关 Key 使用",
-    )
-    .with_code("model_test_admin_required"))
-}
-
-/// 模型测试的第二道闸：模型 / 账号 / 提供商三维白名单。
-///
-/// `account_id` 是请求体点名的「要测哪一个账号」。它必须落在 Key 的
-/// `allowedAccounts` 内 —— 转发层 `core::upstream::rotate` 的 pinned 分支
-/// 另有一道同口径过滤（防止内部调用方绕过），这里先给出可读的 403，
-/// 而不是让请求落到上游选路后再报「账号不存在」。
-fn authorize_model_test(
-    key_scope: &KeyScope,
-    model: &str,
-    provider: &str,
-    account_id: &str,
-) -> Result<KeyScope, errors::GatewayError> {
-    if !key_scope.allows_model(model) {
-        return Err(errors::GatewayError::with_status(
-            404,
-            format!("模型 '{model}' 不在这把网关 Key 的可用模型列表里"),
-        )
-        .with_code("model_not_found"));
-    }
-    if !account_id.is_empty() && !key_scope.allows_account(account_id) {
-        return Err(errors::GatewayError::with_status(
-            403,
-            format!(
-                "账号 '{account_id}' 不在这把网关 Key 的可指定账号列表里；请换一个账号，或让管理员把该账号加入这把 Key 的 allowedAccounts"
-            ),
-        )
-        .with_code("account_scope_mismatch"));
-    }
-    key_scope.for_test_provider(provider).ok_or_else(|| {
-        errors::GatewayError::with_status(
-            403,
-            format!("提供商 '{provider}' 不在这把网关 Key 的可用提供商列表里"),
-        )
-        .with_code("provider_scope_mismatch")
-    })
-}
-
 /// POST /api/models/test
 pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Response {
     let access = match super::model_access::authenticate_call(&headers, super::model_access::MODEL_TEST) {
         Ok(access) => access,
         Err(error) => return error.payload_response(),
     };
-    // 先判角色再解析请求体：非管理员不应从 body 校验细节里得到任何反馈。
-    // 会话与 `http.rs` 的 `require_api_key` 读的是同一份判据（同函数），
-    // 两处不会对「这次算不算管理员」给出不同答案。
-    let caller_role = key_scope::effective_role(access.scope.as_ref());
-    let admin_session = crate::server::access::session_valid(&headers);
-    if let Err(error) = ensure_model_test_admin(caller_role, admin_session) {
-        return error.payload_response();
-    }
     let payload = match parse_body(&body) {
         Ok(payload) => payload,
         Err(error) => return errors::management_error(400, error.message),
@@ -1014,15 +935,16 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
             .unwrap_or("chat_completions")
     };
     let key_scope = access.scope.clone().unwrap_or_default();
-    // 账号维度在这里就收口：请求点名的 account_id 必须先过 Key 的账号白名单，
-    // 不能等到转发层 pinned 分支才判（那条分支历史上会跳过 RequestRouting::accounts）。
-    let account_id = text_field(&payload, "account_id", 128);
-    let test_scope = match authorize_model_test(&key_scope, &model, &provider, &account_id) {
-        Ok(scope) => scope,
-        Err(error) => {
-            pipeline::record_early_failure(&state, logging::now_ms(), &model, "", early_protocol, &access.source, &error);
-            return error.payload_response();
-        }
+    if !key_scope.allows_model(&model) {
+        let error = errors::GatewayError::with_status(404, format!("模型 '{model}' 不在这把网关 Key 的可用模型列表里"))
+            .with_code("model_not_found");
+        pipeline::record_early_failure(&state, logging::now_ms(), &model, "", early_protocol, &access.source, &error);
+        return error.payload_response();
+    }
+    let Some(test_scope) = key_scope.for_test_provider(&provider) else {
+        let error = errors::GatewayError::with_status(403, format!("提供商 '{provider}' 不在这把网关 Key 的可用提供商列表里"));
+        pipeline::record_early_failure(&state, logging::now_ms(), &model, "", early_protocol, &access.source, &error);
+        return error.payload_response();
     };
     // 模型必须**这一家认识**：清单里没有它时，转发层的收窄会以「不在这把网关
     // Key 的可用提供商列表里」收场 —— 那句话对测试场景毫无信息量，这里先拒掉
@@ -1128,6 +1050,7 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
             "当前模型未配置为决策协议，请切换为对应协议测试，或在模型管理中调整请求协议",
         );
     }
+    let account_id = text_field(&payload, "account_id", 128);
     let timeout = match parse_timeout_secs(&payload) {
         Ok(timeout) => timeout,
         Err(message) => return errors::management_error(400, message),
@@ -1296,14 +1219,7 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     let finished_at = logging::now_ms();
     let snapshot = telemetry.snapshot();
     // 手动模型测试通过即证明该账号当前可用，直接清除运行期熔断（不动限流/冷却）。
-    // 清熔断是管理面副作用：只有管理员身份、且目标账号在这把 Key 的账号范围内
-    // 才允许执行，避免受限 Key 借一次测试顺带改掉别人的路由状态。
-    let caller_is_admin = caller_role.is_admin();
-    if outcome.error.is_none()
-        && !snapshot.account_id.is_empty()
-        && caller_is_admin
-        && key_scope.allows_account(&snapshot.account_id)
-    {
+    if outcome.error.is_none() && !snapshot.account_id.is_empty() {
         state.upstream().clear_breaker(&snapshot.account_id);
     }
     let ttfb_ms = snapshot
@@ -1565,123 +1481,5 @@ async fn run_forward(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{authorize_model_test, ensure_model_test_admin, TestProtocol};
-    use crate::server::core::key_scope::{KeyRole, KeyScope};
-    use crate::server::errors::GatewayError;
-
-    /// 复刻 handler 的两道闸：先角色（Key 角色 **或** 管理员会话）、再模型/账号/提供商。
-    /// 这样单测覆盖的顺序与 `run_model_test` 一致，不会出现「测了另一半」。
-    fn authorize_as(
-        role: KeyRole,
-        admin_session: bool,
-        scope: &KeyScope,
-        model: &str,
-        provider: &str,
-        account_id: &str,
-    ) -> Result<KeyScope, GatewayError> {
-        ensure_model_test_admin(role, admin_session)?;
-        authorize_model_test(scope, model, provider, account_id)
-    }
-
-    fn scope_allowing_accounts(accounts: &[&str]) -> KeyScope {
-        let accounts: Vec<String> = accounts.iter().map(|id| id.to_string()).collect();
-        KeyScope::from_allowlists_full(&[], &accounts, &[], &[])
-    }
-
-    fn assert_status(error: GatewayError, status: i32, code: &str) {
-        assert_eq!(error.status_code, status, "实际错误: {}", error.message);
-        assert_eq!(error.code.as_deref(), Some(code), "实际错误: {}", error.message);
-    }
-
-    /// 复核报告的原始场景：role=user + allowedAccounts=[A] + account_id=B → 403。
-    #[test]
-    fn user_key_with_other_account_is_forbidden() {
-        let scope = scope_allowing_accounts(&["A"]);
-        let error = authorize_as(KeyRole::User, false, &scope, "gpt-4o", "openai", "B").unwrap_err();
-        assert_status(error, 403, "model_test_admin_required");
-    }
-
-    /// role=user 不带 account_id、也没有管理员会话 → 403 —— 测试接口整体不对低权 Key 开放。
-    #[test]
-    fn user_key_without_session_is_forbidden() {
-        let scope = scope_allowing_accounts(&["A"]);
-        let error = authorize_as(KeyRole::User, false, &scope, "gpt-4o", "openai", "").unwrap_err();
-        assert_status(error, 403, "model_test_admin_required");
-        // 不限账号的 Key 也一样：角色闸门先于作用域闸门
-        let wide = KeyScope::from_allowlists_full(&[], &[], &[], &[]);
-        let error = authorize_as(KeyRole::User, false, &wide, "gpt-4o", "openai", "").unwrap_err();
-        assert_status(error, 403, "model_test_admin_required");
-    }
-
-    /// 桌面端默认路径：管理员会话 + 新建的 role=user Key → 放行。
-    ///
-    /// 这正是修复前的 403：`http.rs` 的 `require_api_key` 见到 `panel_session`
-    /// 就放行管理面，而本模块只认 Key 角色，于是「有管理员会话」这句文案成立、
-    /// 实现却不认。
-    #[test]
-    fn admin_session_with_user_key_is_allowed() {
-        let wide = KeyScope::from_allowlists_full(&[], &[], &[], &[]);
-        assert!(authorize_as(KeyRole::User, true, &wide, "gpt-4o", "openai", "").is_ok());
-        let scoped = scope_allowing_accounts(&["A"]);
-        assert!(authorize_as(KeyRole::User, true, &scoped, "gpt-4o", "openai", "A").is_ok());
-    }
-
-    /// 会话放宽的只是**角色**闸门：`allowedAccounts` 仍是硬边界。
-    #[test]
-    fn admin_session_with_user_key_still_honours_account_scope() {
-        let scope = scope_allowing_accounts(&["A"]);
-        let error = authorize_as(KeyRole::User, true, &scope, "gpt-4o", "openai", "B").unwrap_err();
-        assert_status(error, 403, "account_scope_mismatch");
-        // 模型维度同理：会话不越过 Key 的 allowedModels
-        let models_only = KeyScope::from_allowlists_full(&[], &[], &[], &["gpt-4o-mini".to_string()]);
-        let error = authorize_as(KeyRole::User, true, &models_only, "gpt-4o", "openai", "").unwrap_err();
-        assert_status(error, 404, "model_not_found");
-        // 提供商维度同理
-        let providers_only = KeyScope::from_allowlists_full(&["anthropic".to_string()], &[], &[], &[]);
-        let error = authorize_as(KeyRole::User, true, &providers_only, "gpt-4o", "openai", "").unwrap_err();
-        assert_status(error, 403, "provider_scope_mismatch");
-    }
-
-    /// role=admin 的常规测试路径仍然放行（无白名单 / 点名任意账号都通过准入）。
-    #[test]
-    fn admin_key_passes_authorization() {
-        let scope = KeyScope::from_allowlists_full(&[], &[], &[], &[]);
-        assert!(authorize_as(KeyRole::Admin, false, &scope, "gpt-4o", "openai", "").is_ok());
-        assert!(authorize_as(KeyRole::Admin, false, &scope, "gpt-4o", "openai", "B").is_ok());
-    }
-
-    /// 白名单是账号维度的硬边界：admin 只要配了 allowedAccounts，也只能测白名单内的账号。
-    #[test]
-    fn admin_key_cannot_pin_account_outside_allowed_accounts() {
-        let scope = scope_allowing_accounts(&["A"]);
-        let error = authorize_as(KeyRole::Admin, false, &scope, "gpt-4o", "openai", "B").unwrap_err();
-        assert_status(error, 403, "account_scope_mismatch");
-        assert!(authorize_as(KeyRole::Admin, false, &scope, "gpt-4o", "openai", "A").is_ok());
-        assert!(authorize_as(KeyRole::Admin, false, &scope, "gpt-4o", "openai", "").is_ok());
-    }
-
-    /// 图片生成协议走同一套准入：user 角色 403，admin + 白名单外账号 403，白名单内放行。
-    #[test]
-    fn images_generations_uses_the_same_authorization() {
-        let protocol = TestProtocol::parse("images_generations").unwrap();
-        assert_eq!(protocol, TestProtocol::ImagesGenerations);
-
-        let scope = scope_allowing_accounts(&["A"]);
-        let error =
-            authorize_as(KeyRole::User, false, &scope, "gpt-image-1", "openai", "B").unwrap_err();
-        assert_status(error, 403, "model_test_admin_required");
-
-        let error =
-            authorize_as(KeyRole::Admin, false, &scope, "gpt-image-1", "openai", "B").unwrap_err();
-        assert_status(error, 403, "account_scope_mismatch");
-
-        assert!(authorize_as(KeyRole::Admin, false, &scope, "gpt-image-1", "openai", "A").is_ok());
-        // 管理员会话 + user Key 在图片协议上同样按作用域收口
-        assert!(authorize_as(KeyRole::User, true, &scope, "gpt-image-1", "openai", "A").is_ok());
     }
 }

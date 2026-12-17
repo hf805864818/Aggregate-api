@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub(super) fn roots() -> Vec<PathBuf> {
-    // A2A-PLATFORM：Android 匹配 cfg(unix) 但不匹配 windows/macos/linux，
-    // 下面的 push 全在这三个 cfg 里，`Vec::new()` 推不出元素类型（E0282）。
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut roots = Vec::new();
     for name in ["Qoder", "Qoder CN"] {
         #[cfg(windows)] {
             roots.extend(registry(name));

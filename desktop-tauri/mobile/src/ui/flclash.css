@@ -1,4 +1,4 @@
-:root {
+﻿:root {
   /* Safe areas: native Chromium env(), Capacitor 8 SystemBars CSS vars, and fallback */
   --fc-safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px), var(--native-safe-top, 0px));
   --fc-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px), var(--native-safe-bottom, 0px));
@@ -284,30 +284,12 @@ textarea {
   display: none !important;
 }
 
-/* A2A-KEYBOARD-SCROLL-FIX：非 body 压缩场景（Safari / PWA 浏览器，键盘只缩
-   visualViewport、布局视口不缩）下，滚动容器背景仍延伸到键盘下面，补上键盘
-   高度才有余量让 store.ts 的 ensureFocusedVisible() 把聚焦输入框滚到键盘上方。
-   iOS Capacitor resize:'body' 时 body 已被压缩（root 内的 .fc-app-shell 跟着
-   缩），由 store.ts 给 <html> 挂 keyboard-body-resize 类，这里不再重复补。 */
-.keyboard-open:not(.keyboard-body-resize) .fc-scroll-body {
-  padding-bottom: calc(var(--fc-keyboard-height, 0px) + 28px);
-}
-
-/* 整屏 fixed 覆盖层（插件商店 / MCP & Skills / Agent 配置）是 position:fixed;
-   inset:0，不随 body 压缩而缩，任何场景都要补键盘高度余量。 */
-.keyboard-open .fc-plugin-store-overlay .fc-scroll-body,
-.keyboard-open .fc-fixed-overlay .fc-scroll-body {
-  padding-bottom: calc(var(--fc-keyboard-height, 0px) + 28px);
+.keyboard-open .fc-scroll-body {
+  padding-bottom: 20px;
 }
 
 .keyboard-open .fc-chat-composer-wrap {
   padding-bottom: 10px !important;
-}
-
-/* 聊天记录列表（ChatView 内联样式的滚动 div）：非 body 压缩场景补底部余量，
-   让聚焦框能被滚到键盘上方（iOS resize:'body' 时 body 压缩后列表已缩到键盘上）。 */
-.keyboard-open:not(.keyboard-body-resize) .fc-chat-list {
-  padding-bottom: calc(16px + var(--fc-keyboard-height, 0px));
 }
 
 .fc-dock {

@@ -3,13 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <!-- viewport-fit=cover：让安全区（刘海 / 底部横条）由 env() 接管，
-     全屏时内容不会钻到系统栏下面。
-     maximum-scale=1 / user-scalable=no（A2A-KEYBOARD-ZOOM-FIX，同步保护见
-     docs/oem-sync-protected.md）：iOS 上聚焦 font-size < 16px 的输入框时
-     WebKit 会自动放大页面（本应用全局正文字号 14px），整个 viewport 被放大、
-     fixed 定位的底部导航被顶出屏幕外，且只有退后台再回前台才复位。锁死最大
-     缩放比从根上禁止这次自动放大；键盘腾位由 @capacitor/keyboard 的
-     resize: body 与页面 keyboard-open 类负责，不依赖页面缩放。 -->
+     全屏时内容不会钻到系统栏下面。 -->
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 <meta name="theme-color" content="#eef0f4" media="(prefers-color-scheme: light)" />
 <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)" />

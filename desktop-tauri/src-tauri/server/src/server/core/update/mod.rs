@@ -33,12 +33,14 @@ use crate::server::{config, logging};
 
 pub use version::{
     api_base, asset_suffixes, assert_downloadable, compare_versions, desktop_shell,
-    installer_kind, installer_suffixes, is_oem_release, is_oem_version, is_prerelease_version,
-    parse_version, pick_android_apk, pick_asset_by_name, pick_installer, pick_ios_ipa,
-    pick_listed_release, safe_file_name, server_bundle_name, set_desktop_shell, update_repo,
-    UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES, SOURCE_REPO,
+    installer_kind, installer_suffixes, is_prerelease_version, parse_version, pick_android_apk,
+    pick_asset_by_name, pick_installer, pick_ios_ipa, pick_listed_release, safe_file_name,
+    server_bundle_name, set_desktop_shell, UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES,
+    SOURCE_REPO,
 };
-pub use integrity::{download_plan, parse_digest};
+pub use integrity::{
+    cached_for_url, download_plan, parse_digest, DigestStore, DIGEST_FETCH_TIMEOUT_MS,
+};
 
 /// 桌面端连接本服务端时要求的最低客户端版本；留空表示仅做版本差异提示不强制拦截。
 /// 出现不兼容的管理协议或接口变更时提高该常量，旧桌面端连接时会被引导先更新或改用浏览器。
@@ -68,35 +70,6 @@ const INDEX_RETRY_MS: i64 = 60 * 60 * 1000;
 /// 同步更新）。壳的 `checkUpdate` 命令用的是运行时 package_info —— 两者常态
 /// 一致；后端定时检查（scheduled_tasks）拿不到 Tauri 句柄，用这一份自足。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// 「未配置 OEM 更新源」的进程内一次性提示。
-///
-/// [`UpdateManager::build_check_result`] 会被状态轮询反复调用，每轮都打日志
-/// 会把更新日志刷满；这里只报一次，够运维在日志里找到根因。
-static OEM_FEED_NOTICE: std::sync::Once = std::sync::Once::new();
-
-/// 更新源不可用时打一行说明（进程内只打一次）。
-fn notice_oem_feed_missing(reason: &str) {
-    OEM_FEED_NOTICE.call_once(|| {
-        logging::log(
-            "[Update]",
-            &format!("未配置 OEM 更新源：{reason}；本次检查不把任何非 OEM 版本当作可升级目标"),
-        );
-    });
-}
-
-/// 安装闸门的判据（D-02 第三道）：缓存里的那一份必须是 OEM 版本。
-///
-/// `None` 放行：没有候选时的正确回答是「没有可安装的更新包」（调用方后面按缺包
-/// 报错），不该在这里再发明一个拒绝理由。判定与另外两道闸门共用
-/// [`version::is_oem_release`]（`fetch_release` 出口 / `store_latest` / 这里），
-/// 三处不会各自漂移。
-///
-/// 抽成自由函数是为了能直接测：`install_downloaded` 要容器环境
-/// （`selfupdate::supported()`）才走得到判据，判据本身不需要。
-fn installable_cached_release(latest: Option<&Value>) -> bool {
-    latest.is_none_or(is_oem_release)
-}
 
 // ─── 下载任务状态 ───────────────────────────────────────────
 
@@ -176,10 +149,7 @@ pub struct UpdateManager {
 impl UpdateManager {
     pub fn new(directory: PathBuf) -> Self {
         let app_index = index::cached();
-        // 初始更新源只认 OEM 配置（环境变量 → 内置 OEM 仓库）。缓存里的
-        // `app_index.repo` 可能来自官网策略（历史上可以是上游发布仓库），
-        // 因此不作为初值 —— 否则进程刚起来的那一轮就可能去上游找版本。
-        let repository = version::update_repo().unwrap_or_else(|| DEFAULT_REPO.to_string());
+        let repository = app_index.repo.clone();
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 task: None,
@@ -211,14 +181,7 @@ impl UpdateManager {
         self.lock().index_checked_at = 0;
     }
 
-    /// 强制更新策略只从官网取得，每五分钟刷新一次。
-    ///
-    /// ── 仓库名不再由官网决定 ────────────────────────────────────
-    /// 官网策略里带 `repo`，过去直接采信：远端把仓库改成上游发布仓库，
-    /// OEM 客户端就去上游找版本（再配合只比 semver 的候选筛选，直接把自己
-    /// 升级成上游包）。现在仓库名只认 [`version::update_repo`]
-    /// （环境变量 → 内置 OEM 仓库）；官网策略照常刷新，但只管强制更新要求，
-    /// 管不到更新源。
+    /// 更新策略只从官网取得，每五分钟刷新一次。
     async fn resolve_repository(&self) -> String {
         let current = self.repository();
         let now = logging::now_ms();
@@ -228,26 +191,15 @@ impl UpdateManager {
             guard.index_checked_at = now;
         }
         let resolved = index::resolve().await;
-        // 没有可用 OEM 更新源时显式报错，并退回内置 OEM 仓库（大概率 404，
-        // 于是按「无更新」安全失败），而不是去用官网改指的那个仓库。
-        let repository = version::update_repo().unwrap_or_else(|| {
-            notice_oem_feed_missing("环境变量 AGENT2API_UPDATE_REPO 为空或不是 owner/repo");
-            DEFAULT_REPO.to_string()
-        });
-        // 官网把源改指到别的仓库（典型是上游发布仓库）时忽略，并留一行日志。
-        let redirected = !resolved.repo.is_empty() && resolved.repo != repository;
+        let repository = resolved.repo.clone();
         let changed = {
             let mut guard = self.lock();
             let changed = guard.repository != repository;
             guard.repository = repository.clone();
-            // 强制更新规则仍随官网刷新 —— 它与「更新源在哪」是两件事
             guard.app_index = resolved;
             changed
         };
-        if redirected {
-            logging::log("[Update]", &format!("忽略更新源改指（非 OEM 仓库），OEM 版本只从 {repository} 取更新"));
-        }
-        if changed { logging::verbose("[Update]", &format!("更新源仓库改为 {repository}（OEM 固定）")); }
+        if changed { logging::verbose("[Update]", &format!("更新源仓库改为 {repository}（来自官网更新策略）")); }
         repository
     }
 
@@ -280,24 +232,6 @@ impl UpdateManager {
         };
         let channels = config::update_channels();
         let force_update = self.force_update(current_version);
-        // ── OEM 归属闸门 ───────────────────────────────────────────
-        // 不属于 OEM 的发布不进后续任何计算：`latestVersion` / `hasUpdate` /
-        // 资产一律按「无候选」处理。**收口点已经上移**（D-02）：`fetch_release`
-        // 的每个返回路径先过 `oem_gate`，`store_latest` 再兜一次写入缓存，上游版本
-        // 进不了 `guard.latest`，也就进不了 `install_downloaded`。这里保留同一判据
-        // 是**冗余**而不是主判据 —— 它过滤的是本函数的局部变量，挡得住界面显示，
-        // 挡不住缓存。别把这段删掉：将来若有人新增写入路径，这一侧仍显示「无候选」。
-        let latest = match latest {
-            Some(release) if version::is_oem_release(&release) => Some(release),
-            Some(_) => {
-                notice_oem_feed_missing("当前更新源的 release 不归属 OEM");
-                None
-            }
-            None => {
-                notice_oem_feed_missing("当前更新源没有可用的 OEM release（releases 为空或未配置）");
-                None
-            }
-        };
         let latest = latest.filter(|release| {
             let prerelease = release["prerelease"] == true
                 || version::is_prerelease_version(release["tag"].as_str().unwrap_or(""));
@@ -435,26 +369,6 @@ impl UpdateManager {
     /// 下载目录里的文件按**固定文件名**取（`safe_file_name(包名)`），不接受
     /// 调用方传路径 —— 少一个「把任意文件当成更新包解包替换」的入口。
     pub async fn install_downloaded(&self, ui_dir: Option<&Path>) -> Result<Value, UpdateError> {
-        // 第三道 OEM 闸门（D-02）：先判归属，再判平台能力。缓存里的那份 release 必须
-        // 是 OEM 版本 —— 它可能来自**修复前**的落盘快照（那时定向分支不过闸门），
-        // 也可能被将来的改动绕开前两道。判据独立于下载与解包：宁可按「不归属本产品」
-        // 拒绝，也不拿一个上游包替换自己的二进制。
-        let cached = self.lock().latest.clone();
-        if !installable_cached_release(cached.as_ref()) {
-            let tag = cached
-                .as_ref()
-                .and_then(|value| value.get("tag"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            logging::log(
-                "[Update]",
-                &format!("拒绝安装非 OEM 发布 {tag}：更新缓存里的这一份不归属本产品"),
-            );
-            return Err(UpdateError::with_status(
-                400,
-                "更新缓存中的版本不归属本产品，已放弃安装",
-            ));
-        }
         if !selfupdate::supported() {
             return Err(UpdateError::with_status(
                 400,
@@ -584,15 +498,9 @@ impl UpdateManager {
 static GLOBAL: std::sync::OnceLock<UpdateManager> = std::sync::OnceLock::new();
 
 /// 更新检查的排期按仓库隔离，缓存里的版本比较仍使用当前二进制版本。
-///
-/// 兜底分支与 [`UpdateManager::new`] 取同一个仓库来源（[`version::update_repo`]）：
-/// 否则设了 `AGENT2API_UPDATE_REPO` 时，「GLOBAL 已装入 / 未装入」两条路径会
-/// 落在两个不同的键上，同一个更新源被排期两次。
 pub fn global_check_key() -> String {
-    GLOBAL.get().map(UpdateManager::check_key).unwrap_or_else(|| {
-        let repository = version::update_repo().unwrap_or_else(|| DEFAULT_REPO.to_string());
-        format!("updateCheck:website:{repository}")
-    })
+    GLOBAL.get().map(UpdateManager::check_key)
+        .unwrap_or_else(|| format!("updateCheck:website:{DEFAULT_REPO}"))
 }
 
 pub fn required_update() -> Option<Value> {

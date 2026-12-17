@@ -40,9 +40,8 @@ import { CheckinPlansSheet } from './CheckinPlansSheet'
 import { CheckinActivitySheet } from './CheckinActivitySheet'
 import { CheckinRecordsPanel, CheckinRecordsStickyControls } from './CheckinRecordsPanel'
 import { CheckinSchedulePanel } from './CheckinSchedulePanel'
-import { CheckinMakeupPanel } from './CheckinMakeupPanel'
 
-type MainTab = 'daily' | 'schedules' | 'makeup' | 'records'
+type MainTab = 'daily' | 'schedules' | 'records'
 
 const MODE_LABELS: Record<string, string> = {
   checkin: '签到',
@@ -198,7 +197,6 @@ export function CheckinView() {
         options={[
           { id: 'daily', label: t('每日签到') },
           { id: 'schedules', label: t('定时计划') },
-          { id: 'makeup', label: t('定时补签') },
           { id: 'records', label: t('签到记录') },
         ]}
       />
@@ -412,12 +410,6 @@ export function CheckinView() {
         )
       ) : mainTab === 'schedules' ? (
         <CheckinSchedulePanel center={center} onReload={() => loadCenter()} />
-      ) : mainTab === 'makeup' ? (
-        <CheckinMakeupPanel
-          center={center}
-          onReload={() => loadCenter()}
-          onOpenSchedules={() => setMainTab('schedules')}
-        />
       ) : (
         <CheckinRecordsPanel
           filters={recordFilters}

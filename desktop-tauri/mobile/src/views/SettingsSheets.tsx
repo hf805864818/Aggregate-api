@@ -1,70 +1,38 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-} from 'react'
+import { useEffect, useState } from 'react'
 import {
   changePanelPassword,
   clearLogs,
+  clearRequests,
   fetchDebugMode,
   fetchForwardingBundle,
-  fetchQueueSettings,
   fetchLogs,
-  fetchLogsByQuery,
+  fetchRequestDetail,
+  fetchRequestFilters,
+  fetchRequests,
   saveAutoContinue,
   saveCompatSwitch,
   saveDebugMode,
   savePrivacyQuickSettings,
-  saveQueueSettings,
   saveRetrySettings,
   saveTimeoutSettings,
   type ForwardingBundle,
   type LogEntry,
+  type RequestFilterOptions,
+  type RequestRow,
 } from '../core/api'
 import { probe } from '../core/client'
 import {
-  copyText,
   formatCompact,
   formatDateTime,
   formatDuration,
   providerDisplayName,
 } from '../core/format'
 import { formatCost, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
-import {
-  QUEUE_FIELDS,
-  RETRY_FIELDS,
-  TIMEOUT_FIELDS,
-  draftsFromValues,
-  formatNumericError,
-  initialDrafts,
-  normalizeBoundedSettings,
-  validateBoundedDrafts,
-  type BoundedField,
-} from '../core/gateway-settings'
 import { t } from '../core/i18n'
-import {
-  downloadLogsText,
-  fetchLogStats,
-} from '../core/settings-misc-api'
-import {
-  countJsonlEntries,
-  type LogStatsCounts,
-} from '../core/settings-misc'
-import {
-  logContext,
-  logSource,
-  logSummary,
-} from '../../../ui-shared/logs'
-import {
-  apiBase,
-  baseLabel,
-  isPackaged,
-  normalizeBase,
-} from '../core/servers'
-import {
-  store,
-  useStore,
-} from '../core/store'
+import { logContext, logSource, logSummary } from '../../../ui-shared/logs'
+import { describeRequestProtocol } from '../../../ui-shared/request-protocol'
+import { baseLabel, normalizeBase } from '../core/servers'
+import { store, useStore } from '../core/store'
 import {
   BottomSheet,
   CommonCard,
@@ -74,26 +42,11 @@ import {
   ListGroup,
   ListItem,
   RecordCard,
-  SearchField,
   SectionHeader,
   TonalChip,
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
-import { useConfirm } from '../ui/confirm-dialog'
-import { InsecureHttpNotice } from '../ui/security-notice'
-import {
-  LOG_TIME_PRESETS,
-  activeLogFilterCount,
-  buildLogQuery,
-  clearLogQuery,
-  hasServerLogFilters,
-  readLogFilters,
-  resolveLogTimeRange,
-  saveLogFilters,
-  type LogFilterState,
-  type LogLevelFilter,
-  type LogTimePreset,
-} from '../core/log-filters'
+import { PickerSheet, type PickerOption } from '../ui/pickers'
 
 /* ─── 1. 服务器管理抽屉 ──────────────────────────────────── */
 
@@ -229,7 +182,6 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
           onChange={e => setAddress(e.target.value)}
           placeholder='例如 192.168.1.10:3065 或 https://gw.example.com'
         />
-        <InsecureHttpNotice base={address} />
 
         <div style={{ display: 'flex', gap: 8 }}>
           {editId ? (
@@ -260,263 +212,579 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
   )
 }
 
-export { RequestsSheet } from './RequestsSheet'
+/* ─── 2. 请求日志抽屉 ────────────────────────────────────── */
 
-/* ─── 3. 运行日志抽屉 ────────────────────────────────────── */
-
-const LOG_LEVELS: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
-  { id: 'all', label: '全部级别' },
-  { id: 'info', label: '信息及以上' },
-  { id: 'warn', label: '警告及以上' },
-  { id: 'error', label: '仅错误' },
-]
-
-const LOG_TIME_LABELS: Record<LogTimePreset, string> = {
-  today: '今天',
-  yesterday: '昨天',
-  '7': '7 天',
-  '30': '30 天',
-  month: '本月',
-  all: '全部',
-  custom: '自定义',
+function streamModeLabel(row: RequestRow): string {
+  if (row.isStream === true) return '流式'
+  if (row.isStream === false) return '非流式'
+  if (
+    row.firstResponseMs !== null
+    && row.firstResponseMs !== undefined
+    && row.firstResponseMs > 0
+    && (row.durationMs ?? 0) > row.firstResponseMs
+  ) {
+    return '流式'
+  }
+  return ''
 }
 
-export function LogsSheet({ onClose }: { onClose: () => void }) {
-  const [filters, setFilters] = useState<LogFilterState>(() => readLogFilters())
-  const [logs, setLogs] = useState<LogEntry[]>([])
-  const [matched, setMatched] = useState<number | null>(null)
-  const [stats, setStats] = useState<LogStatsCounts | null>(null)
-  const [debugMode, setDebugMode] = useState(false)
-  const [loading, setLoading] = useState(false)
-  const [busyAction, setBusyAction] = useState<'export' | 'clear' | null>(null)
-  const [exportResult, setExportResult] = useState<{
-    filename: string
-    count: number
-    text: string
-  } | null>(null)
-  const [error, setError] = useState('')
-  const alive = useRef(true)
-  const { confirm, dialog: confirmDialog } = useConfirm()
+type ReqFilter = 'all' | 'ok' | 'error' | 'running'
+type ReqTimeRange = 'all' | '1h' | 'today' | '24h' | '7d' | '30d'
 
-  useEffect(() => {
-    alive.current = true
-    return () => {
-      alive.current = false
-    }
-  }, [])
+const REQ_PAGE_SIZE = 50
 
-  const load = async (next: LogFilterState = filters) => {
-    setLoading(true)
-    setError('')
+const REQ_FILTERS: ReadonlyArray<{ id: ReqFilter; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'ok', label: '成功' },
+  { id: 'error', label: '失败' },
+  { id: 'running', label: '进行中' },
+]
+
+const REQ_TIME_OPTIONS: ReadonlyArray<{ id: ReqTimeRange; label: string }> = [
+  { id: 'all', label: '全部时间' },
+  { id: '1h', label: '近 1 小时' },
+  { id: 'today', label: '今天' },
+  { id: '24h', label: '近 24 小时' },
+  { id: '7d', label: '近 7 天' },
+  { id: '30d', label: '近 30 天' },
+]
+
+function resolveTimeBounds(range: ReqTimeRange): { start?: number; end?: number } {
+  if (range === 'all') return {}
+  const now = Date.now()
+  if (range === '1h') return { start: now - 3600_000 }
+  if (range === '24h') return { start: now - 24 * 3600_000 }
+  if (range === '7d') return { start: now - 7 * 24 * 3600_000 }
+  if (range === '30d') return { start: now - 30 * 24 * 3600_000 }
+  const today = new Date()
+  today.setHours(0, 0, 0, 0)
+  return { start: today.getTime() }
+}
+
+export function RequestsSheet({ onClose }: { onClose: () => void }) {
+  const pricing = usePricingDisplay()
+  const [filter, setFilter] = useState<ReqFilter>('all')
+  const [providerFilter, setProviderFilter] = useState('')
+  const [modelFilter, setModelFilter] = useState('')
+  const [timeRange, setTimeRange] = useState<ReqTimeRange>('all')
+  const [filterOptions, setFilterOptions] = useState<RequestFilterOptions>({ models: [], providers: [] })
+  const [pickerOpen, setPickerOpen] = useState<'provider' | 'model' | 'time' | null>(null)
+  const [entries, setEntries] = useState<RequestRow[]>([])
+  const [matchedTotal, setMatchedTotal] = useState<number>(0)
+  const [selected, setSelected] = useState<RequestRow | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+
+  const loadFilters = async () => {
     try {
-      const page = await fetchLogsByQuery(buildLogQuery(next, { limit: 60 }))
-      if (!alive.current) return
-      const entries = page.entries || []
-      setLogs(entries)
-      setMatched(
-        typeof page.matched === 'number'
-          ? page.matched
-          : typeof page.total === 'number'
-            ? page.total
-            : entries.length,
-      )
-    } catch (err) {
-      if (alive.current) setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      if (alive.current) setLoading(false)
-    }
-  }
-
-  const loadStats = async () => {
-    try {
-      const next = await fetchLogStats()
-      if (alive.current) setStats(next)
+      const opts = await fetchRequestFilters()
+      setFilterOptions({
+        models: Array.isArray(opts?.models) ? opts.models : [],
+        providers: Array.isArray(opts?.providers) ? opts.providers : [],
+      })
     } catch {
-      /* 统计失败不影响列表 */
+      /* ignore */
     }
   }
 
   useEffect(() => {
-    saveLogFilters(filters)
-    const timer = window.setTimeout(
-      () => {
-        void load(filters)
-      },
-      filters.keyword.trim() ? 300 : 0,
-    )
-    return () => window.clearTimeout(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters])
-
-  useEffect(() => {
-    void loadStats()
-    fetchDebugMode()
-      .then(res => {
-        if (alive.current) setDebugMode(Boolean(res.debugMode))
-      })
-      .catch(() => {})
+    void loadFilters()
   }, [])
 
-  const patchFilters = (patch: Partial<LogFilterState>) => {
-    setFilters(prev => ({ ...prev, ...patch }))
-  }
-
-  const resetFilters = () => {
-    setFilters({ ...readLogFilters(), level: 'all', keyword: '', preset: 'all', customStart: '', customEnd: '' })
-  }
-
-  const triggerBrowserDownload = (filename: string, text: string) => {
-    const blob = new Blob([text], { type: 'application/x-ndjson;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
-
-  const filteredExportQuery = (): string => {
-    const query = new URLSearchParams()
-    if (filters.level && filters.level !== 'all') query.set('level', filters.level)
-    const keyword = filters.keyword.trim()
-    if (keyword) query.set('keyword', keyword)
-    const range = resolveLogTimeRange(filters.preset, filters.customStart, filters.customEnd)
-    if (range.start !== undefined) query.set('start', String(range.start))
-    if (range.end !== undefined) query.set('end', String(range.end))
-    return query.toString()
-  }
-
-  const handleExport = async () => {
-    if (busyAction) return
-    const allowed = await confirm({
-      title: t('导出运行日志？'),
-      message: t('日志可能包含账号名、API Key、请求内容等敏感信息，请勿外传或公开分享。'),
-      confirmLabel: t('导出'),
-      danger: true,
-    })
-    if (!allowed) return
-    setBusyAction('export')
+  const load = async (options?: {
+    append?: boolean
+    offset?: number
+    status?: ReqFilter
+    provider?: string
+    model?: string
+    range?: ReqTimeRange
+  }) => {
+    const append = Boolean(options?.append)
+    const offset = options?.offset ?? 0
+    const nextStatus = options?.status ?? filter
+    const nextProvider = options?.provider ?? providerFilter
+    const nextModel = options?.model ?? modelFilter
+    const nextRange = options?.range ?? timeRange
+    if (append) {
+      setLoadingMore(true)
+    } else {
+      setBusy(true)
+    }
     try {
-      const res = await downloadLogsText({
-        level: filters.level,
-        keyword: filters.keyword,
-        query: filteredExportQuery(),
+      const bounds = resolveTimeBounds(nextRange)
+      const page = await fetchRequests({
+        offset,
+        limit: REQ_PAGE_SIZE,
+        status: nextStatus === 'all' ? undefined : nextStatus,
+        provider: nextProvider || undefined,
+        model: nextModel || undefined,
+        start: bounds.start,
+        end: bounds.end,
       })
-      const count = countJsonlEntries(res.text)
-      if (count === 0) {
-        store.toast(t('暂无日志可导出'), 'info')
-        return
+      const extra = page as { currency?: 'usd' | 'cny'; exchangeRate?: number }
+      if (extra.currency || extra.exchangeRate) {
+        syncPricingDisplay({ currency: extra.currency, exchangeRate: extra.exchangeRate })
       }
-      if (!alive.current) return
-      setExportResult({ filename: res.filename, count, text: res.text })
-      if (!isPackaged()) triggerBrowserDownload(res.filename, res.text)
-      store.toast(
-        t('已导出 {count} 条日志：{filename}', { count, filename: res.filename }),
-        'success',
-      )
-    } catch (err) {
-      store.toast(err instanceof Error ? err.message : t('导出失败'), 'danger')
+      const rows = page.entries || []
+      setMatchedTotal(page.matched ?? page.total ?? (append ? offset + rows.length : rows.length))
+      if (append) {
+        setEntries(prev => [...prev, ...rows])
+      } else {
+        setEntries(rows)
+      }
+    } catch {
+      /* ignore */
     } finally {
-      if (alive.current) setBusyAction(null)
+      if (append) {
+        setLoadingMore(false)
+      } else {
+        setBusy(false)
+      }
+    }
+  }
+
+  useEffect(() => {
+    void load({ append: false, offset: 0, status: filter, provider: providerFilter, model: modelFilter, range: timeRange })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter, providerFilter, modelFilter, timeRange])
+
+  const hasMore = entries.length < matchedTotal
+  const hasExtraFilter = Boolean(providerFilter || modelFilter || timeRange !== 'all')
+
+  const providerOptions: PickerOption[] = [
+    { value: '', label: '全部提供商' },
+    ...(filterOptions.providers || [])
+      .filter(item => item.id)
+      .map(item => ({
+        value: item.id!,
+        label: item.label || providerDisplayName(item.id),
+      })),
+  ]
+
+  const modelOptions: PickerOption[] = [
+    { value: '', label: '全部模型' },
+    ...(filterOptions.models || []).map(m => ({ value: m, label: m })),
+  ]
+
+  const timeOptions: PickerOption[] = REQ_TIME_OPTIONS.map(item => ({
+    value: item.id,
+    label: item.label,
+  }))
+
+  const selectedProviderLabel = providerFilter
+    ? providerOptions.find(o => o.value === providerFilter)?.label || providerDisplayName(providerFilter)
+    : '提供商'
+  const selectedModelLabel = modelFilter || '模型'
+  const selectedTimeLabel = REQ_TIME_OPTIONS.find(o => o.id === timeRange)?.label || '时间'
+
+  const handleOpenDetail = async (row: RequestRow) => {
+    setSelected(row)
+    try {
+      const full = await fetchRequestDetail({ rowId: row.rowId, id: row.id, ts: row.ts })
+      setSelected(full)
+    } catch {
+      /* keep summary */
     }
   }
 
   const handleClear = async () => {
-    if (busyAction) return
-    const active = hasServerLogFilters(filters)
-    const count = matched ?? logs.length
-    const message = active
-      ? t('确定清空当前筛选出的 {count} 条日志？清空后无法恢复。', { count })
-      : t('确定清空全部 {count} 条运行日志？清空后无法恢复。', { count })
-    const allowed = await confirm({
-      title: active ? t('清空当前筛选的日志？') : t('清空全部运行日志？'),
-      message,
-      confirmLabel: t('清空'),
-      danger: true,
-    })
-    if (!allowed) return
-    setBusyAction('clear')
     try {
-      await clearLogs(clearLogQuery(filters))
-      if (!alive.current) return
-      setLogs([])
-      setMatched(0)
-      setExportResult(null)
-      store.toast(active ? t('已清空当前筛选的日志') : t('运行日志已清空'), 'success')
-      await Promise.all([load(filters), loadStats()])
+      await clearRequests('all')
+      setEntries([])
+      setMatchedTotal(0)
+      setSelected(null)
+      void loadFilters()
+      store.toast('已清空请求日志', 'success')
     } catch (err) {
-      store.toast(err instanceof Error ? err.message : t('清理失败'), 'danger')
-    } finally {
-      if (alive.current) setBusyAction(null)
-    }
-  }
-
-  const activeCount = activeLogFilterCount(filters)
-  const hasFilter = activeCount > 0
-
-  const handleCopyExport = async () => {
-    if (!exportResult) return
-    const allowed = await confirm({
-      title: t('复制全部日志？'),
-      message: t('日志可能包含账号名、API Key、请求内容等敏感信息，复制后会进入系统剪贴板，请勿外传。'),
-      confirmLabel: t('复制全部'),
-      danger: true,
-    })
-    if (!allowed) return
-    const ok = await copyText(exportResult.text)
-    store.toast(
-      ok ? t('已复制全部日志') : t('复制失败，请手动选择复制'),
-      ok ? 'success' : 'danger',
-    )
-  }
-
-  const handleShareExport = async () => {
-    if (!exportResult) return
-    const allowed = await confirm({
-      title: t('分享运行日志？'),
-      message: t('日志可能包含账号名、API Key、请求内容等敏感信息，请勿外传或公开分享。'),
-      confirmLabel: t('分享'),
-      danger: true,
-    })
-    if (!allowed) return
-    if (
-      typeof navigator === 'undefined' ||
-      typeof navigator.share !== 'function' ||
-      typeof File === 'undefined'
-    ) {
-      store.toast(t('当前设备不支持文件分享，已取消分享日志全文'), 'info')
-      return
-    }
-    const file = new File([exportResult.text], exportResult.filename, {
-      type: 'application/x-ndjson;charset=utf-8',
-    })
-    try {
-      if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) {
-        store.toast(t('当前设备不支持文件分享，已取消分享日志全文'), 'info')
-        return
-      }
-      await navigator.share({ files: [file], title: exportResult.filename })
-    } catch (err) {
-      if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        store.toast(t('当前设备不支持文件分享，已取消分享日志全文'), 'info')
-      }
+      store.toast(err instanceof Error ? err.message : '清理失败', 'danger')
     }
   }
 
   return (
+    <>
+      <BottomSheet
+        open
+        title={selected ? '请求详情' : '请求日志'}
+        onClose={selected ? () => setSelected(null) : onClose}
+        fixedHeader={
+          selected ? undefined : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <ConnectedButtonGroup options={REQ_FILTERS} value={filter} onChange={setFilter} />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type='button'
+                  className={`fc-btn is-sm is-pill ${providerFilter ? 'is-tonal' : ''}`}
+                  style={{ maxWidth: '46%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  onClick={() => setPickerOpen('provider')}
+                >
+                  {selectedProviderLabel}
+                </button>
+                <button
+                  type='button'
+                  className={`fc-btn is-sm is-pill ${modelFilter ? 'is-tonal' : ''}`}
+                  style={{ maxWidth: '46%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  onClick={() => setPickerOpen('model')}
+                >
+                  {selectedModelLabel}
+                </button>
+                <button
+                  type='button'
+                  className={`fc-btn is-sm is-pill ${timeRange !== 'all' ? 'is-tonal' : ''}`}
+                  onClick={() => setPickerOpen('time')}
+                >
+                  {selectedTimeLabel}
+                </button>
+                {hasExtraFilter ? (
+                  <button
+                    type='button'
+                    className='fc-btn is-sm is-pill'
+                    onClick={() => {
+                      setProviderFilter('')
+                      setModelFilter('')
+                      setTimeRange('all')
+                    }}
+                  >
+                    重置
+                  </button>
+                ) : null}
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '0 2px',
+                  fontSize: 12,
+                  color: 'var(--fc-text-secondary)',
+                }}
+              >
+                <span>
+                  {matchedTotal > entries.length
+                    ? `已加载 ${entries.length} / 共 ${matchedTotal} 条`
+                    : `共 ${matchedTotal} 条记录`}
+                </span>
+                {busy ? <span>加载中…</span> : null}
+              </div>
+            </div>
+          )
+        }
+        actions={
+          selected ? (
+            <button
+              type='button'
+              className='fc-btn is-tonal is-sm is-pill'
+              onClick={e => {
+                e.stopPropagation()
+                setSelected(null)
+              }}
+            >
+              返回列表
+            </button>
+          ) : (
+            <>
+              <button
+                type='button'
+                className='fc-btn is-sm is-pill'
+                disabled={busy}
+                onClick={() => {
+                  void loadFilters()
+                  void load({ append: false, offset: 0 })
+                }}
+              >
+                刷新
+              </button>
+              {entries.length > 0 ? (
+                <button
+                  type='button'
+                  className='fc-btn is-danger is-sm is-pill'
+                  onClick={handleClear}
+                >
+                  清空
+                </button>
+              ) : null}
+            </>
+          )
+        }
+      >
+        {selected ? (
+          <CommonCard>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 14, fontWeight: 700 }}>请求详情</span>
+              <button
+                type='button'
+                className='fc-btn is-sm is-pill'
+                onClick={e => {
+                  e.stopPropagation()
+                  setSelected(null)
+                }}
+              >
+                返回列表
+              </button>
+            </div>
+            <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div className='fc-mono' style={{ fontSize: 13.5, fontWeight: 700 }}>
+                {selected.model || selected.clientModel || '未知模型'}
+              </div>
+              {(() => {
+                const proto = describeRequestProtocol(selected.clientProtocol, selected.upstreamProtocol, undefined, {
+                  provider: selected.provider,
+                  isStream: selected.isStream,
+                })
+                const streamLabel = streamModeLabel(selected)
+                return proto.inlineText || streamLabel ? (
+                  <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                    {proto.inlineText ? (
+                      <>协议：<span className='fc-mono'>{proto.inlineText}</span></>
+                    ) : null}
+                    {proto.inlineText && streamLabel ? ' · ' : null}
+                    {streamLabel || null}
+                  </div>
+                ) : null
+              })()}
+              <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                状态码：{selected.status ?? '进行中'} · 耗时：{formatDuration(selected.durationMs)}
+              </div>
+              <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                账号：{selected.accountName || selected.accountId || '—'} (
+                {providerDisplayName(selected.provider, selected.providerLabel)})
+              </div>
+              <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                Token：输入 {selected.promptTokens ?? 0} / 输出 {selected.completionTokens ?? 0} / 总计{' '}
+                {selected.totalTokens ?? 0}
+              </div>
+              {(selected.cacheReadTokens || selected.cacheCreationTokens) ? (
+                <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                  缓存：读取 {selected.cacheReadTokens ?? 0} / 写入 {selected.cacheCreationTokens ?? 0}
+                </div>
+              ) : null}
+              <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+                预估费用：
+                {selected.costUsd !== null && selected.costUsd !== undefined
+                  ? formatCost(selected.costUsd, pricing.currency, pricing.exchangeRate)
+                  : '未定价'}
+                {selected.priceSource ? `（${pricingSourceLabel(selected.priceSource)}）` : ''}
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
+                时间：{formatDateTime(selected.ts)}
+              </div>
+            </div>
+            {selected.error ? (
+              <div
+                className='fc-inner-block'
+                style={{
+                  color: 'var(--fc-danger)',
+                  fontSize: 12.5,
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                }}
+              >
+                {selected.error}
+              </div>
+            ) : null}
+          </CommonCard>
+        ) : entries.length === 0 ? (
+          <EmptyBlock
+            icon='activity'
+            title={busy ? '加载中…' : '暂无请求记录'}
+            description={hasExtraFilter || filter !== 'all' ? '当前筛选条件下没有匹配的请求' : undefined}
+          />
+        ) : (
+          <>
+            {entries.map((row, idx) => {
+              const ok = row.status && row.status >= 200 && row.status < 300
+              const running = !row.status
+              const proto = describeRequestProtocol(row.clientProtocol, row.upstreamProtocol, undefined, {
+                provider: row.provider,
+                isStream: row.isStream,
+              })
+              const streamLabel = streamModeLabel(row)
+              return (
+                <RecordCard
+                  key={row.rowId || row.id || idx}
+                  onClick={() => void handleOpenDetail(row)}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                    }}
+                  >
+                    <span
+                      className='fc-mono'
+                      style={{
+                        fontSize: 13.5,
+                        fontWeight: 700,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {row.model || row.clientModel || '未知模型'}
+                    </span>
+                    <TonalChip tone={running ? 'primary' : ok ? 'success' : 'danger'}>
+                      {running ? '进行中' : `HTTP ${row.status}`}
+                    </TonalChip>
+                  </div>
+                  {proto.mainLabel || streamLabel ? (
+                    <div
+                      className='fc-mono'
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 1,
+                        fontSize: 11.5,
+                        color: 'var(--fc-text-secondary)',
+                      }}
+                    >
+                      <span>
+                        {proto.mainLabel || ''}
+                        {proto.mainLabel && streamLabel ? ' · ' : ''}
+                        {streamLabel || ''}
+                      </span>
+                      {proto.subLabel ? (
+                        <span style={{ color: 'var(--fc-text-tertiary)' }}>↳ {proto.subLabel}</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      fontSize: 12,
+                      color: 'var(--fc-text-secondary)',
+                    }}
+                  >
+                    <span>
+                      {providerDisplayName(row.provider, row.providerLabel)}
+                      {row.accountName ? ` · ${row.accountName}` : ''}
+                    </span>
+                    <span className='fc-mono'>
+                      {row.costUsd !== null && row.costUsd !== undefined
+                        ? `${formatCost(row.costUsd, pricing.currency, pricing.exchangeRate)} · `
+                        : ''}
+                      {formatDuration(row.durationMs)} · {formatCompact(row.totalTokens)} T
+                    </span>
+                  </div>
+                  {row.error ? (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: 'var(--fc-danger)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {row.error}
+                    </div>
+                  ) : null}
+                </RecordCard>
+              )
+            })}
+            {hasMore ? (
+              <button
+                type='button'
+                className='fc-btn is-tonal is-full'
+                disabled={loadingMore}
+                onClick={() => void load({ append: true, offset: entries.length })}
+              >
+                {loadingMore ? '加载中…' : `加载更多（剩余 ${matchedTotal - entries.length} 条）`}
+              </button>
+            ) : null}
+          </>
+        )}
+      </BottomSheet>
+
+      <PickerSheet
+        open={pickerOpen === 'provider'}
+        title='按提供商筛选'
+        options={providerOptions}
+        value={providerFilter}
+        searchable={providerOptions.length > 8}
+        onSelect={v => {
+          setProviderFilter(v)
+          setPickerOpen(null)
+        }}
+        onClose={() => setPickerOpen(null)}
+      />
+      <PickerSheet
+        open={pickerOpen === 'model'}
+        title='按模型筛选'
+        options={modelOptions}
+        value={modelFilter}
+        searchable={modelOptions.length > 8}
+        onSelect={v => {
+          setModelFilter(v)
+          setPickerOpen(null)
+        }}
+        onClose={() => setPickerOpen(null)}
+      />
+      <PickerSheet
+        open={pickerOpen === 'time'}
+        title='按时间范围筛选'
+        options={timeOptions}
+        value={timeRange}
+        onSelect={v => {
+          setTimeRange(v as ReqTimeRange)
+          setPickerOpen(null)
+        }}
+        onClose={() => setPickerOpen(null)}
+      />
+    </>
+  )
+}
+
+/* ─── 3. 运行日志抽屉 ────────────────────────────────────── */
+
+type LogLevelFilter = 'all' | 'info' | 'warn' | 'error'
+
+const LOG_LEVELS: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'info', label: 'INFO' },
+  { id: 'warn', label: 'WARN' },
+  { id: 'error', label: 'ERROR' },
+]
+
+export function LogsSheet({ onClose }: { onClose: () => void }) {
+  const [level, setLevel] = useState<LogLevelFilter>('all')
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [debugMode, setDebugMode] = useState(false)
+
+  const load = async (lvl = level) => {
+    try {
+      const page = await fetchLogs({ level: lvl, limit: 60 })
+      setLogs(page.entries || [])
+    } catch {
+      /* ignore */
+    }
+  }
+
+  useEffect(() => {
+    void load(level)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [level])
+
+  useEffect(() => {
+    fetchDebugMode()
+      .then(res => setDebugMode(Boolean(res.debugMode)))
+      .catch(() => {})
+  }, [])
+
+  return (
     <BottomSheet
       open
-      title={t('运行日志')}
+      title='运行日志'
       onClose={onClose}
       fixedHeader={
         <>
           <ListGroup>
             <ListItem
               icon='terminal'
-              title={t('调试日志模式 (Debug)')}
-              subtitle={t('输出详细的协议转换与上游交互日志')}
+              title='调试日志模式 (Debug)'
+              subtitle='输出详细的协议转换与上游交互日志'
               trailing={
                 <CommonSwitch
                   checked={debugMode}
@@ -524,187 +792,17 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
                     setDebugMode(next)
                     try {
                       await saveDebugMode(next)
-                      store.toast(
-                        next ? t('已开启调试日志') : t('已关闭调试日志'),
-                        'success',
-                      )
+                      store.toast(next ? '已开启调试日志' : '已关闭调试日志', 'success')
                     } catch (err) {
                       setDebugMode(!next)
-                      store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
+                      store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
                     }
                   }}
                 />
               }
             />
           </ListGroup>
-          <SearchField
-            value={filters.keyword}
-            onChange={keyword => patchFilters({ keyword })}
-            placeholder={t('搜索插件、消息、提供商或账号…')}
-            inSheet
-          />
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }} role='group' aria-label={t('按最低级别筛选')}>
-            {LOG_LEVELS.map(item => (
-              <button
-                key={item.id}
-                type='button'
-                className={`fc-btn is-sm is-pill ${filters.level === item.id ? 'is-primary' : ''}`}
-                aria-pressed={filters.level === item.id}
-                onClick={() => patchFilters({ level: item.id })}
-              >
-                {t(item.label)}
-              </button>
-            ))}
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
-                {t('时间范围')}
-              </span>
-              {hasFilter ? (
-                <button
-                  type='button'
-                  className='fc-btn is-sm is-pill'
-                  onClick={resetFilters}
-                >
-                  {t('清除筛选')}
-                </button>
-              ) : null}
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }} role='group' aria-label={t('事件日志时间范围')}>
-              {LOG_TIME_PRESETS.map(preset => (
-                <button
-                  key={preset}
-                  type='button'
-                  className={`fc-btn is-sm is-pill ${filters.preset === preset ? 'is-primary' : ''}`}
-                  aria-pressed={filters.preset === preset}
-                  onClick={() => patchFilters({ preset })}
-                >
-                  {t(LOG_TIME_LABELS[preset])}
-                </button>
-              ))}
-            </div>
-            {filters.preset === 'custom' ? (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)' }}>{t('开始日期')}</span>
-                  <input
-                    type='date'
-                    className='fc-input'
-                    value={filters.customStart}
-                    onChange={event => patchFilters({ customStart: event.target.value })}
-                  />
-                </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)' }}>{t('结束日期')}</span>
-                  <input
-                    type='date'
-                    className='fc-input'
-                    value={filters.customEnd}
-                    onChange={event => patchFilters({ customEnd: event.target.value })}
-                  />
-                </label>
-              </div>
-            ) : null}
-          </div>
-          {stats || matched !== null ? (
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-                fontSize: 11.5,
-                color: 'var(--fc-text-tertiary)',
-              }}
-            >
-              {stats ? (
-                <span>
-                  {t('共 {total} 条 · 错误 {error} · 警告 {warn} · 调试 {debug}', {
-                    total: stats.total,
-                    error: stats.error,
-                    warn: stats.warn,
-                    debug: stats.debug,
-                  })}
-                </span>
-              ) : null}
-              {matched !== null ? (
-                <span>
-                  {hasFilter
-                    ? t('当前筛选命中 {count} 条', { count: matched })
-                    : t('当前 {count} 条', { count: matched })}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
-          {exportResult ? (
-            <CommonCard>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>
-                    {t('已导出 {count} 条日志', { count: exportResult.count })}
-                  </div>
-                  <div
-                    className='fc-mono'
-                    style={{
-                      fontSize: 11.5,
-                      color: 'var(--fc-text-tertiary)',
-                      wordBreak: 'break-all',
-                    }}
-                  >
-                    {exportResult.filename}
-                  </div>
-                  <div style={{ fontSize: 11.5, lineHeight: 1.45, color: 'var(--fc-warning)' }}>
-                    {t('日志可能包含账号名、API Key、请求内容等敏感信息，请勿外传或公开分享。')}
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button
-                    type='button'
-                    className='fc-btn is-tonal is-sm is-pill'
-                    onClick={() => void handleCopyExport()}
-                  >
-                    {t('复制全部')}
-                  </button>
-                  {!isPackaged() ? (
-                    <button
-                      type='button'
-                      className='fc-btn is-tonal is-sm is-pill'
-                      onClick={() =>
-                        triggerBrowserDownload(exportResult.filename, exportResult.text)
-                      }
-                    >
-                      {t('下载文件')}
-                    </button>
-                  ) : typeof navigator !== 'undefined' &&
-                    typeof navigator.share === 'function' ? (
-                    <button
-                      type='button'
-                      className='fc-btn is-tonal is-sm is-pill'
-                      onClick={() => void handleShareExport()}
-                    >
-                      {t('分享')}
-                    </button>
-                  ) : null}
-                  <button
-                    type='button'
-                    className='fc-btn is-sm is-pill'
-                    onClick={() => setExportResult(null)}
-                  >
-                    {t('关闭')}
-                  </button>
-                </div>
-              </div>
-            </CommonCard>
-          ) : null}
+          <ConnectedButtonGroup options={LOG_LEVELS} value={level} onChange={setLevel} />
         </>
       }
       actions={
@@ -712,48 +810,32 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           <button
             type='button'
             className='fc-btn is-sm is-pill'
-            disabled={loading}
-            onClick={() => {
-              void load(filters)
-              void loadStats()
-            }}
+            onClick={() => void load()}
           >
-            {loading ? t('读取中…') : t('刷新')}
+            刷新
           </button>
-          <button
-            type='button'
-            className='fc-btn is-tonal is-sm is-pill'
-            disabled={busyAction !== null}
-            onClick={() => void handleExport()}
-          >
-            {busyAction === 'export' ? t('导出中…') : t('导出当前筛选')}
-          </button>
-          {logs.length > 0 || matched !== null || hasFilter ? (
+          {logs.length > 0 ? (
             <button
               type='button'
               className='fc-btn is-danger is-sm is-pill'
-              disabled={busyAction !== null}
-              onClick={() => void handleClear()}
+              onClick={async () => {
+                try {
+                  await clearLogs()
+                  setLogs([])
+                  store.toast('已清空运行日志', 'success')
+                } catch (err) {
+                  store.toast(err instanceof Error ? err.message : '清理失败', 'danger')
+                }
+              }}
             >
-              {busyAction === 'clear' ? t('清空中…') : hasFilter ? t('清空当前筛选') : t('清空')}
+              清空
             </button>
           ) : null}
         </>
       }
     >
-      {error ? (
-        <div role='status' style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12.5, color: 'var(--fc-danger)' }}>
-          <span style={{ wordBreak: 'break-word' }}>{t('读取日志失败')}: {error}</span>
-          <button type='button' className='fc-btn is-sm is-pill' onClick={() => void load(filters)}>
-            {t('重试')}
-          </button>
-        </div>
-      ) : null}
       {logs.length === 0 ? (
-        <EmptyBlock
-          icon='terminal'
-          title={loading ? t('正在加载日志…') : hasFilter ? t('没有符合筛选条件的日志') : t('暂无日志')}
-        />
+        <EmptyBlock icon='terminal' title='暂无运行日志' />
       ) : (
         logs.map((entry, idx) => {
           const lvl = (entry.level || 'info').toLowerCase()
@@ -811,194 +893,55 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           )
         })
       )}
-      {confirmDialog}
     </BottomSheet>
   )
 }
 
 /* ─── 4. 转发与超时参数抽屉 ──────────────────────────────── */
 
-function forwardingFieldLabel(key: string): string {
-  switch (key) {
-    case 'retryCount':
-      return t('同一账号重试次数')
-    case 'retryCrossProviderCount':
-      return t('切换账号重试次数')
-    case 'retryIntervalSeconds':
-      return t('重试间隔')
-    case 'connectTimeoutSeconds':
-      return t('连接中超时')
-    case 'headersTimeoutSeconds':
-      return t('等待响应超时')
-    case 'streamIdleTimeoutSeconds':
-      return t('流式响应空闲超时')
-    case 'bodyTimeoutSeconds':
-      return t('非流式响应超时')
-    case 'queueMaxWaits':
-      return t('排队等待次数')
-    case 'queueWaitSeconds':
-      return t('排队等待秒数')
-    default:
-      return key
-  }
-}
-
-function forwardingFieldUnit(key: string): string {
-  if (key === 'retryCount' || key === 'retryCrossProviderCount' || key === 'queueMaxWaits') {
-    return t('次')
-  }
-  return t('秒')
-}
-
-function forwardingFieldHint(key: string): string {
-  switch (key) {
-    case 'retryCount':
-      return t(
-        '在同一个账号上原地重发几次（不含首发；整条请求共用一份，用完后换来的账号只发一次就继续换）。可填 0–10，0 表示失败立即换号。',
-      )
-    case 'retryCrossProviderCount':
-      return t(
-        '失败后最多再换几个账号试（填 N = 最多换 N 个，首发那个不算）。换到同一家名下另一个账号、或换到另一家，都各算一次；换满仍失败就返回错误。可填 0–100，0 表示失败立即报错。',
-      )
-    case 'retryIntervalSeconds':
-      return t('两次重试之间的等待时间，两项共用，可填 0–300 秒。')
-    case 'connectTimeoutSeconds':
-      return t('建立上游 TCP/TLS 连接或代理隧道的最大等待时间（秒），默认 30 秒，范围 1~3600。')
-    case 'headersTimeoutSeconds':
-      return t('请求发出后等待上游响应头的最大时间（秒），默认 300 秒，范围 1~3600。')
-    case 'streamIdleTimeoutSeconds':
-      return t('流式响应相邻数据之间允许的最大空闲时间（秒），收到新数据后重新计时，默认 300 秒，范围 1~3600。')
-    case 'bodyTimeoutSeconds':
-      return t('读取完整非流式响应体允许的最大时间（秒），默认 300 秒，范围 1~3600。')
-    case 'queueMaxWaits':
-      return t(
-        '上游模型繁忙时会先排队（回一句「建议 N 秒后再来」）：网关等一会儿再发同一请求，最多等几次。默认 2 次，可填 0–10；填 0 表示不等待，排队直接返回 503 并说明「不是登录态或额度问题」。',
-      )
-    default:
-      return t(
-        '每次等待的时长，默认 0 = 跟随上游建议（实测 9~30 秒，上游没给建议时用 15 秒）。可填 0–120 秒强制一个固定时长。',
-      )
-  }
-}
-
-function ForwardingNumberField({
-  field,
-  drafts,
-  disabled,
-  onChange,
-}: {
-  field: BoundedField
-  drafts: Record<string, string>
-  disabled: boolean
-  onChange: (key: string, value: string) => void
-}) {
-  const label = forwardingFieldLabel(field.key)
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <span style={{ flex: 1, fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>{label}</span>
-        <input
-          type='number'
-          className='fc-input'
-          style={{ width: 110 }}
-          min={field.min}
-          max={field.max}
-          aria-label={label}
-          value={drafts[field.key] ?? String(field.defaultValue)}
-          disabled={disabled}
-          onChange={e => onChange(field.key, e.target.value)}
-        />
-        <span style={{ minWidth: 24, fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-          {forwardingFieldUnit(field.key)}
-        </span>
-      </div>
-      <div style={{ fontSize: 11, lineHeight: 1.45, color: 'var(--fc-text-tertiary)' }}>
-        {forwardingFieldHint(field.key)}
-      </div>
-    </div>
-  )
-}
-
 export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
   const [bundle, setBundle] = useState<ForwardingBundle | null>(null)
-  const [drafts, setDrafts] = useState<Record<string, string>>(() =>
-    initialDrafts([...RETRY_FIELDS, ...TIMEOUT_FIELDS, ...QUEUE_FIELDS]),
-  )
-  const [loaded, setLoaded] = useState(false)
+  const [retryCount, setRetryCount] = useState('2')
+  const [crossRetryCount, setCrossRetryCount] = useState('1')
+  const [connectTimeout, setConnectTimeout] = useState('15')
+  const [streamIdleTimeout, setStreamIdleTimeout] = useState('120')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    let cancelled = false
-    Promise.all([fetchForwardingBundle(), fetchQueueSettings().catch(() => ({}))])
-      .then(([b, queue]) => {
-        if (cancelled) return
+    fetchForwardingBundle()
+      .then(b => {
         setBundle(b)
-        // 从服务端响应回填全量数值；缺失项回落服务端默认值（超时 30/300/300/300，
-        // 重试 3/32/5，排队 2/0）—— 不再用旧硬编码 15/120 静默改掉服务端设置。
-        setDrafts(
-          draftsFromValues({
-            ...normalizeBoundedSettings(b.retry, RETRY_FIELDS),
-            ...normalizeBoundedSettings(b.timeouts, TIMEOUT_FIELDS),
-            ...normalizeBoundedSettings(queue, QUEUE_FIELDS),
-          }),
-        )
+        if (b.retry.retryCount !== undefined) setRetryCount(String(b.retry.retryCount))
+        if (b.retry.retryCrossProviderCount !== undefined) {
+          setCrossRetryCount(String(b.retry.retryCrossProviderCount))
+        }
+        if (b.timeouts.connectTimeoutSeconds !== undefined) {
+          setConnectTimeout(String(b.timeouts.connectTimeoutSeconds))
+        }
+        if (b.timeouts.streamIdleTimeoutSeconds !== undefined) {
+          setStreamIdleTimeout(String(b.timeouts.streamIdleTimeoutSeconds))
+        }
       })
       .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoaded(true)
-      })
-    return () => {
-      cancelled = true
-    }
   }, [])
-
-  const setDraft = (key: string, value: string) => {
-    setDrafts(cur => ({ ...cur, [key]: value }))
-  }
 
   const handleSaveNumbers = async () => {
     if (busy) return
-    const retry = validateBoundedDrafts(drafts, RETRY_FIELDS)
-    if (!retry.ok) {
-      store.toast(
-        formatNumericError(t, forwardingFieldLabel(retry.field.key), retry.field, retry.reason, retry.text),
-        'danger',
-      )
-      return
-    }
-    const timeouts = validateBoundedDrafts(drafts, TIMEOUT_FIELDS)
-    if (!timeouts.ok) {
-      store.toast(
-        formatNumericError(t, forwardingFieldLabel(timeouts.field.key), timeouts.field, timeouts.reason, timeouts.text),
-        'danger',
-      )
-      return
-    }
-    const queue = validateBoundedDrafts(drafts, QUEUE_FIELDS)
-    if (!queue.ok) {
-      store.toast(
-        formatNumericError(t, forwardingFieldLabel(queue.field.key), queue.field, queue.reason, queue.text),
-        'danger',
-      )
-      return
-    }
     setBusy(true)
     try {
-      const [savedRetry, savedTimeouts, savedQueue] = await Promise.all([
-        saveRetrySettings(retry.values),
-        saveTimeoutSettings(timeouts.values),
-        saveQueueSettings(queue.values),
-      ])
-      setDrafts(
-        draftsFromValues({
-          ...normalizeBoundedSettings(savedRetry, RETRY_FIELDS),
-          ...normalizeBoundedSettings(savedTimeouts, TIMEOUT_FIELDS),
-          ...normalizeBoundedSettings(savedQueue, QUEUE_FIELDS),
+      await Promise.all([
+        saveRetrySettings({
+          retryCount: Math.max(0, Number(retryCount) || 0),
+          retryCrossProviderCount: Math.max(0, Number(crossRetryCount) || 0),
         }),
-      )
-      store.toast(t('已保存'), 'success')
+        saveTimeoutSettings({
+          connectTimeoutSeconds: Math.max(1, Number(connectTimeout) || 15),
+          streamIdleTimeoutSeconds: Math.max(5, Number(streamIdleTimeout) || 120),
+        }),
+      ])
+      store.toast('已保存重试与超时设置', 'success')
     } catch (err) {
-      store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
+      store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
     } finally {
       setBusy(false)
     }
@@ -1007,62 +950,59 @@ export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
   return (
     <BottomSheet
       open
-      title={t('转发与超时参数')}
+      title='转发与超时参数'
       onClose={onClose}
       footer={
         <button
           type='button'
           className='fc-btn is-primary'
           style={{ width: '100%' }}
-          disabled={busy || !loaded}
+          disabled={busy}
           onClick={handleSaveNumbers}
         >
-          {busy ? t('保存中…') : t('保存重试、超时与排队设置')}
+          {busy ? '保存中…' : '保存重试与超时数值'}
         </button>
       }
     >
-      <SectionHeader title={t('重试')} />
+      <SectionHeader title='重试与超时（秒）' />
       <CommonCard>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {RETRY_FIELDS.map(field => (
-            <ForwardingNumberField
-              key={field.key}
-              field={field}
-              drafts={drafts}
-              disabled={busy || !loaded}
-              onChange={setDraft}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>同提供商重试次数</span>
+            <input
+              type='number'
+              className='fc-input'
+              value={retryCount}
+              onChange={e => setRetryCount(e.target.value)}
             />
-          ))}
-        </div>
-      </CommonCard>
-
-      <SectionHeader title={t('请求超时')} />
-      <CommonCard>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {TIMEOUT_FIELDS.map(field => (
-            <ForwardingNumberField
-              key={field.key}
-              field={field}
-              drafts={drafts}
-              disabled={busy || !loaded}
-              onChange={setDraft}
+          </div>
+          <div>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>跨提供商重试次数</span>
+            <input
+              type='number'
+              className='fc-input'
+              value={crossRetryCount}
+              onChange={e => setCrossRetryCount(e.target.value)}
             />
-          ))}
-        </div>
-      </CommonCard>
-
-      <SectionHeader title={t('排队等待')} />
-      <CommonCard>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {QUEUE_FIELDS.map(field => (
-            <ForwardingNumberField
-              key={field.key}
-              field={field}
-              drafts={drafts}
-              disabled={busy || !loaded}
-              onChange={setDraft}
+          </div>
+          <div>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>连接超时 (秒)</span>
+            <input
+              type='number'
+              className='fc-input'
+              value={connectTimeout}
+              onChange={e => setConnectTimeout(e.target.value)}
             />
-          ))}
+          </div>
+          <div>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>流式空闲超时 (秒)</span>
+            <input
+              type='number'
+              className='fc-input'
+              value={streamIdleTimeout}
+              onChange={e => setStreamIdleTimeout(e.target.value)}
+            />
+          </div>
         </div>
       </CommonCard>
 
@@ -1205,28 +1145,6 @@ export function ForwardingConfigSheet({ onClose }: { onClose: () => void }) {
           }
         />
         <ListItem
-          icon='spark'
-          title={t('第三方模型回答完自动折叠过程')}
-          subtitle={t('给 Codex 的响应补阶段标记，回答完后像官方模型一样把推理与命令过程折叠起来')}
-          trailing={
-            <CommonSwitch
-              checked={Boolean(bundle?.reasoningCollapse)}
-              disabled={!bundle}
-              onChange={async next => {
-                const prev = bundle
-                setBundle(cur => (cur ? { ...cur, reasoningCollapse: next } : cur))
-                try {
-                  await saveCompatSwitch('reasoning-collapse', next)
-                  store.toast(t('已更新'), 'success')
-                } catch (err) {
-                  setBundle(prev)
-                  store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
-                }
-              }}
-            />
-          }
-        />
-        <ListItem
           icon='globe'
           title='允许浏览器跨域 (CORS)'
           subtitle='允许外部网页前端直连网关 /v1 接口'
@@ -1300,7 +1218,6 @@ export function PasswordSheet({ onClose }: { onClose: () => void }) {
       }
     >
       <CommonCard>
-        <InsecureHttpNotice base={apiBase()} />
         <input
           type='password'
           className='fc-input'

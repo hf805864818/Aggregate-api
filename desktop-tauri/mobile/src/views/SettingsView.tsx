@@ -1,32 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { compactRequestsDb, fetchGatewayConfig, fetchStorageInfo, saveGatewayConfig, type StorageSummary } from '../core/api'
-import {
-  fetchPluginCapacity,
-  fetchPluginSettings,
-  fetchUpdateProxy,
-  savePluginSettings,
-  type PluginCapacitySnapshot,
-  type PluginSettings,
-  type PluginSettingsPatch,
-  type UpdateProxyState,
-} from '../core/api-plugin-settings'
-import { proxyDisplayLabel } from '../core/plugins-settings-model'
 import { logout } from '../core/auth'
-import { ApiError, probe, readPanelAuth } from '../core/client'
+import { probe } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
 import { localeOptions, rawLocale, setLocale, t } from '../core/i18n'
-import { resolveCanWrite } from '../core/plugin-store'
 import { isChineseUnits, type UnitsPreference } from '../core/units'
 import { baseLabel, nativePlatform, openExternalUrl, serverIdentity } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
-import { fetchPanelAccount } from '../core/settings-misc-api'
-import {
-  OFFICIAL_WEBSITE_URL,
-  SOURCE_REPO_URL,
-  setAccountListPref,
-  type PanelAccount,
-} from '../core/settings-misc'
-import { useAccountListPrefs } from '../core/settings-account-prefs'
 import { store, useStore, type ThemeMode } from '../core/store'
 import {
   APP_VERSION,
@@ -54,12 +34,6 @@ import {
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
-import { GatewaySection } from './GatewaySection'
-import { KeepAliveSection } from './KeepAliveSection'
-import { LocalGatewaySection } from './LocalGatewaySection'
-import { PluginStoreSection } from './PluginStoreSection'
-import { ToolsSection } from './ToolsSection'
-import { ProfileSettingsSection } from './ProfileSettingsSection'
 
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeMode; label: string }> = [
   { id: 'system', label: '跟随系统' },
@@ -72,26 +46,6 @@ const UNITS_OPTIONS: ReadonlyArray<{ id: UnitsPreference; label: string }> = [
   { id: 'zh', label: '万 / 亿' },
   { id: 'en', label: 'k / M / B' },
 ]
-
-/**
- * 更新通道的三档。后端存的是两个独立布尔（`stable` / `beta`），
- * 但「两个都关」会被 `plugin_host::settings::configure` 拒绝
- * （「至少需要关注正式版或 beta 版中的一个通道」），所以界面上只给三档，
- * 不暴露「都不选」这个非法态。
- */
-type ChannelChoice = 'stable' | 'beta' | 'both'
-
-function channelChoiceOf(settings: PluginSettings | null): ChannelChoice {
-  if (!settings) return 'stable'
-  if (settings.stable && settings.beta) return 'both'
-  return settings.beta ? 'beta' : 'stable'
-}
-
-function channelPatchOf(choice: ChannelChoice): { stable: boolean; beta: boolean } {
-  if (choice === 'both') return { stable: true, beta: true }
-  if (choice === 'beta') return { stable: false, beta: true }
-  return { stable: true, beta: false }
-}
 
 export function SettingsView() {
   const {
@@ -107,76 +61,16 @@ export function SettingsView() {
     sessionError,
     mobileUpdate,
     revision,
-    sheet,
   } = useStore()
   const currentLocale = rawLocale()
-  /**
-   * 当前是不是管理员身份。
-   *
-   * 判定只用一件事：本地有没有面板会话令牌（`readPanelAuth().access`）。只用 API Key
-   * 登录的用户没有这份令牌 —— 他们能调模型，但插件安装、接入方式这类写操作在网关侧
-   * 要面板会话，之前设置页没有入口，用户只能卡在 403 上。这里读的是 localStorage，
-   * 登录 / 退出都会走 store 的 refresh / clearCredentials，组件随之重渲染重读。
-   */
-  const adminSession = Boolean(readPanelAuth()?.access)
-  /**
-   * 能不能写**插件设置** = 面板会话 **或** `role=admin` 的网关 Key。
-   *
-   * 这里不能用上面的 `adminSession`：网关的插件写入口（`may_write`）认两种凭据，
-   * 只用 admin Key 登录的用户**没有**会话令牌，但在服务端是能写的。旧代码拿
-   * 「有没有会话」当唯一判据，把这批人整节画成只读 —— 能看到值却改不了，和服务端
-   * 口径对不上。判定本身（`GET /api/keys` 探测 + 60 秒内存缓存）在
-   * `core/plugin-store.ts::resolveCanWrite`，商店页用的是同一个入口。
-   *
-   * 初始值取 `adminSession`：有会话时不必等探测；没有时先按不可写画，探测回来再解锁
-   * （多灰几百毫秒，好过让 user Key 点出一次 403）。
-   */
-  const [canWritePluginSettings, setCanWritePluginSettings] = useState(adminSession)
-  useEffect(() => {
-    let cancelled = false
-    setCanWritePluginSettings(adminSession)
-    void resolveCanWrite()
-      .then(next => {
-        if (!cancelled) setCanWritePluginSettings(next)
-      })
-      .catch(() => {
-        // 数据层已把失败收口成「不可写」；这里再兜一次，免得探测函数自己坏掉时
-        // 开关永远灰着。
-        if (!cancelled) setCanWritePluginSettings(adminSession)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [adminSession, revision, server?.id])
   const [loginNoAutoOpen, setLoginNoAutoOpen] = useLoginNoAutoOpen()
   const [newAccountsDisabled, setNewAccountsDisabled] = useState(false)
   const [newAccountsDisabledBusy, setNewAccountsDisabledBusy] = useState(false)
   const [langPickerOpen, setLangPickerOpen] = useState(false)
   const [storage, setStorage] = useState<StorageSummary | null>(null)
-  const [panelAccount, setPanelAccount] = useState<PanelAccount | null>(null)
-  const accountPrefs = useAccountListPrefs()
   const [compacting, setCompacting] = useState(false)
   const [probing, setProbing] = useState(false)
   const [gatewayVer, setGatewayVer] = useState<string>('')
-
-  // 插件设置：三个接口各管一段（详见 core/api-plugin-settings.ts 的模块头）
-  const [pluginSettings, setPluginSettings] = useState<PluginSettings | null>(null)
-  const [pluginCapacity, setPluginCapacity] = useState<PluginCapacitySnapshot | null>(null)
-  const [updateProxy, setUpdateProxy] = useState<UpdateProxyState | null>(null)
-  const [pluginError, setPluginError] = useState('')
-  const [pluginSaving, setPluginSaving] = useState(false)
-  /** 从插件设置弹层（检查计划 / 运行容量 / 出网代理 / Bun）返回后重读一次。 */
-  const [pluginReload, setPluginReload] = useState(0)
-  const previousSheetKind = useRef<string | null>(null)
-  /**
-   * 这一节对当前身份**不开放**（读路径 403）。
-   *
-   * 安全侧收窄 `role=user` 的读豁免后，`/api/plugins/settings` 与
-   * `/api/plugins/capacity` 都不在显式路径表里 —— 全局配置不给只读 Key 看。
-   * 这是设计，不是故障：所以不往 `pluginError` 里塞红字，改用 `pluginLocked`
-   * 画成锁定态（中性说明 + 登录入口）。
-   */
-  const [pluginLocked, setPluginLocked] = useState(false)
 
   const [updatePhase, setUpdatePhase] = useState<
     'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'downloaded'
@@ -252,102 +146,6 @@ export function SettingsView() {
     return () => controller.abort()
   }, [revision, server?.base])
 
-  // 弹层关闭时重读插件设置：弹层里改过的值（容量 / 检查计划 / 出网代理 / Bun）
-  // 必须立刻反映到这一节的副标题上，不能等切服务器或刷新会话。
-  useEffect(() => {
-    const kind = sheet?.kind ?? null
-    const previous = previousSheetKind.current
-    previousSheetKind.current = kind
-    if (previous && previous.startsWith('plugin-') && !kind) {
-      setPluginReload(value => value + 1)
-    }
-  }, [sheet])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    const id = serverIdentity()
-    if (!server?.base) return
-    fetchPanelAccount(controller.signal)
-      .then(info => {
-        if (serverIdentity() === id) setPanelAccount(info)
-      })
-      .catch(() => {
-        if (serverIdentity() === id) setPanelAccount(null)
-      })
-    return () => controller.abort()
-  }, [revision, server?.base, session])
-
-  /**
-   * 插件设置 / 运行容量 / 更新出网线路：三条只读来源并行取。
-   *
-   * 用 `allSettled` 而不是 `all`：这三者鉴权面不同，拿只读 Key 时
-   * `/api/plugins/settings` 的读路径能过，但某些网关会连带把容量接口挡掉。
-   * 任一失败只让对应的行显示「—」，整节仍然成立，错误单独一行提示。
-   */
-  useEffect(() => {
-    const controller = new AbortController()
-    const id = serverIdentity()
-    if (!server?.base) return
-    setPluginError('')
-    void Promise.allSettled([
-      fetchPluginSettings(controller.signal),
-      fetchPluginCapacity(controller.signal),
-      fetchUpdateProxy(controller.signal),
-    ]).then(([settingsRes, capacityRes, proxyRes]) => {
-      if (serverIdentity() !== id) return
-      if (settingsRes.status === 'fulfilled') {
-        setPluginSettings(settingsRes.value)
-        setPluginLocked(false)
-      } else {
-        // 401 / 403 = 只读 Key 看不到全局插件配置（或会话已过期）：走锁定态，不报错。
-        // 两种的唯一出路都是「用管理员账号登录」，所以合在一处（见 `pluginLocked`）。
-        const reason = settingsRes.reason
-        const denied =
-          reason instanceof ApiError && (reason.status === 403 || reason.status === 401)
-        setPluginLocked(denied)
-        setPluginError(
-          denied
-            ? ''
-            : reason instanceof Error
-              ? reason.message
-              : t('读取插件设置失败'),
-        )
-      }
-      if (capacityRes.status === 'fulfilled') setPluginCapacity(capacityRes.value)
-      if (proxyRes.status === 'fulfilled') setUpdateProxy(proxyRes.value)
-    })
-    return () => controller.abort()
-  }, [revision, server?.base, pluginReload])
-
-  /**
-   * 写插件设置：面板会话或 `role=admin` 的 Key 都行，服务端 `write_denied` 是同一道闸。
-   *
-   * 判据用 `canWritePluginSettings`（见上），不是 `adminSession` —— 否则 admin Key
-   * 用户界面能点、请求发不出去。
-   */
-  const applyPluginSettings = async (
-    patch: PluginSettingsPatch,
-    successText: string,
-  ) => {
-    // 没读到当前值就写，等于拿「界面上显示的默认档」覆盖真实配置
-    // （通道那两个布尔是 patch 语义，不是「保持不变」），所以先等首屏读完。
-    if (!canWritePluginSettings || pluginLocked || pluginSaving || !pluginSettings) return
-    setPluginSaving(true)
-    try {
-      const saved = await savePluginSettings(patch)
-      setPluginSettings(saved)
-      if (saved.saved === false) {
-        store.toast(t('设置已生效，但写入磁盘失败（重启后会恢复原设置）'), 'danger')
-      } else {
-        store.toast(successText, 'success')
-      }
-    } catch (err) {
-      store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
-    } finally {
-      setPluginSaving(false)
-    }
-  }
-
   const handleCompactDb = async () => {
     if (compacting) return
     setCompacting(true)
@@ -391,19 +189,38 @@ export function SettingsView() {
 
   const handleCheckAppUpdate = async () => {
     if (updatePhase === 'checking' || updatePhase === 'downloading') return
+    const prevPhase = updatePhase
+    const prevVersion = updateInfo?.latestVersion ?? null
     setUpdatePhase('checking')
     setUpdateErr('')
     try {
       const res = await checkMobileUpdate()
       setUpdateInfo(res)
       store.setMobileUpdate(res)
-      const hasNew = res.hasUpdate === true
-      setUpdatePhase(hasNew ? 'available' : res.hasUpdate === false ? 'latest' : 'idle')
-      if (res.hasUpdate === false) store.toast('当前已是最新版本', 'success')
-      else if (res.hasUpdate === null) store.toast('暂未发现适配当前设备的安装包', 'info')
+      if (res.hasUpdate === true) {
+        const keepDownloaded =
+          prevPhase === 'downloaded' &&
+          Boolean(prevVersion && res.latestVersion && res.latestVersion === prevVersion)
+        setUpdatePhase(keepDownloaded ? 'downloaded' : 'available')
+        if (prevVersion && res.latestVersion && res.latestVersion !== prevVersion) {
+          store.toast(`已发现更新版本 ${res.latestVersion}`, 'success')
+        } else if (
+          (prevPhase === 'available' || prevPhase === 'downloaded') &&
+          res.latestVersion &&
+          res.latestVersion === prevVersion
+        ) {
+          store.toast('已是当前最新可更新版本', 'info')
+        }
+      } else if (res.hasUpdate === false) {
+        setUpdatePhase('latest')
+        store.toast('当前已是最新版本', 'success')
+      } else {
+        setUpdatePhase('idle')
+        store.toast('暂未发现适配当前设备的安装包', 'info')
+      }
     } catch (err) {
       setUpdateErr(err instanceof Error ? err.message : '检查更新失败')
-      setUpdatePhase('idle')
+      setUpdatePhase(prevPhase)
     }
   }
 
@@ -464,35 +281,6 @@ export function SettingsView() {
   ]
   const currentLocaleLabel = localeList.find(o => o.value === currentLocale)?.label || t('跟随系统')
   const chineseActive = isChineseUnits()
-
-  /* ─── 插件设置：派生显示值 ─────────────────────────────── */
-
-  const channelChoice = channelChoiceOf(pluginSettings)
-  const channelOptions: ReadonlyArray<{ id: ChannelChoice; label: string }> = [
-    { id: 'stable', label: t('正式版') },
-    { id: 'beta', label: t('Beta 版') },
-    { id: 'both', label: t('正式版 + Beta 版') },
-  ]
-  const channelLabel = channelOptions.find(o => o.id === channelChoice)?.label || '—'
-  const checkPlanLabel = pluginSettings
-    ? pluginSettings.autoCheck
-      ? t('每 {n} 分钟', { n: pluginSettings.interval })
-      : t('已关闭自动检查')
-    : '—'
-  const capacityLimit = pluginCapacity?.effective?.conversations
-  const capacityLabel =
-    typeof capacityLimit === 'number' ? t('对话并发 {n}', { n: capacityLimit }) : '—'
-  const egressLabel = proxyDisplayLabel(updateProxy?.proxy ?? null, t)
-  const channelFollowsApp = pluginSettings?.channelMode === 'follow'
-  const checkFollowsApp = pluginSettings?.checkMode === 'follow'
-  /**
-   * 「插件」这一节能不能改 = 身份够（面板会话或 admin Key）**且**读路径没被 403 锁掉。
-   *
-   * 两个条件是两件事：`canWritePluginSettings` 说的是「你有写凭据」，
-   * `pluginLocked` 说的是「服务端连这一节的读都不给你」。只看前者会在只读 Key 上
-   * 画出一排可点的控件，点下去才是 403。
-   */
-  const pluginEditable = canWritePluginSettings && !pluginLocked
   const navSummary = navTabs.map(id => t(getTabMeta(id).label)).join(' · ')
 
   return (
@@ -563,250 +351,8 @@ export function SettingsView() {
         />
       </ListGroup>
 
-      <SectionHeader title={t('管理面板身份')} />
-      <ListGroup>
-        <ListItem
-          icon='shield'
-          title={t('管理面板会话')}
-          subtitle={
-            adminSession
-              ? t('已登录，可安装插件、修改接入方式')
-              : t('只能调用模型；安装插件、改接入方式需要管理员会话')
-          }
-          trailing={
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <TonalChip tone={adminSession ? 'success' : 'neutral'}>
-                {adminSession ? t('管理员') : t('仅 API Key')}
-              </TonalChip>
-              {adminSession ? null : (
-                <button
-                  type='button'
-                  className='fc-btn is-primary is-sm is-pill'
-                  onClick={event => {
-                    event.stopPropagation()
-                    store.openAuth()
-                  }}
-                >
-                  {t('登录管理面板')}
-                </button>
-              )}
-            </div>
-          }
-          onClick={adminSession ? undefined : () => store.openAuth()}
-        />
-        <ListItem
-          icon='shield'
-          title={t('管理员账号')}
-          subtitle={
-            panelAccount
-              ? panelAccount.registered
-                ? t('用户名：{username}', { username: panelAccount.username || '—' })
-                : t('尚未注册管理员')
-              : t('查看管理员用户名与重置管理员说明')
-          }
-          trailing={
-            panelAccount?.registered ? (
-              <TonalChip tone={panelAccount.loginEnabled ? 'success' : 'neutral'}>
-                {panelAccount.loginEnabled ? t('已启用登录') : t('已关闭登录')}
-              </TonalChip>
-            ) : null
-          }
-          chevron
-          onClick={() => store.openSheet({ kind: 'admin-account' })}
-        />
-        <ListItem
-          icon='shield'
-          title={t('机器人校验')}
-          subtitle={t('登录 / 注册的 ALTCHA 或 Cloudflare Turnstile 校验')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'captcha' })}
-        />
-      </ListGroup>
-
-      <ProfileSettingsSection />
-
-      <GatewaySection />
-
-      <LocalGatewaySection />
-
-      <KeepAliveSection />
-
-      <PluginStoreSection />
-
-      <ToolsSection />
-
-      {/*
-        插件设置：手机端只留「看一眼 + 改两个开关」。
-        桌面端那 7 个面板里，Bun 运行环境、运行容量调参、出网代理编辑三项
-        在手机上既没有对应对象（本机进程 / 端口 / Clash 监听器都不在这里），
-        误改的代价也高，所以只读展示并标注「需在桌面端修改」。
-      */}
-      <SectionHeader
-        title={t('插件')}
-        trailing={
-          pluginSaving ? (
-            <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>{t('保存中…')}</span>
-          ) : null
-        }
-      />
-
-      <CommonCard>
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span className='fc-list-icon-well'>
-              <GlyphIcon name='repeat' size={18} />
-            </span>
-            <span style={{ fontSize: 14.5, fontWeight: 600 }}>{t('更新通道')}</span>
-          </div>
-          {channelFollowsApp ? <TonalChip tone='neutral'>{t('跟随软件')}</TonalChip> : null}
-        </div>
-
-        {pluginEditable ? (
-          <>
-            <SegmentedControl
-              inCard
-              options={channelOptions}
-              value={channelChoice}
-              onChange={next =>
-                void applyPluginSettings(channelPatchOf(next), t('插件设置已保存'))
-              }
-            />
-            {channelFollowsApp ? null : (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
-                  {t('单独设置')}
-                </span>
-                <button
-                  type='button'
-                  className='fc-btn is-tonal is-sm is-pill'
-                  disabled={pluginSaving}
-                  onClick={() => void applyPluginSettings({ channelMode: 'follow' }, t('插件设置已保存'))}
-                >
-                  {t('改为跟随软件')}
-                </button>
-              </div>
-            )}
-          </>
-        ) : (
-          <div style={{ fontSize: 13, color: 'var(--fc-text-secondary)' }}>{channelLabel}</div>
-        )}
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            paddingTop: 4,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span className='fc-list-icon-well'>
-              <GlyphIcon name='refresh' size={18} />
-            </span>
-            <span style={{ fontSize: 14.5, fontWeight: 600 }}>{t('自动更新')}</span>
-          </div>
-          {pluginEditable ? (
-            <CommonSwitch
-              checked={Boolean(pluginSettings?.autoUpdate)}
-              disabled={pluginSaving || !pluginSettings}
-              onChange={next =>
-                void applyPluginSettings({ autoUpdate: next }, t('插件设置已保存'))
-              }
-            />
-          ) : (
-            <TonalChip tone={pluginSettings?.autoUpdate ? 'success' : 'neutral'}>
-              {pluginSettings?.autoUpdate ? t('已开启') : t('已关闭')}
-            </TonalChip>
-          )}
-        </div>
-        {pluginLocked ? (
-          // 读路径 403：这一节对只读 Key 不开放。中性说明 + 下一步，不打红字。
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-            }}
-          >
-            <span style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-              {t('这些设置需要管理员会话或管理员 Key')}
-            </span>
-            <button
-              type='button'
-              className='fc-btn is-tonal is-sm is-pill'
-              onClick={() => store.openAuth()}
-            >
-              {t('用管理员账号登录')}
-            </button>
-          </div>
-        ) : pluginEditable ? null : (
-          <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
-            {t('需要管理员会话或管理员 Key')}
-          </div>
-        )}
-      </CommonCard>
-
-      {/*
-        写能力入口（N-16 + S-88）：检查计划 / 运行容量上限 / 出网代理 / Bun 运行环境。
-        点开对应底部弹层；弹层内按当前身份再判一次读写（只读 Key 读 403 时画锁定态），
-        关闭后由上面的 `pluginReload` 重读本节副标题。
-      */}
-      <ListGroup>
-        <ListItem
-          icon='clock'
-          title={t('检查计划')}
-          subtitle={checkPlanLabel}
-          chevron
-          onClick={() => store.openSheet({ kind: 'plugin-check' })}
-          trailing={
-            checkFollowsApp ? <TonalChip tone='neutral'>{t('跟随软件')}</TonalChip> : null
-          }
-        />
-        <ListItem
-          icon='activity'
-          title={t('运行容量上限')}
-          subtitle={capacityLabel}
-          chevron
-          onClick={() => store.openSheet({ kind: 'plugin-capacity' })}
-        />
-        <ListItem
-          icon='globe'
-          title={t('当前出网代理')}
-          subtitle={egressLabel}
-          chevron
-          onClick={() => store.openSheet({ kind: 'plugin-proxy' })}
-        />
-        <ListItem
-          icon='terminal'
-          title={t('Bun 运行环境')}
-          subtitle={t('第三方脚本插件使用的 Bun 运行时')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'plugin-bun' })}
-        />
-      </ListGroup>
-
-      {pluginError ? (
-        <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{pluginError}</div>
-      ) : null}
-
       <SectionHeader title='监控与转发' />
       <ListGroup>
-        <ListItem
-          icon='spark'
-          title={t('Agent 配置')}
-          subtitle={t('查看网关所在机的 AI 客户端，编辑模型配置、提示词、Skill 与 MCP 并预览写入')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'agent-config' })}
-        />
         <ListItem
           icon='activity'
           title='请求日志'
@@ -831,27 +377,6 @@ export function SettingsView() {
           subtitle='自动续写、失败重试次数、连接超时与协议兼容开关'
           chevron
           onClick={() => store.openSheet({ kind: 'forwarding-config' })}
-        />
-        <ListItem
-          icon='link'
-          title={t('文档')}
-          subtitle={t('接口地址、鉴权规则、模型能力与请求示例')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'docs' })}
-        />
-        <ListItem
-          icon='globe'
-          title={t('网络代理')}
-          subtitle={t('管理出站代理池、测试连通性与查看账号占用')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'proxies' })}
-        />
-        <ListItem
-          icon='edit'
-          title={t('系统提示词')}
-          subtitle={t('多条件提示词规则、兜底正文、命中测试与网关自带提示词')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'prompt-rules' })}
         />
         <ListItem
           icon='clock'
@@ -945,13 +470,6 @@ export function SettingsView() {
 
       <ListGroup>
         <ListItem
-          icon='globe'
-          title={t('品牌设置')}
-          subtitle={t('自定义网站和应用界面中显示的名称与 Logo')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'branding' })}
-        />
-        <ListItem
           icon='link'
           title={t('使用系统浏览器时不自动打开')}
           subtitle={t('仅生成只读授权链接供复制，不自动跳转浏览器')}
@@ -983,32 +501,6 @@ export function SettingsView() {
           chevron
           onClick={() => store.openSheet({ kind: 'nav-customizer' })}
         />
-        <ListItem
-          icon='accounts'
-          title={t('积分合计只统计当前筛选出来的账号')}
-          subtitle={t('分组头部的可用合计按当前筛选 / 搜索后可见的账号计算，不受分页影响')}
-          trailing={
-            <CommonSwitch
-              checked={accountPrefs.groupTotalFiltered}
-              onChange={next => {
-                setAccountListPref('groupTotalFiltered', next)
-              }}
-            />
-          }
-        />
-        <ListItem
-          icon='eye-off'
-          title={t('隐藏账号名（显示成星号）')}
-          subtitle={t('账号列表中的名称与邮箱显示为星号')}
-          trailing={
-            <CommonSwitch
-              checked={accountPrefs.namesHidden}
-              onChange={next => {
-                setAccountListPref('namesHidden', next)
-              }}
-            />
-          }
-        />
       </ListGroup>
 
       <PickerSheet
@@ -1020,66 +512,9 @@ export function SettingsView() {
         onClose={() => setLangPickerOpen(false)}
       />
 
-      <SectionHeader title={t('安全')} />
-      <ListGroup>
-        <ListItem
-          icon='shield'
-          title={t('隐私脱敏')}
-          subtitle={t('脱敏开关、默认动作、检测类别、保密词、白名单、自定义规则与实时预览')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'privacy' })}
-        />
-        <ListItem
-          icon='sliders'
-          title={t('关键词替换')}
-          subtitle={t('编辑替换词表、匹配方式、消息角色、应用提供商与恢复默认词表')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'sanitize' })}
-        />
-      </ListGroup>
-
-      <SectionHeader title={t('文档与帮助')} />
-      <ListGroup>
-        <ListItem
-          icon='cube'
-          title={t('提供商能力适配表')}
-          subtitle={t('各提供商的 LLM 请求、Token 续期、余额查询、签到等能力支持情况')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'provider-docs' })}
-        />
-        <ListItem
-          icon='globe'
-          title={t('访问官网')}
-          subtitle='agent2api.dev'
-          chevron
-          onClick={() => void openExternalUrl(OFFICIAL_WEBSITE_URL)}
-        />
-        <ListItem
-          icon='spark'
-          title={t('开源仓库')}
-          subtitle='github.com/aimod-cc/Agent2API'
-          chevron
-          onClick={() => void openExternalUrl(SOURCE_REPO_URL)}
-        />
-        <ListItem
-          icon='edit'
-          title={t('反馈与需求')}
-          subtitle={t('问题反馈、功能建议与请求提供商 / 模型支持')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'about-links', section: 'feedback' })}
-        />
-        <ListItem
-          icon='chat'
-          title={t('加入交流群')}
-          subtitle={t('QQ 群与 Telegram 群')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'about-links', section: 'community' })}
-        />
-      </ListGroup>
-
       <SectionHeader title='应用更新与数据安全' />
       <CommonCard>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <span className='fc-icon-badge'>
               <GlyphIcon name='bolt' size={18} />
@@ -1119,21 +554,39 @@ export function SettingsView() {
               取消
             </button>
           ) : updatePhase === 'downloaded' ? (
-            <button
-              type='button'
-              className='fc-btn is-primary is-sm is-pill'
-              onClick={handleInstallApk}
-            >
-              安装
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={handleCheckAppUpdate}
+              >
+                重新检查
+              </button>
+              <button
+                type='button'
+                className='fc-btn is-primary is-sm is-pill'
+                onClick={handleInstallApk}
+              >
+                安装
+              </button>
+            </div>
           ) : updatePhase === 'available' ? (
-            <button
-              type='button'
-              className='fc-btn is-primary is-sm is-pill'
-              onClick={selfUpdate ? handleDownloadApk : handleOpenExternalUpdate}
-            >
-              {selfUpdate ? '立即更新' : hasDirectIpa ? '下载 IPA' : '官网下载'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={handleCheckAppUpdate}
+              >
+                重新检查
+              </button>
+              <button
+                type='button'
+                className='fc-btn is-primary is-sm is-pill'
+                onClick={selfUpdate ? handleDownloadApk : handleOpenExternalUpdate}
+              >
+                {selfUpdate ? '立即更新' : hasDirectIpa ? '下载 IPA' : '官网下载'}
+              </button>
+            </div>
           ) : (
             <button
               type='button'
@@ -1200,27 +653,6 @@ export function SettingsView() {
       </CommonCard>
 
       <ListGroup>
-        <ListItem
-          icon='database'
-          title={t('账号导入 / 导出')}
-          subtitle={t('导出账号（全部 / 按提供商 / 单账号）、导入 JSON 文件或从本机 cc-switch 导入')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'accounts-transfer' })}
-        />
-        <ListItem
-          icon='database'
-          title={t('数据管理')}
-          subtitle={t('云同步 · 整库备份 / 恢复 · 数据保留 · 数据存储')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'data-settings' })}
-        />
-        <ListItem
-          icon='activity'
-          title={t('版本信息')}
-          subtitle={t('版本、运行环境、数据与日志位置、开关与计数')}
-          chevron
-          onClick={() => store.openSheet({ kind: 'system-info' })}
-        />
         <ListItem
           icon='database'
           title='数据库空间'

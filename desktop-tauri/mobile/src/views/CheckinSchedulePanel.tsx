@@ -627,9 +627,6 @@ function ScheduleEditorSheet({
             <input className='fc-input fc-mono' type='number' value={retryLimit} onChange={e => setRetryLimit(e.target.value)} />
           </div>
         </div>
-        <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
-          {t('补签与活动窗口重试的独立开关、每账号重试次数和实际补签预览，请在「定时补签」页签设置。')}
-        </div>
       </div>
     </BottomSheet>
   )

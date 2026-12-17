@@ -1,19 +1,13 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   fetchHomeCheckinSummary,
+  fetchStatsSummary,
   runCheckin,
   type CheckinCenterPayload,
+  type StatsDimension,
+  type StatsRange,
+  type StatsSummary,
 } from '../core/api'
-import { fetchReportSummary } from '../core/api-report'
-import {
-  dailyTrendView,
-  overviewView,
-  shortDate,
-  type ReportGroup,
-  type ReportRange,
-  type ReportSummary,
-  type TrendMetric,
-} from '../core/report-logic'
 import { copyText, formatCompact, formatNumber, formatPercent, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { formatCost, switchPricingCurrency, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
@@ -28,15 +22,13 @@ import {
   TonalIconButton,
 } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
-import { BarChartSvg } from '../ui/report-charts'
 
-function rangeOptions(): Array<{ id: ReportRange; label: string }> {
+function rangeOptions(): Array<{ id: StatsRange; label: string }> {
   return [
     { id: 'today', label: t('今天') },
     { id: 'yesterday', label: t('昨天') },
     { id: '7', label: t('7 天') },
     { id: '30', label: t('30 天') },
-    { id: 'month', label: t('本月') },
     { id: 'all', label: t('全部') },
   ]
 }
@@ -52,14 +44,9 @@ const RANK_TABS: ReadonlyArray<{ id: RankTab; label: string }> = [
 export function DashboardView() {
   const { server, packaged, session, sessionError, loading, revision } = useStore()
   const pricing = usePricingDisplay()
-  const [range, setRange] = useState<ReportRange>('today')
+  const [range, setRange] = useState<StatsRange>('today')
   const [rankTab, setRankTab] = useState<RankTab>('models')
-  const [stats, setStats] = useState<ReportSummary | null>(null)
-  const [statsLoading, setStatsLoading] = useState(true)
-  const [statsError, setStatsError] = useState<string | null>(null)
-  const [trendMetric, setTrendMetric] = useState<TrendMetric>('tokens')
-  const [trendDate, setTrendDate] = useState<string | null>(null)
-  const [reloadTick, setReloadTick] = useState(0)
+  const [stats, setStats] = useState<StatsSummary | null>(null)
   const [checkin, setCheckin] = useState<CheckinCenterPayload | null>(null)
   const [checkinBusy, setCheckinBusy] = useState(false)
 
@@ -67,35 +54,22 @@ export function DashboardView() {
     const controller = new AbortController()
     const id = serverIdentity()
     if (!server?.base) return
-    let alive = true
-    setStatsLoading(true)
-    setStatsError(null)
-    fetchReportSummary({ range, signal: controller.signal })
+    fetchStatsSummary(range, controller.signal)
       .then(data => {
-        if (!alive || serverIdentity() !== id) return
-        setStats(data)
-        if (data && (data.currency || data.exchangeRate || data.fx)) {
-          syncPricingDisplay({
-            currency: data.currency,
-            exchangeRate: data.exchangeRate,
-            fx: data.fx,
-          })
+        if (serverIdentity() === id) {
+          setStats(data)
+          if (data && (data.currency || data.exchangeRate || data.fx)) {
+            syncPricingDisplay({
+              currency: data.currency,
+              exchangeRate: data.exchangeRate,
+              fx: data.fx,
+            })
+          }
         }
       })
-      .catch(err => {
-        if (!alive) return
-        if (err instanceof DOMException && err.name === 'AbortError') return
-        setStats(null)
-        setStatsError(err instanceof Error && err.message ? err.message : t('未知错误'))
-      })
-      .finally(() => {
-        if (alive) setStatsLoading(false)
-      })
-    return () => {
-      alive = false
-      controller.abort()
-    }
-  }, [range, revision, reloadTick, server?.base])
+      .catch(() => {})
+    return () => controller.abort()
+  }, [range, revision, server?.base])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -129,17 +103,6 @@ export function DashboardView() {
   const successRate =
     totalRequests > 0 ? (successfulRequests / totalRequests) * 100 : 100
   const totalTokens = overview?.tokens ?? 0
-  const overviewStats = useMemo(() => overviewView(stats), [stats])
-  const trendView = useMemo(
-    () => dailyTrendView(stats, 'models', trendMetric, '__all__', {
-      model: t('未知模型'),
-      client: t('未记录客户端'),
-      apiKey: t('历史未记录 Key'),
-    }),
-    [stats, trendMetric],
-  )
-  const trendData = trendView.rows.map(row => ({ key: row.date, label: row.date, value: row.value }))
-  const trendSelectedRow = trendDate ? trendView.rows.find(row => row.date === trendDate) : null
 
   const todayDone = checkin?.daily?.todayDone ?? 0
   const todayEligible = checkin?.daily?.todayEligible ?? 0
@@ -160,7 +123,7 @@ export function DashboardView() {
     }
   }
 
-  const rankItems: ReportGroup[] =
+  const rankItems: StatsDimension[] =
     rankTab === 'models'
       ? stats?.models || []
       : rankTab === 'providers'
@@ -197,11 +160,6 @@ export function DashboardView() {
       }
       actions={
         <>
-          <TonalIconButton
-            icon='activity'
-            label={t('报表')}
-            onClick={() => store.openSheet({ kind: 'report' })}
-          />
           <TonalIconButton
             icon='calendar'
             label='签到'
@@ -372,29 +330,8 @@ export function DashboardView() {
       <ConnectedButtonGroup
         options={rangeOptions()}
         value={range}
-        onChange={next => { setRange(next); setTrendDate(null) }}
+        onChange={setRange}
       />
-
-      {/* 指标加载/错误态：错误时给可重试入口，不与旧读数混淆 */}
-      {statsError ? (
-        <DashboardCard
-          icon='alert'
-          title={t('读取报表失败')}
-          trailing={<TonalChip tone='danger'>{t('错误')}</TonalChip>}
-        >
-          <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
-            {t('读取报表失败：{error}', { error: statsError })}
-          </div>
-          <button
-            type='button'
-            className='fc-btn is-primary is-sm is-pill'
-            onClick={() => setReloadTick(tick => tick + 1)}
-          >
-            <GlyphIcon name='refresh' size={14} />
-            <span>{t('重试')}</span>
-          </button>
-        </DashboardCard>
-      ) : null}
 
       {/* 4 项核心指标卡片 */}
       <div className='fc-kpi-grid'>
@@ -539,111 +476,6 @@ export function DashboardView() {
           </div>
         </div>
       </div>
-
-      {/* 次级指标：缓存读取 / 活跃天数 / 连续天数 / Top 模型 */}
-      <DashboardCard icon='database' title={t('补充指标')} subtitle={t('缓存表现与活跃度')}>
-        <div className='fc-report-grid-2'>
-          <div className='fc-inner-block' style={{ padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)', fontWeight: 600 }}>{t('缓存读取')}</span>
-            <span className='fc-mono' style={{ fontSize: 15, fontWeight: 700 }}>
-              {overviewStats.cacheRead === null ? '—' : formatCompact(overviewStats.cacheRead)}
-            </span>
-            <span style={{ fontSize: 11, color: 'var(--fc-text-secondary)' }}>
-              {overviewStats.cacheRead === null
-                ? t('历史明细不完整')
-                : t('占输入 Token 的 {rate}', { rate: overviewStats.cacheRate === null ? '—' : `${(overviewStats.cacheRate * 100).toFixed(1)}%` })}
-            </span>
-          </div>
-          <div className='fc-inner-block' style={{ padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)', fontWeight: 600 }}>{t('活跃天数')}</span>
-            <span className='fc-mono' style={{ fontSize: 15, fontWeight: 700 }}>
-              {formatNumber(overviewStats.activeDays)} / {formatNumber(overviewStats.totalDays)}
-            </span>
-            <span style={{ fontSize: 11, color: 'var(--fc-text-secondary)' }}>{t('区间共 {n} 天', { n: overviewStats.totalDays })}</span>
-          </div>
-          <div className='fc-inner-block' style={{ padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)', fontWeight: 600 }}>{t('当前连续天数')}</span>
-            <span className='fc-mono' style={{ fontSize: 15, fontWeight: 700 }}>{formatNumber(overviewStats.streak)}</span>
-            <span style={{ fontSize: 11, color: 'var(--fc-text-secondary)' }}>{t('含今天在内往前数')}</span>
-          </div>
-          <div className='fc-inner-block' style={{ padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)', fontWeight: 600 }}>{t('Top 模型')}</span>
-            <span style={{ fontSize: 13, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {overviewStats.topModel?.model || '—'}
-            </span>
-            <span style={{ fontSize: 11, color: 'var(--fc-text-secondary)' }}>
-              {overviewStats.topModel
-                ? `${formatCompact(overviewStats.topModel.tokens)} · ${formatPercent(overviewStats.topModel.percentage * 100)}`
-                : t('所选范围内还没有模型用量')}
-            </span>
-          </div>
-        </div>
-      </DashboardCard>
-
-      {/* 用量趋势（日级）与完整报表入口 */}
-      <DashboardCard
-        icon='spark'
-        title={t('用量趋势')}
-        subtitle={stats ? `${stats.startDate || '—'} — ${stats.endDate || '—'}` : t('按日统计')}
-        trailing={
-          <button
-            type='button'
-            className='fc-btn is-tonal is-sm is-pill'
-            onClick={() => store.openSheet({ kind: 'report' })}
-          >
-            {t('完整报表 →')}
-          </button>
-        }
-      >
-        <SegmentedControl
-          inCard
-          options={[
-            { id: 'tokens', label: t('Token 用量') },
-            { id: 'requests', label: t('请求数') },
-          ]}
-          value={trendMetric}
-          onChange={next => { setTrendMetric(next); setTrendDate(null) }}
-        />
-        {statsError ? (
-          <div className='fc-inner-block' style={{ textAlign: 'center', padding: '16px 12px', fontSize: 12.5, color: 'var(--fc-danger, #ef4444)' }}>
-            {t('读取报表失败：{error}', { error: statsError })}
-          </div>
-        ) : !stats ? (
-          <div className='fc-inner-block' style={{ textAlign: 'center', padding: '16px 12px', fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-            {statsLoading ? t('正在加载…') : t('暂无趋势数据')}
-          </div>
-        ) : trendView.rows.length > 0 && trendView.hasData ? (
-          <>
-            <div className='fc-inner-block' style={{ padding: '10px 8px 6px' }}>
-              <BarChartSvg
-                data={trendData}
-                selected={trendDate}
-                onSelect={key => setTrendDate(prev => (prev === key ? null : key))}
-                formatValue={value => (trendMetric === 'tokens' ? formatCompact(value) : formatNumber(value))}
-                formatTick={shortDate}
-              />
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: 'var(--fc-text-secondary)', flexWrap: 'wrap' }}>
-              <span>
-                {trendSelectedRow
-                  ? t('{date} · {tokens} Token · {requests} 次请求', {
-                    date: trendSelectedRow.date,
-                    tokens: formatCompact(trendSelectedRow.tokens),
-                    requests: formatNumber(trendSelectedRow.requests),
-                  })
-                  : t('日均 {value}', {
-                    value: trendMetric === 'tokens' ? `${formatCompact(trendView.average)} Token` : formatNumber(trendView.average),
-                  })}
-              </span>
-              <span>{t('合计')} {trendMetric === 'tokens' ? `${formatCompact(trendView.total)} Token` : formatNumber(trendView.total)}</span>
-            </div>
-          </>
-        ) : (
-          <div className='fc-inner-block' style={{ textAlign: 'center', padding: '16px 12px', fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-            {t('暂无趋势数据')}
-          </div>
-        )}
-      </DashboardCard>
 
       {/* 用量排行卡片 */}
       <DashboardCard

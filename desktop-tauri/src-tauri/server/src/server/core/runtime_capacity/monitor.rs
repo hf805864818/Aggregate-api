@@ -2,7 +2,6 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-#[cfg(not(target_os = "ios"))]
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -17,9 +16,14 @@ pub struct Resources {
     pub connection_ceiling: usize,
     /// macOS 内核内存压力等级（1 正常 / 2 警告 / 4 危险），其它平台或读取失败时为 `None`。
     pub os_pressure_level: Option<u8>,
+    /// Windows 系统已提交虚拟内存（仅 Windows 采样，其它平台为 `None`）。
+    pub commit_total_bytes: Option<u64>,
+    /// Windows 系统虚拟内存提交上限（物理内存 + 页面文件，仅 Windows 采样，其它平台为 `None`）。
+    pub commit_limit_bytes: Option<u64>,
+    /// Windows 系统剩余可提交虚拟内存（仅 Windows 采样，其它平台为 `None`）。
+    pub commit_available_bytes: Option<u64>,
 }
 
-#[cfg(not(target_os = "ios"))]
 struct Monitor {
     system: System,
     updated: Instant,
@@ -33,17 +37,12 @@ fn fallback() -> Resources {
         cores: std::thread::available_parallelism().map(usize::from).unwrap_or(1),
         connection_ceiling: connection_ceiling(),
         os_pressure_level: None,
+        commit_total_bytes: None,
+        commit_limit_bytes: None,
+        commit_available_bytes: None,
     }
 }
 
-#[cfg(target_os = "ios")]
-pub fn sample() -> Resources {
-    // iOS：sysinfo 的 Apple 后端会引用 libc::proc_pidinfo（iOS 没有这个符号），
-    // 内存/CPU 采样在这里降级为静态回退值；容量限制仍由 fallback 的常量兜底。
-    fallback()
-}
-
-#[cfg(not(target_os = "ios"))]
 pub fn sample() -> Resources {
     static MONITOR: OnceLock<Mutex<Monitor>> = OnceLock::new();
     static LAST: OnceLock<RwLock<Resources>> = OnceLock::new();
@@ -72,20 +71,32 @@ pub fn sample() -> Resources {
         available_bytes = available_bytes.min(cgroup_available_memory(&cgroup));
         container_bytes = Some(cgroup.rss);
     }
-    let resources = Resources { total_bytes, available_bytes, process_bytes, container_bytes, cpu_percent, cores,
-        connection_ceiling: connection_ceiling(), os_pressure_level: os_pressure_level() };
+    let commit = windows_commit_memory();
+    let resources = Resources {
+        total_bytes,
+        available_bytes,
+        process_bytes,
+        container_bytes,
+        cpu_percent,
+        cores,
+        connection_ceiling: connection_ceiling(),
+        os_pressure_level: os_pressure_level(),
+        commit_total_bytes: commit.map(|(total, _, _)| total),
+        commit_limit_bytes: commit.map(|(_, limit, _)| limit),
+        commit_available_bytes: commit.map(|(_, _, avail)| avail),
+    };
     monitor.resources = if total_bytes == 0 { fallback() } else { resources };
     monitor.updated = Instant::now();
     *last.write().unwrap_or_else(|error| error.into_inner()) = monitor.resources;
     monitor.resources
 }
 
-#[cfg(all(target_os = "macos", not(target_os = "ios")))]
+#[cfg(target_os = "macos")]
 fn platform_available_memory(system: &System, total_bytes: u64) -> u64 {
     macos_available_memory(total_bytes).unwrap_or_else(|| system.available_memory())
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "ios")))]
+#[cfg(not(target_os = "macos"))]
 fn platform_available_memory(system: &System, _total_bytes: u64) -> u64 {
     system.available_memory()
 }
@@ -150,6 +161,27 @@ fn os_pressure_level() -> Option<u8> {
 #[cfg(not(target_os = "macos"))]
 fn os_pressure_level() -> Option<u8> { None }
 
+#[cfg(windows)]
+fn windows_commit_memory() -> Option<(u64, u64, u64)> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `MEMORYSTATUSEX` 为纯标量 Win32 结构体，零初始化并设置 `dwLength` 后传给系统 API。
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    let limit = status.ullTotalPageFile;
+    if limit == 0 {
+        return None;
+    }
+    let avail = status.ullAvailPageFile.min(limit);
+    let total = limit.saturating_sub(avail);
+    Some((total, limit, avail))
+}
+
+#[cfg(not(windows))]
+fn windows_commit_memory() -> Option<(u64, u64, u64)> {
+    None
+}
+
 #[cfg(unix)]
 fn connection_ceiling() -> usize {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
@@ -169,7 +201,7 @@ fn cgroup_available_memory(cgroup: &sysinfo::CGroupLimits) -> u64 {
     cgroup.free_memory.saturating_add(reclaimable).min(cgroup.total_memory.saturating_sub(cgroup.rss))
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_os = "ios")))]
+#[cfg(not(target_os = "linux"))]
 fn cgroup_available_memory(cgroup: &sysinfo::CGroupLimits) -> u64 { cgroup.free_memory }
 
 #[cfg(target_os = "linux")]

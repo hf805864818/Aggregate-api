@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { formatSmsNotice, safeHttpsUrl } from '../../../ui-shared/plugin-captcha-frames'
-import { fetchLoginInteraction, startDynamicLogin, submitLoginInteraction, waitDynamicLogin, type SmsConfig, type SmsInteractionStep } from '../core/api'
+import {
+  fetchLoginInteraction,
+  startDynamicLogin,
+  submitLoginInteraction,
+  waitDynamicLogin,
+  type SmsConfig,
+  type SmsInteractionStep,
+} from '../core/api'
 import { t } from '../core/i18n'
 import { openExternalUrl } from '../core/servers'
-import { judgeSmsLogin, smsCountdownRemaining, smsSendButtonLabel } from '../core/sms-login-flow'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
 import { MobileAlicom4Captcha, MobileAliyunCaptcha, MobileGeetestCaptcha } from './MobileCaptcha'
 
@@ -59,8 +65,6 @@ export function MobileSmsLogin({
   const flowDoneRef = useRef(false)
   const generation = useRef(0)
   const completed = useRef(false)
-  const verified = useRef(false)
-  const ack = useRef<{ accepted?: boolean; accountId?: string } | null>(null)
   const callbacks = useRef({ onFlowChange, onSuccess })
   callbacks.current = { onFlowChange, onSuccess }
 
@@ -104,22 +108,12 @@ export function MobileSmsLogin({
         setFlowDone(true)
         const wait = await waitDynamicLogin(flow, controller.signal)
         if (!alive.current || generation.current !== token) return
-        // 判据统一走 judgeSmsLogin：wait.saved 为真，或验证码已提交且步骤结束，
-        // 都算成功（用户报的「已经加上了但没提示、抽屉也不关」根因就在这里）。
-        const verdict = judgeSmsLogin({
-          wait,
-          interaction: null,
-          submitted: verified.current,
-          ack: ack.current,
-        })
-        if (verdict.kind === 'success') {
-          verified.current = false
-          ack.current = null
+        if (wait.done && wait.saved) {
           finishSuccess()
           return
         }
-        if (verdict.kind === 'error') {
-          setReadError(t(verdict.message))
+        if (wait.error) {
+          setReadError(t(wait.error))
           callbacks.current.onFlowChange('')
         }
         return
@@ -146,8 +140,6 @@ export function MobileSmsLogin({
     generation.current += 1
     signature.current = ''
     flowDoneRef.current = false
-    verified.current = false
-    ack.current = null
     setServerStep(null)
     setFlowDone(false)
     setReadError('')
@@ -184,7 +176,7 @@ export function MobileSmsLogin({
 
   useEffect(() => {
     const deadline = Date.now() + sms.retryAfterSeconds * 1000
-    const update = () => setCountdown(smsCountdownRemaining(deadline))
+    const update = () => setCountdown(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)))
     update()
     const timer = window.setInterval(update, 250)
     return () => window.clearInterval(timer)
@@ -246,27 +238,18 @@ export function MobileSmsLogin({
     setBusy(action)
     setError('')
     try {
-      const result = await submitLoginInteraction({
+      await submitLoginInteraction({
         state: flow,
         interaction: active.id,
         action,
         inputs: action === 'send' ? { phone, countryCode: country } : action === 'verify' ? { code, name: remark } : {},
         captcha: submittedCaptcha,
       })
-      if (action === 'verify') {
-        verified.current = true
-        ack.current = result ?? null
-      }
       if (alive.current && generation.current === submitGen) {
         setCode('')
         setCaptcha(null)
         setCaptchaGeneration(value => value + 1)
       }
-      // 验证码提交成功后的收尾统一交给 refresh()：它会再读一次
-      // fetchLoginInteraction，interaction === null（任务 done/canceled）
-      // 时用 judgeSmsLogin 判成功（wait.saved 或 accepted 回执）。不在
-      // 这里凭 accepted 提前收尾 —— 需要二次人机验证时服务端同样回
-      // accepted:true，但步骤还在，凭它提前收尾会误把「还需验证」当成成功。
     } catch (cause) {
       if (alive.current && generation.current === submitGen) {
         setError(errorText(cause))
@@ -473,7 +456,7 @@ export function MobileSmsLogin({
             disabled={sendDisabled}
             onClick={() => void submit('send')}
           >
-            {smsSendButtonLabel({ busy, countdown, t })}
+            {busy === 'send' ? t('发送中…') : countdown > 0 ? t('{n} 秒后重发', { n: countdown }) : t('获取验证码')}
           </button>
         </div>
         {sms.sent ? (

@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   cancelDynamicLogin,
   createAccountDirect,
   fetchCheckinCenter,
   fetchLoginMethods,
-  fetchProviderSummary,
   runCheckin,
   setAutoCheckin,
   startDynamicLogin,
@@ -13,13 +12,7 @@ import {
   type DynamicLoginField,
   type DynamicLoginMethod,
   type DynamicLoginStart,
-  type ProviderSummary,
 } from '../core/api'
-import {
-  mergeProviderSummaries,
-  resolveSelectedProvider,
-  selectableProviders,
-} from '../core/add-account-providers'
 import { formatRelativeTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { openExternalUrl } from '../core/servers'
@@ -35,19 +28,9 @@ import {
   type CredentialUploadItem,
 } from '../../../ui-shared/plugin-credential-analysis'
 import { AddCustomProviderForm } from './AddCustomProviderForm'
-import { AddAccountSettingsPanel } from './accounts-add-settings'
-import { CcSwitchImportPanel } from './accounts-cc-switch'
-import { proxyErrorText } from './accounts-proxy-form'
-import {
-  buildAddAccountSettingsPayload,
-  initialAddAccountSettingsDraft,
-  type AddAccountSettingsDraft,
-} from '../core/accounts-settings'
-import { initialProxyDraft, readProxyDraft, type ProxyDraft } from '../core/accounts-proxy'
 import { MobileCredentialField, type MobileCredentialSpec } from './MobileCredentialField'
 import { MobileInteractionPanel } from './MobileInteractionPanel'
 import { MobileSmsLogin } from './MobileSmsLogin'
-import { runSmsSuccessActions, smsSuccessActions } from '../core/sms-login-flow'
 import { store, useStore } from '../core/store'
 import {
   BottomSheet,
@@ -244,34 +227,14 @@ export function CheckinSheet({ onClose }: { onClose: () => void }) {
 
 export function AddAccountSheet({
   defaultProvider,
-  initialTab = 'plugin',
   onClose,
 }: {
   defaultProvider?: string
-  initialTab?: 'plugin' | 'preset' | 'custom'
   onClose: () => void
 }) {
   const { session } = useStore()
-  /**
-   * 可选提供商 = 首屏那份摘要 ∪ 打开抽屉时现拉的一份（判据见
-   * `core/add-account-providers.ts`）。
-   *
-   * ── 为什么要两源合并 ──────────────────────────────────────
-   * `session.accounts.providers` 是 App 首屏读的：它可能早于插件加载完成，
-   * 那时刚装的家还没登记、或者 `loginAvailable` 还是 false。只认它的话，
-   * 用户装好插件、插件商店里显示「已启用」，这个下拉里却只有内置那几家
-   * （手机端实测故障）。现拉那一份才知道「插件已经 ready」。
-   */
-  const [liveProviders, setLiveProviders] = useState<ProviderSummary[] | null>(null)
-  const providerSummaries = useMemo(
-    () => mergeProviderSummaries(session?.accounts?.providers, liveProviders),
-    [session?.accounts?.providers, liveProviders],
-  )
-  const providers = useMemo(
-    () => selectableProviders(providerSummaries),
-    [providerSummaries],
-  )
-  const [addTab, setAddTab] = useState<'plugin' | 'preset' | 'custom' | 'import'>(initialTab)
+  const providers = (session?.accounts?.providers || []).filter(p => p.id && p.loginAvailable !== false)
+  const [addTab, setAddTab] = useState<'plugin' | 'preset' | 'custom'>('plugin')
 
   const [selectedProvider, setSelectedProvider] = useState(
     () => defaultProvider || providers[0]?.id || 'codebuddy',
@@ -289,19 +252,8 @@ export function AddAccountSheet({
   const [statusMsg, setStatusMsg] = useState('')
   const [providerPickerOpen, setProviderPickerOpen] = useState(false)
   const [selectFieldOpen, setSelectFieldOpen] = useState('')
-  const [addSettings, setAddSettings] = useState<AddAccountSettingsDraft>(() => initialAddAccountSettingsDraft())
-  const [proxyDraft, setProxyDraft] = useState<ProxyDraft>(() => initialProxyDraft())
-  const [balanceQueryValues, setBalanceQueryValues] = useState<Record<string, string>>({})
   const [noAutoOpen, setNoAutoOpen] = useLoginNoAutoOpen()
   const activeFlowRef = useRef('')
-  /**
-   * 短信登录成功后要做的收尾（toast + 刷新账号列表 + 关抽屉）。
-   *
-   * 用 ref 存最新回调：`MobileSmsLogin` 的 `onSuccess` 只在挂载时捕获一次，
-   * 而 `onClose` 每次父级渲染都可能是新函数；走 ref 才能保证回调永远是
-   * 本轮最新的那个（避免旧闭包里的 `onClose` 无效 / 抽屉关不掉）。
-   */
-  const smsSuccessRef = useRef<() => void>(() => {})
 
   const oauthFlowToken = loginFlow?.state || loginFlow?.flow || ''
   activeFlowRef.current = oauthFlowToken || smsFlow
@@ -320,61 +272,9 @@ export function AddAccountSheet({
     onClose()
   }, [cancelActiveFlow, onClose])
 
-  /**
-   * 短信 / 验证码登录成功后的统一收尾（与桌面端 `afterAdd` 对齐）：
-   *   toast「账号添加成功」→ 强制刷新账号列表 → 关闭添加抽屉。
-   *
-   * 顺序有讲究：先 toast 再关抽屉，`ToastHost` 在 App 根部（抽屉之上），
-   * 关闭不会吃掉提示；刷新走 `store.refresh(true)` 以避免被在途请求吞掉。
-   * 用 ref 包裹并让 `activeFlowRef` 立即清空，防止 `handleClose` 在组件卸载
-   * 时再对已完成的 flow 发一次 cancel（会把刚保存成功的账号回滚成已取消）。
-   */
-  const finishSmsSuccess = useCallback(() => {
-    activeFlowRef.current = ''
-    setLoginFlow(null)
-    setSmsFlow('')
-    // 顺序与桌面端 afterAdd 一致：toast → refresh(true) → 关闭抽屉。
-    // 动作清单在 core/sms-login-flow.ts 里（有单测覆盖），这里只做执行适配。
-    // close 直接走 onClose：flow 已经清空，再走 handleClose 只会多一次空 cancel。
-    runSmsSuccessActions(smsSuccessActions(t), {
-      toast: (text, tone) => store.toast(text, tone),
-      refresh: force => void store.refresh(force),
-      close: onClose,
-    })
-  }, [onClose])
-
-  smsSuccessRef.current = finishSmsSuccess
-
   useEffect(() => () => {
     if (activeFlowRef.current) void cancelDynamicLogin(activeFlowRef.current)
   }, [])
-
-  /**
-   * 打开抽屉就现拉一份提供商摘要。
-   *
-   * 失败静默退回首屏那一份（`liveProviders` 保持 null，合并时被忽略）：
-   * 一次读不到不该把已经能选的列表清空。抽屉是低频操作，一次轻量 GET 值得。
-   */
-  useEffect(() => {
-    const controller = new AbortController()
-    fetchProviderSummary(controller.signal)
-      .then(list => setLiveProviders(list))
-      .catch(() => {
-        /* 读不到就退回 session 那一份 */
-      })
-    return () => controller.abort()
-  }, [])
-
-  /**
-   * 选中值跟随列表落地：列表是异步到的，`defaultProvider` 或首屏第一项都可能
-   * 不在最终列表里（插件刚装好、首屏那份过旧）。这时原样保留会让下面的
-   * `fetchLoginMethods` 打一个不存在的家，登录方式空着 —— 看起来就是
-   * 「这家提供商什么都没有」。回落规则见 `resolveSelectedProvider`。
-   */
-  useEffect(() => {
-    const next = resolveSelectedProvider(providers, selectedProvider)
-    if (next && next !== selectedProvider) setSelectedProvider(next)
-  }, [providers, selectedProvider])
 
   useEffect(() => {
     if (!selectedProvider) return
@@ -425,16 +325,7 @@ export function AddAccountSheet({
     }
   }, [oauthFlowToken, loginFlow?.pollIntervalMs, onClose])
 
-  useEffect(() => {
-    setAddSettings(initialAddAccountSettingsDraft())
-    setProxyDraft(initialProxyDraft())
-    setBalanceQueryValues({})
-  }, [selectedProvider])
-
   const currentMethod = methods[methodIdx]
-  const selectedProviderSummary = providerSummaries.find(item => item.id === selectedProvider)
-  const addUaEditable = selectedProviderSummary?.userAgentOverridable === true
-  const addSupportsUsage = session?.accountFeatures?.[selectedProvider]?.usage !== false
   const methodIndex = currentMethod?.methodIndex ?? currentMethod?.index ?? methodIdx
   const methodKind = currentMethod?.type || currentMethod?.kind || ''
   const rawPrompts: DynamicLoginField[] = currentMethod?.prompts || currentMethod?.fields || currentMethod?.inputs || []
@@ -510,20 +401,6 @@ export function AddAccountSheet({
 
   const handleDirectSubmit = async () => {
     if (busy || methodUnavailableReason) return
-    const parsedProxy = readProxyDraft(proxyDraft)
-    if (!parsedProxy.ok) {
-      store.toast(proxyErrorText(parsedProxy.error), 'danger')
-      return
-    }
-    const builtSettings = buildAddAccountSettingsPayload(addSettings, {
-      uaEditable: addUaEditable,
-      supportsUsage: addSupportsUsage,
-      proxy: parsedProxy.value,
-    })
-    if (builtSettings.error) {
-      store.toast(t(builtSettings.error, { max: 300, min: 30 }), 'danger')
-      return
-    }
     setBusy(true)
     try {
       const payloadInputs: Record<string, string> = {}
@@ -597,7 +474,6 @@ export function AddAccountSheet({
               inputs: itemInputs,
               ...(trimmedPassword ? { bundlePassword: trimmedPassword } : {}),
               ...buildFileFields(item, itemInputs),
-              ...builtSettings.payload,
             })
             if (res?.batch) {
               const imported = (res.added ?? 0) + (res.updated ?? 0)
@@ -643,7 +519,6 @@ export function AddAccountSheet({
         inputs: payloadInputs,
         ...(trimmedPassword ? { bundlePassword: trimmedPassword } : {}),
         ...buildFileFields(singleItem, payloadInputs),
-        ...builtSettings.payload,
       })
       store.toast(t('账号添加成功'), 'success')
       void store.refresh(true)
@@ -666,7 +541,6 @@ export function AddAccountSheet({
             { id: 'plugin', label: t('插件登录') },
             { id: 'preset', label: t('API 模板') },
             { id: 'custom', label: t('自建 API') },
-            { id: 'import', label: t('导入') },
           ]}
           value={addTab}
           onChange={next => {
@@ -677,9 +551,7 @@ export function AddAccountSheet({
         />
       }
     >
-      {addTab === 'import' ? (
-        <CcSwitchImportPanel onDone={handleClose} />
-      ) : addTab !== 'plugin' ? (
+      {addTab !== 'plugin' ? (
         <AddCustomProviderForm mode={addTab} onSuccess={handleClose} />
       ) : (
         <>
@@ -690,11 +562,17 @@ export function AddAccountSheet({
         {(() => {
           const providerList: PickerOption[] =
             providers.length > 0
-              ? providers.map(p => ({
-                  value: p.id,
-                  label: providerDisplayName(p.id, p.label),
-                  subtitle: p.id,
-                }))
+              ? providers.flatMap(p =>
+                  p.id
+                    ? [
+                        {
+                          value: p.id,
+                          label: providerDisplayName(p.id, p.label),
+                          subtitle: p.id,
+                        },
+                      ]
+                    : [],
+                )
               : [
                   { value: 'codebuddy', label: 'CodeBuddy' },
                   { value: 'qoder', label: 'Qoder' },
@@ -789,7 +667,12 @@ export function AddAccountSheet({
                 remark={accountName}
                 disabled={Boolean(methodUnavailableReason)}
                 onFlowChange={setSmsFlow}
-                onSuccess={() => smsSuccessRef.current()}
+                onSuccess={() => {
+                  activeFlowRef.current = ''
+                  store.toast(t('账号添加成功'), 'success')
+                  void store.refresh(true)
+                  onClose()
+                }}
               />
             ) : (
               <>
@@ -965,18 +848,6 @@ export function AddAccountSheet({
           </>
         )}
       </CommonCard>
-
-          <AddAccountSettingsPanel
-            draft={addSettings}
-            onChange={setAddSettings}
-            proxyDraft={proxyDraft}
-            onProxyDraftChange={setProxyDraft}
-            uaEditable={addUaEditable}
-            provider={selectedProvider}
-            supportsUsage={addSupportsUsage}
-            balanceQueryValues={balanceQueryValues}
-            onBalanceQueryValuesChange={setBalanceQueryValues}
-          />
 
           {loginFlow && !isSmsMethod ? (
             <MobileInteractionPanel

@@ -50,6 +50,85 @@ fn chat_stream(model: &str) -> String {
 }
 
 #[test]
+fn local_agent_snapshots_and_validation_use_the_listener_scheme() {
+    crate::test_support::isolated(
+        concat!(module_path!(), "::local_agent_snapshots_and_validation_use_the_listener_scheme"),
+        || {
+            std::env::set_var("AGENT2API_TLS_CERT", "local-cert.pem");
+            std::env::set_var("AGENT2API_TLS_KEY", "local-key.pem");
+            let mut h = Harness::new();
+            h.state.port = 8443;
+            h.state.panel_port = Some(8444);
+            core::agents::with_local_gateway(&h.state, || {
+                let gateway = core::agents::local_gateway_context(h.state.port);
+                assert_eq!(gateway.base_url, "https://127.0.0.1:8443");
+                assert!(core::agents::is_gateway("https://localhost:8443/v1", &gateway.base_url));
+                assert!(!core::agents::is_gateway("http://localhost:8443/v1", &gateway.base_url));
+            });
+            h.state.local_panel = true;
+            core::agents::with_local_gateway(&h.state, || {
+                assert_eq!(core::agents::local_gateway_context(8443).base_url, "http://127.0.0.1:8443");
+            });
+        },
+    );
+}
+
+#[test]
+fn vision_uses_local_gateway_and_configured_key_without_a_listener() {
+    crate::test_support::isolated(
+        concat!(module_path!(), "::vision_uses_local_gateway_and_configured_key_without_a_listener"),
+        || {
+            crate::test_support::runtime().block_on(async {
+                let h = Harness::new();
+                let upstream = Mock::new().await;
+                let provider = "custom-vision";
+                let model = "vision-local";
+                h.provider(provider, "chat_completions", &upstream, json!([{"id":model}]), json!([]));
+                h.key("vision-admin", &[], &[]);
+                h.key("vision-internal", &[provider], &[model]);
+                h.key("vision-restricted", &[provider], &["different-model"]);
+                let configure = |key: &str| {
+                    core::tool_services::save_vision_config(core::tool_services::VisionConfig {
+                        provider: provider.into(),
+                        upstream_model: model.into(),
+                        downstream_model: model.into(),
+                        api_key_id: key.into(),
+                        ..Default::default()
+                    }).unwrap();
+                };
+                let panel = http::panel_router(h.state.clone());
+                let test_path = "/api/tools/vision/config/test";
+                configure("vision-restricted");
+                let (_, result) = request_json(&panel, "POST", test_path, "vision-admin", None).await;
+                assert_eq!(result["data"]["success"], false, "{result}");
+                assert_eq!(upstream.count(), 0);
+
+                configure("vision-internal");
+                upstream.push(Reply::sse(chat_stream(model)));
+                let (_, result) = request_json(&panel, "POST", test_path, "vision-admin", None).await;
+                assert_eq!(result["data"]["reply"], "ok", "{result}");
+
+                core::tool_services::set_enabled("vision", "mcp", true).unwrap();
+                upstream.push(Reply::sse(chat_stream(model)));
+                let call = json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":"image_analyze","arguments":{
+                        "prompt":"read", "images":["data:image/png;base64,AA=="]
+                    }}
+                });
+                let (status, _, bytes) = h.call_headers("/mcp/vision", "vision-admin", call,
+                    &[("host", "unreachable.invalid"), ("x-forwarded-proto", "https")]).await;
+                let result: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status, StatusCode::OK, "{result}");
+                assert_eq!(result["result"]["structuredContent"]["reply"], "ok", "{result}");
+                assert_eq!(upstream.count(), 2);
+                assert_eq!(upstream.last().body["model"], model);
+            });
+        },
+    );
+}
+
+#[test]
 fn routing_aliases_preserve_specialized_endpoints_and_key_scopes() {
     crate::test_support::isolated(
         concat!(module_path!(), "::routing_aliases_preserve_specialized_endpoints_and_key_scopes"),
@@ -82,14 +161,14 @@ fn routing_aliases_preserve_specialized_endpoints_and_key_scopes() {
 
                 let admin = "alias-regression-admin";
                 let scoped = "alias-regression-scoped";
-                h.key(admin, &[], &[], "admin");
-                h.key(scoped, &[provider], &["chat-alias", "chat-pool"], "admin");
-                h.key("alias-only", &[provider], &["chat-alias"], "admin");
-                h.key("group-only", &[provider], &["chat-pool"], "admin");
-                h.key("wrong-provider", &["custom-alias-embed"], &["chat-alias", "chat-pool"], "admin");
-                h.key("image-no-provider", &[provider], &["gpt-image-2"], "admin");
-                h.key("bound-group", &[provider], &[], "admin");
-                h.key("wrong-bound-group", &[provider], &[], "admin");
+                h.key(admin, &[], &[]);
+                h.key(scoped, &[provider], &["chat-alias", "chat-pool"]);
+                h.key("alias-only", &[provider], &["chat-alias"]);
+                h.key("group-only", &[provider], &["chat-pool"]);
+                h.key("wrong-provider", &["custom-alias-embed"], &["chat-alias", "chat-pool"]);
+                h.key("image-no-provider", &[provider], &["gpt-image-2"]);
+                h.key("bound-group", &[provider], &[]);
+                h.key("wrong-bound-group", &[provider], &[]);
                 let mut keys = config::current().raw()["apiKeys"].as_array().unwrap().clone();
                 for key in &mut keys {
                     match key["id"].as_str() {
@@ -197,7 +276,7 @@ pub(super) async fn run(h: &Harness) {
         {"alias":"native-alias","target":"claude-opus-5-5","enabled":true},
         {"alias":"bound-alias","target":"claude-opus-5-5","enabled":true,"reasoning":"medium"}]),
     );
-    h.key("key-anthropic-tests", &["custom-native-anthropic"], &[], "admin");
+    h.key("key-anthropic-tests", &["custom-native-anthropic"], &[]);
     let key = "key-anthropic-tests";
     let request = native_request("native-alias", false);
     config::set_sanitize_fingerprints(true);
@@ -334,7 +413,6 @@ pub(super) async fn run(h: &Harness) {
         "key-restricted-tests",
         &["custom-native-anthropic"],
         &["different-model"],
-        "admin",
     );
     assert_eq!(
         h.call(
@@ -367,7 +445,7 @@ pub(super) async fn run(h: &Harness) {
         {"id":"test-chat","enabled":true},{"id":"fallback-model","enabled":true}]),
         json!([]),
     );
-    h.key("key-chat-tests", &["custom-native-chat"], &[], "admin");
+    h.key("key-chat-tests", &["custom-native-chat"], &[]);
     chat.push(Reply::sse(chat_stream("test-chat")));
     let (status, _, bytes) = h
         .call(
@@ -420,7 +498,7 @@ async fn responses(h: &Harness) {
         json!([{"id":"test-responses","enabled":true}]),
         json!([]),
     );
-    h.key("key-responses-tests", &["custom-native-responses"], &[], "admin");
+    h.key("key-responses-tests", &["custom-native-responses"], &[]);
     let request = json!({"model":"test-responses","stream":false,"input":[{"role":"user","content":"hi"}],
         "previous_response_id":"resp_previous","store":true,"reasoning":{"effort":"high","summary":"auto"},
         "tools":[{"type":"custom","name":"apply_patch","format":{"type":"text"}}],"future":{"keep":true}});
@@ -502,7 +580,6 @@ async fn failover(h: &Harness) {
         "key-failover-tests",
         &["custom-native-fail-first", "custom-native-fail-second"],
         &[],
-        "admin",
     );
     first.push(Reply::failure(
         429,
@@ -629,7 +706,7 @@ pub(super) async fn run_gemini(h: &Harness) {
         json!([]),
     );
     let key = "key-gemini-e2e";
-    h.key(key, &["custom-native-gemini", "custom-chat-bridge"], &[], "admin");
+    h.key(key, &["custom-native-gemini", "custom-chat-bridge"], &[]);
 
     // 1. GET /v1beta/models & GET /v1beta/models/{*spec}（含 models/ 前缀剥离）
     let (status, _, bytes) = h.call_raw("GET", "/v1beta/models", None, &[]).await;

@@ -3,12 +3,10 @@ import {
   clearTaskJobRuns,
   createTaskJob,
   deleteTaskJob,
-  duplicateTaskJob,
   fetchTaskJobRuns,
   fetchTaskJobs,
   fetchTaskPlugins,
   patchTaskJob,
-  previewTaskCron,
   runTaskJobNow,
   stopTaskJob,
   triggerTaskJobAction,
@@ -36,8 +34,6 @@ import {
 } from '../ui/components'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
 import { ScheduledTaskForm } from './ScheduledTaskForm'
-import { MaintenanceView } from './maintenance-page'
-import { TaskPluginPanel } from './task-plugin-panel'
 import {
   defaultValuesForPlugin,
   formatTaskProxyAddress,
@@ -50,8 +46,6 @@ import {
   type TaskJob,
   type TaskJobRun,
   type TaskPlugin,
-  type TaskPluginStoreItem,
-  type TaskPluginUpdate,
   type TaskProxyOption,
 } from '../../../ui-shared/task-plugins-types'
 
@@ -117,32 +111,14 @@ function makeDraftFromJob(job: TaskJob, plugin?: TaskPlugin): MobileJobDraft {
   }
 }
 
-/**
- * Cron 预览的三种结果 —— **「规则不合法」和「没问出来」必须分开**。
- *
- * `POST /api/task-jobs/cron-preview` 的两条路：
- *   · 正常返回 `{ valid: false, error }` —— 表达式本身有问题（用户该改规则）；
- *   · 请求抛异常 —— 网络断了 / 会话过期 / 网关 5xx（用户该看网络或重试）。
- * 旧代码把两者都塞进 `{ valid:false, error }` 一个形状里、用同一行红字画出来，
- * 于是断网时显示的是「定时规则无效」：用户会去反复改一条本来正确的 cron。
- * 所以这里按 `kind` 分开：`invalid` 走红字（规则问题），`failed` 走中性提示 + 重试。
- */
-type CronPreviewState =
-  | { kind: 'ok'; nextRuns: number[] }
-  | { kind: 'invalid'; error: string }
-  | { kind: 'failed'; error: string }
-
 export function ScheduledView() {
   const { server, revision, navTabs } = useStore()
   const [plugins, setPlugins] = useState<TaskPlugin[]>([])
-  const [storeItems, setStoreItems] = useState<TaskPluginStoreItem[]>([])
-  const [updates, setUpdates] = useState<TaskPluginUpdate[]>([])
   const [jobs, setJobs] = useState<TaskJob[]>([])
   const [proxies, setProxies] = useState<TaskProxyOption[]>([])
   const [loading, setLoading] = useState(true)
   const [keyword, setKeyword] = useState('')
   const [busyJobId, setBusyJobId] = useState('')
-  const [pageTab, setPageTab] = useState<'jobs' | 'plugins' | 'maintenance'>('jobs')
 
   // 详情 / 编辑抽屉
   const [draft, setDraft] = useState<MobileJobDraft | null>(null)
@@ -153,11 +129,6 @@ export function ScheduledView() {
   const [runs, setRuns] = useState<TaskJobRun[]>([])
   const [runsLoading, setRunsLoading] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-
-  // Cron 预览（桌面端「定时任务」页那个校验预览的手机版）
-  const [cronPreview, setCronPreview] = useState<CronPreviewState | null>(null)
-  const [cronPreviewing, setCronPreviewing] = useState(false)
-  const [duplicatingId, setDuplicatingId] = useState('')
 
   // 选择器
   const [pickerKind, setPickerKind] = useState<'plugin' | 'cron' | 'timezone' | 'proxy' | null>(null)
@@ -172,8 +143,6 @@ export function ScheduledView() {
       ])
       if (serverIdentity() !== id) return
       setPlugins(pluginsRes.plugins || [])
-      setStoreItems(pluginsRes.store || [])
-      setUpdates(pluginsRes.updates || [])
       setJobs(jobsRes.jobs || [])
       setProxies(jobsRes.proxies || [])
     } catch (err) {
@@ -229,21 +198,19 @@ export function ScheduledView() {
     setActionOutcome(null)
     setConfirmDelete(false)
     setSheetTab('form')
-    setCronPreview(null)
     setDraft(makeDraftFromJob(job, pluginMap.get(job.pluginId)))
     void loadRuns(job.id)
   }
 
   const openCreate = () => {
     if (enabledPlugins.length === 0) {
-      store.toast(t('请先在「插件」页签安装并启用定时任务插件'), 'info')
+      store.toast(t('请先在桌面端或网页端安装并启用定时任务插件'), 'info')
       return
     }
     setActionOutcome(null)
     setConfirmDelete(false)
     setSheetTab('form')
     setRuns([])
-    setCronPreview(null)
     setDraft(makeDraftFromPlugin(enabledPlugins[0]))
   }
 
@@ -367,67 +334,6 @@ export function ScheduledView() {
     }
   }
 
-  /**
-   * 预览定时规则（`POST /api/task-jobs/cron-preview`）。
-   *
-   * 与 `validate-cron` 的差别就在失败形态：这条恒回 200 并带
-   * `{valid:false, error}`，所以非法表达式走的是正常渲染路径，不需要 catch。
-   * 真正会抛的只有网络 / 鉴权问题，那时把 message 原样当原因显示。
-   *
-   * 条数上限在服务端：`api::task_jobs::cron_preview` 固定
-   * `preview_next_runs(expr, tz, 3)`，因此 `nextRuns` 最多 3 条 ——
-   * 界面按返回长度渲染，标题里的数字也用它，不写死 5。
-   */
-  const handlePreviewCron = async () => {
-    if (!draft || cronPreviewing) return
-    const expression = draft.cronExpression.trim()
-    if (!expression) {
-      setCronPreview({ kind: 'invalid', error: t('请先填写定时规则') })
-      return
-    }
-    setCronPreviewing(true)
-    try {
-      const res = await previewTaskCron(expression, draft.timezone)
-      // 服务端说「不合法」= 规则问题（`invalid`）；抛出来的才是「没问出来」（`failed`）。
-      setCronPreview(
-        res.valid
-          ? { kind: 'ok', nextRuns: res.nextRuns || [] }
-          : { kind: 'invalid', error: res.error || t('定时规则无效') },
-      )
-    } catch (err) {
-      setCronPreview({
-        kind: 'failed',
-        error: err instanceof Error ? err.message : t('预览失败'),
-      })
-    } finally {
-      setCronPreviewing(false)
-    }
-  }
-
-  /**
-   * 复制任务（`POST /api/task-jobs/{id}/duplicate`）。
-   * 服务端返回新建出来的那一条，这里刷新列表并直接打开它 ——
-   * 「复制完落到新任务上」比「复制完还停在旧列表」少一步。
-   */
-  const handleDuplicate = async (job: TaskJob) => {
-    if (duplicatingId) return
-    setDuplicatingId(job.id)
-    try {
-      const res = await duplicateTaskJob(job.id)
-      await loadData()
-      if (res.job) {
-        openJob(res.job)
-        store.toast(t('已复制为「{name}」', { name: res.job.name }), 'success')
-      } else {
-        store.toast(t('已复制定时任务'), 'success')
-      }
-    } catch (err) {
-      store.toast(err instanceof Error ? err.message : t('复制失败'), 'danger')
-    } finally {
-      setDuplicatingId('')
-    }
-  }
-
   const handleToggleNotify = async (plugin: TaskPlugin, allowed: boolean) => {
     try {
       await updateTaskPluginNotifyPermission(plugin.id, allowed)
@@ -481,51 +387,24 @@ export function ScheduledView() {
     return items
   }, [proxies, draft?.proxyId])
 
-  if (pageTab === 'maintenance') {
-    return <MaintenanceView onBack={() => setPageTab('jobs')} />
-  }
-
   return (
     <CommonScaffold
       title={t('定时任务')}
       badge={<TonalChip tone='primary'>{jobs.length}</TonalChip>}
       onBack={isSubPage ? () => store.returnFromSubPage() : undefined}
       actions={
-        pageTab === 'jobs' ? (
-          <>
-            <TonalIconButton icon='refresh' title={t('刷新')} onClick={() => void loadData()} />
-            <TonalIconButton icon='plus' primary label={t('新建')} onClick={openCreate} />
-          </>
-        ) : (
-          <TonalIconButton icon='refresh' title={t('刷新')} onClick={() => void loadData()} />
-        )
-      }
-      stickyHeader={
         <>
-          <SegmentedControl
-            value={pageTab}
-            onChange={setPageTab}
-            options={[
-              { id: 'jobs', label: t('任务') },
-              { id: 'plugins', label: t('插件') },
-              { id: 'maintenance', label: t('自动维护') },
-            ]}
-          />
-          {pageTab === 'jobs' && jobs.length > 3 ? (
-            <SearchField value={keyword} onChange={setKeyword} placeholder={t('搜索任务名称或插件…')} />
-          ) : null}
+          <TonalIconButton icon='refresh' title={t('刷新')} onClick={() => void loadData()} />
+          <TonalIconButton icon='plus' primary label={t('新建')} onClick={openCreate} />
         </>
       }
+      stickyHeader={
+        jobs.length > 3 ? (
+          <SearchField value={keyword} onChange={setKeyword} placeholder={t('搜索任务名称或插件…')} />
+        ) : undefined
+      }
     >
-      {pageTab === 'plugins' ? (
-        <TaskPluginPanel
-          plugins={plugins}
-          storeItems={storeItems}
-          updates={updates}
-          jobs={jobs}
-          onReload={loadData}
-        />
-      ) : loading ? (
+      {loading ? (
         <CommonCard>
           <div style={{ textAlign: 'center', padding: '18px 0', fontSize: 13, color: 'var(--fc-text-secondary)' }}>
             {t('正在加载定时任务…')}
@@ -539,7 +418,7 @@ export function ScheduledView() {
             jobs.length === 0
               ? (enabledPlugins.length > 0
                 ? t('已安装 {count} 个定时任务插件，点击右上角「新建」即可开始。', { count: enabledPlugins.length })
-                : t('先在「插件」页签安装或编写脚本插件，再回到这里创建与操作。'))
+                : t('先在桌面端或网页端的「定时任务 → 任务插件」安装或创建脚本插件，再回到这里创建与操作。'))
               : t('尝试换一个关键词搜索。')
           }
           action={
@@ -626,30 +505,17 @@ export function ScheduledView() {
                       </span>
                     ) : null}
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <button
-                      type='button'
-                      className='fc-btn is-sm is-pill'
-                      disabled={busy || duplicatingId === job.id}
-                      onClick={e => {
-                        e.stopPropagation()
-                        void handleDuplicate(job)
-                      }}
-                    >
-                      {duplicatingId === job.id ? t('复制中…') : t('复制')}
-                    </button>
-                    <button
-                      type='button'
-                      className={`fc-btn is-sm is-pill ${running ? 'is-danger' : 'is-primary'}`}
-                      disabled={busy || (!running && !pluginAvailable)}
-                      onClick={e => {
-                        e.stopPropagation()
-                        void handleRunOrStop(job)
-                      }}
-                    >
-                      {running ? t('停止') : t('立即运行')}
-                    </button>
-                  </div>
+                  <button
+                    type='button'
+                    className={`fc-btn is-sm is-pill ${running ? 'is-danger' : 'is-primary'}`}
+                    disabled={busy || (!running && !pluginAvailable)}
+                    onClick={e => {
+                      e.stopPropagation()
+                      void handleRunOrStop(job)
+                    }}
+                  >
+                    {running ? t('停止') : t('立即运行')}
+                  </button>
                 </div>
               </RecordCard>
             )
@@ -773,102 +639,23 @@ export function ScheduledView() {
                   />
                 </div>
                 <div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
                     <span style={{ fontSize: 12.5, fontWeight: 600 }}>{t('定时规则（Cron）')}</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <button
-                        type='button'
-                        className='fc-btn is-sm'
-                        disabled={cronPreviewing}
-                        onClick={() => void handlePreviewCron()}
-                      >
-                        {cronPreviewing ? t('预览中…') : t('预览')}
-                      </button>
-                      <button
-                        type='button'
-                        className='fc-btn is-sm'
-                        onClick={() => setPickerKind('cron')}
-                      >
-                        {t('快捷预设')}
-                      </button>
-                    </div>
+                    <button
+                      type='button'
+                      className='fc-btn is-sm'
+                      onClick={() => setPickerKind('cron')}
+                    >
+                      {t('快捷预设')}
+                    </button>
                   </div>
                   <input
                     className='fc-input'
                     style={{ fontFamily: 'monospace' }}
                     value={draft.cronExpression}
                     placeholder='0 9 * * *'
-                    onChange={e => {
-                      const next = e.target.value
-                      setCronPreview(null)
-                      setDraft(prev => prev ? { ...prev, cronExpression: next } : prev)
-                    }}
+                    onChange={e => setDraft(prev => prev ? { ...prev, cronExpression: e.target.value } : prev)}
                   />
-                  {cronPreview ? (
-                    cronPreview.kind === 'ok' ? (
-                      <div
-                        className='fc-inner-block'
-                        style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}
-                      >
-                        {cronPreview.nextRuns.length === 0 ? (
-                          // 服务端只算固定条数的下一次执行。一条都算不出来时，画面原来是
-                          // 「接下来 0 次运行」下面一片空白 —— 读起来像预览没跑成。这里
-                          // 直接说清结论：这条规则在可预见范围内不会再触发。
-                          <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-                            {t('这条规则在可预见范围内不再触发')}
-                          </span>
-                        ) : (
-                          <>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text)' }}>
-                              {t('接下来 {count} 次运行', { count: cronPreview.nextRuns.length })}
-                            </span>
-                            {cronPreview.nextRuns.map(run => (
-                              <span
-                                key={run}
-                                style={{
-                                  fontSize: 12,
-                                  color: 'var(--fc-text-secondary)',
-                                  fontFamily: 'monospace',
-                                }}
-                              >
-                                {formatTimeShort(run)}
-                              </span>
-                            ))}
-                          </>
-                        )}
-                      </div>
-                    ) : cronPreview.kind === 'invalid' ? (
-                      // 规则问题：红字，用户要做的是改表达式。
-                      <div style={{ marginTop: 8, fontSize: 12, color: 'var(--fc-danger)' }}>
-                        {cronPreview.error || t('定时规则无效')}
-                      </div>
-                    ) : (
-                      // 没问出来（断网 / 会话过期 / 网关 5xx）：中性提示 + 重试。
-                      // 不能说「定时规则无效」—— 那条规则可能完全正确。
-                      <div
-                        className='fc-inner-block'
-                        style={{
-                          marginTop: 8,
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                        }}
-                      >
-                        <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-                          {t('预览请求没有成功：{reason}', { reason: cronPreview.error })}
-                        </span>
-                        <button
-                          type='button'
-                          className='fc-btn is-sm'
-                          disabled={cronPreviewing}
-                          onClick={() => void handlePreviewCron()}
-                        >
-                          {t('重试')}
-                        </button>
-                      </div>
-                    )
-                  ) : null}
                 </div>
                 <div>
                   <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>{t('时区')}</div>
@@ -1055,10 +842,6 @@ export function ScheduledView() {
           const found = plugins.find(item => item.id === next)
           if (found) {
             setActionOutcome(null)
-            // 换插件会把 `cronExpression` 换成该插件的 `defaultCron`，旧预览算的是
-            // 上一个插件的规则 —— 不清就是一行**属于别的插件**的执行时间挂在下面。
-            // 与「改表达式」「换时区」同一条判断。
-            setCronPreview(null)
             setDraft(makeDraftFromPlugin(found))
           }
           setPickerKind(null)
@@ -1071,7 +854,6 @@ export function ScheduledView() {
         value={draft?.cronExpression || ''}
         options={TASK_CRON_PRESETS.map(p => ({ value: p.cron, label: t(p.label), subtitle: p.cron }))}
         onSelect={next => {
-          setCronPreview(null)
           setDraft(prev => prev ? { ...prev, cronExpression: next } : prev)
           setPickerKind(null)
         }}
@@ -1083,8 +865,6 @@ export function ScheduledView() {
         value={draft?.timezone || 'Asia/Shanghai'}
         options={TASK_TIMEZONES.map(tz => ({ value: tz, label: tz }))}
         onSelect={next => {
-          // 预览算的是「该时区下的下一次执行」，换时区旧结果立刻作废
-          setCronPreview(null)
           setDraft(prev => prev ? { ...prev, timezone: next } : prev)
           setPickerKind(null)
         }}

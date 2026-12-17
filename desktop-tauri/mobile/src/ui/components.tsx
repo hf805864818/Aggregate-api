@@ -4,12 +4,6 @@ import { t } from '../core/i18n'
 import { store, useStore, type TabId } from '../core/store'
 import { GlyphIcon, type IconName } from './icons'
 
-/**
- * 锁定态的禁用观感：与 `.fc-btn:disabled` 同一套观感（0.48 透明度），但控件
- * 仍是可点的 —— 点了走调用方给的引导（去登录），而不是什么都不发生。
- */
-const LOCKED_SWITCH_STYLE: CSSProperties = { opacity: 0.48, cursor: 'not-allowed' }
-
 /* ─── CommonScaffold & Top App Bar ───────────────────────── */
 
 export function CommonScaffold({
@@ -417,20 +411,10 @@ export function SearchField({
 export function CommonSwitch({
   checked,
   disabled = false,
-  locked = false,
   onChange,
 }: {
   checked: boolean
   disabled?: boolean
-  /**
-   * 锁定态：**仍然可点**，但画成禁用观感（与 `.fc-btn:disabled` 同为 0.48 透明度）。
-   *
-   * 用在「开关背后的写动作要管理员凭据」的地方（插件源启停）：灰掉的是「你现在
-   * 按不动」，不是「这个开关不存在」。点它不执行动作，而是走调用方给的引导
-   * （去登录）—— 与商店里那批写按钮同一套路。`disabled` 才是真的禁用
-   * （动作进行中 / 条件不成立）。
-   */
-  locked?: boolean
   onChange: (next: boolean) => void
 }) {
   return (
@@ -438,10 +422,8 @@ export function CommonSwitch({
       type='button'
       role='switch'
       aria-checked={checked}
-      aria-disabled={locked ? true : undefined}
       disabled={disabled}
       className={`fc-switch ${checked ? 'is-checked' : ''}`}
-      style={locked ? LOCKED_SWITCH_STYLE : undefined}
       onClick={e => {
         e.stopPropagation()
         if (!disabled) onChange(!checked)
