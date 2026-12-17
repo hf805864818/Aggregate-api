@@ -22,7 +22,6 @@
 // ── 编译开关 ──────────────────────────────────────────────────────
 // 整个模块只在 `target_os = "ios"` 编译（其它平台 host_qjs::start 不存在，lifecycle 的
 // `embedded_engine` 分支编译期就被 cfg 掉）。`rquickjs` 在非 iOS 也已在 Cargo.toml 里。
-#[cfg(target_os = "ios")]
 mod imp {
     use std::sync::Arc;
     use super::super::super::Host;
@@ -38,9 +37,8 @@ mod imp {
 ///
 /// 当前状态（v1，**未完成**）：函数体为桩，返回明确的「尚未完成」错误，不伪造成功。
 /// iOS 上该错误会出现在脚本插件启动的 `hostError` 里；真机验证结论见
-/// `reports/fix-bun-ios.md`。只有 `target_os = "ios"` 会编译到本函数，
-/// 非 iOS 目标走 `lifecycle.rs` 的 `options.embedded_engine`（默认 false）分支。
-#[cfg(target_os = "ios")]
+/// `reports/fix-bun-ios.md`。函数在所有目标上可编译（非 iOS 上 `options.embedded_engine`
+/// 恒为 false，`lifecycle::start` 不会走到这里）；真机执行路径只在 `target_os = "ios"`。
 pub async fn start(host: &std::sync::Arc<super::super::Host>) -> Result<Vec<agent2api_provider_protocol::ProviderInfo>, String> {
     imp::start(host).await
 }

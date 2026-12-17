@@ -189,7 +189,7 @@ impl Host {
         let run = Arc::new(ProcessRun::new(generation, child));
         run.protect(guard);
         *self.inner.lock().await = Some(Inner {
-            stdin: Arc::new(Mutex::new(stdin)), run: run.clone(),
+            stdin: Some(Arc::new(Mutex::new(stdin))), run: run.clone(), inbox: None, inbox_tx: None,
         });
         {
             let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());

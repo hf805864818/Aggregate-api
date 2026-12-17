@@ -706,10 +706,10 @@ impl Host {
             params: Some(params),
             ..Default::default()
         };
-        let written = if embedded {
-            self.send_embedded_frame(frame).await.map_err(|e| e.to_string())
+        let written: Result<(), String> = if embedded {
+            self.send_embedded_frame(frame).await
         } else {
-            self.write_for_run(frame, run).await
+            self.write_for_run(frame, run).await.map_err(|e| e.to_string())
         };
         if let Err(e) = written {
             if let Ok(mut map) = self.pending.lock() {
