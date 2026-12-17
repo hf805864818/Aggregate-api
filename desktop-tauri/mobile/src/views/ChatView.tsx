@@ -4,6 +4,7 @@ import {
   deleteAssistantSession,
   editAssistantImages,
   fetchAssistantConfig,
+  fetchCustomProviders,
   fetchKeys,
   fetchManageModels,
   forkAssistantSession,
@@ -20,11 +21,17 @@ import {
   type AssistantSessionSummary,
   type AssistantTextFile,
   type ChatMessage,
+  type CustomProviderSummary,
   type GatewayKey,
   type ManageModel,
   type ToolCallRecord,
   type ToolOutcome,
 } from '../core/api'
+import {
+  buildChatModelChoices,
+  filterChatModelChoices,
+  isChatModelSelected,
+} from '../core/chat-model-picker'
 import {
   MAX_IMAGES,
   MAX_IMAGE_BYTES,
@@ -53,7 +60,7 @@ import {
   type MobileToolContext,
 } from '../core/assistant-tools'
 import { prepareImage } from '../core/assistant-media'
-import { copyText, formatRelativeTime, providerDisplayName } from '../core/format'
+import { copyText, formatRelativeTime, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
 import { serverIdentity } from '../core/servers'
 import { store, useStore } from '../core/store'
@@ -65,6 +72,7 @@ import {
   ListItem,
   RecordCard,
   SearchField,
+  SectionHeader,
   TonalChip,
   TonalIconButton,
 } from '../ui/components'
@@ -105,6 +113,10 @@ export function ChatView() {
   const { server, session, revision, navTabs } = useStore()
 
   const [models, setModels] = useState<ManageModel[]>([])
+  // 自定义提供商（`custom-` 前缀）：它们的模型不在 `/api/models/manage` 里，
+  // 要另从 `/api/custom-providers` 取（与「模型管理」页 ModelsView 同一口径），
+  // 否则「选择对话模型」抽屉会漏掉整批自定义提供商的模型。
+  const [customProviders, setCustomProviders] = useState<CustomProviderSummary[]>([])
   const [keys, setKeys] = useState<GatewayKey[]>([])
   const [config, setConfig] = useState<AssistantConfig | null>(null)
   const [selectedModel, setSelectedModel] = useState<string>('')
@@ -143,21 +155,31 @@ export function ChatView() {
       fetchManageModels(controller.signal).catch(() => null),
       fetchKeys(controller.signal).catch(() => null),
       fetchAssistantConfig(controller.signal).catch(() => null),
-    ]).then(([mView, kView, aCfg]) => {
+      fetchCustomProviders(controller.signal).catch(() => null),
+    ]).then(([mView, kView, aCfg, cView]) => {
       if (serverIdentity() !== id) return
       const mList = (mView?.models || []).filter(m => m.enabled !== false)
       const kList = (kView?.keys || []).filter(k => k.enabled !== false)
+      // 自定义提供商（`custom-` 前缀）不在 `/api/models/manage` 里 —— 与「模型管理」页
+      // ModelsView 同样另取 `/api/custom-providers` 并补齐动态展示名，否则抽屉会漏掉
+      // 整批自定义提供商的模型（比如用户另外接的一家中转）。
+      const cList = (Array.isArray(cView?.providers) ? cView.providers : [])
+        .filter(cp => Boolean(cp?.id))
+      syncProviderLabels(cList.map(cp => ({ provider: cp.id, providerLabel: cp.name || cp.id })))
       setModels(mList)
+      setCustomProviders(cList)
       setKeys(kList)
       const cfg = aCfg && typeof aCfg === 'object' ? aCfg : null
       setConfig(cfg)
 
+      // 默认模型：优先配置 / 会话已选中的；否则取全部提供商（内置 + 自定义）里
+      // 第一条可对话模型 —— 只取内置清单会在第一家有模型但已禁用时落到空串。
+      const chatChoices = buildChatModelChoices(mList, cList)
       const defaultModel =
         cfg?.model ||
         session?.defaultModel ||
         session?.lastRequestModel ||
-        mList[0]?.id ||
-        mList[0]?.name ||
+        chatChoices[0]?.id ||
         ''
       if (defaultModel) setSelectedModel(defaultModel)
 
@@ -182,13 +204,33 @@ export function ChatView() {
     [messages, selectedModel, streamingId, liveTools],
   )
 
-  const filteredModels = models.filter(m => {
-    const q = modelSearch.trim().toLowerCase()
-    if (!q) return true
-    const id = (m.id || m.name || '').toLowerCase()
-    const prov = providerDisplayName(m.provider, m.providerLabel).toLowerCase()
-    return id.includes(q) || prov.includes(q)
-  })
+  // 对话模型候选：内置/插件（/api/models/manage）+ 自定义提供商（/api/custom-providers）
+  // 合并去重，排除非对话模型（生图 / 向量 / 重排 / 决策）；按提供商分组展示见抽屉。
+  const modelChoices = useMemo(
+    () => buildChatModelChoices(models, customProviders),
+    [models, customProviders],
+  )
+  const filteredModels = useMemo(
+    () => filterChatModelChoices(modelChoices, modelSearch, providerDisplayName),
+    [modelChoices, modelSearch],
+  )
+  // 抽屉按提供商分组：组序 = 首次出现顺序（后端默认启用的在前），组内保持目录原序，
+  // 不截断（旧的 slice(0, 80) 会把后面的提供商整批吃掉）。
+  const modelGroups = useMemo(() => {
+    const groups: Array<{ key: string; label: string; items: typeof filteredModels }> = []
+    const byKey = new Map<string, (typeof groups)[number]>()
+    for (const choice of filteredModels) {
+      const key = choice.provider || ''
+      let group = byKey.get(key)
+      if (!group) {
+        group = { key, label: providerDisplayName(choice.provider, choice.providerLabel), items: [] }
+        byKey.set(key, group)
+        groups.push(group)
+      }
+      group.items.push(choice)
+    }
+    return groups
+  }, [filteredModels])
 
   const filteredHistory = useMemo(
     () => filterSessions(historyList, historySearch),
@@ -1529,26 +1571,31 @@ export function ChatView() {
         {filteredModels.length === 0 ? (
           <EmptyBlock icon='cube' title={t('没有找到可用模型')} />
         ) : (
-          <ListGroup>
-            {filteredModels.slice(0, 80).map((m, idx) => {
-              const id = m.id || m.name || `m-${idx}`
-              const active = id === selectedModel
-              return (
-                <ListItem
-                  key={`${m.provider}-${id}`}
-                  leading={<ProviderAvatar provider={m.provider} label={m.providerLabel} size={34} />}
-                  title={id}
-                  subtitle={providerDisplayName(m.provider, m.providerLabel)}
-                  trailing={active ? <TonalChip tone='primary'>{t('当前')}</TonalChip> : null}
-                  onClick={() => {
-                    setSelectedModel(id)
-                    void applyConfig({ model: id })
-                    setPickerSheet(null)
-                  }}
-                />
-              )
-            })}
-          </ListGroup>
+          modelGroups.map(group => (
+            <div key={`group-${group.key}`}>
+              <SectionHeader title={`${group.label} · ${t('{n} 个模型', { n: group.items.length })}`} />
+              <ListGroup>
+                {group.items.map((m, idx) => {
+                  const id = m.id || `m-${idx}`
+                  const active = isChatModelSelected(m, selectedModel)
+                  return (
+                    <ListItem
+                      key={`${m.provider}-${id}`}
+                      leading={<ProviderAvatar provider={m.provider} label={m.providerLabel || group.label} size={34} />}
+                      title={id}
+                      subtitle={group.label}
+                      trailing={active ? <TonalChip tone='primary'>{t('当前')}</TonalChip> : null}
+                      onClick={() => {
+                        setSelectedModel(id)
+                        void applyConfig({ model: id })
+                        setPickerSheet(null)
+                      }}
+                    />
+                  )
+                })}
+              </ListGroup>
+            </div>
+          ))
         )}
       </BottomSheet>
 
