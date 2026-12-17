@@ -149,6 +149,7 @@ pub mod http;
 pub mod logging;
 pub mod logs_store;
 mod listener;
+mod tls;
 mod shutdown;
 pub use core::runtime_capacity::{active_work_counts, ActiveWorkCounts};
 pub use shutdown::ServerHandle;
@@ -276,6 +277,15 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// 当前进程直接提供的协议。桌面壳始终使用 HTTP，外部反代不影响本机配置。
+    pub fn local_scheme(&self) -> &'static str {
+        if !self.local_panel && std::env::var_os("AGENT2API_TLS_CERT").is_some_and(|path| !path.is_empty()) {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     /// 构造服务状态，并完成启动期的准备工作。
     ///
     /// 顺序很重要（对照 server.mjs 336-353 行）：
@@ -321,13 +331,6 @@ impl ServerState {
         // 最前面 —— 后面每一步都可能耗时（开库、迁移、模型清单预热），
         // 那些时间同样是「这个进程已经跑了多久」的一部分。
         crate::server::core::system_info::record_start();
-        // A2A-PLATFORM S-14：本机能力令牌（iOS 内嵌形态）。
-        //
-        // 放在最前面，是因为它的值要在 `agent2api_start()` 返回前就绪 ——
-        // 宿主要拿它去注入 WebView，而第一条管理请求就是需要它的那条。
-        // 桌面 / headless / Android 不设 `AGENT2API_LOCAL_CAPABILITY_REQUIRED`，
-        // 这里等同于一次空调用，不生成任何东西。
-        crate::server::http::ensure_local_capability();
         // 网页登录的端口不在网关里设了：各家的实现（含授权地址拼接与回调监听）
         // 都在插件里，插件自己 bind 空闲端口，或从握手的 `HostEnv.loopback_port`
         // 读端口。
@@ -378,23 +381,6 @@ impl ServerState {
                         ));
                     }
                 }
-                // A2A-PLATFORM S-13：默认**拒绝带病启动**。
-                //
-                // 原行为是 `db = None` 继续跑。三轮审计指出它的真实后果：
-                // 迁移失败后 `config.json` 已改名 `.migrated`（配置回落为空），
-                // 而 `panelAdmin` 在库里 → `admin_registered()` 变 false →
-                // 面板回到「未注册」状态，任何能访问端口的人都能抢注管理员。
-                // 所以这里默认 fail-closed；确实需要带病排查时显式打开开关。
-                if std::env::var("AGENT2API_ALLOW_DEGRADED_DB").ok().as_deref() != Some("1") {
-                    return Err(format!(
-                        "数据库打开失败（{error}）。为避免「配置为空 + 面板显示未注册」被抢注，\
-                         默认拒绝启动；确认要带病运行时请设置 AGENT2API_ALLOW_DEGRADED_DB=1。"
-                    ));
-                }
-                logging::console_line(
-                    "[Storage]",
-                    "⚠️ AGENT2API_ALLOW_DEGRADED_DB=1：数据库不可用，本次带病启动（面板注册状态可能失真）",
-                );
                 None
             }
         };
@@ -403,37 +389,6 @@ impl ServerState {
         // 于是库里还没配置时（迁移尚未跑、或全新安装）读到的是与改造前一致的
         // 结果 —— 老用户升级后第一次启动拿到的就是他真正的旧配置，
         // 下面日志裁剪天数与旧文件候选目录才不会用错值。
-        // A2A：把库交给 `access`——面板会话、管理员注册状态、ALTCHA 密钥都住在那里。
-        //
-        // 之前这条只有桌面壳（`backend.rs`）与 headless（`bin/agent2api-server.rs`）
-        // 各调一次，**内嵌形态（iOS / Android staticlib）从来没调过**，于是
-        // `access::db()` 恒为 `None`：`kv_get` 读不到 `panelAltchaSecret`，ALTCHA
-        // 每次调用都重新随机生成密钥 → 签发用 S1、校验用 S2 → 手机上的
-        // 「首次创建管理员账号」恒报「机器人校验无效，请刷新页面重试」；
-        // 即便验证码放行，`setup_admin` 也会因为拿不到库而返回 500。
-        // 放在这里而不是各入口，是因为 `bootstrap` 是三种形态共同的那一段；
-        // `attach_db` 内部是 `OnceLock::set(...).ok()`，桌面/headless 的第二次调用自动空操作。
-        crate::server::access::attach_db(db.clone());
-        // ── 面板会话 / 管理员状态：**从库载回**（四种形态共享的一段）─────────
-        //
-        // 这三行原先只有 headless 入口（`bin/agent2api-server.rs`）调，桌面壳靠
-        // `panel_session::ensure_local_access()` 自愈自己那一条本机会话，而**内嵌
-        // 形态（iOS / Android staticlib）两边都没有**：进程一重启（= App 每次冷启动）
-        // 内存里的会话表就是空的 —— `session_valid` 全假、refresh 续期必失败、
-        // 管理面整片 401，手机每次冷启动都得重新登录。
-        // 放进 `bootstrap` 是因为它正是四种形态（桌面 / headless / iOS / Android）
-        // 共同走的那一段；载回一次，四种形态拿到的就是同一份「库里的会话」。
-        //   · 必须在 `attach_db` **之后**：这三个函数只通过 `access::db()` 读 kv，
-        //     没有句柄时只会空返回（全新安装第一次启动走的就是空返回那一支）；
-        //   · 必须在 `config::init` **之前**：它们不读配置快照，而载回越早，后面
-        //     任何一块初始化碰到管理面时看到的会话越完整。
-        // 重复调用是安全的（桌面 / headless 入口后续还会各调一次，见
-        // `bin/agent2api-server.rs`）：`load_*` 是「以库为准的整表替换」而不是追加，
-        // `sync_env_admin_to_store` 的写入是 `INSERT … ON CONFLICT DO NOTHING`
-        // —— 都不产生第二条记录（`access::seed_admin` 的注释与单测钉这一条）。
-        crate::server::access::load_refresh_tokens();
-        crate::server::access::load_access_tokens();
-        crate::server::access::sync_env_admin_to_store();
         let snapshot = config::init(db.clone());
         core::task_state::install(db.clone());
         core::upstream_versions::install(db.clone());

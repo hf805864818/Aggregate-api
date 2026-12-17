@@ -557,6 +557,7 @@ pub fn is_reserved(key: &str) -> bool {
 /// 近 24 小时趋势新增「输出速度（tok/s）」折线，重建 `idx_requests_summary` 覆盖
 /// `is_stream` / `decode_tokens` / `decode_ms` / `decode_status` / `duration_ms` /
 /// `first_response_ms`，保持纯索引扫描、避免在共享连接锁内逐行回表。
+
 /// 语句放在 `schema_summary_speed_index.sql`，`include_str!` 进来整段执行（幂等）。
 /// ── 版本 55：请求日志与报表清理分离标记（上游 v3.6.9 的「版本 49」按序延后）──
 /// `requests` 增加 `log_cleared` 与 `stats_cleared` 两列（默认 0）。
@@ -564,7 +565,12 @@ pub fn is_reserved(key: &str) -> bool {
 /// `request_daily` 增加 `client_ip_stats` 列（默认 `'[]'`）。
 /// ── 版本 57：`request_daily` 补齐 `client_ip_stats` 并升级 `idx_requests_summary`
 /// 覆盖索引（上游 v3.6.9 的「版本 51」，语句见 `schema_v57_report_perf.sql`）──
-pub const SCHEMA_VERSION: i64 = 57;
+/// ── 版本 58：请求日志索引纳入 `log_cleared`（上游 v3.6.10 的「版本 52」，按序延后）──
+/// 把 `log_cleared` 作为尾列补入 13 个请求日志索引（语句见 `schema_v58_log_cleared_indexes.sql`，
+/// 与上游 `schema_v52_log_cleared_indexes.sql` 逐字一致），请求日志的总数、分页、分项计数与
+/// 筛选 GROUP BY 恢复纯覆盖索引扫描，不带 `log_cleared` 的查询保持兼容。
+pub const SCHEMA_VERSION: i64 = 58;
+
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1419,6 +1425,7 @@ fn apply_version(
         44 => v44_upgrade_request_speed_status(conn),
         45 => v45_upgrade_local_direct_device_cols(conn),
         46 => v46_upgrade_request_ids(conn),
+
         47 => conn.execute_batch(V47_SCHEMA),
         // v48：plugin_store_installs 插件商店安装记录（回滚点，见 V48_SCHEMA）。
         // 新表用 CREATE IF NOT EXISTS，幂等。
@@ -1459,6 +1466,9 @@ fn apply_version(
         // v57：补齐 client_ip_stats 并升级 idx_requests_summary 覆盖索引（上游 v3.6.9 的
         // 「版本 51」，语句见 schema_v57_report_perf.sql）。
         57 => v57_upgrade_report_perf(conn),
+        // v58：请求日志索引纳入 log_cleared（上游 v3.6.10 的「版本 52」，按上游版本号顺延
+        // 排到本仓库 58；语句见 schema_v58_log_cleared_indexes.sql，与上游逐字一致）。
+        58 => conn.execute_batch(include_str!("schema_v58_log_cleared_indexes.sql")),
         _ => Err(rusqlite::Error::ToSqlConversionFailure(
             format!(
                 "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。
@@ -1466,6 +1476,7 @@ fn apply_version(
             )
             .into(),
         )),
+
     }
 }
 

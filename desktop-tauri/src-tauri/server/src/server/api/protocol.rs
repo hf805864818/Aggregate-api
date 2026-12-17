@@ -392,7 +392,10 @@ async fn responses_endpoint_inner(
                     source,
                     context,
                     pipeline::terminal::RESPONSES,
-                    move |chunk| machine.push(chunk),
+                    move |input| match input {
+                        pipeline::TransformInput::Chunk(chunk) => machine.push(chunk),
+                        pipeline::TransformInput::Eof => machine.finish(),
+                    },
                 );
                 // 收尾移交给响应流（守卫不再兜底；令牌保持登记到流结束）
                 guard.handoff();
@@ -444,7 +447,7 @@ async fn responses_endpoint_inner(
             let message = error.message.clone();
             // 只在终端：`error_response` 会把同一条 message 记进请求日志
             // （见 `api::chat` 同名分支的说明）。
-            logging::console_line("[Model]", &format!("❌ {}", logging::redact_text(&message)));
+            logging::console_line("[Model]", &format!("❌ {message}"));
             let response = error_response(context, &error, |status, error| {
                 if let Some(response) = native_response::error_response(WireProtocol::Responses, status, error) { return response; }
                 let code = anthropic::responses_error_code(status);
@@ -476,15 +479,75 @@ pub async fn messages_endpoint(
     client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
+    messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, false).await
+}
+
+/// POST /claude-desktop/v1/messages —— Claude Desktop 3P 专用入口：
+/// 先剥离 `[1m]` 后缀并无状态解码 `claude-*-a2a-<hex>x` 安全路由 ID，必要时为内置辅助角色做
+/// Key 权限内回退，其余协议翻译、选路、计费与记账完全复用 `/v1/messages`。
+pub(crate) async fn claude_desktop_messages_endpoint(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    key_scope: Option<Extension<KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
+    body: Bytes,
+) -> Response {
+    messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, true).await
+}
+
+async fn messages_endpoint_inner(
+    state: ServerState,
+    headers: HeaderMap,
+    key_scope: Option<Extension<KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
+    body: Bytes,
+    desktop_mode: bool,
+) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
     let started_at = logging::now_ms();
-    // 请求来源客户端（UA 识别，见 `core::client`）：早失败路径与收尾记账共用
-    let source = pipeline::request_source(&headers, key_identity, client_ip);
-    let path = "/v1/messages";
-    let raw = match parse_object(&state, started_at, path, "anthropic", &body, &source) {
+    // 请求来源客户端（专用入口 / UA 识别，见 `core::client`）：早失败路径与收尾记账共用
+    let path = if desktop_mode { "/claude-desktop/v1/messages" } else { "/v1/messages" };
+    let source = pipeline::request_source_at(
+        &headers,
+        if desktop_mode { path } else { "" },
+        key_identity,
+        client_ip,
+    );
+    let mut raw = match parse_object(&state, started_at, path, "anthropic", &body, &source) {
         Ok(value) => value,
         Err(response) => return response,
     };
+    if desktop_mode {
+        let raw_model = pipeline::model_field_text(&raw);
+        if !raw_model.is_empty() {
+            let store = state.store().clone();
+            let scope_clone = scope.clone();
+            let raw_model_owned = raw_model.clone();
+            if let Ok((resolved, used_fallback)) = crate::server::core::blocking::run(move || {
+                crate::server::core::claude_desktop_models::normalize_desktop_request_model(
+                    &raw_model_owned,
+                    &store,
+                    scope_clone.as_ref(),
+                )
+            }).await {
+                if !resolved.is_empty() && resolved != raw_model {
+                    if let Some(obj) = raw.as_object_mut() {
+                        obj.insert("model".to_string(), Value::String(resolved.clone()));
+                    }
+                    if used_fallback {
+                        logging::verbose(
+                            "[ClaudeDesktop]",
+                            &format!("辅助模型 {raw_model} 未在当前目录中，已回退到 {resolved}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
     let stream = raw.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let compact_client = compact_routing::client_for_request(&source.behavior_client, &raw, RequestFormat::Anthropic);
@@ -623,7 +686,10 @@ pub async fn messages_endpoint(
                     source,
                     context,
                     pipeline::terminal::ANTHROPIC,
-                    move |chunk| machine.push(chunk),
+                    move |input| match input {
+                        pipeline::TransformInput::Chunk(chunk) => machine.push(chunk),
+                        pipeline::TransformInput::Eof => machine.finish(),
+                    },
                 );
                 // 收尾移交给响应流（守卫不再兜底；令牌保持登记到流结束）
                 guard.handoff();
@@ -659,7 +725,7 @@ pub async fn messages_endpoint(
             let message = error.message.clone();
             // 只在终端：`error_response` 会把同一条 message 记进请求日志
             // （见 `api::chat` 同名分支的说明）。
-            logging::console_line("[Model]", &format!("❌ {}", logging::redact_text(&message)));
+            logging::console_line("[Model]", &format!("❌ {message}"));
             let response = error_response(context, &error, |status, error| {
                 if let Some(response) = native_response::error_response(WireProtocol::Anthropic, status, error) { return response; }
                 anthropic_error_response_with_status(status, error)

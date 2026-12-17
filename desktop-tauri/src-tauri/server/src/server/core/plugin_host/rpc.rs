@@ -165,6 +165,8 @@ pub struct RpcAdapter {
     binding: Option<Arc<tokio::sync::OnceCell<RpcAdapter>>>,
     /// 握手时取回的能力位（本地缓存）。
     capabilities: proto::Capabilities,
+    /// 握手时取回的完整只读元数据（热更新切换期间仍供注册表读取，避免能力位断档）。
+    provider_info: Arc<proto::ProviderInfo>,
     web_tool_emulation: bool,
     web_tool_fallback: Option<crate::server::core::upstream::web_tools::Profile>,
     image_generation: bool,
@@ -210,15 +212,25 @@ impl RpcAdapter {
             binding: None,
             web_tool_emulation: web_tool_fallback.is_some(),
             web_tool_fallback,
-            capabilities: info.capabilities,
+            capabilities: info.capabilities.clone(),
             image_generation: false,
             image_editing: false,
-            image_models: info.default_models.into_iter()
-                .filter(crate::server::core::providers::images::model_is_image).collect(),
+            image_models: info.default_models.iter()
+                .filter(|model| crate::server::core::providers::images::model_is_image(model))
+                .cloned().collect(),
             web_search: None,
-            refusal_finishes: leak_slice(info.refusal_finishes),
-            refusal_markers: leak_slice(info.refusal_markers),
+            refusal_finishes: leak_slice(info.refusal_finishes.clone()),
+            refusal_markers: leak_slice(info.refusal_markers.clone()),
+            provider_info: Arc::new(info),
         }
+    }
+
+    pub(super) fn provider_info(&self) -> proto::ProviderInfo {
+        (*self.metadata().provider_info).clone()
+    }
+
+    pub(super) fn supports_daily_activity(&self) -> bool {
+        super::is_daily_activity_provider(&self.metadata().provider_info)
     }
 
     pub(super) fn configure_script_execution(&mut self, account_user_agent: bool, stop_on_error: bool) {
@@ -319,7 +331,7 @@ impl RpcAdapter {
         // 脚本签到可包含多步领取与对话任务，不能套用单次网络请求的两分钟预算。
         let timeout = if self.host.options.script && method == proto::methods::gateway::CHECKIN_CLAIM {
             Duration::from_secs(600)
-        } else if self.host.options.wasm.is_some() && self.id == "workbuddy-intl"
+        } else if self.host.options.wasm.is_some() && self.metadata().supports_daily_activity()
             && method == proto::methods::gateway::ADMIN_ACTION && params["action"] == "activity.run" {
             Duration::from_secs(60)
         } else { NETWORK_TIMEOUT };
@@ -509,20 +521,6 @@ pub(super) fn rpc_error(provider: &str, error: proto::WireError, method: &str) -
         Some("forbidden" | "account_origin_authorization_required") => 403,
         Some("account_origin_proxy_unsupported") => 409,
         Some("bad_params") => 400,
-        // 兜底分类（A2A-SMS-502-FIX）。
-        //
-        // ── 这里曾经只回笼统 502 ────────────────────────────────────
-        // 插件回包没带 `error.status`（errors.rs decode 只给出纯 `code`）时，
-        // 除上面点名的几族外一律落 502。短信验证码登录是重灾区：插件把上游
-        // 发码失败原样折成 `code` 错误（上游 HTTP 403 / 风控拒绝 / 手机号
-        // 格式不对），网关侧全报成「HTTP 502」——手机端 `client.ts` 的
-        // `isGatewayProxyError` 把它当「网关服务暂不可用」，连接横幅被拽红，
-        // 用户以为网关坏了，实际是插件上游业务失败。
-        // 处置：登录交互链路（`login.*`，含 `login.sms.send` / `login.sms.verify`）
-        // 的未归类业务失败按 400 回 —— 参数或上游拒绝，重试同一输入不会变好，
-        // 不该标成网关故障；错误原文照抄，插件自带的 `code` 保留给界面判读。
-        // 非 login 方法的未知 code 仍回 502 —— 网关侧真正的内部错误应可重试。
-        _ if method.starts_with("login.") => 400,
         _ => 502,
     };
     let message = if method == proto::methods::gateway::CONVERSATION {
@@ -661,14 +659,22 @@ impl ProviderAdapter for RpcAdapter {
         self.metadata().web_search.clone()
     }
 
-    fn forwards_images(&self) -> bool { self.metadata().host.options.wasm.is_some() }
+    fn forwards_images(&self) -> bool {
+        self.metadata().host.options.wasm.is_some() || self.metadata().host.options.script
+    }
 
     fn forward_images<'a>(
         &'a self, account_id: &'a str, body: &'a Value, client_headers: &'a HeaderMap,
         proxy: Option<ResolvedProxy>, operation: crate::server::core::providers::images::ImageOperation,
         telemetry: &'a Arc<RequestTelemetry>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ForwardOutcome, GatewayError>> + Send + 'a>> {
-        Box::pin(async move { self.wasm_images(account_id, body, client_headers, proxy, operation, telemetry).await })
+        Box::pin(async move {
+            if self.metadata().host.options.script {
+                self.script_images(account_id, body, client_headers, proxy, operation, telemetry).await
+            } else {
+                self.wasm_images(account_id, body, client_headers, proxy, operation, telemetry).await
+            }
+        })
     }
 
     fn build_image_request_async<'a>(
@@ -1080,14 +1086,7 @@ impl ProviderAdapter for RpcAdapter {
             // 管理请求断开仍由主机任务完成/取消；可信凭据不是可伪造的 JSON 字段。
             crate::spawn_task(async move {
                 host.call_wasm_sms(&call, &action, payload, NETWORK_TIMEOUT).await
-                    // 通道常量是 `admin.action`，但这条错误属于**短信登录交互**
-                    //（login.sms.send / login.sms.verify）。`rpc_error` 按
-                    // `login.*` 识别登录交互链路：未归类的业务失败回 400 而不是
-                    // 网关级 502（A2A-SMS-502-FIX）——「获取验证码」报
-                    // 「网关服务暂不可用（HTTP 502）」会把用户引向完全错误的排障方向。
-                    // `operation_failure` 对未知方法回通用「提供商操作失败」标签，
-                    // 错误原文照抄，不受影响。
-                    .map_err(|error| rpc_error(provider, error, "login.sms.interaction"))
+                    .map_err(|error| rpc_error(provider, error, proto::methods::gateway::ADMIN_ACTION))
             }).await.map_err(|_| GatewayError::with_status(503, "短信登录调用中断"))?
         })
     }
@@ -1167,13 +1166,13 @@ impl ProviderAdapter for RpcAdapter {
                 params["provider"] = Value::String(self.id.into());
                 return self.network(action, params).await;
             }
-            let activity = self.id == "workbuddy-intl" && action == "activity.run"
+            let activity = self.metadata().supports_daily_activity() && action == "activity.run"
                 && payload.get("mode").and_then(Value::as_str) != Some("claim");
             let mut activity_payload = payload.clone();
             let access = if activity {
-                let (models, identity) = crate::server::core::billing::keepalive::authorized_models()?;
+                let (models, identity) = crate::server::core::billing::keepalive::authorized_models_for(self.id)?;
                 activity_payload["models"] = serde_json::json!(models);
-                let name = crate::server::core::billing::keepalive::account_name(store, account_id);
+                let name = crate::server::core::billing::keepalive::account_name_for(store, self.id, account_id);
                 Some((identity, name))
             } else { None };
             let mut params = self.with_account(account_id);
@@ -1209,7 +1208,7 @@ impl ProviderAdapter for RpcAdapter {
                 error
             });
             if let Some((identity, name)) = access {
-                crate::server::core::billing::keepalive::record_activity(account_id, &name, started_at, &result, identity);
+                crate::server::core::billing::keepalive::record_activity_for(self.id, account_id, &name, started_at, &result, identity);
             }
             result
         })

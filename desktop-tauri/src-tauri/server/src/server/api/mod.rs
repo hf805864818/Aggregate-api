@@ -67,10 +67,6 @@ pub mod tool_image_admin;
 pub mod tool_images;
 mod tool_image_results;
 mod image_input;
-// 配置备份 / 恢复：**不含密钥**的 JSON 文档（接入方式 + 服务器地址 + 白名单设置）。
-// `GET /api/backup/export` 导出，`POST /api/backup/import` 按 body 形状分流 —— 带
-// format 的走本模块，不带的原样转交下面的整库恢复；两条通道的分工见该文件模块头
-pub mod backup;
 // 整库备份 / 恢复（设置页「整库备份 / 恢复」，SQL 文本形态；核心在
 // `db::backup`，替换语义与账号 JSON 导入的 merge 是两条独立通道）
 pub mod backup_api;
@@ -155,7 +151,6 @@ pub mod ollama;
 pub mod onboarding;
 mod officeace_subscription;
 pub mod panel;
-pub mod profiles;
 pub mod panel_events;
 pub mod panel_oauth;
 pub mod pipeline;
@@ -165,9 +160,6 @@ mod record_persist;
 // 这一组端点就是「装插件」的唯一入口，见该文件模块头
 pub mod plugins;
 mod plugins_list;
-// 插件商店（`/api/plugin-store/*`）：目录浏览 + 安装 / 更新 / 回滚 / 卸载。
-// 与上面那组「装本地 zip」的分工见该文件模块头；写入口要求 owner / admin 角色
-pub mod plugin_store;
 pub mod plugin_tasks;
 pub mod plugin_login;
 pub mod plugin_helpers;
@@ -224,6 +216,7 @@ pub mod task_jobs;
 pub mod task_plugins;
 pub mod local_collectors;
 pub mod session;
+pub mod settings_bootstrap;
 // 侧边栏布局（GET/PUT /api/sidebar-layout）：桌面壳与网页端两个 origin
 // 共享同一份菜单布局，见该文件模块头
 pub mod sidebar_layout;
@@ -233,10 +226,6 @@ pub mod stream_keepalive;
 pub mod timeouts_api;
 pub mod update;
 pub mod upgrade_api;
-// 用量统计（GET /api/usage/summary、GET /api/usage/timeseries）：只读聚合，
-// 数据来自 request_daily / requests / 余额快照。两条都挂在 protected 下
-// （与 /api/usage 同级），见该文件模块头
-pub mod usage_stats;
 // 余额自动查询全局调度策略（GET/PUT /api/usage-schedule）
 pub mod usage_schedule;
 // 活动套餐通道的人机验证令牌池（界面铸造 → 网关消费），见该文件模块头

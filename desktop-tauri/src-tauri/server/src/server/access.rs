@@ -1,14 +1,13 @@
 //! 管理面板的访问控制：管理员注册、双令牌会话、失败锁定与 /v1 fail-closed。
 //!
 //! ── 令牌模型（照 OmniProxy 的短效 + 长效语义）────────────────
-//!   · access token：**短效**（2 小时），HttpOnly cookie（path=/），库里只存
-//!     **sha256 哈希**，启动时载回内存 —— 泄露窗口小，过期即废；
-//!   · refresh token：**长效**（30 天），与 access 装在同一枚 cookie 里
-//!     （`agent2api-panel=<access>.<refresh>`，path=/），库里只存 **sha256 哈希**；
-//!     携带它到 `/api/panel/refresh` 轮换出新的 access + 新 refresh（同一会话链，
-//!     旧条目标记 rotated）。
-//!   · **两把都在启动时由库载回**（`ServerState::bootstrap` 里那三行，四形态共享）：
-//!     进程重启不再等于「所有面板会话失效」，手机冷启动也不必重新登录。
+//!   · access token：**短效**（2 小时），HttpOnly cookie（path=/），
+//!     只存进程内存 —— 泄露窗口小，过期即废；
+//!   · refresh token：**长效**（30 天），HttpOnly cookie（path=/api/panel，
+//!     缩小暴露面），库里只存 **sha256 哈希**；携带它到
+//!     `/api/panel/refresh` 轮换出新的 access + 新 refresh（同一会话链，
+//!     旧条目标记 rotated）。access 在进程重启后丢失没关系 —— 浏览器凭
+//!     refresh 静默换新，用户无感。
 //!   · 撤销：登出按会话链整链撤销；**已轮换的旧 refresh 再次出现即视为
 //!     泄露**（重放检测），整条会话链作废，需要重新登录。
 //!
@@ -30,19 +29,9 @@
 //! 面板认证就此一直开着。
 //! 桌面壳的管理会话由进程内调用自动签发，与网页管理员注册状态无关。
 //! 局域网页面仍要求管理员登录；本机会话不能代替模型调用的网关 Key。
-//!
-//! ── 真实来源 IP（S-06）──────────────────────────────────────
-//! 上了反向代理之后，`ConnectInfo<SocketAddr>` 拿到的是**代理的对端地址**，
-//! 不是浏览器的。于是「按来源 IP 锁定」与「来源是不是本机」这两类判据会被
-//! 同一个因素一起骗掉：所有请求的来源都变成代理那一个 IP。本模块据此做两件事：
-//!   · `AGENT2API_TRUSTED_PROXIES` 声明「谁是我的代理」——逗号分隔的
-//!     `a.b.c.d` 或 `a.b.c.d/n`（n 只认 8/16/24/32，其余格式忽略）；
-//!   · 只有 TCP 对端命中该清单时才读 `X-Forwarded-For`，并且**取最右一跳**
-//!     —— 最左那几跳由客户端自带，可以随便伪造（见 `rightmost_forwarded_for`）。
-//! 登录失败锁定的键也随之从「IP」改成「(IP, 用户名)」（见 `login_locked_for`）。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -113,29 +102,10 @@ const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 /// 窗外照旧判重放、整链作废。一分钟足够覆盖多标签页同时撞上 access 过期的
 /// 现场（客户端单飞只合并得了同一页面上下文内的并发）。
 const ROTATION_GRACE_MS: i64 = 60_000;
-// A2A-PLATFORM S-06-IMPL
-/// 登录失败锁定：同一**身份**（来源 IP + 用户名）连续失败 5 次，锁 5 分钟。
-/// 不设全局锁的理由照旧：全局锁会把「攻击者锁死管理员」变成一种攻击
-/// （Tinyauth 那个 CVE 的教训）。
-///
-/// ── 为什么身份是「IP + 用户名」而不是「IP」─────────────────
-/// 只按 IP 计时两头都错：
-///   · **误锁**：公司/学校/运营商 NAT 后面所有人共用一个出口 IP，一个人
-///     手滑 5 次，整栋楼 5 分钟进不来；
-///   · **漏锁**：反代后面所有请求的对端都是代理，按 IP 计时等于「全世界
-///     共用一个配额」，谁都能顺手把面板锁死。
-/// 键里带上用户名之后，锁的作用域才和「被爆破的对象」对齐：一个账号一把锁。
-/// 单一 IP 的**总量**另有一层（`IP_FLOOD_THRESHOLD`）：攻击者换着用户名喷洒时，
-/// 按身份计的锁一个都不会触发。
+/// 登录失败锁定：同一来源连续失败 5 次，锁 5 分钟（按 IP 不是全局 ——
+/// 全局锁会把「攻击者锁死管理员」变成一种攻击，Tinyauth 那个 CVE 的教训）
 const LOCKOUT_THRESHOLD: u32 = 5;
 const LOCKOUT_DURATION: Duration = Duration::from_secs(300);
-/// 单一来源 IP 的**总体**失败上限：5 分钟内 20 次 → 锁 5 分钟。
-///
-/// 只用来兜住「同一 IP 对多用户」的字面形态（撞库 / 喷洒）。阈值比单身份
-/// 宽得多，是因为它是**兜底**而不是主判据：正常 NAT 出口里十几个人偶尔
-/// 各错一两次是常态，20 次/5 分钟不会误伤；而真正的喷洒几十次起步。
-const IP_FLOOD_THRESHOLD: u32 = 20;
-const IP_FLOOD_WINDOW: Duration = Duration::from_secs(300);
 
 const KV_ADMIN_KEY: &str = "panelAdmin";
 const KV_TOKENS_KEY: &str = "panelTokens";
@@ -390,31 +360,16 @@ fn revoke_other_sessions(headers: &HeaderMap) {
 ///
 /// env_admin() 里明文已转成 bcrypt 哈希，落库的自然是哈希 —— 数据库的任何角落
 /// 都不会出现明文密码。没配 env 则什么都不做，走面板注册路径。
-/// 启动时（`attach_db` 之后）调用一次；重复调用**幂等**（唯一的写入走
-/// `seed_admin` 的 `ON CONFLICT DO NOTHING`，不会再写第二条）。
+/// 启动时（`attach_db` 之后）调用一次。
 pub fn sync_env_admin_to_store() {
     let Some((user, hash)) = env_admin() else {
         return;
     };
-    if seed_admin(db(), user, hash) {
-        logging::log(
-            "[Security]",
-            "✅ 已用环境变量播种面板管理员（此后以库为准，改密码请用设置页）",
-        );
-    }
-}
-
-/// 把一条管理员记录**播种**进库（`kv` 的 `panelAdmin`）。
-///
-/// `ON CONFLICT DO NOTHING`：库里已经有管理员就什么都不写 —— 这既是「env 只播种
-/// 一次」的落点，也是**幂等**的落点：同一个 (user, hash) 连写两次，库里仍然只有
-/// 一条、内容不变；换一份 hash 再写同样写不进去（否则 env 的旧值会把用户在面板里
-/// 改过的密码盖回去）。
-/// 返回 `true` = 本次真的写进去了（首次播种），`false` = 已有记录 / 库不可用。
-fn seed_admin(store: Option<&Db>, user: &str, hash: &str) -> bool {
-    let Some(store) = store else { return false };
+    let Some(db) = db() else {
+        return;
+    };
     let payload = serde_json::json!({ "username": user, "hash": hash });
-    store
+    let changed = db
         .with_mut(|conn| {
             conn.execute(
                 "INSERT INTO kv (key, value) VALUES (?1, ?2)
@@ -423,8 +378,13 @@ fn seed_admin(store: Option<&Db>, user: &str, hash: &str) -> bool {
             )
         })
         .and_then(|result| result.ok())
-        .unwrap_or(0)
-        > 0
+        .unwrap_or(0);
+    if changed > 0 {
+        logging::log(
+            "[Security]",
+            "✅ 已用环境变量播种面板管理员（此后以库为准，改密码请用设置页）",
+        );
+    }
 }
 
 /// 校验账号密码。bcrypt 哈希兼容 `htpasswd -nBC` 的输出格式。
@@ -488,28 +448,18 @@ pub fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 从**指定**库句柄读一个 kv 固定键（不存在 / 读失败返回 None）。
-///
-/// 单独留一个显式句柄的版本，是为了让「装载」这件事能对着一个句柄被测试：
-/// 空库、旧格式、被截断的 JSON 这三条降级路径都该跑得到，而它们不该因为
-/// 全局 `STORE_DB` 还没装就测不到。`kv_get` 与装载也从此共用同一段读法 ——
-/// 两处各写一遍 `query_row` 迟早会漂。
-fn kv_value(store: &Db, key: &str) -> Option<String> {
-    store
-        .with(|conn| {
-            conn.query_row(
-                "SELECT value FROM kv WHERE key = ?1",
-                rusqlite::params![key],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-        })
-        .flatten()
-}
-
 /// 读一个 kv 固定键（altcha 密钥等零散状态用；不存在返回 None）。
 pub fn kv_get(key: &str) -> Option<String> {
-    kv_value(db()?, key)
+    let db = db()?;
+    db.with(|conn| {
+        conn.query_row(
+            "SELECT value FROM kv WHERE key = ?1",
+            rusqlite::params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    })
+    .flatten()
 }
 
 /// 写一个 kv 固定键（upsert）。调用方只传「RESERVED_KV_KEYS 里登记过的
@@ -566,32 +516,14 @@ pub fn clear_access_tokens() {
     persist_access_tokens(&mut table);
 }
 
-/// 库里那份 access 会话表（`None` = 没有库句柄 / 库里没有这份数据 / 数据不可解析）。
-///
-/// **过期条目在这里就丢掉**（`access_table_from` 的墙钟判据）：库可能是两天前
-/// 那份，把早已过期的记录装回内存只会让 `session_valid` 每次多 retain 几行。
-/// 与之相对，refresh 记录**不在这里筛**（见 `restored_refresh_tokens`）——
-/// 它的过期由 `rotate_session` / `has_live_refresh` 的 retain 统一处理，
-/// 而且轮换留下的一批已轮换记录必须留在表里才判得动重放。
-fn restored_access_tokens(store: Option<&Db>) -> Option<AccessTable> {
-    let payload = kv_value(store?, KV_ACCESS_KEY)?;
-    let records = serde_json::from_str::<Vec<AccessRecord>>(&payload).ok()?;
-    Some(access_table_from(records, now_ms()))
-}
-
 /// 启动时把库里的 access 会话载入内存（与 `load_refresh_tokens` 同时调用）。
-///
-/// **幂等**：这是「以库为准的整表替换」，不是追加 —— 同一进程里再调一次，得到的
-/// 仍是库里那一份，条目不会翻倍、也不会把已经载回的丢掉。四形态共享的
-/// `ServerState::bootstrap` 与 headless 入口（`bin/agent2api-server.rs`）各调一次
-/// 就靠这条性质，前者见那里的注释。
-/// 没有库句柄（`attach_db` 之前 / 库打不开）或 kv 里没有这份数据时，内存表
-/// **原样不动** —— 全新安装第一次启动走的就是这一支。
 pub fn load_access_tokens() {
-    let Some(restored) = restored_access_tokens(db()) else { return };
+    let Some(loaded) = kv_get(KV_ACCESS_KEY) else { return };
+    let Ok(records) = serde_json::from_str::<Vec<AccessRecord>>(&loaded) else { return };
+    let table = access_table_from(records, now_ms());
     match access_tokens().lock() {
-        Ok(mut current) => *current = restored,
-        Err(poisoned) => *poisoned.into_inner() = restored,
+        Ok(mut current) => *current = table,
+        Err(poisoned) => *poisoned.into_inner() = table,
     }
 }
 
@@ -624,26 +556,28 @@ fn persist_access_tokens(table: &mut AccessTable) {
     kv_put(KV_ACCESS_KEY, &payload);
 }
 
-/// 库里那份 refresh 记录（`None` = 没有库句柄 / 库里没有这份数据 / 数据不可解析）。
-///
-/// **过期条目照旧装进来**（与 access 那侧相反）：已过期和已轮换的记录由
-/// `rotate_session` / `has_live_refresh` 开头的 `retain` 统一清，重放判据要
-/// 看到「已轮换」的那条才判得动，在这里先筛掉等于把重放检测也筛掉了。
-fn restored_refresh_tokens(store: Option<&Db>) -> Option<Vec<RefreshRecord>> {
-    let payload = kv_value(store?, KV_TOKENS_KEY)?;
-    serde_json::from_str::<Vec<RefreshRecord>>(&payload).ok()
-}
-
 /// 启动时把库里的刷新令牌载入内存（`bootstrap` 完成后调用一次；
 /// 整库恢复后由 `db::backup::import_from_file` 再调一次完成重装）。
-///
-/// **幂等**：整表替换而非追加，连续调用两次的结果与一次相同（`Vec` 不会翻倍）。
-/// 没有库句柄或库里没有这份数据时内存表原样不动。
 pub fn load_refresh_tokens() {
-    let Some(restored) = restored_refresh_tokens(db()) else { return };
+    let Some(loaded) = db().and_then(|db| {
+        db.with(|conn| {
+            conn.query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                rusqlite::params![KV_TOKENS_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .flatten()
+    }) else {
+        return;
+    };
+    let Ok(records) = serde_json::from_str::<Vec<RefreshRecord>>(&loaded) else {
+        return;
+    };
     match refresh_tokens().lock() {
-        Ok(mut table) => *table = restored,
-        Err(poisoned) => *poisoned.into_inner() = restored,
+        Ok(mut table) => *table = records,
+        Err(poisoned) => *poisoned.into_inner() = records,
     }
 }
 
@@ -1213,454 +1147,57 @@ fn cookie_values_from_str(header: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-// ── 真实来源 IP：可信反向代理 + X-Forwarded-For ────────────────
-//
-// A2A-PLATFORM S-06-IMPL
+// ── 登录失败锁定（按来源 IP）────────────────────────────────
 
-/// 一条可信代理规则：`network/prefix` 形式的 IPv4 网段。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProxyRule {
-    network: u32,
-    prefix: u8,
-}
-
-/// 请求的真实来源（已考虑可信代理链）。
-#[derive(Clone, Copy, Debug)]
-pub struct ClientOrigin {
-    /// 判定后的真实来源 IP：经过可信代理时是 `X-Forwarded-For` 的最右一跳，
-    /// 否则是 TCP 对端。
-    pub ip: IpAddr,
-    /// 这条请求是不是**从可信代理进来的**（TCP 对端命中 `AGENT2API_TRUSTED_PROXIES`）。
-    ///
-    /// 注意它说的不是「XFF 用上了」—— 代理没写 XFF 也是经过代理。S-07 的
-    /// `X-Forwarded-Proto` 门禁判的是这一位：只要经过代理，就必须是 HTTPS。
-    ///
-    /// 代价（有意接受）：把 `127.0.0.1` 写进可信清单的部署，等于声明
-    /// 「127.0.0.1 上跑着我的代理」—— 本机桌面壳**直连**的请求也会被判成
-    /// 「经过代理」，从而被 https 门禁要求带上 `X-Forwarded-Proto: https`。
-    /// 这一头是 fail-closed 的方向：没有这个头就分不清「真的本机」和
-    /// 「代理没写 XFF 的公网请求」，而后者正是 S-07 要堵的那个洞。
-    pub via_trusted_proxy: bool,
-}
-
-impl ClientOrigin {
-    /// 是否本机来源（回环地址）。
-    pub fn is_loopback(&self) -> bool {
-        self.ip.is_loopback()
-    }
-}
-
-fn prefix_mask(prefix: u8) -> u32 {
-    // 前缀只可能是 8/16/24/32（`parse_trusted_proxies` 已挡掉其余取值）。
-    // 32 单独走 `u32::MAX`：`u32::MAX << 32` 在 Rust 里是**移位溢出**，
-    // debug 构建下会 panic —— 这种「配置写对了反而崩」的坑没必要留。
-    if prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX << (32 - u32::from(prefix))
-    }
-}
-
-/// 解析 `AGENT2API_TRUSTED_PROXIES`：逗号分隔，每项 `a.b.c.d` 或 `a.b.c.d/n`。
-///
-/// 只认**精确 IPv4 地址**与 `/8`、`/16`、`/24`、`/32` 四个前缀 —— 这是运维
-/// 真正会写出来的形状（`10.0.0.0/8`、`172.17.0.0/16`、`127.0.0.1`）。别的形状
-/// （IPv6、`/12` 这种非对齐前缀、通配符、主机名）**忽略而不是猜**：
-/// 把没读懂的规则当成「可信」，等于让任意来源都能冒充代理；忽略它只让那条
-/// 规则不生效，症状是「配了但没生效」—— 比静默放开安全得多。
-fn parse_trusted_proxies(raw: &str) -> Vec<ProxyRule> {
-    raw.split(',')
-        .filter_map(|entry| {
-            let entry = entry.trim();
-            if entry.is_empty() {
-                return None;
-            }
-            let (address, bits) = match entry.split_once('/') {
-                Some((address, bits)) => (address.trim(), Some(bits.trim())),
-                None => (entry, None),
-            };
-            let address = address.parse::<Ipv4Addr>().ok()?;
-            let bits: u8 = match bits {
-                None => 32,
-                Some("8") => 8,
-                Some("16") => 16,
-                Some("24") => 24,
-                Some("32") => 32,
-                Some(_) => return None,
-            };
-            Some(ProxyRule {
-                network: u32::from(address) & prefix_mask(bits),
-                prefix: bits,
-            })
-        })
-        .collect()
-}
-
-/// 可信代理清单（进程内只解析一次：环境变量改完要重启才生效，与
-/// `AGENT2API_ADMIN_*` 那几个的语义一致）。
-static TRUSTED_PROXIES: OnceLock<Vec<ProxyRule>> = OnceLock::new();
-
-fn trusted_proxies() -> &'static [ProxyRule] {
-    TRUSTED_PROXIES.get_or_init(|| {
-        std::env::var("AGENT2API_TRUSTED_PROXIES")
-            .ok()
-            .map(|raw| parse_trusted_proxies(&raw))
-            .unwrap_or_default()
-    })
-}
-
-fn peer_is_trusted(peer: IpAddr, rules: &[ProxyRule]) -> bool {
-    let IpAddr::V4(peer) = peer else {
-        // 清单只收 IPv4（见 `parse_trusted_proxies`）：IPv6 对端一律不可信，
-        // 不给「写错格式反而放开」留口子。
-        return false;
-    };
-    let peer = u32::from(peer);
-    rules
-        .iter()
-        .any(|rule| peer & prefix_mask(rule.prefix) == rule.network)
-}
-
-/// `X-Forwarded-For` 的**最右一跳**原文（去首尾空白），没有可用跳返回 `None`。
-///
-/// ── 为什么取最右一跳 ─────────────────────────────────────
-/// `X-Forwarded-For` 是**追加**语义：`client, proxy1, proxy2` —— 每一跳把
-/// 自己的上游追加到右边。于是左边的值全部由**客户端首包**自带，攻击者写
-/// `X-Forwarded-For: 1.2.3.4`，经一层代理之后拿到的是
-/// `1.2.3.4, <真实IP>`：
-///   · 取**最左**：拿到 `1.2.3.4`（伪造值）。锁定按它计，换一个值就重来一次，
-///     等于没有锁定；审计日志里的来源也是假的。
-///   · 取**最右**：拿到 `<真实IP>`。这一条是**我们的代理自己追加的**，
-///     客户端改不了。
-/// 只有一条 XFF（单层代理）时两者相同；多层时最右那一跳由最靠近我们的
-/// 可信代理写入，是整条链上唯一不由客户端决定的值。
-///
-/// 多条同名头按 RFC 7230 等价于一条逗号分隔的列表，所以这里遍历**全部**
-/// 同名头再取最右，而不是只看第一枚 —— 否则「代理往后面追加了一条」这种
-/// 形态会把最右一跳落在第一枚里，正好取到伪造值。
-fn rightmost_forwarded_for(headers: &HeaderMap) -> Option<String> {
-    let mut rightmost: Option<String> = None;
-    for value in headers.get_all("x-forwarded-for") {
-        // 非 ASCII 的值解析不出 IP，等同于这条头没写。
-        let Ok(text) = value.to_str() else {
-            continue;
-        };
-        for hop in text.split(',') {
-            let hop = hop.trim();
-            if hop.is_empty() {
-                continue;
-            }
-            rightmost = Some(hop.to_string());
-        }
-    }
-    rightmost
-}
-
-/// `X-Forwarded-Proto` 的最右一段是否为 `https`（大小写不敏感）。
-///
-/// 与 XFF 同理取最右：那一段是**我们的代理**写的，左边可能是客户端自带的。
-/// 没有这一段、或值不是 `https`（含 `http`、空值、缺头）一律返回 `false`，
-/// 调用方按「入口不是 TLS」处理 —— 这是 S-07 的 fail-safe 分支。
-pub fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
-    let mut rightmost = "";
-    for value in headers.get_all("x-forwarded-proto") {
-        let Ok(text) = value.to_str() else {
-            continue;
-        };
-        for hop in text.split(',') {
-            let hop = hop.trim();
-            if !hop.is_empty() {
-                rightmost = hop;
-            }
-        }
-    }
-    rightmost.eq_ignore_ascii_case("https")
-}
-
-/// XFF 的全部跳，按「客户端 → 代理」顺序（左到右）。
-///
-/// A2A-PLATFORM S-06-IMPL：多跳代理时不能只取最右一跳 —— 那是**最近的代理**，
-/// 不是客户端；代理后面的所有用户会因此共用一把锁。调用方应从右向左跳过
-/// 自己信任的代理，取第一个不可信地址。
-fn forwarded_for_hops(headers: &HeaderMap) -> Vec<String> {
-    let mut hops = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
-        let Ok(text) = value.to_str() else { continue };
-        for hop in text.split(',') {
-            let hop = hop.trim();
-            if !hop.is_empty() {
-                hops.push(hop.to_string());
-            }
-        }
-    }
-    hops
-}
-
-/// 判定真实来源，`rules` 显式传入（单测据此构造可信/不可信两类对端）。
-fn origin_with(rules: &[ProxyRule], peer: SocketAddr, headers: &HeaderMap) -> ClientOrigin {
-    if !peer_is_trusted(peer.ip(), rules) {
-        // 对端不是自己的代理：XFF 是**客户端可写的普通请求头**，看一眼都不看。
-        return ClientOrigin {
-            ip: peer.ip(),
-            via_trusted_proxy: false,
-        };
-    }
-    // 对端可信：从右向左跳过**同样是可信代理**的跳，取第一个不可信地址。
-    // 单层代理时这就是最右一跳；多跳时不会把中间代理当成客户端。
-    // 缺失 / 空 / 解析不出 / 全是可信地址：一律回落到对端，不猜。
-    let ip = forwarded_for_hops(headers)
-        .into_iter()
-        .rev()
-        .filter_map(|hop| hop.parse::<IpAddr>().ok())
-        .find(|hop| !peer_is_trusted(*hop, rules))
-        .unwrap_or_else(|| peer.ip());
-    ClientOrigin {
-        ip,
-        via_trusted_proxy: true,
-    }
-}
-
-/// 请求的真实来源 IP：经过可信代理时取 `X-Forwarded-For` 最右一跳，
-/// 否则取 TCP 对端；解析失败 / 为空回落到对端（fail-safe）。
-pub fn effective_client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    client_origin(peer, headers).ip
-}
-
-/// 同 `effective_client_ip`，另外告诉调用方「这条请求是不是从可信代理进来的」。
-pub fn client_origin(peer: SocketAddr, headers: &HeaderMap) -> ClientOrigin {
-    origin_with(trusted_proxies(), peer, headers)
-}
-
-// ── 登录失败锁定：按 (来源 IP, 用户名) 计数 ────────────────────
-//
-// A2A-PLATFORM S-06-IMPL
-
-/// 单条身份的连续失败计数。
 struct Attempt {
     failures: u32,
     locked_until: Option<Instant>,
-    /// 最近一次失败时刻：只用于表满时按「最近活跃」淘汰（见 `prune_attempts`）。
-    updated: Instant,
 }
 
-/// 单一 IP 的**总体**失败计数（带 5 分钟窗口）。
-struct IpFlood {
-    window_start: Instant,
-    failures: u32,
-    locked_until: Option<Instant>,
-}
+static ATTEMPTS: OnceLock<Mutex<HashMap<IpAddr, Attempt>>> = OnceLock::new();
 
-/// 身份键表的硬上限。
-///
-/// 键里带的是**客户端可控**的用户名，不设上限就是一个内存放大器：每次失败
-/// 换一个用户名，表就长一条（几十万条 × 两个 String 足够把进程拖垮）。
-/// 超限时按「最近活跃」淘汰老的一半 —— 被淘汰的只会提前解禁，而真正挡住
-/// 喷洒的是按 IP 的那张表（`IP_FLOOD_THRESHOLD`），不是这里。
-const ATTEMPT_TABLE_LIMIT: usize = 4096;
-
-static ATTEMPTS: OnceLock<Mutex<HashMap<(String, String), Attempt>>> = OnceLock::new();
-static IP_FLOOD: OnceLock<Mutex<HashMap<String, IpFlood>>> = OnceLock::new();
-
-fn attempts() -> &'static Mutex<HashMap<(String, String), Attempt>> {
+fn attempts() -> &'static Mutex<HashMap<IpAddr, Attempt>> {
     ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn ip_flood() -> &'static Mutex<HashMap<String, IpFlood>> {
-    IP_FLOOD.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 键里的 IP 段：**规范化文本**（`IpAddr::to_string`），不是上行原文。
-///
-/// 用规范化形态是因为原文可能带端口、带空白、带 IPv6 方括号 —— 同一个来源
-/// 会散成好几个键，每个键各记一份配额，锁定就被稀释掉了。
-fn lock_ip(source: IpAddr) -> String {
-    source.to_string()
-}
-
-/// 键里的用户名段：去首尾空白 + 小写 + 截断到 256 个字符。
-///
-/// 小写是**必须**的：`verify_login` 的用户名比对是逐字节的（大小写敏感），
-/// 不折叠的话攻击者用 `admin` / `Admin` / `ADMIN` 轮流试，每一串都另起一份
-/// 5 次配额 —— 锁定形同虚设。
-/// 截断是因为这里是**客户端可控输入**：不截断，一个几 MB 的用户名就能把键
-/// 撑成内存放大器（与 `ATTEMPT_TABLE_LIMIT` 同一类防护）。
-fn lock_user(username: &str) -> String {
-    username.trim().to_lowercase().chars().take(256).collect()
-}
-
-/// 表满时按「最近活跃」淘汰老的一半（先丢既没锁也没计数的空壳）。
-fn prune_attempts(table: &mut HashMap<(String, String), Attempt>) {
-    if table.len() < ATTEMPT_TABLE_LIMIT {
-        return;
-    }
-    let now = Instant::now();
-    table.retain(|_, attempt| {
-        attempt.failures > 0 || attempt.locked_until.is_some_and(|until| now < until)
-    });
-    if table.len() < ATTEMPT_TABLE_LIMIT {
-        return;
-    }
-    let mut recent: Vec<((String, String), Instant)> = table
-        .iter()
-        .map(|(key, attempt)| (key.clone(), attempt.updated))
-        .collect();
-    recent.sort_by(|left, right| right.1.cmp(&left.1));
-    let keep = table.len() / 2;
-    for (key, _) in recent.into_iter().skip(keep) {
-        table.remove(&key);
-    }
-}
-
-/// 同一 IP 的总体计数：5 分钟窗口满就整窗清零（`locked_until` 不动 ——
-/// 锁按绝对时刻算，不跟着窗口走）。
-fn prune_ip_flood(table: &mut HashMap<String, IpFlood>) {
-    if table.len() < ATTEMPT_TABLE_LIMIT {
-        return;
-    }
-    let now = Instant::now();
-    table.retain(|_, flood| {
-        flood.locked_until.is_some_and(|until| now < until)
-            || now.duration_since(flood.window_start) < IP_FLOOD_WINDOW
-    });
-}
-
-fn record_identity_failure(source: IpAddr, username: &str) {
-    let key = (lock_ip(source), lock_user(username));
-    let now = Instant::now();
-    let mut table = match attempts().lock() {
-        Ok(table) => table,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    prune_attempts(&mut table);
-    let attempt = table.entry(key).or_insert(Attempt {
-        failures: 0,
-        locked_until: None,
-        updated: now,
-    });
-    attempt.failures += 1;
-    attempt.updated = now;
-    if attempt.failures >= LOCKOUT_THRESHOLD {
-        attempt.locked_until = Some(now + LOCKOUT_DURATION);
-        attempt.failures = 0;
-    }
-}
-
-fn record_ip_failure(source: IpAddr) {
-    let key = lock_ip(source);
-    let now = Instant::now();
-    let mut table = match ip_flood().lock() {
-        Ok(table) => table,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    prune_ip_flood(&mut table);
-    let flood = table.entry(key).or_insert(IpFlood {
-        window_start: now,
-        failures: 0,
-        locked_until: None,
-    });
-    if now.duration_since(flood.window_start) >= IP_FLOOD_WINDOW {
-        flood.window_start = now;
-        flood.failures = 0;
-    }
-    flood.failures += 1;
-    if flood.failures >= IP_FLOOD_THRESHOLD {
-        flood.locked_until = Some(now + LOCKOUT_DURATION);
-        flood.failures = 0;
-    }
-}
-
-/// 该 (来源 IP, 用户名) 当前是否处于登录锁定中。
-///
-/// 判据是**两把锁取或**：身份锁（5 次 / 5 分钟）与 IP 总体锁（20 次 / 5 分钟）。
-/// 前者是「这一个人被锁了」，后者是「这个出口在喷洒」。
-pub fn login_locked_for(source: IpAddr, username: &str) -> bool {
-    let now = Instant::now();
-    let identity_locked = {
-        let key = (lock_ip(source), lock_user(username));
-        let table = match attempts().lock() {
-            Ok(table) => table,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        table
-            .get(&key)
-            .and_then(|attempt| attempt.locked_until)
-            .is_some_and(|until| now < until)
-    };
-    if identity_locked {
-        return true;
-    }
-    if source.is_loopback() {
-        return false;
-    }
-    let key = lock_ip(source);
-    let table = match ip_flood().lock() {
+/// 该来源当前是否处于登录锁定中。
+pub fn login_locked(source: IpAddr) -> bool {
+    let table = match attempts().lock() {
         Ok(table) => table,
         Err(poisoned) => poisoned.into_inner(),
     };
     table
-        .get(&key)
-        .and_then(|flood| flood.locked_until)
-        .is_some_and(|until| now < until)
+        .get(&source)
+        .and_then(|attempt| attempt.locked_until)
+        .is_some_and(|until| Instant::now() < until)
 }
 
-/// 登录失败：身份计数 +1，同一 IP 的总体计数 +1；各自达到阈值就锁一段时间。
-pub fn record_login_failure_for(source: IpAddr, username: &str) {
-    record_identity_failure(source, username);
-    // 同机反代下所有请求都落在 127.0.0.1；给回环地址记「出口喷洒」等于
-    // 把整台机器后面的所有用户一起锁死。IP 维度只对可区分的来源生效。
-    if !source.is_loopback() {
-        record_ip_failure(source);
-    }
-}
-
-/// 登录成功：清空该身份与**该 IP 总体**的失败记录。
-///
-/// IP 维度也清，是因为「已经证明自己知道密码」的请求比任何计数器都更能说明
-/// 这个出口不是纯喷洒源；不清的话，NAT 后面一个人手滑累积到 20 次，整栋楼
-/// 会被锁满 5 分钟（而且没有任何人能解开）。
-pub fn clear_login_failures_for(source: IpAddr, username: &str) {
-    {
-        let key = (lock_ip(source), lock_user(username));
-        let mut table = match attempts().lock() {
-            Ok(table) => table,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        table.remove(&key);
-    }
-    {
-        let key = lock_ip(source);
-        let mut table = match ip_flood().lock() {
-            Ok(table) => table,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        table.remove(&key);
-    }
-}
-
-/// 旧签名（只给 IP）的兼容入口 —— **过渡用，行为不退化**。
-///
-/// 面板登录处理（`api::panel::panel_login`）目前仍按 IP 调用这三个入口，
-/// 而那个文件不在本次改动范围内（改用 `*_for` 的补丁见本次交付说明）。保留它们的
-/// 意思是：
-///   · 行为不退化：仍是「同一 IP 连续 5 次失败 → 锁 5 分钟」，键固定成
-///     `(ip, "")`，与按用户计的键互不干扰；
-///   · 不误伤：调用方一旦换成 `*_for`，带用户名的键才开始生效，旧键不会
-///     替新键挡人（两个键各自计时）。
-const LEGACY_IP_ONLY_USER: &str = "";
-
-/// 该来源当前是否处于登录锁定中（**旧签名**，只按 IP；见 `LEGACY_IP_ONLY_USER`）。
-pub fn login_locked(source: IpAddr) -> bool {
-    login_locked_for(source, LEGACY_IP_ONLY_USER)
-}
-
-/// 登录失败（**旧签名**，只按 IP；见 `LEGACY_IP_ONLY_USER`）。
+/// 登录失败：累计；达到阈值就锁定一段时间。
 pub fn record_login_failure(source: IpAddr) {
-    record_login_failure_for(source, LEGACY_IP_ONLY_USER)
+    let mut table = match attempts().lock() {
+        Ok(table) => table,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let attempt = table
+        .entry(source)
+        .or_insert(Attempt { failures: 0, locked_until: None });
+    attempt.failures += 1;
+    if attempt.failures >= LOCKOUT_THRESHOLD {
+        attempt.locked_until = Some(Instant::now() + LOCKOUT_DURATION);
+        attempt.failures = 0;
+    }
 }
 
-/// 登录成功（**旧签名**，只按 IP；见 `LEGACY_IP_ONLY_USER`）。
+/// 登录成功：清空该来源的失败记录。
 pub fn clear_login_failures(source: IpAddr) {
-    clear_login_failures_for(source, LEGACY_IP_ONLY_USER)
+    match attempts().lock() {
+        Ok(mut table) => {
+            table.remove(&source);
+        }
+        Err(poisoned) => {
+            poisoned.into_inner().remove(&source);
+        }
+    };
 }
 
 // ── /v1 fail-closed（headless 未配 Key 时拒绝转发，见 bin）────
@@ -2140,417 +1677,5 @@ mod session_lifecycle_tests {
         // 两段各归各位：第一段撑 access，第二段撑轮换
         assert!(session_valid(&cookie_header(&cookie_value(&issued))));
         assert!(rotate_session(&cookie_header(&cookie_value(&issued))).is_some());
-    }
-}
-
-#[cfg(test)]
-mod restore_tests {
-    //! 「进程重启之后会话还在不在」—— iOS / Android 内嵌网关每次冷启动都会把
-    //! `ServerState::bootstrap` 重跑一遍，而库是同一份。载回若不走，故障现场就是
-    //! 「每次开 App 都要重新登录」+「refresh 续期必失败」+「管理面全 401」。
-    //!
-    //! 四条判据各钉一种失败面：载得回（`session_valid`）、换得动（`rotate_session`）、
-    //! 重复调用不涨（三个装载/播种函数都是幂等的）、降级路径（空库 / 坏数据 /
-    //! 没有库句柄）不 panic。
-    //!
-    //! 全局会话表由同一个测试进程里别的用例共享（它们签发完就地断言，例如
-    //! `one_cookie_carries_the_whole_session_and_clearing_targets_it`），所以这里的
-    //! 「重启」必须在一个临界区里走完、并把装载前已有的条目并回去：照字面清空共享表
-    //! 会让并发跑的用例随机变红，而那不是被测行为的问题。
-    //! 同理，`db::backup::restore` 里的 `access::clear_access_tokens()` 也会被并发的
-    //! 备份用例调到、把共享表整张清掉 —— 所以每条判据前都重跑一遍载回（幂等操作，
-    //! 重跑不改变结论），见 `with_restored_table`。
-
-    use super::*;
-    use crate::server::db::test_temp::TempDb;
-
-    /// 上一个进程签发的会话：只写进库里，内存表里从没有过。
-    struct Seeded {
-        access: String,
-        refresh: String,
-        session: String,
-    }
-
-    /// 按落库形状写一条 kv（`persist_*` 用的就是这一条 SQL）。
-    fn write_kv(store: &Db, key: &str, value: &str) {
-        store
-            .with_mut(|conn| {
-                conn.execute(
-                    "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    rusqlite::params![key, value],
-                )
-            })
-            .expect("临时库句柄应可用")
-            .expect("写入 kv 应成功");
-    }
-
-    /// 写一条 access + refresh（同一会话链），返回那两把裸令牌。
-    fn seed_session(store: &Db) -> Seeded {
-        let access = random_hex(32);
-        let refresh = random_hex(48);
-        let session = random_hex(16);
-        let now = now_ms();
-        let access_payload = serde_json::to_string(&vec![AccessRecord {
-            hash: sha256_hex(&access),
-            session: session.clone(),
-            expires_at: now + ACCESS_TTL.as_millis() as i64,
-        }])
-        .expect("access 记录应当可序列化");
-        let refresh_payload = serde_json::to_string(&vec![RefreshRecord {
-            hash: sha256_hex(&refresh),
-            session: session.clone(),
-            expires_at: now + REFRESH_TTL.as_millis() as i64,
-            rotated: false,
-            rotated_at: 0,
-        }])
-        .expect("refresh 记录应当可序列化");
-        write_kv(store, KV_ACCESS_KEY, &access_payload);
-        write_kv(store, KV_TOKENS_KEY, &refresh_payload);
-        Seeded { access, refresh, session }
-    }
-
-    /// 一枚会话 cookie 的上行头（与 `issue_cookie` 同形：access.refresh 两段）。
-    fn session_headers(access: &str, refresh: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::COOKIE,
-            axum::http::HeaderValue::from_str(&format!(
-                "{ACCESS_COOKIE}={access}{TOKEN_SEP}{refresh}"
-            ))
-            .expect("cookie 头应当合法"),
-        );
-        headers
-    }
-
-    /// 模拟一次进程重启的装载：清空 → 装回库里那份 → 把装载前已有的条目并回去。
-    ///
-    /// 前两步与 `load_access_tokens` / `load_refresh_tokens` 的装载步骤逐字同形；
-    /// 第三步是本文件内共享全局表带来的测试适配（见模块头的说明），不影响判据：
-    /// 被测的那把令牌**只存在于库里**，它认不认得，取决于载回有没有把它装进来。
-    fn install_as_restart(access: AccessTable, refresh: Vec<RefreshRecord>) {
-        {
-            let mut table = match access_tokens().lock() {
-                Ok(table) => table,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let kept = std::mem::replace(&mut *table, access);
-            for (hash, entry) in kept {
-                table.entry(hash).or_insert(entry);
-            }
-        }
-        {
-            let mut table = match refresh_tokens().lock() {
-                Ok(table) => table,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let kept = std::mem::replace(&mut *table, refresh);
-            for record in kept {
-                if !table.iter().any(|existing| existing.hash == record.hash) {
-                    table.push(record);
-                }
-            }
-        }
-    }
-
-    /// 反复「从库载回 → 判一次」，直到判据成立（最多三轮）。
-    ///
-    /// 同一个测试进程里跑着的备份用例会经 `db::backup::restore` 调
-    /// `access::clear_access_tokens()`，那是把**共享**的 access 表整张清掉 ——
-    /// 与本用例要钉的行为无关，却会让「载回之后认不认得」随机变假。被测的正是
-    /// 「载回能把它恢复」，所以每轮都重跑一次载回；三轮仍不成立才判失败。
-    fn with_restored_table<T>(store: &Db, mut check: impl FnMut() -> Option<T>) -> Option<T> {
-        for _ in 0..3 {
-            let access = restored_access_tokens(Some(store)).expect("库里的 access 会话应当可解析");
-            let refresh =
-                restored_refresh_tokens(Some(store)).expect("库里的 refresh 记录应当可解析");
-            install_as_restart(access, refresh);
-            if let Some(value) = check() {
-                return Some(value);
-            }
-        }
-        None
-    }
-
-    /// 库里有一条会话 + 进程重启 → 载回之后**认得**它、**换得动**它。
-    ///
-    /// 旧实现（载回只在 headless 入口调）在这条上表现为：`session_valid` 为假、
-    /// `rotate_session` 返回 `None` —— 手机冷启动后的真实现场。
-    #[test]
-    fn a_stored_session_still_validates_and_rotates_after_a_restart() {
-        let (store, _guard) = TempDb::open("access-restart");
-        let seeded = seed_session(&store);
-        let access_hash = sha256_hex(&seeded.access);
-
-        // ① 重启后内存表是空的：这把会话只存在于库里
-        {
-            let table = match access_tokens().lock() {
-                Ok(table) => table,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            assert!(
-                !table.contains_key(&access_hash),
-                "用例前提：这把 access 只存在于库里（进程重启后内存表是空的）"
-            );
-        }
-
-        // ② 载回 —— 就是 `bootstrap` 里 `load_refresh_tokens` / `load_access_tokens` 那两行
-        let access = restored_access_tokens(Some(&store)).expect("库里的 access 会话应当可解析");
-        assert_eq!(
-            access[&access_hash].0, seeded.session,
-            "会话链 id 必须一起载回（登出/重放按链整条撤销靠它）"
-        );
-        let refresh = restored_refresh_tokens(Some(&store)).expect("库里的 refresh 记录应当可解析");
-        install_as_restart(access, refresh);
-
-        // ③ 管理面认得这把会话：没有这一步，手机重启后每个 /api/* 都是 401
-        let headers = session_headers(&seeded.access, &seeded.refresh);
-        assert!(
-            with_restored_table(&store, || session_valid(&headers).then_some(())).is_some(),
-            "载回之后 session_valid 必须为真（否则内嵌网关冷启动后管理面全 401）"
-        );
-        assert!(
-            with_restored_table(&store, || has_live_refresh(&headers).then_some(())).is_some(),
-            "库里的 refresh 载回后必须是一条活链（否则 401 之后无法续期，只能重新登录）"
-        );
-
-        // ④ 续期：refresh 换得出一组新令牌，且新的两把立刻可用
-        let renewed = with_restored_table(&store, || rotate_session(&headers))
-            .expect("载回的 refresh 必须能轮换");
-        let renewed_headers = session_headers(&renewed.access_token, &renewed.refresh_token);
-        assert!(session_valid(&renewed_headers), "轮换出来的新 access 必须立刻可用");
-        assert!(has_live_refresh(&renewed_headers), "轮换出来的新 refresh 必须接着能用");
-    }
-
-    /// 重复载回 = 同一份：条目数不变、同一条记录只出现一次。
-    ///
-    /// headless 入口在 `bootstrap` 之后又调了一遍这三个函数；追加载回会把同一条
-    /// 会话记两遍，`rotate_session` 的分支就会先在第一条上走完、第二条变成「同一把
-    /// 活 refresh 出现两次」。
-    #[test]
-    fn loading_twice_keeps_the_same_table() {
-        let (store, _guard) = TempDb::open("access-reload");
-        let seeded = seed_session(&store);
-        let refresh_hash = sha256_hex(&seeded.refresh);
-
-        let access_once = restored_access_tokens(Some(&store)).expect("第一遍");
-        let access_twice = restored_access_tokens(Some(&store)).expect("第二遍");
-        assert_eq!(access_once.len(), 1, "库里只有一条 access 会话");
-        assert_eq!(access_once.len(), access_twice.len(), "access 表重复载回不得翻倍");
-
-        let refresh_once = restored_refresh_tokens(Some(&store)).expect("第一遍");
-        let refresh_twice = restored_refresh_tokens(Some(&store)).expect("第二遍");
-        assert_eq!(refresh_once.len(), 1, "库里只有一条 refresh 记录");
-        assert_eq!(refresh_once.len(), refresh_twice.len(), "refresh 表重复载回不得翻倍");
-        assert_eq!(
-            refresh_twice
-                .iter()
-                .filter(|record| record.hash == refresh_hash)
-                .count(),
-            1,
-            "同一条 refresh 只能出现一次"
-        );
-    }
-
-    /// 管理员播种重复走两遍：库里仍然只有一条，内容不被覆盖。
-    #[test]
-    fn seeding_the_env_admin_twice_keeps_one_record() {
-        let (store, _guard) = TempDb::open("access-admin-seed");
-        let hash = bcrypt::hash("restore-test-secret", 4).expect("bcrypt 应可用");
-        assert!(seed_admin(Some(&store), "seed-admin", &hash), "首次播种应当写进库");
-        assert!(
-            !seed_admin(Some(&store), "seed-admin", &hash),
-            "同一份记录再播种一次不得再写一条"
-        );
-
-        let other = bcrypt::hash("another-secret", 4).expect("bcrypt 应可用");
-        assert!(
-            !seed_admin(Some(&store), "seed-admin", &other),
-            "库里已有管理员时不得覆盖（面板里改过的密码不许被 env 旧值盖回去）"
-        );
-
-        let stored = kv_value(&store, KV_ADMIN_KEY).expect("panelAdmin 应当在库里");
-        let parsed: serde_json::Value = serde_json::from_str(&stored).expect("应当是合法 JSON");
-        assert_eq!(parsed["username"], "seed-admin");
-        assert_eq!(parsed["hash"], hash.as_str(), "第二条写入不得改动已有记录");
-
-        let rows: i64 = store
-            .with(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM kv WHERE key = ?1",
-                    rusqlite::params![KV_ADMIN_KEY],
-                    |row| row.get(0),
-                )
-            })
-            .expect("临时库句柄应可用")
-            .expect("计数应成功");
-        assert_eq!(rows, 1, "`panelAdmin` 恒为一条（INSERT … ON CONFLICT DO NOTHING）");
-    }
-
-    /// 空库 / 坏数据 / 没有库句柄：三个公开装载函数都是空操作，不 panic。
-    #[test]
-    fn an_empty_or_broken_store_never_panics() {
-        let (empty, _guard) = TempDb::open("access-empty");
-        assert!(restored_access_tokens(Some(&empty)).is_none(), "空库没有 access 会话");
-        assert!(restored_refresh_tokens(Some(&empty)).is_none(), "空库没有 refresh 记录");
-        // 空库上**首次**播种是成功的那一次（这本来就是 env 播种的用途），
-        // 带病情形是「库里已有记录还硬写」—— 那是下一句要钉的
-        assert!(seed_admin(Some(&empty), "seed-admin", "x"), "空库上首次播种应当成功");
-        assert!(!seed_admin(Some(&empty), "seed-admin", "x"), "第二次播种不得再写一条");
-
-        // 库句柄还没装（`attach_db` 之前、或库打不开）：三个公开入口都是空操作
-        load_access_tokens();
-        load_refresh_tokens();
-        sync_env_admin_to_store();
-
-        // 坏数据（升级前旧格式 / 被截断的 JSON）：按「没有」处理，不 panic
-        let (broken, _guard2) = TempDb::open("access-broken");
-        write_kv(&broken, KV_ACCESS_KEY, "{\"not\":\"a list\"}");
-        write_kv(&broken, KV_TOKENS_KEY, "[{\"hash\":1}");
-        assert!(restored_access_tokens(Some(&broken)).is_none());
-        assert!(restored_refresh_tokens(Some(&broken)).is_none());
-    }
-}
-
-#[cfg(test)]
-mod client_source_tests {
-    //! 真实来源 IP 与登录锁定的判据。
-    //!
-    //! 三条都钉在**旧实现必红**的形状上：可信代理清单收得住格式、XFF 只取
-    //! 最右一跳、锁定键分得开「一个人」和「一栋楼」。
-
-    use super::*;
-    use axum::http::{HeaderName, HeaderValue};
-
-    /// 组装上行请求头（同名可重复，走 append —— 被测的正是多枚同名头的形态）。
-    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        for (name, value) in pairs {
-            headers.append(
-                HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                HeaderValue::from_str(value).unwrap(),
-            );
-        }
-        headers
-    }
-
-    fn ip(text: &str) -> IpAddr {
-        text.parse().unwrap()
-    }
-
-    fn peer(text: &str) -> SocketAddr {
-        text.parse().unwrap()
-    }
-
-    /// 清单只收 `a.b.c.d` 与 `a.b.c.d/{8,16,24,32}`，其余格式**忽略而不是猜**。
-    #[test]
-    fn trusted_proxy_list_accepts_only_the_documented_shapes() {
-        let rules = parse_trusted_proxies(
-            " 10.0.0.0/8 , 172.17.0.5 , 192.168.0.0/12 , 1.2.3.4/33 , ::1 , nginx , 127.0.0.1/32 ",
-        );
-        assert_eq!(rules.len(), 3, "只该收下 10/8、172.17.0.5、127.0.0.1/32");
-        assert!(peer_is_trusted(ip("10.9.9.9"), &rules));
-        assert!(peer_is_trusted(ip("172.17.0.5"), &rules));
-        assert!(!peer_is_trusted(ip("172.17.0.6"), &rules), "精确地址不该扩散成网段");
-        assert!(peer_is_trusted(ip("127.0.0.1"), &rules));
-        assert!(!peer_is_trusted(ip("::1"), &rules), "IPv6 不入清单");
-    }
-
-    /// 没配可信代理时，XFF 一律当不存在（否则谁都能把自己洗成 127.0.0.1）。
-    #[test]
-    fn an_untrusted_peer_never_reads_the_header() {
-        let rules = parse_trusted_proxies("10.0.0.1");
-        let origin = origin_with(&rules, peer("203.0.113.9:51000"), &headers(&[("x-forwarded-for", "127.0.0.1")]));
-        assert_eq!(origin.ip, ip("203.0.113.9"));
-        assert!(!origin.via_trusted_proxy);
-        assert!(!origin.is_loopback(), "伪造的 XFF 不该让公网请求变成「本机」");
-    }
-
-    /// 可信代理链上取**最右**一跳：最左那条是客户端自带的伪造值。
-    #[test]
-    fn forwarded_for_uses_the_rightmost_hop() {
-        let rules = parse_trusted_proxies("10.0.0.1");
-        let trusted = peer("10.0.0.1:443");
-        let chained = headers(&[("x-forwarded-for", "1.2.3.4 , 203.0.113.7")]);
-        assert_eq!(
-            origin_with(&rules, trusted, &chained).ip,
-            ip("203.0.113.7"),
-            "最右一跳才是代理自己写的"
-        );
-        // 多枚同名头等价于一条逗号分隔的列表：最右落在最后一枚的最后一跳
-        let split = headers(&[
-            ("x-forwarded-for", "1.2.3.4"),
-            ("x-forwarded-for", "203.0.113.8"),
-        ]);
-        assert_eq!(origin_with(&rules, trusted, &split).ip, ip("203.0.113.8"));
-    }
-
-    /// 缺失 / 空 / 解析不出 IP：回落到对端，不猜。
-    #[test]
-    fn broken_or_missing_forwarding_falls_back_to_the_peer() {
-        let rules = parse_trusted_proxies("10.0.0.1");
-        let trusted = peer("10.0.0.1:51000");
-        for value in ["", " , ", "not-an-ip", "203.0.113.7:443"] {
-            let origin = origin_with(&rules, trusted, &headers(&[("x-forwarded-for", value)]));
-            assert_eq!(origin.ip, trusted.ip(), "拿不到可用来源时必须回落对端：{value}");
-        }
-        // 回落到对端之后仍然是「经过了代理」—— https 门禁判的是那一位
-        assert!(origin_with(&rules, trusted, &HeaderMap::new()).via_trusted_proxy);
-    }
-
-    /// `X-Forwarded-Proto` 同样取最右，且非 `https` 一律 false（含缺头）。
-    #[test]
-    fn forwarded_proto_reads_the_rightmost_value() {
-        assert!(forwarded_proto_is_https(&headers(&[("x-forwarded-proto", "https")])));
-        assert!(forwarded_proto_is_https(&headers(&[("x-forwarded-proto", " http , HTTPS ")])));
-        assert!(!forwarded_proto_is_https(&headers(&[("x-forwarded-proto", "https, http")])));
-        assert!(!forwarded_proto_is_https(&headers(&[("x-forwarded-proto", "http")])));
-        assert!(!forwarded_proto_is_https(&HeaderMap::new()));
-    }
-
-    /// 用户名大小写折进同一个键，长度有上限。
-    #[test]
-    fn lock_keys_fold_case_and_cap_length() {
-        assert_eq!(lock_user("  Admin "), "admin");
-        assert_eq!(lock_user(&"x".repeat(1000)).chars().count(), 256);
-        assert_eq!(lock_ip(ip("127.0.0.1")), "127.0.0.1");
-    }
-
-    /// **按人锁**：一个人被锁，同 IP 的邻居与其它用户名都不受牵连。
-    /// 旧实现（键只到 IP）在这里必红 —— 那正是「一个坏用户锁死整台 NAT」。
-    #[test]
-    fn a_locked_identity_does_not_lock_its_neighbours() {
-        let attacker = ip("198.51.100.10");
-        let neighbour = ip("198.51.100.11");
-        for _ in 0..LOCKOUT_THRESHOLD {
-            record_login_failure_for(attacker, "Admin");
-        }
-        assert!(login_locked_for(attacker, "admin"), "用户名大小写不影响锁定");
-        assert!(!login_locked_for(attacker, "root"), "换用户名不该被同一个身份锁挡住");
-        assert!(!login_locked_for(neighbour, "admin"), "别的 IP 不该被连坐");
-        clear_login_failures_for(attacker, "admin");
-        assert!(!login_locked_for(attacker, "admin"), "登录成功要能解自己那把锁");
-    }
-
-    /// **按 IP 的总量兜底**：换着用户名喷洒，身份锁一个都不响，IP 锁要响。
-    #[test]
-    fn many_usernames_from_one_ip_hit_the_ip_ceiling() {
-        let spray = ip("198.51.100.20");
-        for index in 0..IP_FLOOD_THRESHOLD {
-            record_login_failure_for(spray, &format!("user{index}"));
-        }
-        assert!(login_locked_for(spray, "another"), "换用户名也要被 IP 总量兜住");
-        assert!(!login_locked_for(ip("198.51.100.21"), "another"), "总量锁不外溢到别的 IP");
-    }
-
-    /// 过渡期：旧签名仍按 IP 工作，且不替按用户计的键挡人。
-    #[test]
-    fn legacy_ip_only_entry_does_not_contaminate_per_user_keys() {
-        let source = ip("203.0.113.30");
-        for _ in 0..LOCKOUT_THRESHOLD {
-            record_login_failure(source);
-        }
-        assert!(login_locked(source), "旧签名行为不退化");
-        assert!(!login_locked_for(source, "admin"), "旧键与按用户计的键各自计时");
     }
 }

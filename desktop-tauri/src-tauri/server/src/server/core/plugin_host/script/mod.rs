@@ -47,7 +47,6 @@ pub fn refresh_catalog() -> serde_json::Value {
     catalog::wake(true);
     catalog::status()
 }
-
 /// 启动时后台预热脚本生态目录（与 provider 侧 `catalog::spawn` 同一待遇）。
 ///
 /// 为什么需要：全新安装（零脚本包）时 `script::start` 在注册表空清单处提前返回，
@@ -60,6 +59,10 @@ pub fn warm_catalog_on_boot() {
         return;
     }
     catalog::wake(false);
+}
+
+pub(crate) fn refresh_catalog_on_page_open() {
+    catalog::wake_for_page_open();
 }
 pub(super) use trace::{
     find as capture_for_trace, note_upstream_request_id as note_upstream_request_id_for_trace,
@@ -114,7 +117,8 @@ fn script_files() -> &'static [(&'static str, &'static str)] {
         ("login-prompts.mjs", include_str!("host/login-prompts.mjs")),
         ("login-network.mjs", include_str!("host/login-network.mjs")),
         ("models.mjs", include_str!("host/models.mjs")),
-        ("provider.mjs", include_str!("host/provider.mjs")),
+        ("images.mjs", include_str!("host/images.mjs")),
+    ("provider.mjs", include_str!("host/provider.mjs")),
         ("gemini.mjs", include_str!("host/gemini.mjs")),
         ("request.mjs", include_str!("host/request.mjs")),
         ("errors.mjs", include_str!("host/errors.mjs")),
