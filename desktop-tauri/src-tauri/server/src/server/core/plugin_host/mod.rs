@@ -99,6 +99,7 @@ pub use install::{
 pub use pack_view::{provider_icons, provider_icons_with_rev};
 pub use registry::{install as install_provider, installed_ids, lookup, lookup_ready, remove, clear};
 pub use registry::{serves as serves_provider};
+pub(crate) use registry::is_switching;
 pub use rpc::{HostOptions, RpcAdapter};
 pub(crate) use rpc_cache::meta as model_catalog_meta;
 pub use management::{
@@ -113,6 +114,63 @@ pub(crate) use process::redact as redact_diagnostic;
 /// 当前平台的目标三元组（界面提示「下载哪个平台的包」用）。
 pub fn host_target() -> String {
     rpc::target_triple()
+}
+
+/// 已加载 WASM 插件在 wasm.json 中静态声明的关键词替换规则。
+#[derive(Clone, Debug)]
+pub struct DeclaredPluginSanitizeRules {
+    pub provider_id: String,
+    pub rules: Vec<crate::server::core::sanitize::SanitizeRule>,
+    pub compiled: std::sync::Arc<crate::server::core::sanitize::RuleSet>,
+}
+
+/// 列出所有已就绪且声明了 sanitize_rules 的提供商插件（按 provider_id 排序）。
+pub fn declared_sanitize_rules() -> Vec<DeclaredPluginSanitizeRules> {
+    let mut items = Vec::new();
+    for provider in installed_ids() {
+        if !serves_provider(&provider) {
+            continue;
+        }
+        let Some(host) = runtime::host_for_provider(&provider).filter(|host| host.ready()) else {
+            continue;
+        };
+        let Some(options) = host.options.wasm.as_ref() else {
+            continue;
+        };
+        let Some(compiled) = options.sanitize_ruleset.as_ref() else {
+            continue;
+        };
+        if options.manifest.sanitize_rules.is_empty() {
+            continue;
+        }
+        items.push(DeclaredPluginSanitizeRules {
+            provider_id: provider,
+            rules: options.manifest.sanitize_rules.clone(),
+            compiled: compiled.clone(),
+        });
+    }
+    items.sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
+    items
+}
+
+/// 读取单个提供商插件声明的关键词替换规则与预编译规则集。
+pub fn declared_sanitize_rules_for(
+    provider_id: &str,
+) -> Option<(
+    Vec<crate::server::core::sanitize::SanitizeRule>,
+    std::sync::Arc<crate::server::core::sanitize::RuleSet>,
+)> {
+    let normalized = provider_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() || !serves_provider(&normalized) {
+        return None;
+    }
+    let host = runtime::host_for_provider(&normalized).filter(|host| host.ready())?;
+    let options = host.options.wasm.as_ref()?;
+    let compiled = options.sanitize_ruleset.as_ref()?;
+    if options.manifest.sanitize_rules.is_empty() {
+        return None;
+    }
+    Some((options.manifest.sanitize_rules.clone(), compiled.clone()))
 }
 
 /// 某个 provider 的**展示名**（按已安装包的清单查，不看它是否在跑）。
@@ -230,6 +288,43 @@ pub fn checkin_of(provider: &str) -> Option<proto::CheckinInfo> {
     provider_info(provider)?.checkin
 }
 
+/// 该提供商是否走「分档每日活跃」链路（保活 / 领取 / 保活+领取），而非普通 `checkin.claim`。
+/// 直接复用现有协议字段（`checkin.daily` + 分档 `modes` + `!capabilities.checkin`），不引入新契约。
+pub(super) fn is_daily_activity_provider(info: &proto::ProviderInfo) -> bool {
+    !info.capabilities.checkin
+        && info.checkin.as_ref().is_some_and(|checkin| {
+            checkin.daily
+                && checkin.modes.iter().any(|mode| {
+                    matches!(
+                        mode,
+                        proto::CheckinMode::Keepalive
+                            | proto::CheckinMode::Claim
+                            | proto::CheckinMode::Full
+                    )
+                })
+        })
+}
+
+/// 已加载插件是否声明采用「分档每日活跃」链路。
+pub fn supports_daily_activity(provider: &str) -> bool {
+    provider_info(provider).is_some_and(|info| is_daily_activity_provider(&info))
+}
+
+/// 当前已加载且申报了分档每日活跃（或每日保活面板）的提供商清单。
+pub fn daily_activity_providers() -> Vec<String> {
+    let mut ids: Vec<String> = runtime::provider_infos()
+        .into_iter()
+        .filter(|info| {
+            is_daily_activity_provider(info)
+                || info.admin_panels.contains(&proto::AdminPanel::DailyKeepalive)
+        })
+        .map(|info| info.id.0)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// 领取能力未归入新手福利或套餐时，作为独立的手动活动福利展示。
 ///
 /// 排除仅支持分档日活保活（`keepalive`/`claim`/`full`，无普通签到）或仅支持按需领套餐
@@ -241,16 +336,7 @@ fn is_campaign_provider(info: &proto::ProviderInfo) -> bool {
             if checkin.onboarding || checkin.plans || checkin.growth {
                 return false;
             }
-            let daily_activity_only = checkin.daily
-                && !info.capabilities.checkin
-                && checkin.modes.iter().any(|mode| {
-                    matches!(
-                        mode,
-                        proto::CheckinMode::Keepalive
-                            | proto::CheckinMode::Claim
-                            | proto::CheckinMode::Full
-                    )
-                });
+            let daily_activity_only = is_daily_activity_provider(info);
             let on_demand_checkin_only = !checkin.daily
                 && info.capabilities.checkin
                 && checkin.modes.contains(&proto::CheckinMode::Checkin);
@@ -328,6 +414,11 @@ fn is_frame_too_large(error: &std::io::Error) -> bool {
         && error.to_string().contains("帧超过")
 }
 
+/// 同 `is_frame_too_large`，但入参已是字符串化后的错误（进程内引擎走 `Result<(), String>` 通道）。
+fn is_frame_too_large_text(error: &str) -> bool {
+    error.contains("帧超过")
+}
+
 /// 宿主状态（给界面显示）。
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct HostStatus {
@@ -378,6 +469,8 @@ pub struct Host {
     retry_after: StdMutex<Option<std::time::Instant>>,
     /// 连续崩溃次数。
     crashes: StdMutex<u32>,
+    /// 短时间窗口内的累计崩溃记录（即使中途短暂 `init` 成功也不清空，防止震荡重启）。
+    crash_history: StdMutex<lifecycle::CrashHistory>,
     /// 是否已停用（崩溃太多次）。
     disabled: AtomicBool,
     /// 主动关闭后该 Host 不得复活；重新启用由管理层创建新 Host。
@@ -396,8 +489,14 @@ pub struct Host {
 }
 
 /// 子进程与它的管道。
+///
+/// A2A-BUN-IOS-FIX：`Inbox` 是进程内引擎（iOS QuickJS）专用的帧入口 —— 帧由
+/// `script::host_qjs` 写进来、由 `Host::recv_frame` 取走。子进程模式下 `inbox`
+/// 恒为 `None`（帧从 stdout 读），`stdin` 为 `None`（帧写往子进程 stdin）。
 struct Inner {
-    stdin: Arc<Mutex<tokio::process::ChildStdin>>,
+    stdin: Option<Arc<Mutex<tokio::process::ChildStdin>>>,
+    inbox: Option<Arc<Mutex<tokio::sync::mpsc::UnboundedReceiver<proto::Frame>>>>,
+    inbox_tx: Option<tokio::sync::mpsc::UnboundedSender<proto::Frame>>,
     run: Arc<process::ProcessRun>,
 }
 
@@ -453,6 +552,19 @@ pub(crate) struct StreamCall {
 const CALLBACK_FORBIDDEN: &str = "forbidden";
 
 impl Host {
+    /// 建一个宿主，但**不**走子进程：脚本宿主由进程内 QuickJS 引擎执行（A2A-BUN-IOS-FIX）。
+    ///
+    /// iOS 沙盒禁止 fork/exec 外部可执行文件、也没有 aarch64-apple-ios 的 Bun；此时
+    /// `options.exe` 只是占位标识（`bun::embedded_engine_id()`）。此构造把 `script`
+    /// 置为真、`embedded_engine` 置为真，`lifecycle::spawn` 看到它后交给
+    /// `script::host_qjs` 起内置引擎，而不是 `Command::new(options.exe)`。
+    pub fn new_embedded_engine(options: HostOptions, callbacks: Arc<dyn GatewayCallbacks>) -> Self {
+        let mut options = options;
+        options.script = true;
+        options.embedded_engine = true;
+        Self::new(options, callbacks)
+    }
+
     /// 建一个宿主（不启动进程）。
     pub fn new(options: HostOptions, callbacks: Arc<dyn GatewayCallbacks>) -> Self {
         Self {
@@ -470,6 +582,7 @@ impl Host {
             ready: AtomicBool::new(false),
             retry_after: StdMutex::new(None),
             crashes: StdMutex::new(0),
+            crash_history: StdMutex::new(lifecycle::CrashHistory::default()),
             disabled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             running: AtomicBool::new(false),
@@ -495,13 +608,19 @@ impl Host {
             .lock()
             .map(|list| list.iter().map(|p| p.id.0.clone()).collect())
             .unwrap_or_default();
+        let consecutive_crashes = self.crashes.lock().map(|c| *c).unwrap_or(0);
+        let recent_crashes = self
+            .crash_history
+            .lock()
+            .map(|mut history| history.recent_count(std::time::Instant::now()))
+            .unwrap_or(0);
         HostStatus {
             // 这里用 try_lock 之外的方式判断「在跑」：`inner` 是 tokio Mutex，
             // 同步上下文不能 await。改用一个原子标志 —— 见 `running` 字段。
             running: self.running.load(Ordering::Acquire),
             ready: self.ready(),
             providers,
-            crashes: self.crashes.lock().map(|c| *c).unwrap_or(0),
+            crashes: consecutive_crashes.max(recent_crashes),
             disabled: self.disabled.load(Ordering::Acquire),
             last_error: if self.options.startup.as_ref().is_some_and(startup::Attempt::pending) { None }
                 else { self.last_error.lock().ok().and_then(|e| e.clone()) },
@@ -658,6 +777,10 @@ impl Host {
         if self.options.wasm.is_some() {
             return self.call_wasm_with_cancel(method, params, timeout, cancel).await;
         }
+        // A2A-BUN-IOS-FIX：进程内引擎（iOS QuickJS）同样「写一帧 → 等应答」，但帧入口是
+        // `host_qjs` 的 inbox 而不是 stdin。这里只决定帧怎么送：把 `write_for_run` 换成
+        // 往 inbox 投递，其余 pending 表 / 超时 / 回调全复用。
+        let embedded = self.options.is_embedded_engine();
         let lease = if matches!(method, proto::methods::gateway::INIT | proto::methods::gateway::SHUTDOWN | proto::methods::gateway::ABORT) {
             None
         } else {
@@ -683,7 +806,12 @@ impl Host {
             params: Some(params),
             ..Default::default()
         };
-        if let Err(e) = self.write_for_run(frame, run).await {
+        let written: Result<(), String> = if embedded {
+            self.send_embedded_frame(frame).await
+        } else {
+            self.write_for_run(frame, run).await.map_err(|e| e.to_string())
+        };
+        if let Err(e) = written {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&id);
             }
@@ -693,7 +821,7 @@ impl Host {
             // （`readiness::LOCAL_PRECONDITION_STATUS`）专门表达这一档，编排层
             // 据此跳过重试（见 `provider_loop` 对 556 的处理）。归到 INTERNAL
             // 会让一次注定失败的请求被当成上游抖动反复重试。
-            let code = if is_frame_too_large(&e) {
+            let code = if is_frame_too_large_text(&e) {
                 proto::WireError::LOCAL_PRECONDITION
             } else {
                 proto::WireError::INTERNAL
@@ -754,6 +882,10 @@ impl Host {
                 .ok_or_else(process::disconnected)?;
             inner.stdin.clone()
         };
+        let Some(stdin) = stdin else {
+            // 进程内引擎没有 stdin 管道：调用方不该走这里（`host_qjs` 直通），兜底报断开。
+            return Err(process::disconnected());
+        };
         let mut stdin = stdin.lock_owned().await;
         // write_all 可能已经写出半帧；调用方取消不能打断共享管道的帧边界。
         tokio::spawn(async move {
@@ -764,6 +896,84 @@ impl Host {
         }).await.map_err(|error| std::io::Error::other(format!("插件写入任务未完成：{error}")))?
     }
 
+    /// A2A-BUN-IOS-FIX：进程内引擎（iOS QuickJS）专用构造。`Host::new_embedded_engine`
+    /// 建好 Host 后由 `script::host_qjs::start` 调它：把这一代 `ProcessRun` 与帧入口
+    /// 装进 `inner` / `active`，之后 `call` / `open_stream` 与子进程模式共用同一套
+    /// pending / streams 表，`recv_frame` 取到帧后走 `settle` / `handle_event`。
+    /// A2A-BUN-IOS-FIX (v2)：进程内引擎（iOS QuickJS）所需的宿主内部访问口。
+    /// `host_qjs::imp` 是 `plugin_host` 的子模块（`plugin_host::script::host_qjs`），可以访问 `pub(super)` 项。
+    pub(super) fn embedded_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    pub(super) fn embedded_options(&self) -> &HostOptions { &self.options }
+    pub(super) fn embedded_providers(&self) -> Vec<proto::ProviderInfo> {
+        self.providers.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    pub(super) async fn attach_embedded(
+        &self,
+        run: Arc<process::ProcessRun>,
+        inbox_tx: tokio::sync::mpsc::UnboundedSender<proto::Frame>,
+        inbox_rx: tokio::sync::mpsc::UnboundedReceiver<proto::Frame>,
+    ) {
+        {
+            let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
+            *self.active.lock().unwrap_or_else(|error| error.into_inner()) = Some(run.clone());
+            self.running.store(true, Ordering::Release);
+            self.ready.store(false, Ordering::Release);
+        }
+        *self.inner.lock().await = Some(Inner {
+            stdin: None,
+            inbox: Some(Arc::new(Mutex::new(inbox_rx))),
+            inbox_tx: Some(inbox_tx),
+            run,
+        });
+    }
+
+    /// A2A-BUN-IOS-FIX：进程内引擎模式下读一帧（等宿主发来的帧）。
+    /// 只有 `host_qjs` 的读循环用；子进程模式读的是 stdout，不走这里。
+    pub(super) async fn recv_embedded_frame(&self) -> Option<proto::Frame> {
+        let inbox = {
+            let guard = self.inner.lock().await;
+            guard.as_ref().and_then(|inner| inner.inbox.clone())
+        }?;
+        let mut guard = inbox.lock().await;
+        guard.recv().await
+    }
+
+    /// 应答插件发来的回调：子进程模式写往那一代的 stdin，进程内引擎投回 inbox。
+    /// （`serve_callback` 在两种模式下共用同一段授权 / 分发逻辑，只有「回帧」这一步不同。）
+    pub(super) async fn reply_to_plugin(&self, frame: proto::Frame, run: Arc<process::ProcessRun>) {
+        if self.options.is_embedded_engine() {
+            let _ = self.send_embedded_frame(frame).await;
+        } else {
+            let _ = self.write_for_run(frame, run).await;
+        }
+    }
+
+    /// A2A-BUN-IOS-FIX：往进程内引擎的帧入口投一帧（`call_coded_with_cancel` / `open_stream` 用）。
+    pub(super) async fn send_embedded_frame(&self, frame: proto::Frame) -> Result<(), String> {
+        let inbox_tx = {
+            let guard = self.inner.lock().await;
+            guard.as_ref().and_then(|inner| inner.inbox_tx.clone())
+        };
+        let tx = inbox_tx.ok_or_else(|| "插件进程不可用".to_string())?;
+        tx.send(frame).map_err(|_| "插件进程不可用".to_string())
+    }
+
+    /// A2A-BUN-IOS-FIX：把一帧交给 Host 的 settle / handle_event（进程内引擎投递入口）。
+    pub(super) fn dispatch_embedded_frame(&self, frame: proto::Frame) {
+        match frame.kind() {
+            proto::FrameKind::Reply | proto::FrameKind::Error => self.settle(frame),
+            proto::FrameKind::Event => self.handle_event(frame),
+            proto::FrameKind::Request => {
+                // 脚本宿主不会反向发起 Request（那是 wasm 的宿主回调）—— 忽略。
+                let _ = frame;
+            }
+            proto::FrameKind::Unknown => {}
+        }
+    }
+
 
     /// 发起流式调用；head、chunk 和最终应答共用专属通道，保持帧顺序。
     pub(crate) async fn open_stream(
@@ -772,6 +982,7 @@ impl Host {
         params: serde_json::Value,
     ) -> Result<StreamCall, String> {
         if self.options.wasm.is_some() { return self.open_wasm_stream(params).await; }
+        let embedded = self.options.is_embedded_engine();
         let lease = self.activity.acquire().ok_or_else(|| "插件正在切换或已关闭".to_string())?;
         self.ensure().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -799,7 +1010,11 @@ impl Host {
         };
         let host = self.clone();
         let write = crate::spawn_task(async move {
-            let result = host.write_for_run(frame, run).await;
+            let result = if embedded {
+                host.send_embedded_frame(frame).await.map_err(|e| std::io::Error::other(e))
+            } else {
+                host.write_for_run(frame, run).await
+            };
             let _ = written.send(result.is_ok());
             result
         }).await.map_err(|error| std::io::Error::other(format!("插件写入任务中断：{error}")))

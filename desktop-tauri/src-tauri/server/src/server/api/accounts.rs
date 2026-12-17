@@ -74,12 +74,12 @@ use crate::server::ServerState;
 /// （`add_loomy_account`），失败时必须是同一个响应形状与同一条日志格式 ——
 /// 让那边各写一份会让「登录失败」与「添加失败」在界面上长得不一样。
 pub(super) fn store_error(error: AccountStoreError) -> Response {
-    logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
+    logging::log("[Accounts]", &format!("❌ {}", error.message));
     management_error(error.status_code, error.message)
 }
 
 pub(super) fn proxy_error(error: ProxyConfigError) -> Response {
-    logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
+    logging::log("[Accounts]", &format!("❌ {}", error.message));
     management_error(error.status_code, error.message)
 }
 
@@ -208,7 +208,7 @@ async fn add_plugin_account(
     ).await {
         Ok(account) => account,
         Err(error) => {
-            logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
+            logging::log("[Accounts]", &format!("❌ {}", error.message));
             return management_error(error.status_code, error.message);
         }
     };
@@ -263,7 +263,7 @@ async fn add_plugin_account(
             ok_json(result)
         }
         Err(message) => {
-            logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&message)));
+            logging::log("[Accounts]", &format!("❌ {message}"));
             management_error(500, &message)
         }
     }
@@ -433,6 +433,7 @@ pub async fn dispatch(
         ("POST", "current") => return set_current(&state, body).await,
         ("POST", "batch") => return batch_accounts(&state, body).await,
         ("POST", "retired/remove") => return remove_retired_accounts(&state, body),
+        ("POST", "missing-plugin/remove") => return remove_missing_plugin_accounts(&state),
         // 整队重排（账号页分组模式：拖组 / 拖行之后把新顺序整条交上来）
         ("POST", "reorder") => return reorder_accounts(&state, body).await,
         ("POST", "refresh") => return refresh_account(&state, body).await,
@@ -451,7 +452,7 @@ pub async fn dispatch(
         }
         // 账号级活跃连接数（账号页「连接数」列；见 `core::upstream::connections`）
         ("GET", "connections") => return account_connections(&state),
-        ("GET", "codex-switch/status") => return codex_switch_status(query),
+        ("GET", "codex-switch/status") => return codex_switch_status(&state, query).await,
         ("POST", "checkin") => return accounts_checkin(&state, body).await,
         _ => {}
     }
@@ -1157,7 +1158,7 @@ pub async fn refresh_account(state: &ServerState, body: &Bytes) -> Response {
                     "list": state.store().list_visible_accounts(),
                 })),
                 Err(error) => {
-                    logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
+                    logging::log("[Accounts]", &format!("❌ {}", error.message));
                     management_error(i32::from(error.http_status().as_u16()), error.message)
                 }
             };
@@ -1331,7 +1332,7 @@ pub async fn refresh_account(state: &ServerState, body: &Bytes) -> Response {
             "list": state.store().list_visible_accounts(),
         })),
         Err(error) => {
-            logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
+            logging::log("[Accounts]", &format!("❌ {}", error.message));
             management_error(i32::from(error.http_status().as_u16()), error.message)
         }
     }
@@ -1352,7 +1353,7 @@ async fn refresh_provider_account(state: &ServerState, id: &str, kind: ProviderK
             "list": state.store().list_visible_accounts(),
         })),
         Err(error) => {
-            logging::log("[Accounts]", &format!("❌ {}", logging::redact_text(&error.message)));
+            logging::log("[Accounts]", &format!("❌ {}", error.message));
             management_error(i32::from(error.http_status().as_u16()), error.message)
         }
     }
@@ -1811,13 +1812,25 @@ async fn consume_codex_reset_credit(state: &ServerState, id: &str, body: &Bytes)
 
 // ─── GET /api/accounts/codex-switch/status ────────────────────
 
-fn codex_switch_status(query: &str) -> Response {
+async fn codex_switch_status(state: &ServerState, query: &str) -> Response {
     let codex_home = query_param(query, "codexHome").filter(|s| !s.trim().is_empty());
-    match crate::server::core::providers::codex_subscription::switch_account::inspect_status(
-        codex_home.as_deref(),
-    ) {
-        Ok(status) => ok_json(json!(status)),
-        Err(error) => management_error(error.status_code, error.message),
+    let account_id = query_param(query, "accountId").filter(|s| !s.trim().is_empty());
+    let desktop_executable =
+        query_param(query, "desktopExecutable").filter(|s| !s.trim().is_empty());
+    let store = state.store().clone();
+    let result = crate::server::core::blocking::run(move || {
+        crate::server::core::providers::codex_subscription::switch_account::inspect_status(
+            Some(&store),
+            codex_home.as_deref(),
+            account_id.as_deref(),
+            desktop_executable.as_deref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(status)) => ok_json(json!(status)),
+        Ok(Err(error)) => management_error(error.status_code, error.message),
+        Err(_) => management_error(500, "检测本机 Codex 状态中断"),
     }
 }
 
@@ -2017,6 +2030,13 @@ pub fn remove_retired_accounts(state: &ServerState, body: &Bytes) -> Response {
         return management_error(400, "该提供商不支持作为已下线旧账号批量清理");
     }
     match state.store().remove_retired_provider(provider) {
+        Ok(result) => ok_json(result),
+        Err(error) => store_error(error),
+    }
+}
+
+pub fn remove_missing_plugin_accounts(state: &ServerState) -> Response {
+    match state.store().remove_missing_plugin_accounts() {
         Ok(result) => ok_json(result),
         Err(error) => store_error(error),
     }

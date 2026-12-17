@@ -3,7 +3,7 @@ import type { AccountListPage, AccountListQuery } from '../../../ui-shared/accou
 import { accountDetailsCurrent, cachedAccount, queryAccountPage } from './accounts-list-api'
 import { adoptAccountSorting } from './accounts-sort'
 import { shared, type AccountRecord } from './accounts-shared'
-import { patch } from './accounts-store'
+import { getStore, patch } from './accounts-store'
 import { mergeAccountPages, previewAccountPage, reflowAccountPage, type AccountListView } from './accounts-list-view'
 
 type ListState = {
@@ -75,15 +75,17 @@ export function useAccountsList(query: AccountListQuery, continuous: boolean, re
     if (shared().wbApp?.currentPage !== 'accounts' || document.hidden) return
     const run = ++generation.current
     const search = query.q?.trim() || ''
-    const delay = search && requestedSearch.current !== search ? 200 : 0
-    requestedSearch.current = search
     const background = current.current.state.key === key && Boolean(current.current.state.data)
+    // 切回页面时列表索引与余额快照常先后触发两次 revision 变更，短窗合并为一次查询。
+    const delay = search && requestedSearch.current !== search ? 200 : background ? 120 : 0
+    requestedSearch.current = search
     setState({ key, contentKey, revision, data: visible.current, loading: true, error: '' })
     const timer = window.setTimeout(() => { void queryAccountPage({ ...query, metadataOnly: background }).then(first => {
       if (run !== generation.current) return
       adoptAccountSorting(first.sorting)
       const snapshot = current.current.view.snapshot
       if (snapshot) shared().wbApp?.applyAccounts?.({ ...snapshot, summary: first.summary })
+      if (getStore().listError) patch({ listError: '' })
       if (first.accounts.length) clearDetailErrors(first.accounts.map(account => account.id))
       setState(previous => {
         const data = background && visible.current
@@ -178,7 +180,7 @@ export function useAccountsList(query: AccountListQuery, continuous: boolean, re
       if (detailErrorIds.size > 0) return
       pendingRecoveryClear.current = false
     }
-    if (state.loading || shared().wbApp?.currentPage !== 'accounts' || document.hidden) return
+    if (state.loading || state.key !== key || shared().wbApp?.currentPage !== 'accounts' || document.hidden) return
     const scope = `${generation.current}:${recoveryRevision}`
     if (staleReadScope.current !== scope) {
       staleReadScope.current = scope
@@ -211,6 +213,7 @@ export function useAccountsList(query: AccountListQuery, continuous: boolean, re
     try {
       const next = await queryAccountPage({ ...query, offset: page.offset })
       if (run !== generation.current || current.current.key !== key) return
+      if (getStore().listError) patch({ listError: '' })
       if (next.accounts.length) clearDetailErrors(next.accounts.map(account => account.id))
       setState(previous => {
         if (!previous.data || previous.key !== key) return previous

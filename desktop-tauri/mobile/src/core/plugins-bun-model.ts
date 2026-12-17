@@ -12,6 +12,16 @@
 
 export type ScriptBunMode = 'managed' | 'system' | 'custom'
 export type ScriptBunEffectiveSource = 'env' | ScriptBunMode
+/**
+ * 脚本插件运行方式（服务端 `script/bun.rs::snapshot()["engine"]`）：
+ *   - 'bun'    ：桌面 / headless / Android，托管或外置 Bun 子进程；
+ *   - 'qjs'    ：iOS 本机内嵌网关（A2A-BUN-IOS-FIX）—— iOS 沙盒禁止 fork/exec 外部可执行文件、
+ *                也没有 aarch64-apple-ios 的 Bun，改用进程内 QuickJS-NG（rquickjs，同任务插件沙箱）
+ *                跑脚本宿主 `host/main.mjs`；
+ *   - 'unavailable'：两者都没有（理论上只在异常目标上出现）。
+ * 旧服务端没有这个字段 → `normalizeBunRuntime` 返回 undefined，界面按 Bun 原口径走。
+ */
+export type ScriptBunEngine = 'bun' | 'qjs' | 'unavailable'
 
 export type ScriptRuntimeState = {
   version: string
@@ -32,6 +42,10 @@ export type ScriptRuntimeState = {
   activePath?: string
   activeRunning?: boolean
   error?: string | null
+  /** 见 `ScriptBunEngine`。旧服务端无此字段。 */
+  engine?: ScriptBunEngine
+  /** 服务端给界面的一句话说明（例如 iOS 用内置 QuickJS、无需下载 Bun）。 */
+  engineLabel?: string
 }
 
 export type ScriptOperation = {
@@ -92,6 +106,10 @@ function normalizeSource(value: unknown, mode: ScriptBunMode | undefined): Scrip
   return normalizeMode(value) ?? undefined
 }
 
+function normalizeEngine(value: unknown): ScriptBunEngine | undefined {
+  return value === 'bun' || value === 'qjs' || value === 'unavailable' ? value : undefined
+}
+
 /** 容错归一：缺字段按「未安装 / 托管模式 / 空错误」处理，不因旧服务端字段缺失崩掉。 */
 export function normalizeBunRuntime(raw: unknown): ScriptRuntimeState {
   const source = isObject(raw) ? raw : {}
@@ -116,7 +134,19 @@ export function normalizeBunRuntime(raw: unknown): ScriptRuntimeState {
     activePath: text(source.activePath) || undefined,
     activeRunning: source.activeRunning === true,
     error: typeof errorRaw === 'string' && errorRaw.trim() ? errorRaw.trim() : null,
+    engine: normalizeEngine(source.engine),
+    engineLabel: text(source.engineLabel) || undefined,
   }
+}
+
+/** 该运行时状态是否表示「脚本插件由网关内置引擎执行、不依赖 Bun 可执行文件」。 */
+export function isEmbeddedScriptEngine(runtime: ScriptRuntimeState | null | undefined): boolean {
+  return runtime?.engine === 'qjs'
+}
+
+/** 该运行时状态是否表示「当前平台根本没有可用的脚本插件运行环境」。 */
+export function isScriptRuntimeUnavailable(runtime: ScriptRuntimeState | null | undefined): boolean {
+  return runtime?.engine === 'unavailable'
 }
 
 /** 运行来源文案：环境变量 / 系统已安装 / 手动指定路径 / 软件托管。 */
@@ -130,6 +160,12 @@ export function bunSourceLabel(source: ScriptRuntimeState['effectiveSource'], t:
 /** 与 `ui-shared/plugins.ts::formatBunRuntimeBadge` 同一口径的徽标文案。 */
 export function formatBunRuntimeBadge(runtime: ScriptRuntimeState | null, t: Translate): string {
   if (!runtime) return 'Bun'
+  if (runtime.engine === 'qjs') {
+    return runtime.engineLabel?.trim() || t('内置脚本引擎 · QuickJS')
+  }
+  if (runtime.engine === 'unavailable') {
+    return runtime.engineLabel?.trim() || t('脚本插件运行环境不可用')
+  }
   const source = runtime.effectiveSource || 'managed'
   const detected = runtime.detectedVersion?.trim()
   if (source === 'env') {

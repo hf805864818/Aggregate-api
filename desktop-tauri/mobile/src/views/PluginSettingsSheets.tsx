@@ -40,6 +40,7 @@ import {
   fetchScriptOperation,
   formatBunRuntimeBadge,
   isBunRuntimeUnsupported,
+  isEmbeddedScriptEngine,
   normalizeBunRuntime,
   saveBunRuntime,
   testBunRuntime,
@@ -841,11 +842,13 @@ export function PluginBunRuntimeSheet({
   const envActive = runtime?.effectiveSource === 'env'
   const minVersion = runtime?.minVersion || '1.2.0'
   const managedVersion = runtime?.managedVersion || runtime?.version || '1.4.2'
+  /** iOS 本机内嵌网关：脚本宿主由 App 内置 QuickJS 执行（A2A-BUN-IOS-FIX），没有 Bun 可配。 */
+  const embeddedEngine = isEmbeddedScriptEngine(runtime)
 
   return (
     <BottomSheet
       open
-      title={t('Bun 运行环境')}
+      title={t(embeddedEngine ? '脚本插件运行引擎' : 'Bun 运行环境')}
       onClose={onClose}
       footer={<SheetCloseFooter onClose={onClose} />}
     >
@@ -861,6 +864,15 @@ export function PluginBunRuntimeSheet({
         </CommonCard>
       ) : status === 'error' || !runtime ? (
         <LoadError message={error || t('读取 Bun 运行环境失败')} onRetry={() => load()} />
+      ) : embeddedEngine ? (
+        <CommonCard>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            <TonalChip tone='success'>{formatBunRuntimeBadge(runtime, t)}</TonalChip>
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.55 }}>
+            {t('本机内嵌网关使用 App 内置的脚本引擎（QuickJS）直接运行 Magpie 脚本插件，不需要下载或配置 Bun 运行时；插件商城里的 Magpie 插件可直接安装使用。')}
+          </div>
+        </CommonCard>
       ) : (
         <>
           <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.55, padding: '0 4px' }}>

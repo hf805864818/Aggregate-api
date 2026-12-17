@@ -67,10 +67,154 @@ fn decode_daily(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyEntry> {
     })
 }
 
+/// 仅读取来源明细视图（`view=sourceDetail`）所需的 8 个轻量列，跳过模型 / 提供商 / 账号 / IP 等
+/// 无关 JSON 列解析；当 `range` 给定 `[start, end]` 时按主键 `date` 只读目标区间，避免每次
+/// 读出并反序列化整张 `request_daily` 表。
+pub(super) fn select_daily_sources(
+    conn: &Connection,
+    range: Option<(&str, &str)>,
+) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
+    const SOURCE_COLUMNS: &str = "date, requests, successful, tokens, client_stats, api_key_stats, cost_usd, unpriced_requests";
+    let mut out = BTreeMap::new();
+    let decode = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DailyEntry> {
+        let mut day = DailyEntry::new(row.get(0)?);
+        day.requests = row.get(1)?;
+        day.successful = row.get(2)?;
+        day.tokens = row.get(3)?;
+        day.client_stats = decode_accum::<ClientAccum>(&row.get::<_, String>(4)?);
+        day.api_key_stats = decode_accum::<ApiKeyAccum>(&row.get::<_, String>(5)?);
+        day.cost_usd = row.get::<_, Option<f64>>(6)?.unwrap_or(0.0);
+        day.unpriced_requests = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
+        Ok(day)
+    };
+    if let Some((start, end)) = range {
+        let sql = format!(
+            "SELECT {SOURCE_COLUMNS} FROM request_daily WHERE date >= ?1 AND date <= ?2 ORDER BY date ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![start, end])?;
+        while let Some(row) = rows.next()? {
+            let day = decode(row)?;
+            out.insert(day.date.clone(), day);
+        }
+    } else {
+        let sql = format!("SELECT {SOURCE_COLUMNS} FROM request_daily ORDER BY date ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let day = decode(row)?;
+            out.insert(day.date.clone(), day);
+        }
+    }
+    Ok(out)
+}
+
+/// 供筛选下拉排序使用的按日累计频次（仅反序列化键与 `requests`，跳过所有嵌套明细数组）。
+#[derive(Default)]
+pub(super) struct DailyFilterCounts {
+    pub models: HashMap<String, i64>,
+    pub providers: HashMap<String, i64>,
+    pub clients: HashMap<String, i64>,
+    pub api_keys: HashMap<(String, String), i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelCountRow {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    requests: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ProviderCountRow {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    requests: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ClientCountRow {
+    #[serde(default)]
+    client: String,
+    #[serde(default)]
+    requests: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ApiKeyCountRow {
+    #[serde(rename = "apiKeySource", default)]
+    source: String,
+    #[serde(rename = "apiKeyId", default)]
+    id: String,
+    #[serde(default)]
+    requests: i64,
+}
+
+pub(super) fn select_filter_counts(conn: &Connection) -> rusqlite::Result<DailyFilterCounts> {
+    let mut stmt = conn.prepare(
+        "SELECT model_tokens, provider_stats, client_stats, api_key_stats FROM request_daily",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = DailyFilterCounts::default();
+    while let Some(row) = rows.next()? {
+        let models_json: String = row.get(0)?;
+        for item in decode_accum::<ModelCountRow>(&models_json) {
+            if !item.model.is_empty() && item.requests > 0 {
+                *out.models.entry(item.model).or_default() += item.requests;
+            }
+        }
+        let providers_json: String = row.get(1)?;
+        for item in decode_accum::<ProviderCountRow>(&providers_json) {
+            if !item.provider.is_empty() && item.requests > 0 {
+                *out.providers.entry(item.provider).or_default() += item.requests;
+            }
+        }
+        let clients_json: String = row.get(2)?;
+        for item in decode_accum::<ClientCountRow>(&clients_json) {
+            if !item.client.is_empty() && item.requests > 0 {
+                *out.clients.entry(item.client).or_default() += item.requests;
+            }
+        }
+        let keys_json: String = row.get(3)?;
+        for item in decode_accum::<ApiKeyCountRow>(&keys_json) {
+            if item.requests > 0 {
+                *out.api_keys.entry((item.source, item.id)).or_default() += item.requests;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// 全部聚合行 → `BTreeMap`（报表的纯函数要的就是这个形状）。
 ///
 /// 「聚合寿命独立于明细」这条契约在这里成立：报表的区间统计只读这张表，
 /// 明细被手动清理之后历史曲线不会出现空洞。
+/// 取闭区间 `[from_key, to_key]` 内的聚合行（用量统计报表用）。
+///
+/// 与 [`select_daily_map`] 的差别只有 WHERE：那边是报表的「全量」，这里按日期键
+/// 取一段。日期键定长（`YYYY-MM-DD`），字典序即时间序，所以边界可以直接用字符串
+/// 比较；`date` 是主键，这条查询走主键索引，读的行数就是区间天数（≤ 90）。
+pub(super) fn select_daily_range(
+    conn: &Connection,
+    from_key: &str,
+    to_key: &str,
+) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
+    let sql = format!(
+        "SELECT {DAILY_COLUMNS} FROM request_daily \
+         WHERE date >= ?1 AND date <= ?2 ORDER BY date ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![from_key, to_key])?;
+    let mut out = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let day = decode_daily(row)?;
+        out.insert(day.date.clone(), day);
+    }
+    Ok(out)
+}
+
 pub(super) fn select_daily_map(conn: &Connection) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
     let sql = format!("SELECT {DAILY_COLUMNS} FROM request_daily ORDER BY date ASC");
     let mut stmt = conn.prepare(&sql)?;
@@ -95,30 +239,6 @@ pub(super) fn select_daily_row(
         Some(row) => Ok(Some(decode_daily(row)?)),
         None => Ok(None),
     }
-}
-
-/// 取闭区间 `[from_key, to_key]` 内的聚合行（用量统计报表用）。
-///
-/// 与 [`select_daily_map`] 的差别只有 WHERE：那边是报表的「全量」，这里按日期键
-/// 取一段。日期键定长（`YYYY-MM-DD`），字典序即时间序，所以边界可以直接用字符串
-/// 比较；`date` 是主键，这条查询走主键索引，读的行数就是区间天数（≤ 90）。
-pub(super) fn select_daily_range(
-    conn: &Connection,
-    from_key: &str,
-    to_key: &str,
-) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
-    let sql = format!(
-        "SELECT {DAILY_COLUMNS} FROM request_daily \
-         WHERE date >= ?1 AND date <= ?2 ORDER BY date ASC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params![from_key, to_key])?;
-    let mut out = BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        let day = decode_daily(row)?;
-        out.insert(day.date.clone(), day);
-    }
-    Ok(out)
 }
 
 pub(super) fn request_count(conn: &Connection, date: &str) -> rusqlite::Result<i64> {

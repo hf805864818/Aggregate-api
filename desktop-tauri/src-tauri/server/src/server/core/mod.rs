@@ -78,9 +78,6 @@ pub mod auth_http;
 pub mod assistant_sessions;
 pub mod assistant_images;
 pub mod auto_checkin;
-// 配置备份 / 恢复：跨设备搬迁接入方式 / 服务器地址 / 白名单设置，绝不带密钥。
-// 整库备份在 `db::backup` —— 两条通道的分工见本模块头
-pub mod backup;
 pub mod beijing;
 pub mod billing;
 pub mod branding;
@@ -90,6 +87,7 @@ pub mod checkin_history;
 pub mod checkin_records;
 pub mod checkin_schedules;
 pub mod clash;
+pub mod claude_desktop_models;
 pub mod client;
 pub(crate) mod compact_routing;
 // 客户端标题生成请求的识别与模型改写（配置在 `config::title_routes`）
@@ -101,7 +99,6 @@ pub mod credential_maintenance;
 pub mod credit_snapshots;
 pub mod daily_credit_burn;
 pub mod crypto;
-pub mod profiles;
 pub mod custom_providers;
 pub mod debug_traffic;
 pub mod degrade;
@@ -167,3 +164,5 @@ pub mod upstream_versions;
 pub(crate) mod user_agent;
 pub mod usage_query;
 pub mod usage_records;
+pub mod backup;
+pub mod profiles;

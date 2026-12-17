@@ -786,22 +786,84 @@ pub fn pick_plugin_release(
 
 pub async fn inspect_github_repo(input: &str) -> Result<Value, String> {
     let repo = parse_github_repo(input)?;
-    let releases_url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
-    let releases = net::fetch_public_json(&releases_url, 2 * 1024 * 1024, 45_000).await?;
-    let release = pick_github_release(&releases, settings::current().channels())?;
-    net::validate_public_https_url(&release.url)?;
+    let releases_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let releases = net::fetch_public_json(&releases_url, 2 * 1024 * 1024, 25_000).await?;
+    let list = releases
+        .as_array()
+        .ok_or_else(|| "该仓库未发布可用的 Release".to_string())?;
+    let channels = settings::current().channels();
+    let wasm_suffix = format!("-{}.zip", wasm::manifest::TARGET);
+    let task_suffix = format!("-{}.zip", task_types::TASK_SCRIPT_TARGET);
+
+    let mut chosen: Option<(&Value, &Value, &str)> = None;
+    let mut fallback: Option<(&Value, &Value, &str)> = None;
+    for release in list {
+        if release.get("draft").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(assets) = release.get("assets").and_then(Value::as_array) else { continue };
+        let picked = assets.iter().find_map(|asset| {
+            let name = asset.get("name").and_then(Value::as_str)?;
+            let size = asset.get("size").and_then(Value::as_u64)?;
+            if name.ends_with(&wasm_suffix) && size > 0 && size <= MAX_PACK_BYTES as u64 {
+                Some((asset, wasm::manifest::TARGET))
+            } else if name.ends_with(&task_suffix) && size > 0 && size <= MAX_TASK_ZIP_BYTES {
+                Some((asset, task_types::TASK_SCRIPT_TARGET))
+            } else {
+                None
+            }
+        });
+        let Some((zip_asset, target)) = picked else { continue };
+        if fallback.is_none() {
+            fallback = Some((release, zip_asset, target));
+        }
+        let prerelease = release.get("prerelease").and_then(Value::as_bool).unwrap_or(false);
+        if channels.accepts(prerelease) {
+            chosen = Some((release, zip_asset, target));
+            break;
+        }
+    }
+    let (release, zip_asset, target) = chosen
+        .or(fallback)
+        .ok_or_else(|| {
+            "该仓库的 Release 中没有找到合规的插件包（*-wasm32-unknown-unknown.zip 或 *-task-script.zip）"
+                .to_string()
+        })?;
+    let tag = release
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Release 缺少标签名".to_string())?;
+    let download_url = zip_asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Release 附件缺少下载地址".to_string())?;
+    net::validate_public_https_url(download_url)?;
+    let sha256 = zip_asset
+        .get("digest")
+        .and_then(Value::as_str)
+        .and_then(|value| value.strip_prefix("sha256:"))
+        .filter(|digest| valid_sha256(digest))
+        .map(|digest| digest.to_ascii_lowercase());
+    let size = zip_asset.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let page = release
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
     Ok(json!({
         "repository": repo,
-        "tag": release.tag,
-        "version": release.version,
-        "target": release.target,
-        "downloadUrl": release.url,
-        "size": release.size,
-        "sha256": release.sha256,
-        "page": release.page,
+        "tag": tag,
+        "target": target,
+        "downloadUrl": download_url,
+        "size": size,
+        "sha256": sha256,
+        "page": page,
         "homepage": format!("https://github.com/{repo}"),
-        "notes": release.notes,
-        "prerelease": release.prerelease,
+        "notes": release.get("body").and_then(Value::as_str).unwrap_or("").chars().take(4000).collect::<String>(),
+        "publishedAt": release.get("published_at").and_then(Value::as_str).unwrap_or(""),
+        "prerelease": release.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 

@@ -27,15 +27,17 @@ function DebugInfoIcon() {
 
 export function RequestDebugSwitch() {
   const { debug, busy } = useSettings()
-  const [loading, setLoading] = React.useState(true)
+  const [loading, setLoading] = React.useState(() => debug.status !== 'ready')
   const alive = React.useRef(false)
   const loadingRef = React.useRef(false)
+  const readyRef = React.useRef(debug.status === 'ready')
+  readyRef.current = debug.status === 'ready'
 
-  const refresh = React.useCallback(async () => {
+  const refresh = React.useCallback(async (forceSpinner = false) => {
     if (loadingRef.current) return
     loadingRef.current = true
-    setLoading(true)
-    try { await loadDebug() }
+    if (forceSpinner || !readyRef.current) setLoading(true)
+    try { await loadDebug({ lightweight: true }) }
     finally {
       loadingRef.current = false
       if (alive.current) setLoading(false)
@@ -44,12 +46,13 @@ export function RequestDebugSwitch() {
 
   React.useEffect(() => {
     alive.current = true
-    void refresh()
+    void refresh(false)
     return () => { alive.current = false }
   }, [refresh])
 
   const saving = busy === 'debug'
-  const unavailable = !loading && debug.status === 'unavailable'
+  const showLoading = loading && debug.status !== 'ready'
+  const unavailable = !showLoading && debug.status === 'unavailable'
   return (
     <div className='ml-auto flex min-h-[30px] flex-wrap items-center justify-end gap-2'>
       <Tooltip>
@@ -68,16 +71,16 @@ export function RequestDebugSwitch() {
       </Tooltip>
       <label className='inline-flex items-center gap-2 whitespace-nowrap text-[12px] text-subtle'>
         <span>{t('调试模式')}</span>
-        <Switch checked={debug.on} disabled={loading || debug.status !== 'ready' || busy !== null}
-          aria-label={t('调试模式')} aria-busy={loading || saving}
+        <Switch checked={debug.on} disabled={showLoading || debug.status !== 'ready' || busy !== null}
+          aria-label={t('调试模式')} aria-busy={showLoading || saving}
           onCheckedChange={next => void saveDebug(next)} />
       </label>
-      {loading || saving ? <Spinner className='size-3.5 text-muted-foreground'
-        aria-label={loading ? t('正在读取…') : t('保存中…')} /> : null}
+      {showLoading || saving ? <Spinner className='size-3.5 text-muted-foreground'
+        aria-label={showLoading ? t('正在读取…') : t('保存中…')} /> : null}
       {unavailable ? <>
         <span className='text-[11.5px] text-destructive' role='status'
           title={t('未能读取调试模式设置，请稍后重试')}>{t('读取失败')}</span>
-        <Button variant='ghost' size='xs' disabled={busy !== null} onClick={() => void refresh()}>{t('重试')}</Button>
+        <Button variant='ghost' size='xs' disabled={busy !== null} onClick={() => void refresh(true)}>{t('重试')}</Button>
       </> : null}
     </div>
   )
@@ -142,7 +145,17 @@ export function RequestEmpty({ text, loading = false }: { text: string; loading?
   )
 }
 
-export function RawPane({ state, onRetry }: { state: DebugState; onRetry?: () => void }) {
+export function RawPane({
+  state,
+  running = false,
+  debugOn = null,
+  onRetry,
+}: {
+  state: DebugState
+  running?: boolean
+  debugOn?: boolean | null
+  onRetry?: () => void
+}) {
   const data = typeof state === 'object' && state !== null && 'data' in state ? state.data : null
 
   const computed = React.useMemo(() => {
@@ -161,6 +174,19 @@ export function RawPane({ state, onRetry }: { state: DebugState; onRetry?: () =>
     return <RequestEmpty text={t('正在读取…')} loading />
   }
   if (state === 'gone') {
+    if (running) {
+      const text = debugOn === false
+        ? t('请求仍在处理中，且当前未开启「调试模式」，完成后不会保存原始报文')
+        : t('请求仍在处理中，原始报文将在完成后保存')
+      return (
+        <div className='flex flex-col items-center gap-2.5 py-6 text-center'>
+          <div className='text-xs text-muted-foreground'>{text}</div>
+          {debugOn !== false && onRetry ? (
+            <Button type='button' variant='outline' size='xs' onClick={onRetry}>{t('刷新')}</Button>
+          ) : null}
+        </div>
+      )
+    }
     return <RequestEmpty text={t('该请求没有保存原始报文（未开启「调试模式」，或记录已超出保留条数）')} />
   }
   if ('error' in state) {

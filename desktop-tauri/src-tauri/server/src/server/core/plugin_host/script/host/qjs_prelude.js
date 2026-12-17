@@ -1,0 +1,746 @@
+// A2A-BUN-IOS-FIX (v2) qjs_prelude.js = qjs_core (utf8/base64) + DOM/Bun/node shims + frames + user loader
+// A2A-BUN-IOS-FIX (v2)：iOS 内嵌脚本宿主的 JS 侧辅助（随 HOST_PRELUDE include_str! 进 Rust）。
+// 提供：
+//   · 纯 JS 的 UTF-8 编解码、base64 编解码（QuickJS 没有 TextEncoder/TextDecoder/atob/btoa 的原生实现）；
+//   · 帧通道的 JS 侧队列（__a2a_deliver / __a2a_take —— 等待 Rust 侧 __a2a_send 对端）；
+//   · `__a2a_register(globalThis, bridges)`：把 bridges 分给各个子文件（见 qjs_prelude.js 底部）。
+// 注：DOM 垫片（Buffer/URL/Response…）与 node:* 模块在 qjs_prelude.js 里；本文件只放纯算法。
+(function (g) {
+  // ── UTF-8 ─────────────────────────────────────────────────────
+  g.__a2a_utf8encode = function (str) {
+    str = String(str === undefined || str === null ? "" : str);
+    var out = new Uint8Array(str.length * 3 + 3), p = 0;
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) { out[p++] = c; }
+      else if (c < 0x800) { out[p++] = 0xc0 | (c >> 6); out[p++] = 0x80 | (c & 0x3f); }
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        var c2 = str.charCodeAt(i + 1);
+        if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+          var cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+          out[p++] = 0xf0 | (cp >> 18); out[p++] = 0x80 | ((cp >> 12) & 0x3f); out[p++] = 0x80 | ((cp >> 6) & 0x3f); out[p++] = 0x80 | (cp & 0x3f);
+          i++; continue;
+        }
+        out[p++] = 0xef; // replacement char (0xEF 0xBF 0xBD)
+        out[p++] = 0xbf; out[p++] = 0xbd; continue;
+      }
+      else { out[p++] = 0xe0 | (c >> 12); out[p++] = 0x80 | ((c >> 6) & 0x3f); out[p++] = 0x80 | (c & 0x3f); }
+    }
+    return out.subarray(0, p);
+  };
+  g.__a2a_utf8decode = function (bytes) {
+    var b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    var out = "", i = 0, n = b.length;
+    while (i < n) {
+      var c = b[i];
+      if (c < 0x80) { out += String.fromCharCode(c); i++; }
+      else if ((c & 0xe0) === 0xc0 && i + 1 < n) { out += String.fromCharCode(((c & 0x1f) << 6) | (b[i + 1] & 0x3f)); i += 2; }
+      else if ((c & 0xf0) === 0xe0 && i + 2 < n) { out += String.fromCharCode(((c & 0x0f) << 12) | ((b[i + 1] & 0x3f) << 6) | (b[i + 2] & 0x3f)); i += 3; }
+      else if ((c & 0xf8) === 0xf0 && i + 3 < n) {
+        var cp = (((c & 0x07) << 18) | ((b[i + 1] & 0x3f) << 12) | ((b[i + 2] & 0x3f) << 6) | (b[i + 3] & 0x3f)) - 0x10000;
+        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)); i += 4;
+      }
+      else { out += "\ufffd"; i++; }
+    }
+    return out;
+  };
+  // ── base64 ────────────────────────────────────────────────────
+  var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var B64U = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  var B64_REV = {};
+  for (var i = 0; i < 64; i++) { B64_REV[B64.charAt(i)] = i; B64_REV[B64U.charAt(i)] = i; }
+  g.__a2a_b64decode = function (str, enc) {
+    var s = String(str).replace(/[\r\n\s]/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    var pad = 0; while (s.length && s.charAt(s.length - 1) === "=") { s = s.slice(0, -1); pad++; }
+    var out = new Uint8Array(Math.floor(s.length * 3 / 4)), p = 0;
+    for (var i = 0; i < s.length; i += 4) {
+      var c0 = B64_REV[s.charAt(i)] || 0, c1 = B64_REV[s.charAt(i + 1)] || 0, c2 = B64_REV[s.charAt(i + 2)] || 0, c3 = B64_REV[s.charAt(i + 3)] || 0;
+      out[p++] = (c0 << 2) | (c1 >> 4);
+      if (i + 2 < s.length) out[p++] = ((c1 & 15) << 4) | (c2 >> 2);
+      if (i + 3 < s.length) out[p++] = ((c2 & 3) << 6) | c3;
+    }
+    return out.subarray(0, p);
+  };
+  g.__a2a_b64encode = function (bytes, enc) {
+    var b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    var alpha = enc === "base64url" ? B64U : B64;
+    var out = [], i = 0;
+    while (i < b.length) {
+      var b0 = b[i++], b1 = i < b.length ? b[i++] : 0, b2 = i < b.length ? b[i++] : 0;
+      var t = (b0 << 16) | (b1 << 8) | b2;
+      out.push(alpha.charAt((t >> 18) & 63), alpha.charAt((t >> 12) & 63));
+      out.push(i - 1 <= b.length ? (b.length - (i - 2) >= 1 ? alpha.charAt((t >> 6) & 63) : (enc === "base64url" ? "" : "=")) : "=");
+      out.push(b.length - (i - 3) >= 3 ? alpha.charAt(t & 63) : (enc === "base64url" ? "" : "="));
+    }
+    return out.join("");
+  };
+  // 上面 base64 尾部处理在短输入时易错——用经典写法重写之
+  g.__a2a_b64encode = function (bytes, enc) {
+    var b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    var alpha = enc === "base64url" ? B64U : B64;
+    var out = "", i = 0, n = b.length;
+    while (i + 2 < n) { var t3 = (b[i] << 16) | (b[i + 1] << 8) | b[i + 2]; out += alpha.charAt((t3 >> 18) & 63) + alpha.charAt((t3 >> 12) & 63) + alpha.charAt((t3 >> 6) & 63) + alpha.charAt(t3 & 63); i += 3; }
+    if (n - i === 1) { var t1 = b[i] << 16; out += alpha.charAt((t1 >> 18) & 63) + alpha.charAt((t1 >> 12) & 63) + (enc === "base64url" ? "" : "=="); }
+    else if (n - i === 2) { var t2 = (b[i] << 16) | (b[i + 1] << 8); out += alpha.charAt((t2 >> 18) & 63) + alpha.charAt((t2 >> 12) & 63) + alpha.charAt((t2 >> 6) & 63) + (enc === "base64url" ? "" : "="); }
+    return out;
+  };
+})(globalThis);
+
+// A2A-BUN-IOS-FIX (v2)：iOS 内嵌脚本宿主的 JS 侧垫片（随 HOST_PRELUDE include_str! 进 Rust）。
+// 在 QuickJS（rquickjs）里提供 host/*.mjs 与常见 OpenCode v1 插件会用到的全局对象与 node:* 模块垫片。
+// 约定：
+//   · 全局（Buffer/URL/Headers/Request/Response/ReadableStream/TextEncoder/TextDecoder/AbortController/
+//     AbortSignal/DOMException/EventTarget/Event/MessageEvent/Blob/atob/btoa/setTimeout/clearTimeout/setInterval/
+//     structuredClone/console/process/Bun 最小桩）在本文件求值后挂在 globalThis 上；
+//   · `globalThis.__a2a_send(text)` 由 Rust 注入（rquickjs Function）；`__a2a_take()` / `__a2a_deliver(json)` 在这里定义；
+//   · node:* 模块通过 `__a2a_require(spec)` 查表；Rust 侧把 `__require` 的 node:* 分支接到这里（bundle 的 `__require`
+//     先查 `__modules`，找不到时落到 `__a2a_require`）。
+//   · 用户插件加载器：`__a2a_user_import(specOrUrl, fromDir)` —— Rust 侧提供 `__a2a_user_load(url, fromDir)` 同步读文件 +
+//     改写（调用本文件里的 `__a2a_user_rewrite`），返回 exports。
+(function (globalThis) {
+  var g = globalThis;
+  function noop() {}
+  var hasOwn = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+
+  // ────────────────────────────────────────────────────────────────
+  // 1. console / process / 定时器
+  // ────────────────────────────────────────────────────────────────
+  if (!g.console) g.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop, trace: noop, assert: noop, time: noop, timeEnd: noop, dir: noop };
+  if (!g.process) g.process = {};
+  var proc = g.process;
+  if (!proc.env) proc.env = {};
+  if (!proc.argv) proc.argv = ["bun", "run", "main.mjs"];
+  proc.platform = "ios";
+  proc.version = proc.version || "v0.0.0-qjs";
+  if (!proc.versions) proc.versions = {};
+  if (typeof proc.pid !== "number") proc.pid = 1;
+  proc.exitCode = proc.exitCode || 0;
+  proc.cwd = proc.cwd || function () { return "/"; };
+  proc.nextTick = function (fn) { var a = Array.prototype.slice.call(arguments, 1); Promise.resolve().then(function () { fn.apply(null, a); }); };
+  proc.hrtime = function (prev) { var ms = Date.now(); return [Math.floor(ms / 1000), (ms % 1000) * 1e6]; };
+  proc.hrtime.bigint = function () { return BigInt(Date.now()) * 1000000n; };
+  proc.memoryUsage = function () { return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0 }; };
+  proc.exit = function (code) { proc.exitCode = code || 0; };
+  proc.on = noop; proc.once = noop; proc.off = noop; proc.emit = noop; proc.removeListener = noop; proc.addListener = noop;
+  proc.kill = function () { throw new Error("process.kill not supported in embedded QuickJS engine"); };
+  proc.stdout = proc.stdout || { write: function () { return true; } };
+  proc.stderr = proc.stderr || { write: function () { return true; } };
+  proc.stdin = proc.stdin || null;
+  proc.getBuiltinModule = function (name) { return g.__a2a_require(name); };
+
+  // 定时器：QuickJS 自带 setTimeout 的可能性不确定 → 用自建（由 microtask 轮询驱动，保证引擎 idle 时也会触发）。
+  // 说明：真机上 rquickjs 的 AsyncRuntime 有内建定时器？为稳妥，这里实现最小的 setTimeout/clearTimeout/setInterval：
+  // 用 setImmediate 风格 —— 通过 Promise 链 + 宿主 tick。由 `__a2a_tick`（Rust 每轮 idle 后调用）推进到期的回调。
+  var timers = { next: 1, map: {} };
+  g.setTimeout = function (fn, ms) { var a = Array.prototype.slice.call(arguments, 2); var id = timers.next++; timers.map[id] = { fn: fn, at: Date.now() + (ms || 0), args: a, interval: 0 }; return id; };
+  g.clearTimeout = function (id) { delete timers.map[id]; };
+  g.setInterval = function (fn, ms) { var a = Array.prototype.slice.call(arguments, 2); var id = timers.next++; var every = Math.max(1, ms || 1); timers.map[id] = { fn: fn, at: Date.now() + every, args: a, interval: every }; return id; };
+  g.clearInterval = g.clearTimeout;
+  g.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
+  g.setImmediate = function (fn) { var a = Array.prototype.slice.call(arguments, 1); return g.setTimeout.apply(null, [fn, 0].concat(a)); };
+  g.__a2a_tick = function () {
+    var now = Date.now();
+    for (var id in timers.map) { var t = timers.map[id]; if (t.at <= now) { try { t.fn.apply(null, t.args); } catch (e) {} if (t.interval) t.at = now + t.interval; else delete timers.map[id]; } }
+  };
+
+  // ────────────────────────────────────────────────────────────────
+  // 2. Buffer
+  // ────────────────────────────────────────────────────────────────
+  class BufferE extends Uint8Array {
+    static from(value, enc) {
+      if (typeof value === "string") return BufferE._fromString(value, enc || "utf8");
+      if (value instanceof ArrayBuffer) return new BufferE(value);
+      if (ArrayBuffer.isView(value)) return new BufferE(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+      if (Array.isArray(value) || (value && typeof value.length === "number")) return new BufferE(value);
+      return new BufferE(0);
+    }
+    static _fromString(s, enc) {
+      if (enc === "base64" || enc === "base64url") { var b = g.__a2a_b64decode(s, enc); return new BufferE(b); }
+      if (enc === "hex") { var n = s.length >> 1, out = new BufferE(n); for (var i = 0; i < n; i++) out[i] = parseInt(s.substr(i * 2, 2), 16); return out; }
+      if (enc === "latin1" || enc === "binary") { var arr = new BufferE(s.length); for (var j = 0; j < s.length; j++) arr[j] = s.charCodeAt(j) & 255; return arr; }
+      return new BufferE(g.__a2a_utf8encode(s));
+    }
+    static alloc(n, fill) { var b = new BufferE(n); if (fill !== undefined) b.fill(fill); return b; }
+    static allocUnsafe(n) { return new BufferE(n); }
+    static isBuffer(v) { return v instanceof BufferE || v instanceof Uint8Array; }
+    static isView(v) { return ArrayBuffer.isView(v); }
+    static concat(list, totalLength) {
+      var len = 0; for (var i = 0; i < list.length; i++) len += list[i].byteLength;
+      if (totalLength !== undefined) len = totalLength;
+      var out = new BufferE(len), off = 0;
+      for (var k = 0; k < list.length && off < len; k++) { var src = list[k]; var n = Math.min(src.byteLength, len - off); out.set(src.subarray ? src.subarray(0, n) : src, off); off += n; }
+      return out;
+    }
+    static byteLength(s, enc) { if (typeof s !== "string") return s.byteLength || s.length || 0; if (enc === "utf8" || enc === "utf-8") return g.__a2a_utf8encode(s).length; if (enc === "base64" || enc === "base64url") return g.__a2a_b64decode(s, enc).length; return s.length; }
+    toString(enc, start, end) {
+      var sub = (start !== undefined || end !== undefined) ? this.subarray(start || 0, end === undefined ? this.length : end) : this;
+      enc = enc || "utf8";
+      if (enc === "base64") return g.__a2a_b64encode(sub, "base64");
+      if (enc === "base64url") return g.__a2a_b64encode(sub, "base64url");
+      if (enc === "hex") { var s = ""; for (var i = 0; i < sub.length; i++) s += (sub[i] < 16 ? "0" : "") + sub[i].toString(16); return s; }
+      if (enc === "latin1" || enc === "binary") { var r = ""; for (var j = 0; j < sub.length; j++) r += String.fromCharCode(sub[j]); return r; }
+      return g.__a2a_utf8decode(sub);
+    }
+  }
+  g.Buffer = g.Buffer || BufferE;
+  if (g.Buffer !== BufferE) { /* host may have supplied; keep ours for consistency */ g.Buffer = BufferE; }
+
+  // atob / btoa
+  g.atob = g.atob || function (s) { return g.__a2a_utf8decode(g.__a2a_b64decode(String(s), "base64")); };
+  g.btoa = g.btoa || function (s) { return g.__a2a_b64encode(g.__a2a_utf8encode(String(s)), "base64"); };
+
+  // ────────────────────────────────────────────────────────────────
+  // 3. DOMException / AbortSignal / AbortController
+  // ────────────────────────────────────────────────────────────────
+  if (typeof g.DOMException === "undefined") {
+    g.DOMException = function DOMException(message, name) {
+      var e = Error.call(this, message); this.message = message || ""; this.name = name || "Error";
+      if (e && e.stack) this.stack = e.stack;
+    };
+    g.DOMException.prototype = Object.create(Error.prototype);
+    g.DOMException.prototype.constructor = g.DOMException;
+  }
+  // EventTarget / Event / MessageEvent（websocket.mjs 用）
+  if (typeof g.Event === "undefined") {
+    g.Event = function Event(type, init) { this.type = type; this.bubbles = !!(init && init.bubbles); this.cancelable = !!(init && init.cancelable); this.defaultPrevented = false; };
+  }
+  if (typeof g.MessageEvent === "undefined") {
+    g.MessageEvent = function MessageEvent(type, init) { g.Event.call(this, type); this.data = init && init.data; this.origin = init && init.origin; };
+    g.MessageEvent.prototype = Object.create(g.Event.prototype); g.MessageEvent.prototype.constructor = g.MessageEvent;
+  }
+  if (typeof g.EventTarget === "undefined") {
+    g.EventTarget = function EventTarget() { this._listeners = {}; };
+    g.EventTarget.prototype.addEventListener = function (type, fn) { if (!fn) return; (this._listeners[type] = this._listeners[type] || []).push(fn); };
+    g.EventTarget.prototype.removeEventListener = function (type, fn) { var l = this._listeners[type]; if (!l) return; var i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); };
+    g.EventTarget.prototype.dispatchEvent = function (ev) { var l = (this._listeners[ev.type] || []).slice(); for (var i = 0; i < l.length; i++) { try { l[i].call(this, ev); } catch (e) {} } return true; };
+  }
+  if (typeof g.Blob === "undefined") {
+    g.Blob = function Blob(parts, opts) { var total = 0; var bufs = []; for (var i = 0; i < (parts || []).length; i++) { var p = parts[i]; var b = (p instanceof Uint8Array) ? p : g.__a2a_utf8encode(String(p)); bufs.push(b); total += b.length; } this._parts = bufs; this.size = total; this.type = (opts && opts.type) || ""; };
+    g.Blob.prototype.arrayBuffer = function () { var out = new Uint8Array(this.size), off = 0; for (var i = 0; i < this._parts.length; i++) { out.set(this._parts[i], off); off += this._parts[i].length; } return Promise.resolve(out.buffer); };
+    g.Blob.prototype.text = function () { return this.arrayBuffer().then(function (b) { return g.__a2a_utf8decode(new Uint8Array(b)); }); };
+    g.Blob.prototype.slice = function (a, b) { return new Blob([this._joined().subarray(a || 0, b === undefined ? this.size : b)], { type: this.type }); };
+    g.Blob.prototype._joined = function () { return g.Buffer.concat(this._parts); };
+  }
+  function AbortSignalE() { this.aborted = false; this.reason = undefined; this._l = []; this.onabort = null; }
+  AbortSignalE.prototype.addEventListener = function (t, fn, o) { if (t === "abort" && fn) this._l.push(fn); if (o && o.once) fn.__once = true; };
+  AbortSignalE.prototype.removeEventListener = function (t, fn) { if (t !== "abort") return; var i = this._l.indexOf(fn); if (i >= 0) this._l.splice(i, 1); };
+  AbortSignalE.prototype.throwIfAborted = function () { if (this.aborted) throw (this.reason !== undefined ? this.reason : new g.DOMException("The operation was aborted", "AbortError")); };
+  AbortSignalE.prototype._fire = function () {
+    this.aborted = true;
+    var l = this._l.slice();
+    for (var i = 0; i < l.length; i++) { try { l[i].call(this, { type: "abort", target: this }); } catch (e) {} }
+    if (this.onabort) { try { this.onabort({ type: "abort", target: this }); } catch (e) {} }
+  };
+  AbortSignalE.any = function (list) {
+    var out = new AbortSignalE();
+    for (var i = 0; i < list.length; i++) { (function (s) { if (!s) return; if (s.aborted) { out.reason = s.reason; out._fire(); return; } s.addEventListener("abort", function () { out.reason = s.reason; out._fire(); }); })(list[i]); }
+    return out;
+  };
+  AbortSignalE.timeout = function (ms) { var out = new AbortSignalE(); g.setTimeout(function () { out.reason = new g.DOMException("The operation timed out", "TimeoutError"); out._fire(); }, ms); return out; };
+  AbortSignalE.abort = function (reason) { var out = new AbortSignalE(); out.reason = reason; out._fire(); return out; };
+  g.AbortSignal = AbortSignalE;
+  g.AbortController = function AbortController() { this.signal = new AbortSignalE(); };
+  g.AbortController.prototype.abort = function (reason) { if (this.signal.aborted) return; this.signal.reason = reason !== undefined ? reason : new g.DOMException("The operation was aborted", "AbortError"); this.signal._fire(); };
+
+  // structuredClone（JSON 往返）
+  g.structuredClone = g.structuredClone || function (v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); };
+
+  // ────────────────────────────────────────────────────────────────
+  // 4. URL / URLSearchParams
+  // ────────────────────────────────────────────────────────────────
+  class URLSearchParamsE {
+    constructor(init) {
+      this._p = [];
+      if (typeof init === "string") { var s = init.charAt(0) === "?" ? init.slice(1) : init; if (s) { var parts = s.split("&"); for (var i = 0; i < parts.length; i++) { if (!parts[i]) continue; var eq = parts[i].indexOf("="); var k = eq < 0 ? parts[i] : parts[i].slice(0, eq); var v = eq < 0 ? "" : parts[i].slice(eq + 1); this._p.push([decodeURIComponent(k.replace(/\+/g, " ")), decodeURIComponent(v.replace(/\+/g, " "))]); } } }
+      else if (init instanceof URLSearchParamsE) { this._p = init._p.map(function (e) { return [e[0], e[1]]; }); }
+      else if (Array.isArray(init)) { this._p = init.map(function (e) { return [String(e[0]), String(e[1])]; }); }
+      else if (init && typeof init === "object") { for (var k in init) if (hasOwn(init, k)) this._p.push([k, String(init[k])]); }
+    }
+    get(k) { for (var i = 0; i < this._p.length; i++) if (this._p[i][0] === k) return this._p[i][1]; return null; }
+    getAll(k) { var o = []; for (var i = 0; i < this._p.length; i++) if (this._p[i][0] === k) o.push(this._p[i][1]); return o; }
+    set(k, v) { var hit = false; var out = []; for (var i = 0; i < this._p.length; i++) { if (this._p[i][0] === k) { if (!hit) { out.push([k, String(v)]); hit = true; } } else out.push(this._p[i]); } if (!hit) out.push([k, String(v)]); this._p = out; }
+    append(k, v) { this._p.push([String(k), String(v)]); }
+    has(k) { return this._p.some(function (e) { return e[0] === k; }); }
+    delete(k) { this._p = this._p.filter(function (e) { return e[0] !== k; }); }
+    sort() { this._p.sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }); }
+    forEach(fn, self) { for (var i = 0; i < this._p.length; i++) fn.call(self, this._p[i][1], this._p[i][0], this); }
+    entries() { return this._p.map(function (e) { return [e[0], e[1]]; })[Symbol.iterator](); }
+    keys() { return this._p.map(function (e) { return e[0]; })[Symbol.iterator](); }
+    values() { return this._p.map(function (e) { return e[1]; })[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+    toString() { return this._p.map(function (e) { return encodeURIComponent(e[0]).replace(/%20/g, "+") + "=" + encodeURIComponent(e[1]).replace(/%20/g, "+"); }).join("&"); }
+  }
+  g.URLSearchParams = URLSearchParamsE;
+  class URLE {
+    constructor(input, base) {
+      var s = String(input);
+      var m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?:([^@\/]*@)?)([^\/:?#]*)(?::(\d+))?(.*)$/.exec(s);
+      var proto, userinfo = "", host, port, rest;
+      if (m) { proto = m[1].toLowerCase(); userinfo = (m[2] || "").slice(0, -1); host = m[3]; port = m[4] || ""; rest = m[5] || ""; }
+      else if (base) { var b = new URLE(base); var rel = s; if (rel.charAt(0) !== "/") { var dir = b.pathname.slice(0, b.pathname.lastIndexOf("/") + 1); rel = dir + rel; } proto = b.protocol.slice(0, -1); host = b.hostname; port = b.port === "443" || b.port === "80" || b.port === "" ? "" : b.port; rest = rel; userinfo = b.username ? (b.username + (b.password ? ":" + b.password : "")) : ""; }
+      else throw new TypeError("Invalid URL: " + s);
+      var hashIdx = rest.indexOf("#"); var hash = ""; if (hashIdx >= 0) { hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
+      var qIdx = rest.indexOf("?"); var search = ""; if (qIdx >= 0) { search = rest.slice(qIdx); rest = rest.slice(0, qIdx); }
+      var pathname = rest || "/";
+      this.protocol = proto + ":"; this.hostname = host; this.port = port; this.pathname = pathname; this.search = search; this.hash = hash;
+      this.searchParams = new URLSearchParamsE(search);
+      var at = userinfo.indexOf(":"); this.username = at >= 0 ? userinfo.slice(0, at) : userinfo; this.password = at >= 0 ? userinfo.slice(at + 1) : "";
+    }
+    get origin() { return this.protocol + "//" + this.host; }
+    get host() { return this.port ? this.hostname + ":" + this.port : this.hostname; }
+    set host(v) { var c = v.lastIndexOf(":"); if (c > 0) { this.hostname = v.slice(0, c); this.port = v.slice(c + 1); } else { this.hostname = v; this.port = ""; } }
+    get href() { var u = this.username ? (this.username + (this.password ? ":" + this.password : "") + "@") : ""; var q = this.searchParams.toString(); var s = this.search; if (q && q !== s.slice(1)) s = "?" + q; return this.protocol + "//" + u + this.host + this.pathname + s + this.hash; }
+    toString() { return this.href; }
+    toJSON() { return this.href; }
+    static canParse(s, base) { try { new URLE(s, base); return true; } catch (e) { return false; } }
+  }
+  g.URL = URLE;
+
+  // ────────────────────────────────────────────────────────────────
+  // 5. Headers / Request / Response / ReadableStream
+  // ────────────────────────────────────────────────────────────────
+  class HeadersE {
+    constructor(init) {
+      this._m = new Map();
+      if (init instanceof HeadersE) { init._m.forEach(function (v, k) { this._m.set(k, v); }, this); }
+      else if (Array.isArray(init)) { for (var i = 0; i < init.length; i++) this.append(init[i][0], init[i][1]); }
+      else if (init && typeof init === "object") { var keys = Object.keys(init); for (var k = 0; k < keys.length; k++) this.append(keys[k], init[keys[k]]); }
+    }
+    get(n) { var v = this._m.get(String(n).toLowerCase()); return v === undefined ? null : v; }
+    set(n, v) { this._m.set(String(n).toLowerCase(), String(v)); }
+    append(n, v) { var k = String(n).toLowerCase(); this._m.set(k, this._m.has(k) ? this._m.get(k) + ", " + v : String(v)); }
+    delete(n) { this._m.delete(String(n).toLowerCase()); }
+    has(n) { return this._m.has(String(n).toLowerCase()); }
+    forEach(fn, self) { this._m.forEach(function (v, k) { fn.call(self, v, k, this); }, this); }
+    entries() { return this._m.entries(); }
+    keys() { return this._m.keys(); }
+    values() { return this._m.values(); }
+    [Symbol.iterator]() { return this._m.entries(); }
+  }
+  g.Headers = HeadersE;
+
+  // 最小 ReadableStream：支持 getReader().read()/releaseLock()、for await（异步迭代）、pipeTo 不需要。
+  class ReadableStreamE {
+    constructor(source, strategy) {
+      this._q = []; this._waiters = []; this._done = false; this._err = null; this._source = source || {};
+      this._controller = {
+        enqueue: function (chunk) { if (this._done) return; this._q.push(chunk); this._wake(); }.bind(this),
+        close: function () { this._done = true; this._wake(); }.bind(this),
+        error: function (e) { this._err = e; this._done = true; this._wake(); }.bind(this),
+      };
+      this.locked = false;
+      var self = this;
+      if (typeof source.start === "function") { try { source.start(this._controller); } catch (e) { this._controller.error(e); } }
+    }
+    _wake() { var ws = this._waiters; this._waiters = []; for (var i = 0; i < ws.length; i++) ws[i](); }
+    getReader() {
+      var self = this; this.locked = true;
+      return {
+        read: function () {
+          return new Promise(function (resolve, reject) {
+            function attempt() {
+              if (self._err) return reject(self._err);
+              if (self._q.length) return resolve({ done: false, value: self._q.shift() });
+              if (self._done) return resolve({ done: true, value: undefined });
+              self._waiters.push(attempt);
+              if (typeof self._source.pull === "function") { try { self._source.pull(self._controller); } catch (e) { reject(e); } }
+            }
+            attempt();
+          });
+        },
+        releaseLock: function () { self.locked = false; },
+        cancel: function (reason) { self._done = true; self._wake(); if (typeof self._source.cancel === "function") { try { self._source.cancel(reason); } catch (e) {} } return Promise.resolve(); },
+      };
+    }
+    [Symbol.asyncIterator]() { var reader = this.getReader(); return { next: function () { return reader.read(); }, return: function () { reader.releaseLock(); return Promise.resolve({ done: true, value: undefined }); } }; }
+  }
+  g.ReadableStream = ReadableStreamE;
+
+  function bodyTextOf(body) {
+    if (body === undefined || body === null) return "";
+    if (typeof body === "string") return body;
+    if (body instanceof ArrayBuffer) return g.__a2a_utf8decode(new Uint8Array(body));
+    if (ArrayBuffer.isView(body)) return g.__a2a_utf8decode(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+    return String(body);
+  }
+  function bodyBytesOf(body) {
+    if (body === undefined || body === null) return new Uint8Array(0);
+    if (typeof body === "string") return g.__a2a_utf8encode(body);
+    if (body instanceof ArrayBuffer) return new Uint8Array(body);
+    if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength));
+    return g.__a2a_utf8encode(String(body));
+  }
+  class ResponseE {
+    constructor(body, init) {
+      init = init || {};
+      this.status = init.status === undefined ? 200 : init.status;
+      this.statusText = init.statusText || "";
+      this.headers = init.headers instanceof HeadersE ? init.headers : new HeadersE(init.headers || {});
+      this.ok = this.status >= 200 && this.status < 300;
+      this.url = init.url || "";
+      this.redirected = false; this.type = "default"; this.bodyUsed = false;
+      this._body = body;
+    }
+    _readerFactory() {
+      var self = this;
+      if (this._body && typeof this._body.getReader === "function") return this._body;
+      return null;
+    }
+    get body() {
+      if (!this._body) return null;
+      if (this._body instanceof ReadableStreamE) return this._body;
+      var bytes = bodyBytesOf(this._body);
+      var ctrl = null, sent = false;
+      return new ReadableStreamE({ start: function (c) { ctrl = c; }, pull: function (c) { if (!sent) { sent = true; c.enqueue(bytes); c.close(); } } });
+    }
+    async arrayBuffer() {
+      if (this.bodyUsed) throw new TypeError("Body has already been consumed.");
+      this.bodyUsed = true;
+      var stream = this._body instanceof ReadableStreamE ? this._body : null;
+      if (!stream) { var u8 = bodyBytesOf(this._body); return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength); }
+      var reader = stream.getReader(); var chunks = []; var total = 0;
+      for (;;) { var r = await reader.read(); if (r.done) break; var c = r.value; var u = c instanceof Uint8Array ? c : (typeof c === "string" ? g.__a2a_utf8encode(c) : new Uint8Array(c)); chunks.push(u); total += u.length; }
+      var out = new Uint8Array(total), off = 0; for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+      return out.buffer;
+    }
+    async text() { return g.__a2a_utf8decode(new Uint8Array(await this.arrayBuffer())); }
+    async json() { return JSON.parse(await this.text()); }
+    async blob() { var b = await this.arrayBuffer(); return new g.Blob([new Uint8Array(b)], { type: this.headers.get("content-type") || "" }); }
+    clone() { return new ResponseE(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
+  }
+  g.Response = ResponseE;
+  class RequestE {
+    constructor(input, init) {
+      init = init || {};
+      var isReq = input instanceof RequestE;
+      this.url = String(isReq ? input.url : input);
+      this.method = (init.method || (isReq ? input.method : "GET")).toUpperCase();
+      this.headers = init.headers instanceof HeadersE ? init.headers : new HeadersE(init.headers || (isReq ? input.headers : undefined));
+      this._body = init.body !== undefined ? init.body : (isReq ? input._body : undefined);
+      this.signal = init.signal || (isReq ? input.signal : undefined);
+      this.redirect = init.redirect || "follow"; this.mode = "cors"; this.credentials = "same-origin";
+      this.bodyUsed = false;
+      this.cache = init.cache || "default";
+    }
+    async arrayBuffer() { this.bodyUsed = true; var u8 = bodyBytesOf(this._body); return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength); }
+    async text() { return g.__a2a_utf8decode(new Uint8Array(await this.arrayBuffer())); }
+    async json() { return JSON.parse(await this.text()); }
+    clone() { var r = new RequestE(this.url, { method: this.method, headers: this.headers, body: this._body, signal: this.signal, redirect: this.redirect }); return r; }
+  }
+  g.Request = RequestE;
+
+  // TextEncoder / TextDecoder
+  g.TextEncoder = g.TextEncoder || function TextEncoder() { this.encoding = "utf-8"; };
+  g.TextEncoder.prototype.encode = function (s) { return new Uint8Array(g.__a2a_utf8encode(String(s === undefined ? "" : s))); };
+  g.TextEncoder.prototype.encodeInto = function (s, dest) { var u = this.encode(s); var n = Math.min(dest.length, u.length); dest.set(u.subarray(0, n)); return { read: s.length, written: n }; };
+  g.TextDecoder = g.TextDecoder || function TextDecoder(label) { this.encoding = (label || "utf-8").toLowerCase(); };
+  g.TextDecoder.prototype.decode = function (buf) { if (!buf) return ""; var u = buf instanceof Uint8Array ? buf : (buf instanceof ArrayBuffer ? new Uint8Array(buf) : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : g.__a2a_utf8encode(String(buf))); return g.__a2a_utf8decode(u); };
+
+  // ────────────────────────────────────────────────────────────────
+  // 6. crypto（node:crypto）：走 Rust 桥的同步实现
+  // ────────────────────────────────────────────────────────────────
+  function bytesOfChunk(data, enc) {
+    if (typeof data === "string") {
+      if (enc === "hex") { var n = data.length >> 1, out = new Uint8Array(n); for (var i = 0; i < n; i++) out[i] = parseInt(data.substr(i * 2, 2), 16); return out; }
+      if (enc === "base64" || enc === "base64url") return new Uint8Array(g.__a2a_b64decode(data, enc));
+      if (enc === "latin1" || enc === "binary") { var a = new Uint8Array(data.length); for (var j = 0; j < data.length; j++) a[j] = data.charCodeAt(j) & 255; return a; }
+      return g.__a2a_utf8encode(data);
+    }
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return g.__a2a_utf8encode(String(data));
+  }
+  function Hash(alg) {
+    this._alg = String(alg).toLowerCase().replace("-", "");
+    this._chunks = []; this._len = 0;
+  }
+  Hash.prototype.update = function (data, enc) { var b = bytesOfChunk(data, enc); this._chunks.push(b); this._len += b.length; return this; };
+  Hash.prototype.digest = function (enc) {
+    var joined = new Uint8Array(this._len), off = 0; for (var i = 0; i < this._chunks.length; i++) { joined.set(this._chunks[i], off); off += this._chunks[i].length; }
+    var out = globalThis.__a2a_digest ? globalThis.__a2a_digest(this._alg, joined) : null; // Rust 注入：返回 Uint8Array（原始字节）
+    if (!out) throw new Error("digest bridge unavailable: " + this._alg);
+    this._chunks = []; this._len = 0;
+    if (!enc) return out;
+    if (enc === "hex") { var s = ""; for (var k = 0; k < out.length; k++) s += (out[k] < 16 ? "0" : "") + out[k].toString(16); return s; }
+    if (enc === "base64" || enc === "base64url") return g.__a2a_b64encode(out, enc);
+    if (enc === "latin1" || enc === "binary") { var r = ""; for (var m = 0; m < out.length; m++) r += String.fromCharCode(out[m]); return r; }
+    return out;
+  };
+  function Hmac(alg, key) {
+    var keyB = bytesOfChunk(typeof key === "object" && key !== null && typeof key.byteLength === "number" ? key : key);
+    this._alg = String(alg).toLowerCase().replace("-", "");
+    this._key = keyB; this._chunks = []; this._len = 0;
+  }
+  Hmac.prototype.update = function (data, enc) { var b = bytesOfChunk(data, enc); this._chunks.push(b); this._len += b.length; return this; };
+  Hmac.prototype.digest = function (enc) {
+    var joined = new Uint8Array(this._len), off = 0; for (var i = 0; i < this._chunks.length; i++) { joined.set(this._chunks[i], off); off += this._chunks[i].length; }
+    var out = globalThis.__a2a_hmac ? globalThis.__a2a_hmac(this._alg, this._key, joined) : null;
+    if (!out) throw new Error("hmac bridge unavailable: " + this._alg);
+    if (!enc) return out;
+    if (enc === "hex") { var s = ""; for (var k = 0; k < out.length; k++) s += (out[k] < 16 ? "0" : "") + out[k].toString(16); return s; }
+    if (enc === "base64" || enc === "base64url") return g.__a2a_b64encode(out, enc);
+    return out;
+  };
+  var nodeCrypto = {
+    createHash: function (alg) { return new Hash(alg); },
+    createHmac: function (alg, key) { return new Hmac(alg, key); },
+    randomUUID: function () { return globalThis.__a2a_uuid ? globalThis.__a2a_uuid() : "00000000-0000-4000-8000-000000000000".replace(/[08]/g, function () { return Math.floor(Math.random() * 16).toString(16); }); },
+    randomBytes: function (n, cb) {
+      var out = new Uint8Array(n);
+      for (var i = 0; i < n; i += 65536) globalThis.__a2a_random(out, i, Math.min(n, i + 65536));
+      if (typeof cb === "function") { cb(null, g.Buffer.from(out)); return; }
+      return g.Buffer.from(out);
+    },
+    getRandomValues: function (arr) { globalThis.__a2a_random(arr, 0, arr.length); return arr; },
+    timingSafeEqual: function (a, b) { if (a.length !== b.length) return false; var r = 0; for (var i = 0; i < a.length; i++) r |= a[i] ^ b[i]; return r === 0; },
+  };
+  nodeCrypto.default = nodeCrypto;
+
+  // ────────────────────────────────────────────────────────────────
+  // 7. node:path / node:url / node:os / node:events / node:async_hooks
+  // ────────────────────────────────────────────────────────────────
+  function posixNormalize(p) {
+    p = String(p); if (!p) return ".";
+    var abs = p.charAt(0) === "/";
+    var parts = p.split("/"); var out = [];
+    for (var i = 0; i < parts.length; i++) { var s = parts[i]; if (!s || s === ".") continue; if (s === "..") { if (out.length && out[out.length - 1] !== "..") out.pop(); else if (!abs) out.push(".."); } else out.push(s); }
+    var r = (abs ? "/" : "") + out.join("/"); return r || (abs ? "/" : ".");
+  }
+  function posixJoin() {
+    var args = []; for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+    var joined = args.filter(function (x) { return x !== undefined && x !== null && x !== ""; }).map(String).join("/");
+    return posixNormalize(joined);
+  }
+  function posixResolve() {
+    var args = []; for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+    var resolved = ""; var abs = false;
+    for (var k = args.length - 1; k >= 0 && !abs; k--) { var p = String(args[k] || ""); if (!p) continue; resolved = p + (resolved ? "/" + resolved : ""); abs = p.charAt(0) === "/"; }
+    if (!abs) resolved = (proc.cwd ? proc.cwd() : "/") + (resolved ? "/" + resolved : "");
+    return posixNormalize(resolved);
+  }
+  function posixDirname(p) { p = String(p); var i = p.lastIndexOf("/"); if (i < 0) return "."; if (i === 0) return "/"; return p.slice(0, i) || "/"; }
+  function posixBasename(p, ext) { p = String(p); var b = p.slice(p.lastIndexOf("/") + 1); if (ext && b.endsWith(ext)) b = b.slice(0, b.length - ext.length); return b; }
+  function posixExtname(p) { p = String(p); var b = posixBasename(p); var i = b.lastIndexOf("."); if (i <= 0) return ""; return b.slice(i); }
+  function posixRelative(from, to) {
+    var f = posixResolve(from).split("/").filter(Boolean), t = posixResolve(to).split("/").filter(Boolean);
+    var i = 0; while (i < f.length && i < t.length && f[i] === t[i]) i++;
+    var up = []; for (var k = i; k < f.length; k++) up.push("..");
+    var down = t.slice(i); var all = up.concat(down); return all.join("/") || "";
+  }
+  var pathAll = function (impl) {
+    return function () {
+      var O = { sep: "/", delimiter: ":", join: posixJoin, resolve: posixResolve, relative: posixRelative, isAbsolute: function (p) { return String(p).charAt(0) === "/"; }, dirname: posixDirname, basename: posixBasename, extname: posixExtname, normalize: posixNormalize, parse: function (p) { var b = posixBasename(p); var ext = posixExtname(p); return { root: p.charAt(0) === "/" ? "/" : "", dir: p.indexOf("/") >= 0 ? p.slice(0, p.lastIndexOf("/")) || "/" : "", base: b, ext: ext, name: b.slice(0, b.length - ext.length) }; }, format: function (o) { var d = o.dir ? o.dir + "/" : ""; var b = o.base || (o.name || "") + (o.ext || ""); return d + b; }, toNamespacedPath: function (p) { return p; }, posix: null, win32: null };
+      O.posix = O; O.win32 = O; return O;
+    }();
+  }();
+  nodeCrypto.default = nodeCrypto;
+
+  var nodePath = pathAll;
+  var nodeUrl = {
+    pathToFileURL: function (p) {
+      var s = String(p); if (s.indexOf("file://") === 0) return new URLE(s);
+      var enc = s.split("/").map(function (seg) { return encodeURIComponent(seg); }).join("/");
+      if (enc.charAt(0) !== "/") enc = "/" + enc;
+      return new URLE("file://" + enc);
+    },
+    fileURLToPath: function (u) { var s = String(u && u.href ? u.href : u); if (s.indexOf("file://") === 0) s = s.slice(7); return decodeURIComponent(s); },
+    URL: URLE, URLSearchParams: URLSearchParamsE,
+  };
+  var nodeOs = {
+    platform: function () { return "ios"; }, type: function () { return "Darwin"; }, arch: function () { return "arm64"; }, release: function () { return "0.0.0"; }, version: function () { return ""; },
+    homedir: function () { return "/"; }, tmpdir: function () { return "/tmp"; }, hostname: function () { return "ios"; }, EOL: "\n", endianness: function () { return "LE"; },
+    cpus: function () { return [{ model: "arm64", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }]; }, totalmem: function () { return 0; }, freemem: function () { return 0; }, networkInterfaces: function () { return {}; },
+  };
+  nodeOs.default = nodeOs;
+  var nodeEvents = {
+    once: function (emitter, name) {
+      return new Promise(function (resolve, reject) {
+        function onEvent() { cleanup(); resolve(Array.prototype.slice.call(arguments)); }
+        function onError(err) { cleanup(); reject(err); }
+        function cleanup() { if (emitter.removeListener) { emitter.removeListener(name, onEvent); if (name !== "error" && emitter.removeListener) emitter.removeListener("error", onError); } }
+        if (emitter.once) emitter.once(name, onEvent); else if (emitter.on) emitter.on(name, onEvent);
+        if (name !== "error" && emitter.on) emitter.on("error", onError);
+        if (emitter.listenerCount && typeof emitter.listenerCount === "function" && emitter.listenerCount(name) === 0) {}
+      });
+    },
+    EventEmitter: function EventEmitter() { this._events = {}; },
+  };
+  nodeEvents.EventEmitter.prototype.on = function (t, fn) { (this._events[t] = this._events[t] || []).push(fn); return this; };
+  nodeEvents.EventEmitter.prototype.once = function (t, fn) { var self = this; function w() { self.removeListener(t, w); return fn.apply(self, arguments); } return this.on(t, w); };
+  nodeEvents.EventEmitter.prototype.removeListener = function (t, fn) { var l = this._events[t]; if (l) { var i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); } return this; };
+  nodeEvents.EventEmitter.prototype.emit = function (t) { var l = this._events[t]; if (l) for (var i = 0; i < l.length; i++) { try { l[i].apply(this, Array.prototype.slice.call(arguments, 1)); } catch (e) {} } return true; };
+  nodeEvents.EventEmitter.prototype.listenerCount = function (t) { return (this._events[t] || []).length; };
+  nodeEvents.default = nodeEvents;
+  function AsyncLocalStorage() { this._s = []; }
+  AsyncLocalStorage.prototype.getStore = function () { return this._s.length ? this._s[this._s.length - 1] : undefined; };
+  AsyncLocalStorage.prototype.run = function (store, fn) { this._s.push(store); var a = Array.prototype.slice.call(arguments, 2); try { return fn.apply(null, a); } finally { this._s.pop(); } };
+  AsyncLocalStorage.prototype.enterWith = function (store) { this._s.push(store); };
+  AsyncLocalStorage.prototype.exit = function (fn) { var a = Array.prototype.slice.call(arguments, 1); return fn.apply(null, a); };
+  AsyncLocalStorage.prototype.disable = function () { this._s.length = 0; };
+  var nodeAsyncHooks = { AsyncLocalStorage: AsyncLocalStorage };
+
+  // ────────────────────────────────────────────────────────────────
+  // 8. node:fs / node:fs/promises（走 Rust 同步桥）
+  // ────────────────────────────────────────────────────────────────
+  function fsCall(op, args) {
+    // Rust 注入：__a2a_fs(op, argsJson) -> JSON { ok, value } / { ok:false, error, code }
+    var res = globalThis.__a2a_fs(op, JSON.stringify(args));
+    var parsed = JSON.parse(res);
+    if (!parsed.ok) { var err = new Error(parsed.error || (op + " failed")); err.code = parsed.code || "EIO"; throw err; }
+    return parsed.value;
+  }
+  var nodeFs = {
+    readFileSync: function (p, enc) { if (enc === "utf8" || enc === "utf-8") return fsCall("readFile", { path: String(p), enc: "utf8" }); if (enc && typeof enc === "object") enc = enc.encoding; if (enc) return fsCall("readFile", { path: String(p), enc: String(enc) }); return g.Buffer.from(g.__a2a_b64decode(fsCall("readFile", { path: String(p), enc: "base64" }), "base64")); },
+    writeFileSync: function (p, data, enc) { var text = typeof data === "string" ? data : g.Buffer.from(data).toString("utf8"); fsCall("writeFile", { path: String(p), data: text, enc: enc || "utf8" }); },
+    existsSync: function (p) { try { fsCall("stat", { path: String(p) }); return true; } catch (e) { return false; } },
+    statSync: function (p) { var s = fsCall("stat", { path: String(p) }); return statObj(s); },
+    lstatSync: function (p) { return nodeFs.statSync(p); },
+    mkdirSync: function (p, o) { fsCall("mkdir", { path: String(p), recursive: !!(o && o.recursive) }); return (o && o.recursive) ? String(p) : undefined; },
+    readdirSync: function (p, o) { var list = fsCall("readdir", { path: String(p) }); if (o && o.withFileTypes) return list.map(function (n) { return { name: n, isFile: function () { return true; }, isDirectory: function () { return false; } }; }); return list; },
+    unlinkSync: function (p) { fsCall("unlink", { path: String(p) }); },
+    rmSync: function (p, o) { fsCall("rm", { path: String(p), recursive: !!(o && o.recursive) }); },
+    renameSync: function (a, b) { fsCall("rename", { a: String(a), b: String(b) }); },
+    realpathSync: function (p) { return fsCall("realpath", { path: String(p) }); },
+    copyFileSync: function (a, b) { fsCall("copyFile", { a: String(a), b: String(b) }); },
+    accessSync: function (p) { fsCall("stat", { path: String(p) }); },
+    chmodSync: noop,
+    constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
+  };
+  function statObj(s) {
+    return { isFile: function () { return !!s.file; }, isDirectory: function () { return !!s.dir; }, isSymbolicLink: function () { return !!s.link; }, size: s.size || 0, mtimeMs: s.mtimeMs || 0, mtime: new Date(s.mtimeMs || 0), ctimeMs: s.mtimeMs || 0, birthtimeMs: s.mtimeMs || 0, mode: s.mode || 0 };
+  }
+  nodeFs.default = nodeFs;
+  var nodeFsPromises = {
+    readFile: function (p, enc) { return new Promise(function (resolve, reject) { try { var e = (enc && typeof enc === "object") ? enc.encoding : enc; resolve(nodeFs.readFileSync(p, e)); } catch (err) { reject(err); } }); },
+    writeFile: function (p, data, enc) { return new Promise(function (resolve, reject) { try { nodeFs.writeFileSync(p, data, enc); resolve(); } catch (err) { reject(err); } }); },
+    stat: function (p) { return new Promise(function (resolve, reject) { try { resolve(nodeFs.statSync(p)); } catch (err) { reject(err); } }); },
+    lstat: function (p) { return nodeFsPromises.stat(p); },
+    mkdir: function (p, o) { return new Promise(function (resolve, reject) { try { resolve(nodeFs.mkdirSync(p, o)); } catch (err) { reject(err); } }); },
+    readdir: function (p, o) { return new Promise(function (resolve, reject) { try { resolve(nodeFs.readdirSync(p, o)); } catch (err) { reject(err); } }); },
+    realpath: function (p) { return new Promise(function (resolve, reject) { try { resolve(nodeFs.realpathSync(p)); } catch (err) { reject(err); } }); },
+    access: function (p) { return new Promise(function (resolve, reject) { try { nodeFs.accessSync(p); resolve(); } catch (err) { reject(err); } }); },
+    unlink: function (p) { return new Promise(function (resolve, reject) { try { nodeFs.unlinkSync(p); resolve(); } catch (err) { reject(err); } }); },
+    rm: function (p, o) { return new Promise(function (resolve, reject) { try { nodeFs.rmSync(p, o); resolve(); } catch (err) { reject(err); } }); },
+    rename: function (a, b) { return new Promise(function (resolve, reject) { try { nodeFs.renameSync(a, b); resolve(); } catch (err) { reject(err); } }); },
+    copyFile: function (a, b) { return new Promise(function (resolve, reject) { try { nodeFs.copyFileSync(a, b); resolve(); } catch (err) { reject(err); } }); },
+  };
+  nodeFsPromises.default = nodeFsPromises;
+
+  // ────────────────────────────────────────────────────────────────
+  // 9. node:stream / node:net / node:tls / node:http2 / node:child_process（降级：明确报错）
+  // ────────────────────────────────────────────────────────────────
+  function unsupported(name, why) { return function () { throw new Error(name + " not supported in embedded QuickJS engine" + (why ? "：" + why : "")); }; }
+  var nodeStream = { Duplex: function Duplex() {}, Readable: function Readable() {}, Writable: function Writable() {}, PassThrough: function PassThrough() {}, Transform: function Transform() {} };
+  var nodeNet = { Socket: function Socket() {}, connect: unsupported("node:net.connect", "iOS 内嵌引擎不支持任意 TCP 套接字"), createConnection: unsupported("node:net.createConnection"), isIP: function () { return 0; } };
+  var nodeTls = { connect: unsupported("node:tls.connect", "iOS 内嵌引擎不支持 TLS 套接字") };
+  var nodeHttp2 = { constants: {}, connect: unsupported("node:http2.connect", "iOS 内嵌引擎不支持 HTTP/2 直连") };
+  function ChildProcessE() {}
+  ChildProcessE.prototype.spawn = unsupported("child_process.spawn", "iOS 沙盒不允许子进程");
+  ChildProcessE.prototype.kill = function () {};
+  var nodeChildProcess = { ChildProcess: ChildProcessE, spawn: unsupported("child_process.spawn", "iOS 沙盒不允许子进程"), spawnSync: unsupported("child_process.spawnSync"), execSync: unsupported("child_process.execSync"), execFileSync: unsupported("child_process.execFileSync") };
+  nodeChildProcess.default = nodeChildProcess;
+
+  var NODE_MODULES = {
+    "node:crypto": nodeCrypto, "crypto": nodeCrypto,
+    "node:path": nodePath, "path": nodePath,
+    "node:url": nodeUrl, "url": nodeUrl,
+    "node:os": nodeOs, "os": nodeOs,
+    "node:events": nodeEvents, "events": nodeEvents,
+    "node:async_hooks": nodeAsyncHooks, "async_hooks": nodeAsyncHooks,
+    "node:fs": nodeFs, "fs": nodeFs,
+    "node:fs/promises": nodeFsPromises, "fs/promises": nodeFsPromises,
+    "node:stream": nodeStream, "stream": nodeStream,
+    "node:net": nodeNet, "net": nodeNet,
+    "node:tls": nodeTls, "tls": nodeTls,
+    "node:http2": nodeHttp2, "http2": nodeHttp2,
+    "node:child_process": nodeChildProcess, "child_process": nodeChildProcess,
+    "node:buffer": { Buffer: BufferE }, "buffer": { Buffer: BufferE },
+    "node:util": { inspect: function (x) { try { return JSON.stringify(x); } catch (e) { return String(x); } }, format: function () { return Array.prototype.slice.call(arguments).map(String).join(" "); }, promisify: function (fn) { return fn; } },
+    "node:assert": { ok: function (v, m) { if (!v) throw new Error(m || "assertion failed"); }, equal: function (a, b) { if (a != b) throw new Error("assert.equal"); }, strictEqual: function (a, b) { if (a !== b) throw new Error("assert.strictEqual"); } },
+  };
+  g.__a2a_require = function (spec) {
+    if (hasOwn(NODE_MODULES, spec)) return NODE_MODULES[spec];
+    throw Object.assign(new Error("Cannot find module '" + spec + "'"), { code: "MODULE_NOT_FOUND" });
+  };
+
+  // ────────────────────────────────────────────────────────────────
+  // 10. Bun 最小桩（嵌入式没有 Bun；host 只在局部提供商/子进程路径碰它）
+  // ────────────────────────────────────────────────────────────────
+  var bunStub = g.Bun || {};
+  if (!bunStub.which) bunStub.which = function () { return null; };
+  if (!bunStub.spawn) bunStub.spawn = function (cmd) { throw new Error("Bun.spawn 在 iOS 内置脚本引擎不可用（不允许子进程）" + (cmd ? "：" + String(cmd) : "")); };
+  if (!bunStub.spawnSync) bunStub.spawnSync = bunStub.spawn;
+  if (!bunStub.$) bunStub.$ = function (strings) { var tag = Array.isArray(strings) ? strings.join("") : String(strings || ""); throw new Error("Bun.$ 在 iOS 内置脚本引擎不可用（不允许子进程）：" + tag); };
+  if (!bunStub.version) bunStub.version = "0.0.0-qjs";
+  if (!bunStub.revision) bunStub.revision = "qjs";
+  if (!bunStub.env) bunStub.env = proc.env;
+  if (!bunStub.file) bunStub.file = function (p) { return { text: function () { return Promise.resolve(nodeFs.readFileSync(p, "utf8")); }, arrayBuffer: function () { return Promise.resolve(nodeFs.readFileSync(p)); }, exists: function () { return Promise.resolve(nodeFs.existsSync(p)); }, delete: function () { return Promise.resolve(nodeFs.unlinkSync(p)); }, writer: function () { throw new Error("Bun.file().writer unsupported"); } }; };
+  if (!bunStub.write) bunStub.write = function (p, data) { try { nodeFs.writeFileSync(String(p), data); return Promise.resolve(typeof data === "string" ? data.length : (data && data.byteLength) || 0); } catch (e) { return Promise.reject(e); } };
+  if (!bunStub.sleep) bunStub.sleep = function (ms) { return new Promise(function (r) { g.setTimeout(r, ms || 0); }); };
+  g.Bun = bunStub;
+
+  // ────────────────────────────────────────────────────────────────
+  // 11. 帧通道（网关 ↔ JS）
+  // ────────────────────────────────────────────────────────────────
+  var queue = []; var waiters = [];
+  g.__a2a_deliver = function (json) {
+    // 一帧 JSON 文本（或已解析对象）
+    var text = typeof json === "string" ? json : JSON.stringify(json);
+    if (waiters.length) waiters.shift()(text); else queue.push(text);
+  };
+  g.__a2a_take = function () {
+    if (queue.length) return Promise.resolve(queue.shift());
+    return new Promise(function (resolve) { waiters.push(resolve); });
+  };
+  g.__a2a_boot_error = function (e) {
+    // main.mjs 启动失败：走 console.error（console 已被 main 重写成 send log 帧）→ 引擎 loop 记日志；再标记 fatal 由 loop 上报。
+    try { console.error("Script host boot failed: " + (e && e.stack || e)); } catch (_) {}
+    g.__a2a_boot_failed = String(e && e.message || e);
+  };
+  g.__a2a_ready = g.__a2a_ready || undefined;
+
+  // ────────────────────────────────────────────────────────────────
+  // 12. 用户插件模块加载器（__a2a_user_import）
+  // ────────────────────────────────────────────────────────────────
+  // Rust 注入：__a2a_user_load(url, fromDir) -> JSON 文本 { ok:true, code, here } | { ok:false, code:"unsupported"|"notfound", error }
+  // code 是经 __a2a_user_rewrite 改写后的函数体（`(function(module,exports,__require,__import,__here){ ... })`），
+  // here 是模块所在目录。这里执行它并缓存 exports。
+  var userCache = {};
+  var userNode = { __proto__: null };
+  function userRequireFor(fromDir) {
+    return function (spec) {
+      if (typeof spec === "string" && (spec.indexOf("node:") === 0 || spec === "fs" || spec === "path" || spec === "url" || spec === "os" || spec === "crypto" || spec === "events" || spec === "async_hooks" || spec === "stream" || spec === "net" || spec === "tls" || spec === "http2" || spec === "child_process" || spec === "buffer" || spec === "util" || spec === "assert")) {
+        return g.__a2a_require(spec);
+      }
+      return userImportSync(spec, fromDir);
+    };
+  }
+  function userImportSync(spec, fromDir) {
+    var key = (fromDir || "") + "|" + spec;
+    if (hasOwn(userCache, key)) return userCache[key];
+    var resText = globalThis.__a2a_user_load(String(spec), String(fromDir || ""));
+    var res = JSON.parse(resText);
+    if (!res.ok) { var err = new Error(res.error || ("cannot load user module " + spec)); err.code = res.code || "MODULE_NOT_FOUND"; throw err; }
+    var module = { exports: {} };
+    var fn = new Function("return (" + res.code + ");")();
+    fn(module, module.exports, userRequireFor(res.here || fromDir || ""), function (s2) { return userImport(s2, res.here || fromDir || ""); }, res.here || fromDir || "");
+    userCache[key] = module.exports;
+    return module.exports;
+  }
+  function userImport(spec, fromDir) {
+    // 异步形态：返回 Promise（动态 import() / __import() 的形态）
+    return new Promise(function (resolve, reject) { try { resolve(userImportSync(spec, fromDir)); } catch (e) { reject(e); } });
+  }
+  g.__a2a_user_import = userImport;
+  g.__a2a_user_import_sync = userImportSync;
+  // bundle 里的 `__import(spec)` 只在宿主模块内用（host/*.mjs 之间），由 bundle 自己实现；用户包里的 `__import()`
+  // 也走 quickjs loader：把 bundle 的 `globalThis.__import` 覆盖成“先查内置注册表，再走用户加载器”。
+  var bundleImport = g.__import;
+  g.__import = function (spec) {
+    try { if (g.__modules && hasOwn(g.__modules, spec)) return bundleImport(spec); } catch (e) {}
+    if (typeof spec === "string" && (spec.indexOf("file://") === 0 || spec.indexOf("/") === 0 || spec.indexOf("./") === 0 || spec.indexOf("../") === 0)) return userImport(spec, "");
+    // 裸包名（node_modules）→ 用户加载器
+    return userImport(spec, "");
+  };
+})(globalThis);

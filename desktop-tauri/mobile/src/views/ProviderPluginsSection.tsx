@@ -44,6 +44,7 @@ import {
   type PluginFileStage,
 } from '../core/plugins-file-install'
 import { describePluginStoreError, type PluginStoreFailure } from '../core/plugin-store'
+import { isEmbeddedScriptEngine, type ScriptRuntimeState } from '../core/plugins-bun-model'
 import { store } from '../core/store'
 import { CommonSwitch, EmptyBlock, ListGroup, ListItem, SearchField, SegmentedControl, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
@@ -346,6 +347,14 @@ export function ProviderPluginsSection({
   const [catalogCheckedAt, setCatalogCheckedAt] = useState(0)
   /** Magpie 脚本目录的上次失败原因（空串 = 没失败 / 还没拉过）。空态用它区分「拉取失败」。 */
   const [magpieError, setMagpieError] = useState('')
+  /**
+   * 脚本插件运行环境（`scope=installed` 的 `scripts.runtime`）。
+   * iOS 本机内嵌网关：`engine === 'qjs'`，脚本宿主由 App 内置的 QuickJS 执行，不需要 Bun，
+   * 也没有 Bun 可执行文件可下载。界面据此给已装脚本插件一句说明；其它平台为 null / 'bun'。
+   */
+  const [scriptRuntime, setScriptRuntime] = useState<ScriptRuntimeState | null>(null)
+  /** iOS 内置脚本引擎模式：Magpie 条目照常可装，只是说明「跑在 App 内嵌引擎上」。 */
+  const embeddedScriptEngine = isEmbeddedScriptEngine(scriptRuntime)
   /** 空列表的 8 秒自动重试跑过没有（只自动重试一次，别变成轮询）。 */
   const [emptyRetryDone, setEmptyRetryDone] = useState(false)
   /** 8 秒等待窗口内：界面显示「正在从官方目录拉取…」。 */
@@ -414,6 +423,7 @@ export function ProviderPluginsSection({
       setItems(snapshot.plugins)
       setCatalogCheckedAt(snapshot.lastCheckedAt)
       setMagpieError(snapshot.scriptCatalogError)
+      setScriptRuntime(snapshot.scriptRuntime)
     } catch (error) {
       if (isAbort(error)) return
       // 目录级失败不带动作前缀：这里本来就没有「安装哪个插件」这回事，
@@ -1104,6 +1114,11 @@ export function ProviderPluginsSection({
           </div>
           {item.summary ? <div className='fc-plugin-hero-summary'>{item.summary}</div> : null}
           {item.unavailableReason ? <div className='fc-plugin-note'>{item.unavailableReason}</div> : null}
+          {item.installed && isScriptPlugin(item) && embeddedScriptEngine ? (
+            <div className='fc-plugin-note'>
+              {t('此脚本插件由 App 内置脚本引擎（QuickJS）运行，无需下载 Bun 运行时。')}
+            </div>
+          ) : null}
           {item.installed && (item.protocol > 0 || item.installedAt > 0) ? (
             <div className='fc-plugin-note' style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
               {item.protocol > 0 ? (

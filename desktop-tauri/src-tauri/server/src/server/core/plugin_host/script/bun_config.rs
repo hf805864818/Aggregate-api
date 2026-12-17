@@ -10,6 +10,43 @@ pub const ENV_VAR: &str = "AGENT2API_BUN_PATH";
 pub const MIN_EXTERNAL_VERSION: (u64, u64, u64) = (1, 2, 0);
 pub const MIN_EXTERNAL_VERSION_TEXT: &str = "1.2.0";
 
+/// 脚本插件宿主用哪个 JS 运行时。
+///
+/// A2A-BUN-IOS-FIX：iOS 本机内嵌网关（aarch64-apple-ios staticlib）没有 Bun 可执行文件可下载
+/// （Bun 官方不发布 iOS 目标，且 App 沙盒禁止 fork/exec 外部程序），脚本宿主改由进程内
+/// QuickJS-NG（rquickjs，同一个 crate 已在任务插件沙箱里跑）执行。桌面 / headless / Android
+/// 仍是 Bun → `Engine::Bun`，空值默认。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Engine {
+    #[default]
+    Bun,
+    Qjs,
+    Unavailable,
+}
+
+impl Engine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bun => "bun",
+            Self::Qjs => "qjs",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    /// 当前编译目标实际要用的脚本宿主引擎。
+    pub fn current() -> Self {
+        #[cfg(target_os = "ios")]
+        {
+            Engine::Qjs
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Engine::Bun
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BunMode {
@@ -273,6 +310,39 @@ pub fn validate_custom_path_syntax(raw: &str, label: &str) -> Result<PathBuf, St
     Ok(path)
 }
 
+/// 面向界面的一句话说明：iOS 内置引擎 / 运行环境不可用时说清是什么在跑。
+pub fn engine_label(engine: Engine) -> String {
+    match engine {
+        Engine::Bun => String::new(),
+        Engine::Qjs => "内置脚本引擎 · QuickJS".to_string(),
+        Engine::Unavailable => "脚本插件运行环境不可用".to_string(),
+    }
+}
+
+/// 把运行时快照按当前平台引擎改写。纯函数（不读磁盘 / 环境变量），单测直接覆盖：
+/// iOS（`qjs`）下「Bun 未安装」不是错误，`installed` 为真、不报错；`bundledBun:false`
+/// 让界面知道没有「托管 Bun 下载」这回事。其它平台原样返回 `None`（调用方不改写）。
+pub fn apply_engine_snapshot(mut value: Value, engine: Engine) -> Value {
+    if engine == Engine::Bun {
+        return value;
+    }
+    value["engine"] = json!(engine.as_str());
+    value["engineLabel"] = json!(engine_label(engine));
+    value["bundledBun"] = json!(false);
+    match engine {
+        Engine::Qjs => {
+            value["installed"] = json!(true);
+            value["managedInstalled"] = json!(false);
+            value["downloaded"] = json!(false);
+            value["effectiveSource"] = json!("embedded");
+            value["error"] = Value::Null;
+        }
+        Engine::Unavailable => {}
+        Engine::Bun => {}
+    }
+    value
+}
+
 pub fn config_summary_json(settings: &BunSettings, env_path: Option<&Path>) -> Value {
     json!({
         "mode": settings.mode.as_str(),
@@ -295,6 +365,30 @@ mod tests {
         assert!(meets_min_external_version("1.2.0"));
         assert!(meets_min_external_version("1.3.15"));
         assert!(!meets_min_external_version("1.1.42"));
+    }
+
+    #[test]
+    fn engine_snapshot_for_ios_quickjs_is_ready_without_bun() {
+        let base = json!({
+            "version": "1.4.2", "mode": "managed", "effectiveSource": "managed", "installed": false,
+            "managedInstalled": false, "downloaded": false,
+            "error": "Bun 暂无适用于当前系统与处理器的运行时",
+        });
+        // iOS：内置 QuickJS，不报 Bun 缺失，installed=true，bundledBun=false
+        let qjs = apply_engine_snapshot(base.clone(), Engine::Qjs);
+        assert_eq!(qjs["engine"], "qjs");
+        assert_eq!(qjs["installed"], true);
+        assert_eq!(qjs["bundledBun"], false);
+        assert_eq!(qjs["effectiveSource"], "embedded");
+        assert!(qjs["error"].is_null());
+        assert_eq!(qjs["engineLabel"], "内置脚本引擎 · QuickJS");
+        // 桌面 / Android：Bun 原样，不改写任何字段
+        assert_eq!(apply_engine_snapshot(base.clone(), Engine::Bun), base);
+        // 不可用：如实标 engine，不伪造 installed
+        let unavailable = apply_engine_snapshot(base.clone(), Engine::Unavailable);
+        assert_eq!(unavailable["engine"], "unavailable");
+        assert_eq!(unavailable["installed"], false);
+        assert_eq!(unavailable["bundledBun"], false);
     }
 
     #[test]

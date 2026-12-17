@@ -329,6 +329,7 @@ pub fn begin(id: &str, action: &str, version: &str) -> Result<OperationGuard, St
     })
 }
 
+
 fn finish_operation(
     id: &str,
     result: Result<&Value, &String>,
