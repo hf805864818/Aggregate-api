@@ -24,13 +24,16 @@ import {
   type CustomProviderSummary,
   type GatewayKey,
   type ManageModel,
+  type SessionPayload,
   type ToolCallRecord,
   type ToolOutcome,
 } from '../core/api'
 import {
   buildChatModelChoices,
   filterChatModelChoices,
+  groupChatModelChoices,
   isChatModelSelected,
+  sessionModelsOf,
 } from '../core/chat-model-picker'
 import {
   MAX_IMAGES,
@@ -140,6 +143,10 @@ export function ChatView() {
   const [historyBusy, setHistoryBusy] = useState(false)
   const [clearConfirm, setClearConfirm] = useState(false)
   const [modelSearch, setModelSearch] = useState('')
+  // `/api/session` 的对外模型目录（`catalog::session_models`，与桌面「选择模型」下拉
+  // 同一份）：数组 = 拿到了；null = 本次会话态没带该字段，回退 manage 两路。
+  const [sessionModels, setSessionModels] = useState<SessionPayload['models'] | null>(null)
+  const sessionModelsRef = useRef<SessionPayload['models'] | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
   const pendingConfirmRef = useRef<{ callId: string; resolve: (run: boolean) => void } | null>(null)
@@ -174,7 +181,7 @@ export function ChatView() {
 
       // 默认模型：优先配置 / 会话已选中的；否则取全部提供商（内置 + 自定义）里
       // 第一条可对话模型 —— 只取内置清单会在第一家有模型但已禁用时落到空串。
-      const chatChoices = buildChatModelChoices(mList, cList)
+      const chatChoices = buildChatModelChoices(mList, cList, sessionModelsRef.current)
       const defaultModel =
         cfg?.model ||
         session?.defaultModel ||
@@ -204,33 +211,39 @@ export function ChatView() {
     [messages, selectedModel, streamingId, liveTools],
   )
 
-  // 对话模型候选：内置/插件（/api/models/manage）+ 自定义提供商（/api/custom-providers）
-  // 合并去重，排除非对话模型（生图 / 向量 / 重排 / 决策）；按提供商分组展示见抽屉。
+  // 首选数据源：会话首屏态 `/api/session` 的 `models`（与桌面下拉同口径）。store 的
+  // `refresh()` 每次换到新会话态（rev 变）都会带来这份目录；这里只同步、不另发请求。
+  const liveSessionModels = sessionModelsOf(session)
+  const liveSessionModelsKey = liveSessionModels ? JSON.stringify(liveSessionModels) : ''
+  useEffect(() => {
+    const next = sessionModelsOf(session)
+    if (!next) return
+    const same = JSON.stringify(sessionModelsRef.current) === JSON.stringify(next)
+    sessionModelsRef.current = next
+    if (!same) setSessionModels(next)
+  }, [liveSessionModelsKey, revision])
+
+  // 对话模型候选（与桌面「选择模型」下拉同口径）：
+  //   1. 首选 `/api/session` 的 `models`（`catalog::session_models`，对外目录：默认启用的
+  //      模型 + 开启的映射别名 + 自定义提供商 + 路由分组）；
+  //   2. 会话态里没有该字段（旧后端 / 首屏未带）才回退到 `/api/models/manage` 行（含
+  //      `aliases`）+ `/api/custom-providers` 两路合并。
+  // 两路都按桌面 `modelOptionsFrom` 的口径排除非对话模型（生图 / 向量 / 重排 / 决策）。
   const modelChoices = useMemo(
-    () => buildChatModelChoices(models, customProviders),
-    [models, customProviders],
+    () => buildChatModelChoices(models, customProviders, sessionModels),
+    [models, customProviders, sessionModels],
   )
   const filteredModels = useMemo(
     () => filterChatModelChoices(modelChoices, modelSearch, providerDisplayName),
     [modelChoices, modelSearch],
   )
-  // 抽屉按提供商分组：组序 = 首次出现顺序（后端默认启用的在前），组内保持目录原序，
-  // 不截断（旧的 slice(0, 80) 会把后面的提供商整批吃掉）。
-  const modelGroups = useMemo(() => {
-    const groups: Array<{ key: string; label: string; items: typeof filteredModels }> = []
-    const byKey = new Map<string, (typeof groups)[number]>()
-    for (const choice of filteredModels) {
-      const key = choice.provider || ''
-      let group = byKey.get(key)
-      if (!group) {
-        group = { key, label: providerDisplayName(choice.provider, choice.providerLabel), items: [] }
-        byKey.set(key, group)
-        groups.push(group)
-      }
-      group.items.push(choice)
-    }
-    return groups
-  }, [filteredModels])
+  // 抽屉按提供商分组：组序 = 首次出现顺序（对外目录顺序），组内保持目录原序，不截断
+  // （旧的 slice(0, 80) 会把后面的提供商整批吃掉）。每个分组（含第一组）都带自己的
+  // SectionHeader 标题，不因它是第一组而省略。
+  const modelGroups = useMemo(
+    () => groupChatModelChoices(filteredModels, providerDisplayName),
+    [filteredModels],
+  )
 
   const filteredHistory = useMemo(
     () => filterSessions(historyList, historySearch),
@@ -1572,7 +1585,7 @@ export function ChatView() {
           <EmptyBlock icon='cube' title={t('没有找到可用模型')} />
         ) : (
           modelGroups.map(group => (
-            <div key={`group-${group.key}`}>
+            <div key={`group-${group.key}`} className='fc-chat-model-group'>
               <SectionHeader title={`${group.label} · ${t('{n} 个模型', { n: group.items.length })}`} />
               <ListGroup>
                 {group.items.map((m, idx) => {
@@ -1583,8 +1596,13 @@ export function ChatView() {
                       key={`${m.provider}-${id}`}
                       leading={<ProviderAvatar provider={m.provider} label={m.providerLabel || group.label} size={34} />}
                       title={id}
-                      subtitle={group.label}
-                      trailing={active ? <TonalChip tone='primary'>{t('当前')}</TonalChip> : null}
+                      subtitle={m.name || undefined}
+                      trailing={(active || m.routingGroup) ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          {m.routingGroup ? <TonalChip>{t('路由分组')}</TonalChip> : null}
+                          {active ? <TonalChip tone='primary'>{t('当前')}</TonalChip> : null}
+                        </span>
+                      ) : null}
                       onClick={() => {
                         setSelectedModel(id)
                         void applyConfig({ model: id })
