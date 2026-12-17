@@ -521,6 +521,10 @@ pub(super) fn rpc_error(provider: &str, error: proto::WireError, method: &str) -
         Some("forbidden" | "account_origin_authorization_required") => 403,
         Some("account_origin_proxy_unsupported") => 409,
         Some("bad_params") => 400,
+        // A2A-SMS-502-FIX：登录交互链路（login.*，含 login.sms.send / login.sms.verify）
+        // 的未归类业务失败按 400 回 —— 参数或上游拒绝，重试同一输入不会变好，
+        // 不该标成网关故障；非 login 方法的未知 code 仍回 502。
+        _ if method.starts_with("login.") => 400,
         _ => 502,
     };
     let message = if method == proto::methods::gateway::CONVERSATION {
@@ -1086,7 +1090,8 @@ impl ProviderAdapter for RpcAdapter {
             // 管理请求断开仍由主机任务完成/取消；可信凭据不是可伪造的 JSON 字段。
             crate::spawn_task(async move {
                 host.call_wasm_sms(&call, &action, payload, NETWORK_TIMEOUT).await
-                    .map_err(|error| rpc_error(provider, error, proto::methods::gateway::ADMIN_ACTION))
+                    // A2A-SMS-502-FIX：按 login.* 识别登录交互链路，未归类业务失败回 400 而非 502。
+                    .map_err(|error| rpc_error(provider, error, "login.sms.interaction"))
             }).await.map_err(|_| GatewayError::with_status(503, "短信登录调用中断"))?
         })
     }

@@ -27,18 +27,20 @@ pub(super) static CONFIG: RwLock<Option<RuntimeConfig>> = RwLock::new(None);
 /// 东西搬进库」，而快照已经从旧文件读到了同样的值（`merge_legacy`），
 /// 重装只是白读一遍库。
 pub fn init(db: Option<Db>) -> RuntimeConfig {
-    let _update = plugin_task_grants::update_lock();
-    if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
-    // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
-    model_key_source::before_reload();
-    plugin_task_grants::before_reload();
-    let db = db.filter(|db| {
-        // 打不开的库句柄不该装进来（`Db` 只在打开成功时才有值，这里是防御）
-        let _ = db;
-        true
-    });
-    let _ = DB.set(db);
-    let (snapshot, _) = publish_reload_locked(read_raw(), true);
+    let snapshot = {
+        let _update = plugin_task_grants::update_lock();
+        if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
+        // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
+        model_key_source::before_reload();
+        plugin_task_grants::before_reload();
+        let db = db.filter(|db| {
+            // 打不开的库句柄不该装进来（`Db` 只在打开成功时才有值，这里是防御）
+            let _ = db;
+            true
+        });
+        let _ = DB.set(db);
+        publish_reload_locked(read_raw(), true).0
+    };
     // 收口点 1（另两处见 api::upgrade_api::run_upgrade 与
     // core::cloud_sync::snapshot::apply_conn）：配置在 kv 之外的三条形态
     // 不会经过 schema v50–v52，缺 role 的条目读侧是 user（管理面 403）。
