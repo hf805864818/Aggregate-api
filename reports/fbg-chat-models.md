@@ -48,12 +48,18 @@
 
 ## 4. CI / 提交状态
 
-- **REST 提交受限**：token 账号邮箱未验证 —— `POST /git/blobs` 返回 403 `At least one email address must be verified`；`git push` 同因被拒。改用 `PUT/DELETE /contents/{path}`（该接口可用）逐文件提交到分支。
-- **GitHub Actions 全仓自 2026-12-16T17:24Z 起 `startup_failure`**（含 main 上 dispatch 的 compile-check run `49943668697`、其它分支与本次 dispatch 的 `compile-check`/`frontend-artifacts`/`i18n-check`/`fbg-mobile-build` 全部数秒内 `startup_failure`，无 job 无日志；16:12Z 最后一次 success）。与本分支内容无关，CI 绿灯**无法在本轮拿到**；本地四项验收全部通过（见 §3）。待 Actions 恢复后重发：
-  `POST /repos/hf805864818/Aggregate-api/actions/workflows/{compile-check,frontend-artifacts,i18n-check}.yml/dispatches` `{"ref":"fix/chat-model-picker-all-providers"}`。
-- 临时 workflow `fbg-mobile-build.yml`（原计划在 Ubuntu 重装依赖重建产物）已删除（CI 坏着用不上）。
+- **REST 提交受限**：token 账号邮箱未验证 —— `POST /git/blobs` 返回 403 `At least one email address must be verified`；`git push` 同因被拒。
+  - 新增/修改小文件（3 个源文件、ChatView.tsx、报告）走 `PUT /contents/{path}` 成功。
+  - `desktop-tauri/ui/m/mobile.js`（2.38MB）`PUT /contents` 返回 400（超限），且 `POST /git/blobs` 被邮箱校验挡 → 产物先用 WSL 本地重建，最终通过 `PUT /contents` 把两个产物（mobile.js 2383731 B、sw.js 7847 B）成功提交到分支 tip（校验 blob sha 与本地重建一致：`0bbb33b0…` / `556524bc…`）。
+  - 临时 workflow `fbg-mobile-build.yml` 已删除（`DELETE /contents` 成功，commit `d9e667a0`）。
+  - 分支 tip：`cb5ecd15d2`（`compare 0d4733be...tip`：ahead 8 / behind 0；文件 6 个：`chat-model-picker.ts`、`ChatView.tsx`、`chat-model-picker.test.mjs`、`ui/m/mobile.js`、`ui/sw.js`、`reports/fbg-chat-models.md`）。
+- **GitHub Actions 全仓自 2026-12-16T17:24Z 起 `startup_failure`**（含 main 上 dispatch 的 compile-check run `49943668697`、其它分支与本次 dispatch 的 `compile-check`/`frontend-artifacts`/`i18n-check` 全部数秒内 `startup_failure`，无 job 无日志；16:12Z 最后一次 success，main 成功 run `49842884824` 等）。与本分支内容无关，CI 绿灯**无法在本轮拿到**；本地四项验收全部通过（见 §3）。待 Actions 恢复后重发：
+  `POST /repos/hf805864818/Aggregate-api/actions/workflows/{compile-check,frontend-artifacts,i18n-check}.yml/dispatches` `{"ref":"fix/chat-model-picker-all-providers"}`（ref=分支）。
+- 注意：main 当前 HEAD 仍是 `0d4733be`（tree `faf5b214`）。
 
 ## 5. 遗留 / 说明
 
 - `slice(0, 80)` 移除后抽屉一次性渲染全部模型（扁平 `map`；手机端模型数百条时可能略长，如需虚拟化另开任务）。
 - 依赖 `desktop-tauri/mobile/node_modules`、`desktop-tauri/i18n/node_modules` 为本地构建用（不入库）。
+- `desktop-tauri/ui/i18n/*` 重建后与 main 逐字节一致（本轮未改任何 i18n 键）；只有 `ui/m/mobile.js` 与 `ui/sw.js` 两个产物变动。
+
