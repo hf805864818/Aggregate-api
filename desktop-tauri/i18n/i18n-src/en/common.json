@@ -1696,5 +1696,9 @@
   "限 {n} 个账号": "Limit to {n} accounts",
   "限 {n} 个路由组": "Limit to {n} routing groups",
   "开启来源声明？": "Enable source declarations?",
-  "删除客户端分类？": "Delete client category?"
+  "删除客户端分类？": "Delete client category?",
+  "此脚本插件由 App 内置脚本引擎（QuickJS）运行，无需下载 Bun 运行时。": "This script plugin runs on the app's built-in script engine (QuickJS); no Bun runtime download is needed.",
+  "本机内嵌网关使用 App 内置的脚本引擎（QuickJS）直接运行 Magpie 脚本插件，不需要下载或配置 Bun 运行时；插件商城里的 Magpie 插件可直接安装使用。": "The on-device embedded gateway runs Magpie script plugins directly on the app's built-in script engine (QuickJS); no Bun runtime needs to be downloaded or configured. Magpie plugins in the plugin store can be installed and used directly.",
+  "内置脚本引擎 · QuickJS": "Built-in script engine · QuickJS",
+  "脚本插件运行环境不可用": "Script plugin runtime unavailable"
 }

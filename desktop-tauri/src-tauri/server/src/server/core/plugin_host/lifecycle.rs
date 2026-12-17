@@ -97,6 +97,12 @@ impl Host {
         if let Some(attempt) = &self.options.startup { attempt.phase(super::startup::Phase::Starting); }
         if self.options.wasm.is_some() { return self.start_wasm().await; }
         if !self.options.script { return Err(super::support::LEGACY_REASON.to_string()); }
+        // A2A-BUN-IOS-FIX：iOS 本机内嵌网关的脚本宿主由进程内 QuickJS 引擎执行，
+        // 不 spawn 外部可执行文件（沙盒禁止 fork/exec，且没有 aarch64-apple-ios 的 Bun）。
+        // 只有脚本宿主（`HOST_ID`）走这条；其它脚本包在 iOS 上本就不可用。
+        if self.options.embedded_engine {
+            return super::script::host_qjs::start(self).await;
+        }
         if let Some(old) = self.current_run() {
             {
                 let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
@@ -183,7 +189,7 @@ impl Host {
         let run = Arc::new(ProcessRun::new(generation, child));
         run.protect(guard);
         *self.inner.lock().await = Some(Inner {
-            stdin: Arc::new(Mutex::new(stdin)), run: run.clone(),
+            stdin: Some(Arc::new(Mutex::new(stdin))), run: run.clone(), inbox: None, inbox_tx: None,
         });
         {
             let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
@@ -291,6 +297,33 @@ impl Host {
         self.mark_run_failure(&run, &reason);
         let report = run.reap(run.expected_exit_grace()).await;
         process::finish_stderr(&run, &mut stderr_task).await;
+        self.record_exit(&run, &reason, &report);
+    }
+
+    /// A2A-BUN-IOS-FIX (v2)：进程内引擎（iOS QuickJS）读循环 —— 与子进程版 `read_loop` 同一职责：
+    /// 从 inbox 取帧 → Reply/Error 走 `settle`、Event 走 `handle_event`、Request（`script.http.*` / `store.*`
+    /// 等宿主回调）交给 `serve_callback`（授权在那边，回包走 `reply_to_plugin` → inbox）。
+    /// 引擎线程退出 → inbox 关闭 → 这里收尾（失联、reap 报告、记录诊断）。
+    pub(super) async fn embedded_read_loop(self: Arc<Self>, run: Arc<ProcessRun>) {
+        loop {
+            let Some(frame) = self.recv_embedded_frame().await else { break };
+            let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
+            if !self.is_current_run(&run) { break; }
+            match frame.kind() {
+                proto::FrameKind::Reply | proto::FrameKind::Error => self.settle(frame),
+                proto::FrameKind::Request => {
+                    let host = self.clone();
+                    let callback_run = run.clone();
+                    crate::spawn_task(async move { host.serve_callback(frame, callback_run).await; });
+                }
+                proto::FrameKind::Event => self.handle_event(frame),
+                proto::FrameKind::Unknown => {}
+            }
+        }
+        let reason = "进程内脚本引擎（QuickJS）已退出".to_string();
+        run.note_channel_closed();
+        self.mark_run_failure(&run, &reason);
+        let report = run.reap(run.expected_exit_grace()).await;
         self.record_exit(&run, &reason, &report);
     }
 

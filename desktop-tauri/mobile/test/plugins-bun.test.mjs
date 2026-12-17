@@ -11,11 +11,14 @@ import {
   bunSourceLabel,
   formatBunRuntimeBadge,
   isBunRuntimeUnsupported,
+  isEmbeddedScriptEngine,
+  isScriptRuntimeUnavailable,
   normalizeBunRuntime,
   sameScriptOperation,
   validateBunCustomPath,
   waitBunRuntimeSwitch,
 } from '../src/core/plugins-bun-model.ts'
+import { isEmbeddedScriptRuntime, readScriptRuntime } from '../src/core/script-catalog-meta.ts'
 
 const t = (key, params = {}) => {
   let out = key
@@ -185,5 +188,73 @@ test('bun_operation_matching_and_wait', async t2 => {
       timeoutMs: 0,
     })
     assert.equal(timeout.state, 'timeout')
+  })
+})
+
+test('embedded_script_engine_ios_quickjs', async t2 => {
+  await t2.test('engine 归一：qjs / unavailable / 未知值 → undefined；旧服务端无字段保持 Bun 口径', () => {
+    const qjs = normalizeBunRuntime({ version: '1.4.2', installed: true, engine: 'qjs', engineLabel: '内置脚本引擎 · QuickJS' })
+    assert.equal(qjs.engine, 'qjs')
+    assert.equal(qjs.engineLabel, '内置脚本引擎 · QuickJS')
+    assert.equal(isEmbeddedScriptEngine(qjs), true)
+    assert.equal(isScriptRuntimeUnavailable(qjs), false)
+
+    const unavailable = normalizeBunRuntime({ installed: false, engine: 'unavailable' })
+    assert.equal(unavailable.engine, 'unavailable')
+    assert.equal(isEmbeddedScriptEngine(unavailable), false)
+    assert.equal(isScriptRuntimeUnavailable(unavailable), true)
+
+    const old = normalizeBunRuntime({ version: '1.4.2', installed: true })
+    assert.equal(old.engine, undefined)
+    assert.equal(old.engineLabel, undefined)
+    assert.equal(isEmbeddedScriptEngine(old), false)
+    assert.equal(isScriptRuntimeUnavailable(old), false)
+
+    assert.equal(normalizeBunRuntime({ engine: 'node' }).engine, undefined)
+    assert.equal(normalizeBunRuntime(null).engine, undefined)
+  })
+
+  await t2.test('徽标：内置 QuickJS / 不可用，Bun 三态不受影响', () => {
+    assert.equal(
+      formatBunRuntimeBadge({ version: '1.4.2', installed: true, engine: 'qjs' }, t),
+      '内置脚本引擎 · QuickJS',
+    )
+    assert.equal(
+      formatBunRuntimeBadge({ version: '1.4.2', installed: true, engine: 'qjs', engineLabel: '自定义标签' }, t),
+      '自定义标签',
+    )
+    assert.equal(
+      formatBunRuntimeBadge({ version: '', installed: false, engine: 'unavailable' }, t),
+      '脚本插件运行环境不可用',
+    )
+    assert.equal(
+      formatBunRuntimeBadge({ version: '1.4.2', installed: false, effectiveSource: 'managed' }, t),
+      'Bun 1.4.2 · 按需下载',
+    )
+  })
+
+  await t2.test('readScriptRuntime：从 scope=installed 快照取 scripts.runtime', () => {
+    const snapshot = {
+      scripts: {
+        runtime: { version: '1.4.2', installed: true, engine: 'qjs', engineLabel: '内置脚本引擎 · QuickJS', effectiveSource: 'embedded', bundledBun: false, error: null },
+        packages: [],
+      },
+    }
+    const runtime = readScriptRuntime(snapshot)
+    assert.equal(runtime.engine, 'qjs')
+    assert.equal(runtime.engineLabel, '内置脚本引擎 · QuickJS')
+    assert.equal(runtime.installed, true)
+    assert.equal(runtime.effectiveSource, 'embedded')
+    assert.equal(runtime.bundledBun, false)
+    assert.equal(runtime.error, '')
+    assert.equal(isEmbeddedScriptRuntime(runtime), true)
+
+    const legacy = readScriptRuntime({ scripts: { runtime: { version: '1.4.2', installed: false, error: 'Bun 暂无适用于当前系统与处理器的运行时' } } })
+    assert.equal(legacy.engine, undefined)
+    assert.equal(legacy.error, 'Bun 暂无适用于当前系统与处理器的运行时')
+    assert.equal(isEmbeddedScriptRuntime(legacy), false)
+    assert.equal(readScriptRuntime({ scripts: {} }), null)
+    assert.equal(readScriptRuntime(null), null)
+    assert.equal(isEmbeddedScriptRuntime(null), false)
   })
 })

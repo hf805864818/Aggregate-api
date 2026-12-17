@@ -1696,5 +1696,9 @@
   "限 {n} 个账号": "Limitar a {n} contas",
   "限 {n} 个路由组": "Limitar a {n} grupos de roteamento",
   "开启来源声明？": "Ativar declarações de origem?",
-  "删除客户端分类？": "Excluir categoria de cliente?"
+  "删除客户端分类？": "Excluir categoria de cliente?",
+  "此脚本插件由 App 内置脚本引擎（QuickJS）运行，无需下载 Bun 运行时。": "Este plugin de script roda no motor de script integrado do app (QuickJS); não é necessário baixar o runtime do Bun.",
+  "本机内嵌网关使用 App 内置的脚本引擎（QuickJS）直接运行 Magpie 脚本插件，不需要下载或配置 Bun 运行时；插件商城里的 Magpie 插件可直接安装使用。": "O gateway incorporado no dispositivo executa plugins de script Magpie diretamente no motor de script integrado do app (QuickJS); não é preciso baixar nem configurar o runtime do Bun. Os plugins Magpie da loja podem ser instalados e usados diretamente.",
+  "内置脚本引擎 · QuickJS": "Motor de script integrado · QuickJS",
+  "脚本插件运行环境不可用": "Ambiente de execução de plugins de script indisponível"
 }
