@@ -66,6 +66,15 @@ jobs:
           npm --prefix desktop-tauri/mobile ci
           npm --prefix desktop-tauri/i18n ci
 
+      - name: 多语言缺词与占位符校验
+        # 整合说明：上游 v3.7.2 的 `npm --prefix desktop-tauri/i18n run check` 调用上游
+        # check.mjs（按上游 i18n-src 形状）；本仓库 i18n-src 为 main + mobile + qjs 并集，
+        # 沿用仓库既有归零门禁 scripts/i18n-check.mjs（--max-missing 0）。
+        run: node scripts/i18n-check.mjs --max-missing 0
+
+      - name: 前端核心链路单元测试
+        run: npm --prefix desktop-tauri/ui-islands test
+
       - name: 重建产物
         run: |
           # 岛产物：build 脚本是 `tsc --noEmit && vite build && vite build --config

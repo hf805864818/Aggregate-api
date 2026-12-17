@@ -8,8 +8,16 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::cache;
 use super::types::Entry;
 
-/// 从官网 CDN 静态聚合目录拉取社区插件列表，默认每 6 小时由自动维护调度刷新一次。
-const CATALOG_TTL_MS: i64 = 6 * 3_600_000;
+/// 从官网 CDN 静态聚合目录拉取社区插件列表，默认每 10 分钟由自动维护调度刷新一次。
+fn catalog_ttl_ms() -> i64 {
+    let minutes = crate::server::config::scheduled_settings()
+        .magpie_plugin_check
+        .interval
+        .max(crate::server::config::INTERVAL_MIN_MINUTES);
+    minutes.saturating_mul(60_000)
+}
+/// 打开插件页触发后台静默刷新的最短间隔（30 秒），避免短时间反复切页重复拉取 CDN。
+const PAGE_OPEN_COOLDOWN_MS: i64 = 30_000;
 const MIN_RETRY_MS: i64 = 5 * 60_000;
 const MAX_RETRY_MS: i64 = 60 * 60_000;
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -69,19 +77,42 @@ pub(super) fn wake(force: bool) {
     });
 }
 
+/// 打开插件页时在后台顺手拉取最新清单（带 30 秒冷却，不写自动维护记录）。
+pub(super) fn wake_for_page_open() {
+    if !crate::server::config::scheduled_settings().magpie_plugin_check.enabled {
+        return;
+    }
+    let previous = cache::snapshot();
+    let now = crate::server::logging::now_ms();
+    if previous.market_retry > now {
+        return;
+    }
+    if previous.market_at > 0 && now.saturating_sub(previous.market_at) < PAGE_OPEN_COOLDOWN_MS {
+        return;
+    }
+    if worker().started.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    cache::progress(true, 0, 0);
+    crate::spawn_task(async move {
+        let _ = refresh_now(true).await;
+        worker().started.store(false, Ordering::Release);
+    });
+}
+
 /// 「现在要不要拉一轮目录」的判定（供 `ensure_loaded` 与单测共用）。
 ///
 /// 判据（可观测）：
 ///   · `enabled`：设置页「定时任务 → Magpie 插件检查」开关关了 → 永不自动拉；
 ///   · `empty`：缓存里 market 与 github 都没有条目（首次启动 / 缓存损坏）；
-///   · `stale`：距上次成功拉取超过 `CATALOG_TTL_MS`（含从未拉过 `market_at == 0`）。
+///   · `stale`：距上次成功拉取超过 `catalog_ttl_ms()`（含从未拉过 `market_at == 0`）。
 /// 冷却判定：有失败记录时等 `market_retry`；从未拉过且冷却为 0（全新安装）立刻拉。
 fn should_wake(cache: &cache::Cache, now: i64, enabled: bool) -> bool {
     if !enabled {
         return false;
     }
     let empty = cache.market.is_empty() && cache.github.is_empty();
-    let stale = cache.market_at == 0 || now.saturating_sub(cache.market_at) >= CATALOG_TTL_MS;
+    let stale = cache.market_at == 0 || now.saturating_sub(cache.market_at) >= catalog_ttl_ms();
     (empty || stale) && (cache.market_retry <= now || empty && cache.market_retry == 0)
 }
 
@@ -93,6 +124,7 @@ pub(super) fn ensure_loaded() {
         wake(false);
     }
 }
+
 
 pub(crate) async fn refresh_now(force: bool) -> Result<(usize, usize, Option<String>), String> {
     let _guard = refresh_lock().lock().await;
@@ -108,9 +140,9 @@ async fn refresh_inner(force: bool) -> Result<(usize, usize, Option<String>), St
         }
         if previous.market_retry == 0
             && previous.market_at > 0
-            && now.saturating_sub(previous.market_at) < CATALOG_TTL_MS
+            && now.saturating_sub(previous.market_at) < catalog_ttl_ms()
         {
-            return Ok((previous.market.len(), previous.github.len(), previous.market_error));
+            return Ok((previous.market.len(), previous.github.len(), previous.catalog_warning.or(previous.market_error)));
         }
     }
 
@@ -203,8 +235,9 @@ async fn refresh_inner(force: bool) -> Result<(usize, usize, Option<String>), St
         cache.github_at = now;
         cache.market_retry = 0;
         cache.github_retry = 0;
-        cache.market_error = warning.clone();
+        cache.market_error = None;
         cache.github_error = None;
+        cache.catalog_warning = warning.clone();
         cache.github_missing = 0;
     });
     cache::persist();
@@ -250,7 +283,7 @@ mod tests {
     fn fresh_cache_does_not_wake() {
         // 6 小时 TTL 内拉成功过 → 不重复拉。
         assert!(!should_wake(&cache(10_000, 0), 10_000 + 1_000, true));
-        assert!(should_wake(&cache(10_000, 0), 10_000 + CATALOG_TTL_MS, true));
+        assert!(should_wake(&cache(10_000, 0), 10_000 + catalog_ttl_ms(), true));
     }
 
     #[test]

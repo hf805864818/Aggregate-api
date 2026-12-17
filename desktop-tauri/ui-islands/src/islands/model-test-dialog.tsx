@@ -41,7 +41,7 @@ import {
 } from './models-panel-state'
 import { t } from '../i18n'
 import { ModelApiKeyField } from '../../../ui-shared/model-api-key-field'
-import { modelApiKeyAllows, modelApiKeyCanTest } from '../../../ui-shared/model-api-key'
+import { modelApiKeyAllows } from '../../../ui-shared/model-api-key'
 import { useModelApiKeys } from '../../../ui-shared/use-model-api-keys'
 import { useRememberedModelApiKey } from '../../../ui-shared/model-api-key-memory'
 import { gatewayBase } from './assistant-state'
@@ -337,16 +337,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     return load()
   })
   const { value: apiKeyId, ready: keySelectionReady, select: setApiKeyId } = useRememberedModelApiKey('model-test', gatewayBase)
-  // 只列**能发起模型测试**的 Key（`/api/models/test` 是 admin-only 管理面操作）。
-  // 不过滤的话默认挑中的往往是新建的 `role=user` Key，点「测试」直接 403，
-  // 而界面上看不出这把 Key 为什么不行。注意这里**只影响本弹窗**：
-  // `/api/model-access/keys`（`key_choices()`）被 AI 助手页共用，不能改。
-  const testableKeys = React.useMemo(
-    () => keyState.keys.filter(modelApiKeyCanTest),
-    [keyState.keys],
-  )
-  const keyFieldState = { ...keyState, keys: testableKeys }
-  const selectedKey = testableKeys.find(key => key.id === apiKeyId)
+  const selectedKey = keyState.keys.find(key => key.id === apiKeyId)
   const keyAllowed = Boolean(selectedKey && modelApiKeyAllows(selectedKey, target.id, provider))
   const selectedKeyRef = React.useRef(selectedKey)
   selectedKeyRef.current = selectedKey
@@ -687,6 +678,15 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       if (analyzed?.status) setBankStatus(analyzed.status)
       if (!analyzed?.analysis) throw new Error(t('指纹评分返回为空'))
 
+      if (analyzed.analysis.used_outputs < analyzed.analysis.total_outputs) {
+        setFolds(previous => {
+          const foldKey = `fp-${slot.accountId}`
+          if (previous.has(foldKey)) return previous
+          const next = new Set(previous)
+          next.add(foldKey)
+          return next
+        })
+      }
       setFpSlots(prev => {
         const next = prev.map(item =>
           item.accountId === slot.accountId
@@ -713,10 +713,16 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }
   }
 
-  /** 单账号原地补测 1 轮（补齐至 3 轮后解锁闭集校准置信度） */
+  /** 单账号原地补测 1 轮（补齐至 3 轮有效样本后解锁闭集校准置信度，含失效轮次上限保护） */
   async function supplementAccount(accountId: string): Promise<void> {
+    const MAX_FINGERPRINT_ATTEMPTS = 6
     const targetSlot = fpSlotsRef.current.find(s => s.accountId === accountId)
-    if (!targetSlot || targetSlot.rounds.length >= 3 || targetSlot.supplementing) return
+    if (
+      !targetSlot
+      || !targetSlot.analysis?.can_supplement
+      || targetSlot.rounds.length >= MAX_FINGERPRINT_ATTEMPTS
+      || targetSlot.supplementing
+    ) return
     const key = selectedKeyRef.current
     const api = bridge().workbuddyDesktop
     if (!key || !api?.generateFingerprintChallenges || !api?.analyzeFingerprint) {
@@ -753,6 +759,17 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       if (analyzed?.status) setBankStatus(analyzed.status)
       if (!analyzed?.analysis) throw new Error(t('补测评分返回为空'))
 
+      const newDiag = analyzed.analysis.diagnostics[mergedRounds.length - 1]
+      const newRoundAccepted = !probeRes.record.error && Boolean(newDiag?.accepted)
+      if (!newRoundAccepted) {
+        setFolds(previous => {
+          const foldKey = `fp-${accountId}`
+          if (previous.has(foldKey)) return previous
+          const next = new Set(previous)
+          next.add(foldKey)
+          return next
+        })
+      }
       setFpSlots(prev => {
         const next = prev.map(item =>
           item.accountId === accountId
@@ -778,7 +795,22 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
         }
         return next
       })
-      toast(t('已完成第 {n} 轮补测，指纹结论已更新', { n: nextRoundNo }))
+      if (probeRes.record.error) {
+        toast(
+          t('第 {n} 轮补测失败：{error}', { n: nextRoundNo, error: probeRes.record.error }),
+          'err',
+        )
+      } else if (!newDiag?.accepted) {
+        toast(
+          t('第 {n} 轮补测有效数字不足，未计入（当前有效 {used}/3 轮）', {
+            n: nextRoundNo,
+            used: analyzed.analysis.used_outputs,
+          }),
+          'err',
+        )
+      } else {
+        toast(t('已完成第 {n} 轮补测，指纹结论已更新', { n: nextRoundNo }))
+      }
     } catch (error) {
       if (seq.current !== runId) return
       setFpSlots(prev =>
@@ -792,17 +824,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
 
   /** 发起一轮（根据当前模式分派连通性或指纹检测） */
   function run(): void {
-    if (!keySelectionReady || !keyState.ready) {
-      toast(t('正在读取 API Key…'), 'err')
-      return
-    }
-    // 一把能测的都没有 = 全是 role=user：说的是「角色不对」而不是「还没选」，
-    // 否则用户看着下拉框里的 Key 会觉得「明明有 Key 啊」。
-    if (!testableKeys.length) {
-      toast(t('模型测试需要管理员 Key：请到「网关 Key」页新建一把并把角色选为「管理员」（当前只有「仅调用模型」的 Key）'), 'err')
-      return
-    }
-    if (!selectedKey) {
+    if (!keySelectionReady || !keyState.ready || !selectedKey) {
       toast(t('请先选择一把 API Key'), 'err')
       return
     }
@@ -1138,9 +1160,8 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             </Tooltip>
           </div>
 
-          <ModelApiKeyField {...keyFieldState} value={apiKeyId} onChange={setApiKeyId} id='model-test-api-key'
+          <ModelApiKeyField {...keyState} value={apiKeyId} onChange={setApiKeyId} id='model-test-api-key'
             disabled={!keySelectionReady} rememberSelection
-            emptyHint={t('模型测试需要管理员 Key：请到「网关 Key」页新建一把并把角色选为「管理员」（当前只有「仅调用模型」的 Key）')}
             onRefresh={() => { void keyState.refresh().catch(() => {}) }} t={t} />
           {selectedKey && !keyAllowed ? <p role='status' className='text-xs text-destructive'>{t('所选 API Key 无权调用此模型或提供商')}</p> : null}
 

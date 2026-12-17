@@ -138,6 +138,8 @@ export function PluginsGalleryPane({
   onTaskCreate,
   onOpenInstall,
   onOpenMissing,
+  onRemoveMissingAccounts,
+  removingMissingAccounts,
   onRefreshStore,
   onForceLoad,
   onCheck,
@@ -242,6 +244,8 @@ export function PluginsGalleryPane({
   onTaskCreate: () => void
   onOpenInstall: () => void
   onOpenMissing: () => void
+  onRemoveMissingAccounts: () => void
+  removingMissingAccounts: boolean
   onRefreshStore: () => void
   onForceLoad: () => Promise<void>
   onCheck: () => void
@@ -300,7 +304,6 @@ export function PluginsGalleryPane({
     )
   )
 
-  const compactMagpieSource = isProvidersRail && providerFilters.ecosystem === 'magpie'
   const showUnifiedOverviewEmpty = isGroupedOverview && payload !== null && groupedTotalCount === 0 && !unmatchedScriptOperation
   const showErrorEmpty = isErrorRail && payload !== null && errorTotalCount === 0 && !unmatchedScriptOperation
   const showStandaloneProviderEmpty = (isProvidersRail || (isOverviewRail && overviewType === 'providers'))
@@ -386,7 +389,7 @@ export function PluginsGalleryPane({
     if (row.kind === 'script-installed') {
       return scriptCtrl.renderInstalled(row.pack, {
         viewMode,
-        compactSource: compactMagpieSource,
+        compactSource: false,
         selecting,
         selected: rowSelected,
         selectionDisabled,
@@ -396,7 +399,7 @@ export function PluginsGalleryPane({
     }
     return scriptCtrl.renderRecommended(row.item, {
       viewMode,
-      compactSource: compactMagpieSource,
+      compactSource: false,
       selecting,
       selected: rowSelected,
       selectionDisabled,
@@ -443,6 +446,9 @@ export function PluginsGalleryPane({
             count={missingCount}
             accounts={missingAccounts}
             onOpen={onOpenMissing}
+            onRemoveAccounts={onRemoveMissingAccounts}
+            removingAccounts={removingMissingAccounts}
+            removeDisabled={locked}
             t={t}
           />
         ) : null}

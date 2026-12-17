@@ -18,7 +18,8 @@ const STDERR_LINE_CHARS: usize = 512;
 pub(super) struct ProcessRun {
     pub generation: u64,
     pub pid: Option<u32>,
-    child: tokio::sync::Mutex<tokio::process::Child>,
+    /// `None` = 进程内引擎（iOS QuickJS，A2A-BUN-IOS-FIX）：没有子进程可等，池在退出上仍用它占位。
+    child: Option<tokio::sync::Mutex<tokio::process::Child>>,
     guard: Mutex<Option<super::process_guard::ProcessGuard>>,
     expected_exit: Mutex<Option<Instant>>,
     pub failed: AtomicBool,
@@ -80,6 +81,37 @@ impl ExitReport {
         if let Some(error) = &self.wait_error { text.push_str(&format!("；{error}")); }
         text
     }
+
+    /// 判断进程是否因 Windows 内存耗尽 / 栈溢出 / 快速终止类致命异常码（或 Unix 致命崩溃信号）退出。
+    pub fn is_fatal_memory_or_runtime_crash(&self) -> bool {
+        if self.forced {
+            return false;
+        }
+        let Some(status) = self.status else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            if let Some(code) = status.code() {
+                return matches!(
+                    code as u32,
+                    0xC000_0409 // STATUS_STACK_BUFFER_OVERRUN (__fastfail)
+                    | 0xC000_00FD // STATUS_STACK_OVERFLOW
+                    | 0xC000_0017 // STATUS_NO_MEMORY
+                    | 0xE000_0008 // WebView2 / V8 OOM
+                    | 0xC000_0005 // STATUS_ACCESS_VIOLATION
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = status.signal() {
+                return matches!(signal, libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS | libc::SIGKILL);
+            }
+        }
+        false
+    }
 }
 
 impl ProcessRun {
@@ -87,7 +119,7 @@ impl ProcessRun {
         Self {
             generation,
             pid: child.id(),
-            child: tokio::sync::Mutex::new(child),
+            child: Some(tokio::sync::Mutex::new(child)),
             guard: Mutex::new(None),
             expected_exit: Mutex::new(None),
             failed: AtomicBool::new(false),
@@ -139,8 +171,36 @@ impl ProcessRun {
         if let Ok(mut failure) = self.failure.lock() { *failure = Some(message.to_string()); }
     }
 
+    /// 进程内引擎（A2A-BUN-IOS-FIX）用的占位「代次」：没有子进程，`reap` 直接回一份
+    /// 已退出报告（`forced: true`）让 `Host` 的状态机照常收尾，`record_exit` 也不会
+    /// 把它当「异常退出」报错（调用方在 expected_exit 之后才 reap）。
+    pub fn embedded(generation: u64) -> Self {
+        Self {
+            generation,
+            pid: None,
+            child: None,
+            guard: Mutex::new(None),
+            expected_exit: Mutex::new(None),
+            failed: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            failure: Mutex::new(None),
+            exit_report: Mutex::new(None),
+            started: Instant::now(),
+            ended: Mutex::new(None),
+            diagnostic: Mutex::new(Diagnostic::default()),
+        }
+    }
+
     pub async fn reap(&self, grace: Duration) -> ExitReport {
-        let mut child = self.child.lock().await;
+        let Some(child_lock) = &self.child else {
+            // 进程内引擎：没有 OS 进程可等。第一次 reap 记下「已结束」时刻，返回一份
+            // 带退出码 0 的报告（`forced` 只在真被信号终止时为真）。
+            if let Ok(mut ended) = self.ended.lock() { ended.get_or_insert_with(Instant::now); }
+            let report = ExitReport { status: None, forced: false, wait_error: None };
+            if let Ok(mut saved) = self.exit_report.lock() { *saved = Some(report.clone()); }
+            return report;
+        };
+        let mut child = child_lock.lock().await;
         if let Some(report) = self.exit_report.lock().ok().and_then(|report| report.clone()) {
             if report.status.is_some() { return report; }
         }
@@ -309,4 +369,37 @@ pub(crate) fn redact(text: &str) -> String {
 
 pub(super) fn disconnected() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "插件进程已退出或正在关闭")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExitReport;
+
+    #[cfg(windows)]
+    #[test]
+    fn recognizes_windows_fatal_memory_and_runtime_exit_codes() {
+        use std::os::windows::process::ExitStatusExt;
+
+        for code in [0xC000_0409u32, 0xC000_00FD, 0xC000_0017, 0xE000_0008, 0xC000_0005] {
+            let report = ExitReport {
+                status: Some(std::process::ExitStatus::from_raw(code)),
+                forced: false,
+                wait_error: None,
+            };
+            assert!(report.is_fatal_memory_or_runtime_crash(), "应识别崩溃码 0x{code:08X}");
+
+            let forced_report = ExitReport {
+                forced: true,
+                ..report
+            };
+            assert!(!forced_report.is_fatal_memory_or_runtime_crash(), "网关主动终止不应误判为崩溃");
+        }
+
+        let normal = ExitReport {
+            status: Some(std::process::ExitStatus::from_raw(0)),
+            forced: false,
+            wait_error: None,
+        };
+        assert!(!normal.is_fatal_memory_or_runtime_crash());
+    }
 }

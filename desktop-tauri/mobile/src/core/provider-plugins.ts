@@ -6,7 +6,7 @@ import {
   type PluginPermission,
   type PluginStoreFailure,
 } from './plugin-store'
-import { sameScriptOperation, type ScriptOperation } from './plugins-bun-model'
+import { isEmbeddedScriptEngine, normalizeBunRuntime, sameScriptOperation, type ScriptOperation, type ScriptRuntimeState } from './plugins-bun-model'
 
 /**
  * 提供商插件（Agent / 网页插件）—— 手机端数据层。
@@ -937,9 +937,15 @@ export type ProviderCatalogSnapshot = {
   checking: boolean
   /** Magpie 脚本目录的上次失败原因（空串 = 没失败过或还没拉过）。 */
   scriptCatalogError: string
+  /**
+   * 脚本插件运行环境（`scope=installed` 的 `scripts.runtime`）。iOS 本机内嵌网关没有 Bun，
+   * 由内置 QuickJS 执行脚本宿主（`engine === 'qjs'`）—— 界面据此把「Bun 运行环境」改称
+   * 「内置脚本引擎」；旧服务端 / 未返回时为 null，界面按 Bun 原口径走。
+   */
+  scriptRuntime: ScriptRuntimeState | null
 }
 
-export { readCatalogMeta, readScriptCatalogStatus } from './script-catalog-meta'
+export { isEmbeddedScriptRuntime, readCatalogMeta, readScriptCatalogStatus, readScriptRuntime } from './script-catalog-meta'
 import { readCatalogMeta, readScriptCatalogStatus } from './script-catalog-meta'
 
 /**
@@ -954,7 +960,9 @@ export async function fetchProviderCatalogSnapshot(signal?: AbortSignal): Promis
     apiCall<unknown>(listPath('store'), { signal }),
     apiCall<unknown>(listPath('installed'), { signal }),
   ])
-  return { plugins: mergeProviderPlugins(store, installed), ...readCatalogMeta(store) }
+  const scripts = isObject(installed) && isObject(installed.scripts) ? installed.scripts : null
+  const scriptRuntime = scripts && isObject(scripts.runtime) ? normalizeBunRuntime(scripts.runtime) : null
+  return { plugins: mergeProviderPlugins(store, installed), ...readCatalogMeta(store), scriptRuntime }
 }
 
 /** 读目录 + 已装清单，合并成一张列表。空列表是合法结果（没有任何插件）。 */

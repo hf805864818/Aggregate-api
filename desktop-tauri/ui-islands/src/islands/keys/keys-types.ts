@@ -5,8 +5,6 @@ export type UsageLimitMode = 'none' | UsageLimitMetric
 export type LimitPeriodKey = 'daily' | 'weekly' | 'monthly' | 'total'
 export type TokenUnit = 'unit' | 'wan' | 'yi'
 export type KeyStatusFilter = 'all' | 'enabled' | 'disabled' | 'limited'
-/** 网关 Key 的显式角色；schema v50 起落盘字段，缺省 user（老 Key 迁移为 admin）。 */
-export type KeyRole = 'user' | 'admin'
 export type ListMode = 'allow' | 'deny'
 
 export const MAX_KEY_CONCURRENT = 10_000
@@ -44,8 +42,6 @@ export type KeyEntry = {
   masked?: string
   enabled?: boolean
   createdAt?: number
-  /** 显式角色；后端老 Key 迁移为 admin，新 Key 默认 user */
-  role?: KeyRole
   /** 到期时间（毫秒级时间戳）；null = 永久有效 */
   expiresAt?: number | null
   /** 服务端判定的过期状态 */
@@ -99,7 +95,6 @@ export type KeysBridge = {
   createKey(payload: {
     name: string
     key?: string
-    role: KeyRole
     allowedProviders: string[]
     allowedAccounts: string[]
     allowedRoutingGroups: string[]
@@ -117,7 +112,6 @@ export type KeysBridge = {
     patch: {
       name?: string
       enabled?: boolean
-      role?: KeyRole
       allowedProviders?: string[]
       allowedAccounts?: string[]
       allowedRoutingGroups?: string[]
