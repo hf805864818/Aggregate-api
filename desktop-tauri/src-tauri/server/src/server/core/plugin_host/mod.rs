@@ -328,6 +328,11 @@ fn is_frame_too_large(error: &std::io::Error) -> bool {
         && error.to_string().contains("帧超过")
 }
 
+/// 同 `is_frame_too_large`，但入参已是字符串化后的错误（进程内引擎走 `Result<(), String>` 通道）。
+fn is_frame_too_large_text(error: &str) -> bool {
+    error.contains("帧超过")
+}
+
 /// 宿主状态（给界面显示）。
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct HostStatus {
@@ -721,7 +726,7 @@ impl Host {
             // （`readiness::LOCAL_PRECONDITION_STATUS`）专门表达这一档，编排层
             // 据此跳过重试（见 `provider_loop` 对 556 的处理）。归到 INTERNAL
             // 会让一次注定失败的请求被当成上游抖动反复重试。
-            let code = if is_frame_too_large(&e) {
+            let code = if is_frame_too_large_text(&e) {
                 proto::WireError::LOCAL_PRECONDITION
             } else {
                 proto::WireError::INTERNAL
