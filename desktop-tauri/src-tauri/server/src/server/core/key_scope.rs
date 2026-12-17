@@ -26,6 +26,25 @@
 //! 环境变量 Key 没有列表白名单，因此已鉴权请求可以没有 `KeyScope`。
 //! `None` 只表示不限制权限，不表示已通过鉴权；无效、停用或无法解密的 Key
 //! 必须由模型入口拒绝，不能回退为不受限制的模型调用。
+//!
+//! ── 角色（schema v50 起）─────────────────────────────────────
+//! 每把 Key 有一个**显式角色**，默认 `user`（最小权限），老 Key 迁移为
+//! `admin` 以保持既有部署行为。管理面的准入判据是角色而不是「有没有设限制」：
+//! 一把没设任何白名单 / 限额 / 并发上限的 Key 以前会被 `is_restricted()` 判成
+//! unrestricted，从而拿到管理员权限 —— 那正是本模块要修掉的洞。
+//!
+//! 权限矩阵（与 `docs/SECURITY-BACKLOG.md` 的 S-40 同步维护）：
+//!   - `role=admin` 或管理员会话：管理面读写全通；
+//!   - `role=user`：只能调模型端点；`/api/profiles` 读允许、写 403；
+//!     `/api/keys`、`/api/config`、`/api/accounts` 一律 403；
+//!     `/api/plugin-store/*` 只读；
+//!   - 环境变量 Key（`AGENT2API_PROXY_API_KEY`）视为 `admin`：兼容既有
+//!     「用一把预置 Key 管理无会话部署」的模式，这是**显式取舍**，见
+//!     [`effective_role`]。
+//!
+//! `is_restricted()` 仍只描述**模型侧**限制（provider / model / 用量 / 并发），
+//! 不再承担管理面判据；需要判管理面时用 [`KeyScope::is_admin`] 或
+//! [`effective_role`]。
 
 use std::collections::HashSet;
 
@@ -33,6 +52,75 @@ use axum::extract::Request;
 
 use crate::server::core::api_keys::{ApiKeyEntry, KeyListModes, ListMode};
 use crate::server::core::key_usage::KeyUsageLimit;
+
+/// 网关 Key 的显式角色。
+///
+/// 序列化形态固定为 `"user"` / `"admin"`（落盘与 HTTP 响应同一口径）。
+/// **缺失或无法识别的值按 `User` 读（fail-closed）**：读不准的值不给管理面 ——
+/// 「能不能管管理面」不该由一条读不出来的字段决定。存量条目的归一化由 schema v52
+/// 一次性完成（带任一限制 → `user`，否则 → `admin`），所以老 Key 的管理员行为靠
+/// 迁移保住，不靠读侧兜底。写入侧只产这两个合法值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRole {
+    /// 只能调用模型端点，管理面只读（profiles / plugin-store）或直接 403。
+    User,
+    /// 管理面读写全通。
+    Admin,
+}
+
+impl Default for KeyRole {
+    fn default() -> Self {
+        // 内部构造的 KeyScope（模型测试、环境变量、keepalive）沿用管理员语义；
+        // 从配置读出的条目会显式覆盖成 entry.role。
+        Self::Admin
+    }
+}
+
+impl KeyRole {
+    /// 读侧解析：缺失 / 未知值 → `User`（fail-closed，见类型注释）。
+    ///
+    /// 兜底成 `Admin` 是升级即提权：库里的 `"role": null`、空串、历史脏值都读不
+    /// 出来，而读不出来不等于「没设限制就该是管理员」。schema v52 会按实际限制把
+    /// 这类条目归一化（受限 → `user`，否则 → `admin`），之后库内只剩两个合法值；
+    /// 这一层兜底只负责「万一还有脏值，别给管理面」。
+    pub fn from_stored(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("admin") => Self::Admin,
+            _ => Self::User,
+        }
+    }
+
+    /// 写入侧解析：只接受 `"user"` / `"admin"`，大小写不敏感。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "user" => Some(Self::User),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+}
+
+/// 本次请求的有效角色。
+///
+/// `None`（没有 `KeyScope`）只可能来自**环境变量 Key**：`model_access`
+/// 对 `AGENT2API_PROXY_API_KEY` 走的就是 `scope = None` 的分支。这里把它
+/// 显式判成 `Admin` —— 兼容模式（预置 Key、无管理员会话）靠它管理部署，
+/// 属于本轮**明确保留**的取舍；代价是「拿到环境变量 Key = 拿到管理员」，
+/// 运维需要把它当作管理员凭证保管。其余来源（会话）在调用点单独放行。
+pub fn effective_role(scope: Option<&KeyScope>) -> KeyRole {
+    scope.map(KeyScope::role).unwrap_or(KeyRole::Admin)
+}
 
 /// 本次请求命中的 Key 所带来的限制（**已归一**：空列表 = 不限制）。
 ///
@@ -55,6 +143,8 @@ pub struct KeyScope {
     /// 命中的 Key id / 名称（仅用于用量限额核对与提示）
     key_id: Option<String>,
     key_name: Option<String>,
+    /// 显式角色（schema v50）：管理面准入的**唯一**判据（见模块头权限矩阵）
+    role: KeyRole,
     /// 用量限制配置（`None` = 不限制）
     usage_limit: Option<KeyUsageLimit>,
     /// 最大并发请求数限制（`None` = 不限制）
@@ -74,6 +164,7 @@ impl KeyScope {
             list_modes: entry.list_modes,
             key_id: (!entry.id.is_empty()).then(|| entry.id.clone()),
             key_name: (!entry.name.is_empty()).then(|| entry.name.clone()),
+            role: entry.role,
             usage_limit: entry.usage_limit.clone().filter(KeyUsageLimit::is_active),
             max_concurrent: entry.max_concurrent.filter(|v| *v > 0),
             account_id: None,
@@ -144,6 +235,7 @@ impl KeyScope {
             list_modes: KeyListModes::default(),
             key_id: None,
             key_name: None,
+            role: KeyRole::Admin,
             usage_limit: None,
             max_concurrent: None,
             account_id: None,
@@ -165,6 +257,7 @@ impl KeyScope {
         };
         scope.key_id = self.key_id.clone();
         scope.key_name = self.key_name.clone();
+        scope.role = self.role;
         scope.usage_limit = self.usage_limit.clone();
         scope.max_concurrent = self.max_concurrent;
         Some(scope)
@@ -233,7 +326,12 @@ impl KeyScope {
         self.max_concurrent.is_some_and(|v| v > 0)
     }
 
-    /// 是否为受限 Key（任一维度受限，均不允许用于无管理员会话的管理面访问）
+    /// 是否为受限 Key（任一**模型侧**维度受限）。
+    ///
+    /// 注意：这**不再**是管理面判据。历史上管理面用「没有限制 = 管理员」推导，
+    /// 导致一把默认 Key 直接拿到管理权限；schema v50 起管理面只看 [`KeyScope::role`]
+    /// （环境变量 Key 走 [`effective_role`]）。本函数只回答「模型调用是否被白名单 /
+    /// 限额 / 并发收窄」。
     pub fn is_restricted(&self) -> bool {
         self.restricts_providers()
             || self.restricts_accounts()
@@ -241,6 +339,16 @@ impl KeyScope {
             || self.restricts_models()
             || self.restricts_usage()
             || self.restricts_concurrency()
+    }
+
+    /// 本 Key 的显式角色。
+    pub fn role(&self) -> KeyRole {
+        self.role
+    }
+
+    /// 是否为管理员 Key（管理面读写全通）。
+    pub fn is_admin(&self) -> bool {
+        self.role.is_admin()
     }
 
     pub fn key_id(&self) -> Option<&str> {
@@ -487,5 +595,28 @@ pub fn allows_model_or_group(scope: Option<&KeyScope>, model: &str) -> bool {
         scope.allows_routing_group(&group.id, &group.model)
     } else {
         scope.allows_model(model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyRole;
+
+    /// D-04：读侧对「读不出来的 role」一律给最小权限，未知值不再落回管理员。
+    #[test]
+    fn from_stored_is_fail_closed_for_missing_and_unknown_values() {
+        assert_eq!(
+            KeyRole::from_stored(None),
+            KeyRole::User,
+            "缺失 role 必须 fail-closed"
+        );
+        assert_eq!(KeyRole::from_stored(Some("")), KeyRole::User);
+        assert_eq!(KeyRole::from_stored(Some("   ")), KeyRole::User);
+        assert_eq!(KeyRole::from_stored(Some("banana")), KeyRole::User);
+        assert_eq!(KeyRole::from_stored(Some("user")), KeyRole::User);
+        assert_eq!(KeyRole::from_stored(Some("USER")), KeyRole::User);
+        // 显式 admin 仍然认（老 Key 靠 v52 归一化到这里，而不是靠读侧兜底）
+        assert_eq!(KeyRole::from_stored(Some("admin")), KeyRole::Admin);
+        assert_eq!(KeyRole::from_stored(Some(" Admin ")), KeyRole::Admin);
     }
 }

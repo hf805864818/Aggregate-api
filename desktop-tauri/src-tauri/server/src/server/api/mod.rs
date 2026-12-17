@@ -70,6 +70,7 @@ mod image_input;
 // 整库备份 / 恢复（设置页「整库备份 / 恢复」，SQL 文本形态；核心在
 // `db::backup`，替换语义与账号 JSON 导入的 merge 是两条独立通道）
 pub mod backup_api;
+pub mod backup;
 pub mod auto_checkin;
 // 长度截断的自动续写（开关 + 轮数上限）：`GET/PUT /api/auto-continue`。
 // 判据与执行链在 `core::upstream::continuation`，这里只是那两个数的读写入口；
@@ -151,6 +152,7 @@ pub mod ollama;
 pub mod onboarding;
 mod officeace_subscription;
 pub mod panel;
+pub mod profiles;
 pub mod panel_events;
 pub mod panel_oauth;
 pub mod pipeline;
@@ -159,6 +161,7 @@ mod record_persist;
 // 提供商插件包的管理面（列表 / 安装 / 卸载 / 启停）：插件是用户安装的，
 // 这一组端点就是「装插件」的唯一入口，见该文件模块头
 pub mod plugins;
+pub mod plugin_store;
 mod plugins_list;
 pub mod plugin_tasks;
 pub mod plugin_login;
@@ -226,6 +229,7 @@ pub mod stream_keepalive;
 pub mod timeouts_api;
 pub mod update;
 pub mod upgrade_api;
+pub mod usage_stats;
 // 余额自动查询全局调度策略（GET/PUT /api/usage-schedule）
 pub mod usage_schedule;
 // 活动套餐通道的人机验证令牌池（界面铸造 → 网关消费），见该文件模块头

@@ -132,6 +132,7 @@ pub use store::{
     set_codex_default_service_tier, set_locale, set_new_accounts_disabled_by_default,
     storage_dirs, update_raw_field, with_raw, StorageDirs,
 };
+pub(crate) use store::normalize_api_key_roles;
 pub(crate) use store::{
     custom_providers_snapshot, model_rules_snapshot, shared_db, try_reload_from_db,
     update_raw_field_with, update_raw_fields,

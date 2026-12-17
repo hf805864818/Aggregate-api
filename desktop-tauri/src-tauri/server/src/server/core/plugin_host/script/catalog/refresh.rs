@@ -77,16 +77,6 @@ pub(super) fn wake(force: bool) {
     });
 }
 
-pub(super) fn wake(force: bool) {
-    if worker().started.swap(true, Ordering::AcqRel) && !force {
-        return;
-    }
-    crate::spawn_task(async move {
-        let _ = refresh_now(force).await;
-        worker().started.store(false, Ordering::Release);
-    });
-}
-
 /// 打开插件页时在后台顺手拉取最新清单（带 30 秒冷却，不写自动维护记录）。
 pub(super) fn wake_for_page_open() {
     if !crate::server::config::scheduled_settings().magpie_plugin_check.enabled {

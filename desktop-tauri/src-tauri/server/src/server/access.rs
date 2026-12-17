@@ -31,7 +31,7 @@
 //! 局域网页面仍要求管理员登录；本机会话不能代替模型调用的网关 Key。
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1233,6 +1233,42 @@ pub fn set_v1_fail_closed(on: bool) {
 // 注意：`panelAdmin` / `panelTokens` / `panelAccessSessions` 三个 kv 键已登记进
 // `db::schema::RESERVED_KV_KEYS`（配置写侧据它排除）—— 新增键时必须两处
 // 同步，否则用户改一次配置就会把管理员与令牌静默删掉。
+
+// ── 兼容 OEM 调用点：真实来源与 X-Forwarded-Proto 判定（S-06 / S-07）──
+// 上游 v3.7.2 的解析实现在 `trusted_proxies` 模块；这里保留 OEM 的调用形状。
+
+/// 请求的真实来源（已考虑可信代理链）。
+#[derive(Clone, Copy, Debug)]
+pub struct ClientOrigin {
+    pub ip: IpAddr,
+    pub via_trusted_proxy: bool,
+}
+
+impl ClientOrigin {
+    pub fn is_loopback(&self) -> bool {
+        self.ip.is_loopback()
+    }
+}
+
+/// 判定真实来源：对端命中可信代理白名单时才采信 X-Forwarded-For（从右向左剥离）。
+pub fn client_origin(peer: SocketAddr, headers: &HeaderMap) -> ClientOrigin {
+    let ip = crate::server::trusted_proxies::resolve_client_ip(peer, headers);
+    let via_trusted_proxy = crate::server::trusted_proxies::current().contains(peer.ip());
+    ClientOrigin { ip, via_trusted_proxy }
+}
+
+/// `X-Forwarded-Proto` 的最右一段是否为 `https`（大小写不敏感）。
+pub fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
+    let mut rightmost = "";
+    for value in headers.get_all("x-forwarded-proto") {
+        let Ok(text) = value.to_str() else { continue };
+        for hop in text.split(',') {
+            let hop = hop.trim();
+            if !hop.is_empty() { rightmost = hop; }
+        }
+    }
+    rightmost.eq_ignore_ascii_case("https")
+}
 
 #[cfg(test)]
 mod credential_candidate_tests {
