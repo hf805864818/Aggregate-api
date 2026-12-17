@@ -84,9 +84,9 @@ fn vision_uses_local_gateway_and_configured_key_without_a_listener() {
                 let provider = "custom-vision";
                 let model = "vision-local";
                 h.provider(provider, "chat_completions", &upstream, json!([{"id":model}]), json!([]));
-                h.key("vision-admin", &[], &[]);
-                h.key("vision-internal", &[provider], &[model]);
-                h.key("vision-restricted", &[provider], &["different-model"]);
+                h.key("vision-admin", &[], &[], "admin");
+                h.key("vision-internal", &[provider], &[model], "admin");
+                h.key("vision-restricted", &[provider], &["different-model"], "admin");
                 let configure = |key: &str| {
                     core::tool_services::save_vision_config(core::tool_services::VisionConfig {
                         provider: provider.into(),
