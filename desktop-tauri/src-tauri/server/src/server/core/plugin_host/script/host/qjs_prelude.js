@@ -671,6 +671,8 @@
     renameSync: function (a, b) { fsCall("rename", { a: String(a), b: String(b) }); },
     realpathSync: function (p) { return fsCall("realpath", { path: String(p) }); },
     copyFileSync: function (a, b) { fsCall("copyFile", { a: String(a), b: String(b) }); },
+    mkdtempSync: function (prefix) { var p = String(prefix) + "tmp" + Math.floor(Math.random() * 1e9).toString(36); fsCall("mkdir", { path: p, recursive: false }); return p; },
+    rmdirSync: function (p, o) { fsCall("rm", { path: String(p), recursive: !!(o && o.recursive) }); },
     accessSync: function (p) { fsCall("stat", { path: String(p) }); },
     chmodSync: noop,
     constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
@@ -692,6 +694,8 @@
     rm: function (p, o) { return new Promise(function (resolve, reject) { try { nodeFs.rmSync(p, o); resolve(); } catch (err) { reject(err); } }); },
     rename: function (a, b) { return new Promise(function (resolve, reject) { try { nodeFs.renameSync(a, b); resolve(); } catch (err) { reject(err); } }); },
     copyFile: function (a, b) { return new Promise(function (resolve, reject) { try { nodeFs.copyFileSync(a, b); resolve(); } catch (err) { reject(err); } }); },
+    mkdtemp: function (prefix) { return new Promise(function (resolve, reject) { try { resolve(nodeFs.mkdtempSync(prefix)); } catch (err) { reject(err); } }); },
+    rmdir: function (p, o) { return new Promise(function (resolve, reject) { try { nodeFs.rmdirSync(p, o); resolve(); } catch (err) { reject(err); } }); },
   };
   nodeFsPromises.default = nodeFsPromises;
 
@@ -709,6 +713,29 @@
   var nodeChildProcess = { ChildProcess: ChildProcessE, spawn: unsupported("child_process.spawn", "iOS 沙盒不允许子进程"), spawnSync: unsupported("child_process.spawnSync"), execSync: unsupported("child_process.execSync"), execFileSync: unsupported("child_process.execFileSync") };
   nodeChildProcess.default = nodeChildProcess;
 
+  // A2A-BUN-IOS-FIX (v2-r2)：node:timers / node:timers/promises（AStudio 等 Magpie 插件常用
+  // `import { setTimeout as sleep } from "node:timers/promises"`；由 prelude 自建的 setTimeout 队列驱动）。
+  var nodeTimers = {
+    setTimeout: function (fn, ms) { return g.setTimeout.apply(null, arguments); },
+    clearTimeout: function (id) { return g.clearTimeout(id); },
+    setInterval: function (fn, ms) { return g.setInterval.apply(null, arguments); },
+    clearInterval: function (id) { return g.clearInterval(id); },
+    setImmediate: function (fn) { return g.setImmediate.apply(null, arguments); },
+  };
+  var nodeTimersPromises = {
+    setTimeout: function (ms, value, options) {
+      return new Promise(function (resolve) {
+        var id = g.setTimeout(function () { resolve(value); }, ms);
+        if (options && options.signal) {
+          if (options.signal.aborted) { g.clearTimeout(id); resolve(undefined); }
+          else if (options.signal.addEventListener) options.signal.addEventListener("abort", function () { g.clearTimeout(id); resolve(undefined); }, { once: true });
+        }
+      });
+    },
+    setImmediate: function (value) { return new Promise(function (resolve) { g.setTimeout(function () { resolve(value); }, 0); }); },
+    setInterval: function () { return new Promise(function () {}); },
+  };
+  nodeTimersPromises.default = nodeTimersPromises;
   var NODE_MODULES = {
     "node:crypto": nodeCrypto, "crypto": nodeCrypto,
     "node:path": nodePath, "path": nodePath,
@@ -724,6 +751,8 @@
     "node:http2": nodeHttp2, "http2": nodeHttp2,
     "node:child_process": nodeChildProcess, "child_process": nodeChildProcess,
     "node:buffer": { Buffer: BufferE }, "buffer": { Buffer: BufferE },
+    "node:timers": nodeTimers, "timers": nodeTimers,
+    "node:timers/promises": nodeTimersPromises, "timers/promises": nodeTimersPromises,
     "node:util": { inspect: function (x) { try { return JSON.stringify(x); } catch (e) { return String(x); } }, format: function () { return Array.prototype.slice.call(arguments).map(String).join(" "); }, promisify: function (fn) { return fn; } },
     "node:assert": { ok: function (v, m) { if (!v) throw new Error(m || "assertion failed"); }, equal: function (a, b) { if (a != b) throw new Error("assert.equal"); }, strictEqual: function (a, b) { if (a !== b) throw new Error("assert.strictEqual"); } },
   };
@@ -797,7 +826,13 @@
     var res = JSON.parse(resText);
     if (!res.ok) { var err = new Error(res.error || ("cannot load user module " + spec)); err.code = res.code || "MODULE_NOT_FOUND"; throw err; }
     var module = { exports: {} };
-    var fn = new Function("return (" + res.code + ");")();
+    var code = res.code;
+    if (!code && typeof res.source === "string") {
+      try { code = globalThis.__a2a_user_rewrite(res.source); }
+      catch (e) { var werr = new Error((e && e.message) || String(e)); werr.code = (e && e.code) || "unsupported"; throw werr; }
+    }
+    if (typeof code !== "string") throw new Error("user module loader returned no code for " + spec);
+    var fn = new Function("return (" + code + ");")();
     fn(module, module.exports, userRequireFor(res.here || fromDir || ""), function (s2) { return userImport(s2, res.here || fromDir || ""); }, res.here || fromDir || "");
     userCache[key] = module.exports;
     return module.exports;

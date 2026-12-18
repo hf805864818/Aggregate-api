@@ -93,6 +93,33 @@ impl Host {
             self.running.store(false, Ordering::Release);
             return;
         };
+        if self.options.is_embedded_engine() {
+            // A2A-BUN-IOS-FIX (v2-r2)：进程内 QuickJS 引擎没有子进程可等 —— 发 gateway.shutdown
+            // 让 JS 侧收尾（尽力而为，最多等 2 秒），随后直接拆帧通道、置 retired / 清 active，
+            // 让引擎线程随帧通道关闭退出。不能走下面的子进程确认分支：embedded 的 reap 报告
+            // `status = None`，会被当成「插件未确认退出」而让切换 / 卸载 / 重装一直失败。
+            let clean = tokio::time::timeout(Duration::from_secs(2),
+                self.call_coded(proto::methods::gateway::SHUTDOWN, json!({}), Duration::from_secs(2))).await
+                .map(|result| matches!(result, Ok(value) if value.is_null()))
+                .unwrap_or(false);
+            let report = run.reap(Duration::from_secs(2)).await;
+            {
+                let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
+                self.running.store(false, Ordering::Release);
+                self.ready.store(false, Ordering::Release);
+                self.fail_pending("插件宿主已关闭");
+                run.retired.store(true, Ordering::Release);
+                *self.active.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            }
+            // 丢掉 inner → 关闭 inbox_tx / 转发任务收尾 → frame_tx 关闭 → 引擎 loop 退出。
+            *self.inner.lock().await = None;
+            if !clean {
+                let message = "进程内脚本引擎未在关闭宽限内应答；已直接回收帧通道";
+                if let Ok(mut last) = self.last_error.lock() { *last = Some(message.to_string()); }
+                process::event("warn", message, run.event_data("plugin.shutdown", self.executable(), Some(&report)));
+            }
+            return;
+        }
         let clean = if self.running.load(Ordering::Acquire) {
             let timeout = if scoped { Duration::from_secs(15) } else { Duration::from_secs(2) };
             let result = tokio::time::timeout(timeout,
@@ -138,7 +165,20 @@ impl Host {
         // 不 spawn 外部可执行文件（沙盒禁止 fork/exec，且没有 aarch64-apple-ios 的 Bun）。
         // 只有脚本宿主（`HOST_ID`）走这条；其它脚本包在 iOS 上本就不可用。
         if self.options.embedded_engine {
-            return super::script::host_qjs::start(self).await;
+            // A2A-BUN-IOS-FIX (v2-r2)：进程内 QuickJS 引擎（`script::host_qjs`）负责建引擎线程、
+            // 帧泵与 INIT 请求，返回 INIT 的原始结果；providers / settings / ready 的落库与子进程
+            // 路径共用 `apply_init_handshake`（此前直接 return，绕过了 ready/providers 的设置）。
+            let handshake = super::script::host_qjs::start(self).await
+                .map_err(|error| format!("插件握手失败：{}", error));
+            let run = match self.current_run() {
+                Some(run) => run,
+                None => {
+                    let message = handshake.err().unwrap_or_else(|| "插件进程不可用".to_string());
+                    self.note_failure(&message);
+                    return Err(message);
+                }
+            };
+            return self.apply_init_handshake(&run, handshake, false).await;
         }
         if let Some(old) = self.current_run() {
             {
@@ -256,21 +296,32 @@ impl Host {
             self.call_coded(proto::methods::gateway::INIT, init, self.options.init_timeout)).await;
         let timed_out = handshake.as_ref().map_or(true, |result| result.as_ref().err()
             .is_some_and(|error| error.code.as_deref() == Some("plugin_init_timeout")));
-        let result = handshake
+        let handshake = handshake
             .map_err(|_| "插件握手超时".to_string())
-            .and_then(|result| result.map_err(|error| format!("插件握手失败：{}", error.message)))
-            .and_then(|value| {
-                let settings = super::provider_settings::parse(self, &value)?;
-                let error_rules = super::error_rules::parse(&value);
-                let usage_policies = super::usage_policy::parse(&value);
-                let providers = serde_json::from_value::<Vec<proto::ProviderInfo>>(value)
-                    .map_err(|error| format!("插件返回的 provider 列表无法解析：{error}"))?;
-                Ok((providers, settings, error_rules, usage_policies))
-            });
+            .and_then(|result| result.map_err(|error| format!("插件握手失败：{}", error.message)));
+        self.apply_init_handshake(&run, handshake, timed_out).await
+    }
+
+    /// 把 INIT 握手的结果落到 Host：解析 providers / settings / error_rules / usage_policies，
+    /// 置 `ready` 并广播启动状态。子进程宿主与进程内 QuickJS 引擎（iOS）共用同一段收尾。
+    async fn apply_init_handshake(
+        self: &Arc<Self>,
+        run: &Arc<process::ProcessRun>,
+        handshake: Result<serde_json::Value, String>,
+        timed_out: bool,
+    ) -> Result<Vec<proto::ProviderInfo>, String> {
+        let result = handshake.and_then(|value| {
+            let settings = super::provider_settings::parse(self, &value)?;
+            let error_rules = super::error_rules::parse(&value);
+            let usage_policies = super::usage_policy::parse(&value);
+            let providers = serde_json::from_value::<Vec<proto::ProviderInfo>>(value)
+                .map_err(|error| format!("插件返回的 provider 列表无法解析：{error}"))?;
+            Ok((providers, settings, error_rules, usage_policies))
+        });
         match result {
             Ok((providers, settings, error_rules, usage_policies)) => {
                 let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
-                if !self.is_current_run(&run) || run.failed.load(Ordering::Acquire)
+                if !self.is_current_run(run) || run.failed.load(Ordering::Acquire)
                     || !self.running.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire)
                     || super::runtime::admission_closed() {
                     return Err(self.failure_message());
@@ -296,7 +347,7 @@ impl Host {
                 if timed_out {
                     if let Some(attempt) = &self.options.startup { attempt.fail(&message, true); }
                 }
-                self.mark_run_failure(&run, &message);
+                self.mark_run_failure(run, &message);
                 let _ = run.reap(Duration::ZERO).await;
                 Err(run.failure().unwrap_or_else(|| self.failure_message()))
             }
@@ -337,27 +388,14 @@ impl Host {
         self.record_exit(&run, &reason, &report);
     }
 
-    /// A2A-BUN-IOS-FIX (v2)：进程内引擎（iOS QuickJS）读循环 —— 与子进程版 `read_loop` 同一职责：
-    /// 从 inbox 取帧 → Reply/Error 走 `settle`、Event 走 `handle_event`、Request（`script.http.*` / `store.*`
-    /// 等宿主回调）交给 `serve_callback`（授权在那边，回包走 `reply_to_plugin` → inbox）。
-    /// 引擎线程退出 → inbox 关闭 → 这里收尾（失联、reap 报告、记录诊断）。
-    pub(super) async fn embedded_read_loop(self: Arc<Self>, run: Arc<ProcessRun>) {
-        loop {
-            let Some(frame) = self.recv_embedded_frame().await else { break };
-            let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
-            if !self.is_current_run(&run) { break; }
-            match frame.kind() {
-                proto::FrameKind::Reply | proto::FrameKind::Error => self.settle(frame),
-                proto::FrameKind::Request => {
-                    let host = self.clone();
-                    let callback_run = run.clone();
-                    crate::spawn_task(async move { host.serve_callback(frame, callback_run).await; });
-                }
-                proto::FrameKind::Event => self.handle_event(frame),
-                proto::FrameKind::Unknown => {}
-            }
-        }
-        let reason = "进程内脚本引擎（QuickJS）已退出".to_string();
+    /// A2A-BUN-IOS-FIX (v2-r2)：进程内引擎（iOS QuickJS）线程退出 / 报 Fatal 时的收尾。
+    ///
+    /// 注意：**不要**在 `lifecycle` 里再起一个 `recv_embedded_frame` 的读循环 —— inbox 是
+    /// 「网关 → 引擎」方向（`send_embedded_frame` 投帧、`host_qjs` 的转发任务取帧喂
+    /// `__a2a_deliver`）。两个读者会互相抢帧（INIT 请求或回调应答被读循环吞掉 → 宿主永远
+    /// 等不到响应）。JS → 网关方向的帧由 `host_qjs` 的泵任务经 `dispatch_frame` 分发；
+    /// 这里只做与子进程 `read_loop` 同职责的失联收尾。
+    pub(super) async fn embedded_engine_exited(self: Arc<Self>, run: Arc<ProcessRun>, reason: String) {
         run.note_channel_closed();
         self.mark_run_failure(&run, &reason);
         let report = run.reap(run.expected_exit_grace()).await;

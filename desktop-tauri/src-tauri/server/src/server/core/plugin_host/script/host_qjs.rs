@@ -112,10 +112,9 @@ mod hq_tests {
 #[cfg(not(target_os = "ios"))]
 mod imp {
     use super::super::super::Host;
-    use agent2api_provider_protocol::ProviderInfo;
     use std::sync::Arc;
 
-    pub async fn start(_host: &Arc<Host>) -> Result<Vec<ProviderInfo>, String> {
+    pub async fn start(_host: &Arc<Host>) -> Result<serde_json::Value, String> {
         Err("iOS 内置脚本引擎（QuickJS）仅在 iOS 构建中可用".into())
     }
 }
@@ -282,7 +281,6 @@ mod imp {
     use super::{HOST_BUNDLE, HOST_PRELUDE, USER_REWRITE};
     use super::super::super::{Host, process};
     use agent2api_provider_protocol as proto;
-    use agent2api_provider_protocol::ProviderInfo;
     use rquickjs::{AsyncContext, AsyncRuntime, Function, Promise, async_with};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
@@ -305,7 +303,7 @@ mod imp {
         allowed_roots: Arc<Vec<std::path::PathBuf>>,
     }
 
-    pub async fn start(host: &Arc<Host>) -> Result<Vec<ProviderInfo>, String> {
+    pub async fn start(host: &Arc<Host>) -> Result<serde_json::Value, String> {
         // ── 1. 通道 ──────────────────────────────────────────────────────────────────
         let (inbox_tx, inbox_rx) = mpsc::unbounded_channel::<proto::Frame>();
         let (frame_tx, frame_rx) = mpsc::unbounded_channel::<String>();
@@ -339,14 +337,7 @@ mod imp {
             });
         }
 
-        // ── 4. 读循环：inbox → settle / handle_event / serve_callback ────────────────
-        {
-            let host = host.clone();
-            let run = run.clone();
-            crate::spawn_task(async move { host.embedded_read_loop(run).await; });
-        }
-
-        // ── 5. 引擎线程 ──────────────────────────────────────────────────────────────
+        // ── 4. 引擎线程（先起线程，再起泵任务；泵任务在后台持续把 outbox 帧分发给 Host）──────
         let env = EngineEnv { outbox: outbox.clone(), allowed_roots: Arc::new(allowed) };
         let event_tx_engine = event_tx.clone();
         let frame_rx = Arc::new(tokio::sync::Mutex::new(frame_rx));
@@ -361,28 +352,41 @@ mod imp {
             })
             .map_err(|e| format!("启动 QuickJS 引擎线程失败：{e}"))?;
 
-        // ── 6. loop：outbox 文本 → proto::Frame → dispatch / serve_callback ──────────
-        let host_loop = host.clone();
-        let run_loop = run.clone();
-        let mut fatal: Option<String> = None;
-        loop {
-            tokio::select! {
-                ev = event_rx.recv() => {
-                    match ev {
-                        Some(LoopEvent::Fatal(message)) => { fatal = Some(message); break; }
-                        None => break,
+        // ── 5. 泵任务：outbox 文本 → proto::Frame → dispatch / serve_callback；并监听引擎线程事件 ──
+        // A2A-BUN-IOS-FIX (v2-r2)：必须放进后台任务 —— 旧实现把泵写成 start() 里的死循环，
+        // 既没有退出条件（event_tx 还在本函数作用域里，event_rx.recv() 永远不会返回 None），
+        // 又挡在 INIT 握手前面：start() 永远走不到 call_coded(INIT)，`Host::ensure()` 永久挂起，
+        // 安装任务停在 active=true → 手机端一直显示「安装中…」。
+        drop(event_tx);
+        {
+            let host_pump = host.clone();
+            let run_pump = run.clone();
+            crate::spawn_task(async move {
+                let mut fatal: Option<String> = None;
+                loop {
+                    tokio::select! {
+                        ev = event_rx.recv() => {
+                            match ev {
+                                Some(LoopEvent::Fatal(message)) => { fatal = Some(message); break; }
+                                None => break,
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(2)) => {
+                            for text in outbox.drain() { dispatch_frame(&host_pump, &run_pump, &text).await; }
+                        }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(2)) => {
-                    for text in outbox.drain() { dispatch_frame(&host_loop, &run_loop, &text).await; }
-                }
-            }
+                for text in outbox.drain() { dispatch_frame(&host_pump, &run_pump, &text).await; }
+                let reason = match fatal {
+                    Some(message) => format!("iOS 内置脚本引擎（QuickJS）异常：{}", process::redact(&message)),
+                    None => "进程内脚本引擎（QuickJS）已退出".to_string(),
+                };
+                crate::server::logging::log("ScriptHost", &reason);
+                host_pump.embedded_engine_exited(run_pump, reason).await;
+            });
         }
-        for text in outbox.drain() { dispatch_frame(&host_loop, &run_loop, &text).await; }
-        if let Some(message) = fatal {
-            return Err(format!("iOS 内置脚本引擎（QuickJS）启动失败：{}", process::redact(&message)));
-        }
-        // ── 7. 握手 INIT ─────────────────────────────────────────────────────────────
+
+        // ── 6. INIT 握手（应答帧由上面的泵任务 settle 到 call_coded 的 pending 表）──────────
         let options = host.embedded_options();
         let h_env = proto::HostEnv {
             data_dir: options.data_dir.clone(), host_version: options.host_version.clone(),
@@ -393,9 +397,9 @@ mod imp {
         if let (Some(target), Some(extra)) = (init.as_object_mut(), options.init_payload.as_object()) {
             target.extend(extra.clone());
         }
-        let _value = host.call_coded(proto::methods::gateway::INIT, init, options.init_timeout).await
+        let value = host.call_coded(proto::methods::gateway::INIT, init, options.init_timeout).await
             .map_err(|e| format!("脚本宿主握手失败：{}", e.message))?;
-        Ok(host.embedded_providers())
+        Ok(value)
     }
 
     /// 引擎线程：建 rquickjs runtime/context，注入垫片 + bundle，然后循环驱动 job + 喂帧。
@@ -471,6 +475,14 @@ mod imp {
                 }
                 _ = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
+            drop(rx);
+            // A2A-BUN-IOS-FIX (v2-r2)：prelude 的 setTimeout / setInterval / AbortSignal.timeout 由
+            // `__a2a_tick()` 推进（QuickJS 没有宿主定时器）。此前从未调用 → 所有 JS 定时器永不
+            // 触发：bounded(20s) 初始化超时、登录轮询的 sleep、HTTP 超时全都永久挂起。
+            #[allow(deprecated)]
+            let _ = async_with!(ctx => |js| {
+                let _ = js.eval::<(), _>("void (globalThis.__a2a_tick && globalThis.__a2a_tick());");
+            }).await;
             rt.idle().await;
         }
     }
@@ -545,6 +557,8 @@ mod imp {
 
 
 /// 对外入口：`lifecycle::start()` 在 `options.embedded_engine` 时调用。
-pub async fn start(host: &Arc<super::super::Host>) -> Result<Vec<agent2api_provider_protocol::ProviderInfo>, String> {
+/// 返回 INIT 握手的原始结果（`serde_json::Value`），由 `lifecycle::apply_init_handshake`
+/// 统一解析 providers / settings / usage policies 并置 ready。
+pub async fn start(host: &Arc<super::super::Host>) -> Result<serde_json::Value, String> {
     imp::start(host).await
 }
