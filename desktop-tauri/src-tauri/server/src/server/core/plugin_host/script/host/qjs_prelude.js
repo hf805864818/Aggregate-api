@@ -134,9 +134,14 @@
   // 说明：真机上 rquickjs 的 AsyncRuntime 有内建定时器？为稳妥，这里实现最小的 setTimeout/clearTimeout/setInterval：
   // 用 setImmediate 风格 —— 通过 Promise 链 + 宿主 tick。由 `__a2a_tick`（Rust 每轮 idle 后调用）推进到期的回调。
   var timers = { next: 1, map: {} };
-  g.setTimeout = function (fn, ms) { var a = Array.prototype.slice.call(arguments, 2); var id = timers.next++; timers.map[id] = { fn: fn, at: Date.now() + (ms || 0), args: a, interval: 0 }; return id; };
-  g.clearTimeout = function (id) { delete timers.map[id]; };
-  g.setInterval = function (fn, ms) { var a = Array.prototype.slice.call(arguments, 2); var id = timers.next++; var every = Math.max(1, ms || 1); timers.map[id] = { fn: fn, at: Date.now() + every, args: a, interval: every }; return id; };
+  function timeoutHandle(id) {
+    return { _id: id, ref: function () { return this; }, unref: function () { return this; }, hasRef: function () { return true; },
+      refresh: function () { var t = timers.map[id]; if (t) t.at = Date.now() + t.delay; return this; },
+      [Symbol.toPrimitive]: function () { return id; }, toString: function () { return String(id); } };
+  }
+  g.setTimeout = function (fn, ms) { var a = Array.prototype.slice.call(arguments, 2); var id = timers.next++; timers.map[id] = { fn: fn, at: Date.now() + (ms || 0), args: a, interval: 0, delay: (ms || 0) }; return timeoutHandle(id); };
+  g.clearTimeout = function (h) { var id = h && typeof h === "object" ? h._id : h; delete timers.map[id]; };
+  g.setInterval = function (fn, ms) { var a = Array.prototype.slice.call(arguments, 2); var id = timers.next++; var every = Math.max(1, ms || 1); timers.map[id] = { fn: fn, at: Date.now() + every, args: a, interval: every, delay: every }; return timeoutHandle(id); };
   g.clearInterval = g.clearTimeout;
   g.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
   g.setImmediate = function (fn) { var a = Array.prototype.slice.call(arguments, 1); return g.setTimeout.apply(null, [fn, 0].concat(a)); };
@@ -144,6 +149,29 @@
     var now = Date.now();
     for (var id in timers.map) { var t = timers.map[id]; if (t.at <= now) { try { t.fn.apply(null, t.args); } catch (e) {} if (t.interval) t.at = now + t.interval; else delete timers.map[id]; } }
   };
+
+  // WebCrypto-lite（插件常用 crypto.randomUUID() / crypto.getRandomValues()；Node 用户可从 node:crypto 走完整桥）
+  if (!g.crypto) {
+    g.crypto = {
+      getRandomValues: function (arr) {
+        if (!arr || typeof arr.length !== "number") throw new TypeError("getRandomValues requires a typed array");
+        var bytes = g.__a2a_random(arr.byteLength || arr.length || 0);
+        for (var i = 0; i < (arr.length || 0); i++) arr[i] = bytes[i] & 255;
+        return arr;
+      },
+      randomUUID: function () { return g.__a2a_uuid(); },
+      subtle: {
+        digest: function (alg, data) {
+          try {
+            var name = typeof alg === "string" ? alg : (alg && alg.name) || "";
+            var view = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength);
+            var out = g.__a2a_digest(String(name).toLowerCase().replace("-", ""), Array.prototype.slice.call(view));
+            return Promise.resolve(new Uint8Array(out).buffer);
+          } catch (e) { return Promise.reject(e); }
+        },
+      },
+    };
+  }
 
   // ────────────────────────────────────────────────────────────────
   // 2. Buffer
@@ -651,8 +679,18 @@
   // ────────────────────────────────────────────────────────────────
   // 8. node:fs / node:fs/promises（走 Rust 同步桥）
   // ────────────────────────────────────────────────────────────────
+  function fsArg(p) {
+    if (p && typeof p === "object" && typeof p.href === "string") p = p.href;
+    if (typeof p === "string" && p.indexOf("file://") === 0) p = decodeURIComponent(p.slice(7));
+    return p;
+  }
   function fsCall(op, args) {
     // Rust 注入：__a2a_fs(op, argsJson) -> JSON { ok, value } / { ok:false, error, code }
+    if (args) {
+      if (args.path !== undefined) args.path = fsArg(args.path);
+      if (args.a !== undefined) args.a = fsArg(args.a);
+      if (args.b !== undefined) args.b = fsArg(args.b);
+    }
     var res = globalThis.__a2a_fs(op, JSON.stringify(args));
     var parsed = JSON.parse(res);
     if (!parsed.ok) { var err = new Error(parsed.error || (op + " failed")); err.code = parsed.code || "EIO"; throw err; }
@@ -696,6 +734,12 @@
     copyFile: function (a, b) { return new Promise(function (resolve, reject) { try { nodeFs.copyFileSync(a, b); resolve(); } catch (err) { reject(err); } }); },
     mkdtemp: function (prefix) { return new Promise(function (resolve, reject) { try { resolve(nodeFs.mkdtempSync(prefix)); } catch (err) { reject(err); } }); },
     rmdir: function (p, o) { return new Promise(function (resolve, reject) { try { nodeFs.rmdirSync(p, o); resolve(); } catch (err) { reject(err); } }); },
+    chmod: function () { return Promise.resolve(); }, lchmod: function () { return Promise.resolve(); }, chown: function () { return Promise.resolve(); }, lchown: function () { return Promise.resolve(); },
+    utimes: function () { return Promise.resolve(); }, lutimes: function () { return Promise.resolve(); }, truncate: function () { return Promise.resolve(); },
+    appendFile: function (p, data, enc) { return new Promise(function (resolve, reject) { try { var old = ""; try { old = nodeFs.readFileSync(p, "utf8"); } catch (e) {} nodeFs.writeFileSync(p, old + String(data), enc); resolve(); } catch (err) { reject(err); } }); },
+    symlink: function () { return Promise.resolve(); }, link: function () { return Promise.resolve(); }, readlink: function () { return Promise.resolve(""); },
+    open: function () { return Promise.reject(new Error("fs.open not supported in embedded QuickJS engine")); },
+    opendir: function () { return Promise.reject(new Error("fs.opendir not supported in embedded QuickJS engine")); },
   };
   nodeFsPromises.default = nodeFsPromises;
 
@@ -736,6 +780,140 @@
     setInterval: function () { return new Promise(function () {}); },
   };
   nodeTimersPromises.default = nodeTimersPromises;
+  // A2A-BUN-IOS-FIX (v2-r2)：更多内建模块垫片（真实 Magpie 插件入口常静态 import 这些名字；
+  // 缺失会让整个插件在加载期报 Cannot find module。凡本机无法提供的真实能力，调用时才抛错。）
+  function emitters() {
+    var o = {}; var ev = {};
+    o.on = function (n, f) { (ev[n] = ev[n] || []).push(f); return o; };
+    o.addListener = o.on;
+    o.once = function (n, f) { function w() { o.off(n, w); try { f.apply(o, arguments); } catch (e) {} } return o.on(n, w); };
+    o.off = o.removeListener = function (n, f) { var l = ev[n]; if (l) { var i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } return o; };
+    o.emit = function (n) { var l = ev[n] || []; var a = Array.prototype.slice.call(arguments, 1); for (var i = 0; i < l.length; i++) { try { l[i].apply(o, a); } catch (e) {} } return l.length > 0; };
+    return o;
+  }
+  function httpShim(scheme) {
+    function makeReq() {
+      var req = emitters();
+      req.write = function () { return true; };
+      req.setTimeout = function () { return req; };
+      req.setHeader = function () {}; req.getHeader = function () { return undefined; };
+      req.destroy = function (err) { if (err) { var e = emitters(); e.error = err; } };
+      req.abort = function () {};
+      req.end = function () {
+        var err = new Error('node:' + scheme + '.request is not supported in embedded QuickJS engine; use fetch()');
+        err.code = 'ENOTSUP';
+        setTimeout(function () { if (typeof req.emit === 'function') req.emit('error', err); }, 0);
+        return req;
+      };
+      return req;
+    }
+    function request(a, b, c) {
+      var cb = typeof b === 'function' ? b : (typeof c === 'function' ? c : null);
+      var req = makeReq();
+      if (cb) req.once('response', cb);
+      return req;
+    }
+    var mod = {
+      METHODS: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'],
+      STATUS_CODES: { 200: 'OK', 201: 'Created', 204: 'No Content', 301: 'Moved Permanently', 302: 'Found', 304: 'Not Modified', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed', 409: 'Conflict', 429: 'Too Many Requests', 500: 'Internal Server Error', 502: 'Bad Gateway', 503: 'Service Unavailable' },
+      request: request,
+      get: function (u, o, cb) { var req = request(u, o, cb); req.end(); return req; },
+      createServer: function (handler) {
+        var srv = emitters();
+        srv.listen = function (port, host, cb) { var f = typeof port === 'function' ? port : (typeof host === 'function' ? host : cb); setTimeout(function () { try { srv.emit('listening'); if (typeof f === 'function') f(); } catch (e) {} }, 0); return srv; };
+        srv.close = function (cb) { if (typeof cb === 'function') setTimeout(cb, 0); return srv; };
+        srv.address = function () { return { address: '127.0.0.1', family: 'IPv4', port: 0 }; };
+        srv.ref = function () { return srv; }; srv.unref = function () { return srv; };
+        srv.setTimeout = function () { return srv; };
+        srv._handler = handler;
+        return srv;
+      },
+      Agent: function Agent() {},
+      globalAgent: {},
+    };
+    mod.default = mod;
+    return mod;
+  }
+  function nodeServers() {
+    return {
+      createServer: function (handler) {
+        var srv = emitters();
+        srv.listen = function (port, host, cb) { var f = typeof port === 'function' ? port : (typeof host === 'function' ? host : cb); setTimeout(function () { try { srv.emit('listening'); if (typeof f === 'function') f(); } catch (e) {} }, 0); return srv; };
+        srv.close = function (cb) { if (typeof cb === 'function') setTimeout(cb, 0); return srv; };
+        srv.address = function () { return { address: '127.0.0.1', family: 'IPv4', port: 0 }; };
+        srv.on = srv.once = srv.off = srv.removeListener = function () { return srv; };
+        srv.emit = function () { return false; };
+        srv.unref = srv.ref = function () { return srv; };
+        srv.setTimeout = function () { return srv; };
+        srv._handler = handler;
+        return srv;
+      },
+    };
+  }
+  var nodeHttp = httpShim('http');
+  var nodeHttps = httpShim('https');
+  var nodeZlib = {
+    gzipSync: unsupported('zlib.gzipSync', 'iOS 内嵌引擎未内置 zlib'), gunzipSync: unsupported('zlib.gunzipSync'),
+    inflateSync: unsupported('zlib.inflateSync'), deflateSync: unsupported('zlib.deflateSync'),
+    inflateRawSync: unsupported('zlib.inflateRawSync'), deflateRawSync: unsupported('zlib.deflateRawSync'),
+    gzip: unsupported('zlib.gzip'), gunzip: unsupported('zlib.gunzip'), inflate: unsupported('zlib.inflate'), deflate: unsupported('zlib.deflate'),
+    brotliCompressSync: unsupported('zlib.brotliCompressSync'), brotliDecompressSync: unsupported('zlib.brotliDecompressSync'),
+    constants: { Z_OK: 0, Z_NO_FLUSH: 0, Z_SYNC_FLUSH: 2, Z_FINISH: 4, Z_DEFAULT_COMPRESSION: -1, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9 },
+    createGzip: function () { return new (function () { this.on = function () { return this; }; this.pipe = function (d) { return d; }; this.end = function () {}; })(); },
+    createGunzip: function () { return new (function () { this.on = function () { return this; }; this.pipe = function (d) { return d; }; this.end = function () {}; })(); },
+  };
+  nodeZlib.default = nodeZlib;
+  var nodeModule = {
+    createRequire: function () { return function (spec) { return g.__a2a_require(String(spec)); }; },
+    builtinModules: ['assert', 'async_hooks', 'buffer', 'child_process', 'crypto', 'dns/promises', 'events', 'fs', 'fs/promises', 'http', 'http2', 'https', 'module', 'net', 'os', 'path', 'perf_hooks', 'readline', 'stream', 'stream/promises', 'string_decoder', 'timers', 'timers/promises', 'tls', 'url', 'util', 'vm', 'worker_threads', 'zlib'],
+    isBuiltin: function (name) { return typeof name === 'string' && (name.indexOf('node:') === 0 || ['assert', 'async_hooks', 'buffer', 'child_process', 'crypto', 'events', 'fs', 'fs/promises', 'http', 'http2', 'https', 'module', 'net', 'os', 'path', 'perf_hooks', 'readline', 'stream', 'stream/promises', 'string_decoder', 'timers', 'timers/promises', 'tls', 'url', 'util', 'vm', 'worker_threads', 'zlib'].indexOf(name) >= 0); },
+    default: null,
+  };
+  nodeModule.default = nodeModule;
+  var nodeWorkerThreads = {
+    isMainThread: true, parentPort: null, workerData: null, threadId: 0,
+    Worker: unsupported('worker_threads.Worker', 'iOS 内嵌引擎不支持 worker 线程'),
+    MessageChannel: function () { this.port1 = emitters(); this.port2 = emitters(); },
+    MessagePort: function () {},
+  };
+  var nodeReadline = {
+    createInterface: function (opts) {
+      var rl = emitters();
+      rl.question = function (q, cb) { if (typeof cb === 'function') cb(''); };
+      rl.write = function () {}; rl.pause = function () { return rl; }; rl.resume = function () { return rl; }; rl.close = function () {};
+      rl.setPrompt = function () {}; rl.prompt = function () {};
+      rl[Symbol.asyncIterator] = function () { return { next: function () { return Promise.resolve({ done: true, value: undefined }); } }; };
+      return rl;
+    },
+  };
+  var nodeStreamPromises = {
+    pipeline: function () { return Promise.reject(new Error('stream/promises.pipeline not supported in embedded QuickJS engine')); },
+    finished: function () { return Promise.resolve(); },
+  };
+  var nodeAssert = function assertFn(value, message) { if (!value) throw new Error(message || 'assertion failed'); };
+  nodeAssert.ok = nodeAssert; nodeAssert.equal = function (a, b) { if (a != b) throw new Error('assert.equal'); };
+  nodeAssert.strictEqual = function (a, b) { if (a !== b) throw new Error('assert.strictEqual'); };
+  nodeAssert.notStrictEqual = function (a, b) { if (a === b) throw new Error('assert.notStrictEqual'); };
+  nodeAssert.deepStrictEqual = function (a, b) { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error('assert.deepStrictEqual'); };
+  nodeAssert.deepEqual = nodeAssert.deepStrictEqual;
+  nodeAssert.throws = function (fn) { var threw = false; try { fn(); } catch (e) { threw = true; } if (!threw) throw new Error('assert.throws'); };
+  nodeAssert.rejects = function (p) { return Promise.resolve(p).then(function () { throw new Error('assert.rejects'); }, function () {}); };
+  nodeAssert.fail = function (m) { throw new Error(m || 'assert.fail'); };
+  nodeAssert.strict = nodeAssert;
+  nodeAssert.default = nodeAssert;
+  var nodePerfHooks = { performance: { now: function () { return Date.now(); }, timeOrigin: Date.now() }, PerformanceObserver: function () {} };
+  nodePerfHooks.default = nodePerfHooks;
+  function StringDecoderE(enc) { this.enc = enc || 'utf8'; }
+  StringDecoderE.prototype.write = function (buf) { return g.__a2a_utf8decode ? g.__a2a_utf8decode(buf) : String(buf); };
+  StringDecoderE.prototype.end = function (buf) { return buf ? this.write(buf) : ''; };
+  var nodeStringDecoder = { StringDecoder: StringDecoderE };
+  var nodeVm = { runInNewContext: unsupported('vm.runInNewContext'), runInThisContext: unsupported('vm.runInThisContext'), Script: function () {} };
+  var nodeDnsPromises = {
+    lookup: function () { return Promise.reject(new Error('dns.lookup not supported in embedded QuickJS engine')); },
+    resolve: function () { return Promise.reject(new Error('dns.resolve not supported in embedded QuickJS engine')); },
+  };
+  var nodeOpenCodePlugin = { tool: function (spec) { return spec; }, default: null };
+  nodeOpenCodePlugin.default = nodeOpenCodePlugin;
   var NODE_MODULES = {
     "node:crypto": nodeCrypto, "crypto": nodeCrypto,
     "node:path": nodePath, "path": nodePath,
@@ -752,6 +930,19 @@
     "node:child_process": nodeChildProcess, "child_process": nodeChildProcess,
     "node:buffer": { Buffer: BufferE }, "buffer": { Buffer: BufferE },
     "node:timers": nodeTimers, "timers": nodeTimers,
+    "node:http": nodeHttp, "http": nodeHttp,
+    "node:https": nodeHttps, "https": nodeHttps,
+    "node:zlib": nodeZlib, "zlib": nodeZlib,
+    "node:module": nodeModule, "module": nodeModule,
+    "node:worker_threads": nodeWorkerThreads, "worker_threads": nodeWorkerThreads,
+    "node:readline": nodeReadline, "readline": nodeReadline,
+    "node:stream/promises": nodeStreamPromises, "stream/promises": nodeStreamPromises,
+    "node:assert": nodeAssert, "assert": nodeAssert, "node:assert/strict": nodeAssert, "assert/strict": nodeAssert,
+    "node:perf_hooks": nodePerfHooks, "perf_hooks": nodePerfHooks,
+    "node:string_decoder": nodeStringDecoder, "string_decoder": nodeStringDecoder,
+    "node:vm": nodeVm, "vm": nodeVm,
+    "node:dns/promises": nodeDnsPromises, "dns/promises": nodeDnsPromises,
+    "@opencode-ai/plugin": nodeOpenCodePlugin,
     "node:timers/promises": nodeTimersPromises, "timers/promises": nodeTimersPromises,
     "node:util": { inspect: function (x) { try { return JSON.stringify(x); } catch (e) { return String(x); } }, format: function () { return Array.prototype.slice.call(arguments).map(String).join(" "); }, promisify: function (fn) { return fn; } },
     "node:assert": { ok: function (v, m) { if (!v) throw new Error(m || "assertion failed"); }, equal: function (a, b) { if (a != b) throw new Error("assert.equal"); }, strictEqual: function (a, b) { if (a !== b) throw new Error("assert.strictEqual"); } },
@@ -826,16 +1017,32 @@
     var res = JSON.parse(resText);
     if (!res.ok) { var err = new Error(res.error || ("cannot load user module " + spec)); err.code = res.code || "MODULE_NOT_FOUND"; throw err; }
     var module = { exports: {} };
-    var code = res.code;
-    if (!code && typeof res.source === "string") {
-      try { code = globalThis.__a2a_user_rewrite(res.source); }
-      catch (e) { var werr = new Error((e && e.message) || String(e)); werr.code = (e && e.code) || "unsupported"; throw werr; }
+    // JSON modules (`import data from "./package.json"` / `with { type: "json" }`): parse directly, no JS rewrite.
+    if (/\.json$/i.test(String(res.path || spec))) {
+      var parsedJson = JSON.parse(String(res.source || "null"));
+      module.exports = parsedJson;
+      userCache[key] = module.exports;
+      return module.exports;
     }
-    if (typeof code !== "string") throw new Error("user module loader returned no code for " + spec);
-    var fn = new Function("return (" + code + ");")();
-    fn(module, module.exports, userRequireFor(res.here || fromDir || ""), function (s2) { return userImport(s2, res.here || fromDir || ""); }, res.here || fromDir || "");
+    // A2A-BUN-IOS-FIX (v2-r2)：先入缓存再执行（CJS 式循环依赖）—— 否则 A→B→A 的 ESM 环会无限递归
+    // `Maximum call stack size exceeded`（gemini-acp-auth 等插件就是环）。
     userCache[key] = module.exports;
-    return module.exports;
+    try {
+      var code = res.code;
+      if (!code && typeof res.source === "string") {
+        try { code = globalThis.__a2a_user_rewrite(res.source); }
+        catch (e) { var werr = new Error((e && e.message) || String(e)); werr.code = (e && e.code) || "unsupported"; throw werr; }
+      }
+      if (typeof code !== "string") throw new Error("user module loader returned no code for " + spec);
+      var here = res.here || fromDir || "";
+      var fn = new Function("return (" + code + ");")();
+      fn(module, module.exports, userRequireFor(here), function (s2) { return userImport(s2, here); }, here, res.path || "");
+      userCache[key] = module.exports;
+      return module.exports;
+    } catch (e) {
+      delete userCache[key];
+      throw e;
+    }
   }
   function userImport(spec, fromDir) {
     // 异步形态：返回 Promise（动态 import() / __import() 的形态）
@@ -843,6 +1050,39 @@
   }
   g.__a2a_user_import = userImport;
   g.__a2a_user_import_sync = userImportSync;
+  // 顶层 `await import(X)` 改写后的同步版（node:* 内建 / 宿主 bundle 模块 / 用户模块）
+  // 可同步取值、又可 await / .then().catch() 链式调用的 thenable 包装（顶层 await readFile 改写用）
+  g.__a2a_read_file_sync = function (p, enc) {
+    var wrap = function (value) {
+      return {
+        then: function (onFulfilled, onRejected) {
+          try {
+            var r = typeof onFulfilled === "function" ? onFulfilled(value) : value;
+            if (r && typeof r.then === "function") return r;
+            return wrap(r);
+          } catch (e) { if (typeof onRejected === "function") return wrap(onRejected(e)); throw e; }
+        },
+        catch: function (onRejected) { return wrap(value); },
+        finally: function (fn) { if (typeof fn === "function") fn(); return wrap(value); },
+      };
+    };
+    try { return wrap(nodeFs.readFileSync(p, (enc && typeof enc === "object") ? enc.encoding : enc)); }
+    catch (e) {
+      return {
+        then: function (onFulfilled, onRejected) { if (typeof onRejected === "function") { var r = onRejected(e); return (r && typeof r.then === "function") ? r : wrap(r); } throw e; },
+        catch: function (onRejected) { var r = typeof onRejected === "function" ? onRejected(e) : undefined; return (r && typeof r.then === "function") ? r : wrap(r); },
+        finally: function (fn) { if (typeof fn === "function") fn(); return this; },
+      };
+    }
+  };
+  g.__a2a_import_sync = function (spec) {
+    if (typeof spec !== "string") return spec;
+    if (spec.indexOf("node:") === 0) return g.__a2a_require(spec);
+    if (g.__modules && hasOwn(g.__modules, spec)) return g.__require(spec);
+    var key = spec.indexOf("./") === 0 ? spec.slice(2) : spec;
+    if (g.__modules && hasOwn(g.__modules, key)) return g.__require(spec);
+    return userImportSync(spec, "");
+  };
   // bundle 里的 `__import(spec)` 只在宿主模块内用（host/*.mjs 之间），由 bundle 自己实现；用户包里的 `__import()`
   // 也走 quickjs loader：把 bundle 的 `globalThis.__import` 覆盖成“先查内置注册表，再走用户加载器”。
   var bundleImport = g.__import;

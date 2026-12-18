@@ -14,7 +14,8 @@
 // 不支持的语法（TypeScript 类型注解 / 装饰器 / import 断言等）→ 抛 `code: "unsupported"` 的错误。
 (function (globalThis) {
   'use strict';
-  var WRAPPER_HEAD = '(function(module, exports, __require, __import, __here){\n';
+  var WRAPPER_HEAD = '(function(module, exports, __require, __import, __here, __file){\n' +
+    'var __import_meta = { url: "file://" + (__file || (__here + "/")), dirname: __here, filename: "file://" + (__file || ""), resolve: function (s) { return String(s); } };\n';
   var WRAPPER_TAIL = '\n})';
   // hq_tests (host_qjs.rs::user_rewriter_exported) 依赖的字面量标记：exports.default = __default__;
   var DEFAULT_EXPORT_MARK = 'exports.default = __default__;';
@@ -131,7 +132,11 @@
   }
 
   function rewrite(originalSrc) {
-    var tokens = tokenize(String(originalSrc));
+    // strip UTF-8 BOM and hashbang line (#!...) — hashbang is only valid at module start, not inside a function body
+    var cleanedSrc = String(originalSrc);
+    if (cleanedSrc.charCodeAt(0) === 0xFEFF) cleanedSrc = cleanedSrc.slice(1);
+    if (cleanedSrc.indexOf('#!') === 0) { var hbNl = cleanedSrc.indexOf('\n'); cleanedSrc = hbNl < 0 ? '//' : '//' + cleanedSrc.slice(2); }
+    var tokens = tokenize(cleanedSrc);
     var sig = [];
     for (var si = 0; si < tokens.length; si++) if (tokens[si][0] !== 'ws' && tokens[si][0] !== 'comment') sig.push(si);
 
@@ -139,7 +144,14 @@
     function id(sp) { var t = tok(sp); return t && t[0] === 'ident' ? t[1] : null; }
     function isP(sp, text) { var t = tok(sp); return !!t && t[0] === 'punct' && t[1] === text; }
     function isI(sp, text) { var t = tok(sp); return !!t && t[0] === 'ident' && (text === undefined || t[1] === text); }
-    function textRange(a, b) { var s = ''; for (var x = a; x <= b; x++) s += tokens[sig[x]][1]; return s; }
+    var tokenOffsets = [];
+    (function () { var acc = 0; for (var oi = 0; oi < tokens.length; oi++) { tokenOffsets.push(acc); acc += tokens[oi][1].length; } })();
+    function textRange(a, b) {
+      var startOff = tokenOffsets[sig[a]];
+      var endTok = sig[b];
+      var endOff = tokenOffsets[endTok] + tokens[endTok][1].length;
+      return cleanedSrc.slice(startOff, endOff);
+    }
 
     var prelude = [];
     var tail = [];
@@ -161,7 +173,7 @@
         for (var i = start; i < n; i++) {
           var t = tok(i);
           if (t[0] !== 'punct') continue;
-          if (t[1] === '(' || t[1] === '[' || t[1] === '{') { depth++; if (t[1] === '{') seen = true; }
+          if (t[1] === '(' || t[1] === '[' || t[1] === '{' || t[1] === '${') { depth++; if (t[1] === '{' || t[1] === '${') seen = true; }
           else if (t[1] === ')' || t[1] === ']' || t[1] === '}') { depth--; if (seen && depth === 0 && t[1] === '}') return i; }
         }
         return n - 1;
@@ -173,7 +185,7 @@
         if (tk[0] === 'punct') {
           var p = tk[1];
           if (p === '(') paren++; else if (p === ')') { if (paren === 0) break; paren--; }
-          else if (p === '{') brace++; else if (p === '}') { if (brace === 0) break; brace--; }
+          else if (p === '{' || p === '${') brace++; else if (p === '}') { if (brace === 0) break; brace--; }
           else if (p === '[') bracket++; else if (p === ']') { if (bracket === 0) break; bracket--; }
           else if (p === ';' && paren === 0 && brace === 0 && bracket === 0) break;
         }
@@ -203,16 +215,31 @@
         else if (tk[1] === '}' || tk[1] === ')' || tk[1] === ']') depth--;
         sp++; continue;
       }
+      // `await import(X)` → `__a2a_import_sync(X)`：QuickJS 里 node:* 与宿主模块的 __import 实质同步，
+      // 这样带顶层 await import 的插件（catpaw-auth 等）无需真正的异步模块链接也能加载。
+      if (tk[0] === 'ident' && tk[1] === 'await' && isI(sp + 1, 'import') && isP(sp + 2, '(')) {
+        tokenOverride[sig[sp]] = '';
+        tokenOverride[sig[sp + 1]] = '__a2a_import_sync';
+        sp += 2; continue;
+      }
+      // dynamic import() / import.meta can appear at ANY depth (inside functions, arrow bodies…)
+      if (tk[0] === 'ident' && tk[1] === 'import' && isP(sp + 1, '(')) { tokenOverride[sig[sp]] = '__import'; sp++; continue; }
+      if (tk[0] === 'ident' && tk[1] === 'import' && isP(sp + 1, '.') && isI(sp + 2, 'meta')) {
+        rangeList.push({ a: sp, b: sp + 2, text: '__import_meta' });
+        sp += 3; continue;
+      }
       if (depth !== 0) { sp++; continue; }
 
+      // top-level `await readFile(...)` (gcp-ai-auth) → sync fs bridge
+      if (tk[0] === 'ident' && tk[1] === 'await' && isI(sp + 1, 'readFile') && isP(sp + 2, '(')) {
+        tokenOverride[sig[sp]] = '';
+        tokenOverride[sig[sp + 1]] = '__a2a_read_file_sync';
+        sp += 2; continue;
+      }
       if (tk[0] === 'ident' && tk[1] === 'import') {
         if (isP(sp + 1, '(')) { tokenOverride[sig[sp]] = '__import'; sp++; continue; }
         if (isP(sp + 1, '.')) {
-          if (isI(sp + 2, 'meta') && isP(sp + 3, '.') && isI(sp + 4, 'url')) {
-            rangeList.push({ a: sp, b: sp + 4, text: '("file://" + __here)' });
-            sp += 5; continue;
-          }
-          if (isI(sp + 2, 'meta')) { rangeList.push({ a: sp, b: sp + 2, text: '({ url: "file://" + __here })' }); sp += 3; continue; }
+          if (isI(sp + 2, 'meta')) { rangeList.push({ a: sp, b: sp + 2, text: '__import_meta' }); sp += 3; continue; }
           sp++; continue;
         }
         if (tok(sp + 1) && tok(sp + 1)[0] === 'str') {
@@ -262,6 +289,14 @@
           } else throw new Error('unsupported import clause token ' + ct[1]);
         }
         var eSp = fromSp + 1;
+        if (eSp + 1 < sig.length && (isI(eSp + 1, 'with') || isI(eSp + 1, 'assert')) && isP(eSp + 2, '{')) {
+          var attrDepth = 0, attrI = eSp + 2;
+          for (; attrI < sig.length; attrI++) {
+            if (isP(attrI, '{')) attrDepth++;
+            else if (isP(attrI, '}')) { attrDepth--; if (attrDepth === 0) break; }
+          }
+          eSp = attrI;
+        }
         if (isP(eSp + 1, ';')) eSp++;
         rangeList.push({ a: sp, b: eSp, text: '/*import*/' });
         for (var li = 0; li < lines.length; li++) prelude.push(lines[li]);
@@ -274,6 +309,22 @@
         if (nx[0] === 'ident' && nx[1] === 'default') {
           var after = sp + 2;
           if (after >= sig.length) throw new Error('dangling export default');
+          // named function/class default export: keep it a *declaration* so the name is in module scope
+          // (`export default async function foo() {}` + later `const X = foo` must resolve foo).
+          var declAt = after;
+          if (isI(declAt, 'async')) declAt++;
+          if ((isI(declAt, 'function') || isI(declAt, 'class')) && id(declAt + 1) && isI(declAt + 1) !== null) {
+            var nmDefault = id(declAt + 1);
+            if (nmDefault !== 'function' && nmDefault !== 'class') {
+              var endNamed = scanExprEnd(after);
+              var declText = textRange(after, endNamed);
+              rangeList.push({ a: sp, b: endNamed, text: declText });
+              tail.push('exports.default = ' + nmDefault + ';');
+              sp = endNamed + 1;
+              if (isP(sp, ';')) sp++;
+              continue;
+            }
+          }
           var end = scanExprEnd(after);
           var expr = textRange(after, end);
           rangeList.push({ a: sp, b: end, text: 'const __default__ = (' + expr + ');' });
@@ -313,7 +364,7 @@
             var tj = tok(j);
             if (tj[0] === 'punct') {
               var pp = tj[1];
-              if (pp === '{') br++; else if (pp === '}') { if (br === 0) break; br--; }
+              if (pp === '{' || pp === '${') br++; else if (pp === '}') { if (br === 0) break; br--; }
               else if (pp === '(') pa++; else if (pp === ')') { if (pa === 0) break; pa--; }
               else if (pp === '[') ba++; else if (pp === ']') { if (ba === 0) break; ba--; }
               else if (pp === ';' && br === 0 && pa === 0 && ba === 0) break;
@@ -384,17 +435,24 @@
       sp++;
     }
 
-    // best-effort TypeScript smell check (after ESM syntax removed)
-    var joinedBody = '';
-    var rangeByA = {};
-    for (var ri = 0; ri < rangeList.length; ri++) rangeByA[rangeList[ri].a] = rangeList[ri];
-    for (var ti2 = 0; ti2 < sig.length; ti2++) {
-      var r2 = rangeByA[ti2];
-      if (r2) { joinedBody += r2.text; ti2 = r2.b; continue; }
-      var tiTok = sig[ti2];
-      joinedBody += (tokenOverride[tiTok] !== undefined ? tokenOverride[tiTok] : tokens[tiTok][1]);
+    // conservative TypeScript smell check on tokens (skip comments/strings; avoid false positives on ordinary JS)
+    var tsHit = false;
+    for (var ci = 0; ci < sig.length && !tsHit; ci++) {
+      var ct = tok(ci);
+      if (!ct) continue;
+      if (ct[0] === 'ident' && (ct[1] === 'interface' || ct[1] === 'enum') && tok(ci + 1) && tok(ci + 1)[0] === 'ident') {
+        var cp = ci > 0 ? tok(ci - 1) : null;
+        if (!cp || (cp[0] === 'punct' && (cp[1] === ';' || cp[1] === '}' || cp[1] === '{')) || (cp[0] === 'ident' && (cp[1] === 'export' || cp[1] === 'declare'))) tsHit = true;
+      }
+      if (ct[0] === 'ident' && ct[1] === 'type' && tok(ci + 1) && tok(ci + 1)[0] === 'ident' && isP(ci + 2, '=')) {
+        var cp2 = ci > 0 ? tok(ci - 1) : null;
+        if (!cp2 || (cp2[0] === 'punct' && (cp2[1] === ';' || cp2[1] === '}' || cp2[1] === '{')) || (cp2[0] === 'ident' && (cp2[1] === 'export' || cp2[1] === 'declare'))) tsHit = true;
+      }
+      if (ct[0] === 'punct' && ct[1] === ':' && ci > 0 && isP(ci - 1, ')') && tok(ci + 1) && tok(ci + 1)[0] === 'ident'
+          && ['string', 'number', 'boolean', 'void', 'any', 'unknown'].indexOf(tok(ci + 1)[1]) >= 0
+          && tok(ci + 2) && tok(ci + 2)[0] === 'punct' && ['{', ';', '=', '|', ')', ','].indexOf(tok(ci + 2)[1]) >= 0) tsHit = true;
     }
-    if (/(^|\n)\s*(?:interface|enum)\s+[A-Za-z_$]/.test(joinedBody) || /\)\s*:\s*(?:string|number|boolean|void|any|unknown|Promise<|Array<|Record<)/.test(joinedBody)) {
+    if (tsHit) {
       var terr = new Error('unsupported: TypeScript syntax in user plugin (no transpiler in iOS engine)');
       terr.code = 'unsupported';
       throw terr;

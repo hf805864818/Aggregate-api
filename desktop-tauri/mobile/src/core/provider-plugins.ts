@@ -709,7 +709,19 @@ export function mergeProviderPlugins(storeRaw: unknown, installedRaw: unknown): 
     const items = Array.isArray(source.plugins) ? source.plugins : []
     for (const entry of items) {
       const item = fromCatalogEntry(entry, 'custom_source', sourceName, sourceId)
-      if (item && !byId.has(item.id)) put(item)
+      if (!item) continue
+      const existing = byId.get(item.id)
+      if (!existing) { put(item); continue }
+      // 自定义源里显式列出的条目若与官方 / 社区目录撞了同一个 id：来源标记让给自定义源。
+      // 否则条目永远被前面的社区条目占住 → 「自定义」分段恒为 0（插件源页面却显示有 N 个条目）。
+      // 其余字段仍以先到的目录条目为准（社区条目通常带更完整的发布包与图标信息）。
+      byId.set(item.id, {
+        ...existing,
+        source: 'custom_source',
+        sourceKind: 'custom_source',
+        sourceId,
+        sourceName,
+      })
     }
   }
 
