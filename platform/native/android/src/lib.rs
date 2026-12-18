@@ -285,6 +285,10 @@ fn run_gateway(
                     return Err(ERR_NOT_INITIALIZED);
                 }
             };
+            // A2A-LOCAL-GATEWAY-DB-FIX：与桌面 `backend.rs` / `agent2api-server` bin 一致，
+            // bootstrap 成功后把库句柄交给 `server::access` —— 否则 STORE_DB 为空，
+            // 首次创建管理员会报「数据库不可用，无法保存管理员账号」，会话/刷新令牌也无法落盘。
+            gateway::server::access::attach_db(state.db().cloned());
             match ui {
                 Some(dir) if dir.is_dir() => {
                     log_info(&format!("托管前端静态目录：{}", dir.display()));
