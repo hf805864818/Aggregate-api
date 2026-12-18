@@ -4,19 +4,35 @@ globalThis.__modules = __modules;
 globalThis.__define = function(name, fn){ __modules[name] = fn; };
 globalThis.__reexport = function(exports, mod){ for (const k in mod) { if (k !== "default" && !(k in exports)) exports[k] = mod[k]; } };
 globalThis.__require = function(name){
-  if (Object.prototype.hasOwnProperty.call(__cache, name)) return __cache[name];
-  const fn = __modules[name]; if (!fn) throw new Error("module not found: " + name);
-  const module = { exports: {} }; __cache[name] = module.exports;
-  try { fn(module, module.exports, globalThis.__require); } catch (e) { delete __cache[name]; throw e; }
-  __cache[name] = module.exports; return __cache[name];
+  const key = typeof name === "string" && name.indexOf("./") === 0 ? name.slice(2) : name;
+  if (Object.prototype.hasOwnProperty.call(__cache, key)) return __cache[key];
+  const fn = __modules[key];
+  if (!fn) {
+    if (typeof globalThis.__a2a_require === "function") return globalThis.__a2a_require(name);
+    throw new Error("module not found: " + name);
+  }
+  const module = { exports: {} }; __cache[key] = module.exports;
+  try { fn(module, module.exports, globalThis.__require); } catch (e) { delete __cache[key]; throw e; }
+  __cache[key] = module.exports; return __cache[key];
 };
-globalThis.__import = function(spec){ return Promise.resolve().then(function(){ const m = __require(spec); return m && m.__esModule ? m : Object.assign({ default: m }, m); }); };
+const __preludeImport = globalThis.__import;
+globalThis.__import = function(spec){ return Promise.resolve().then(function(){
+  if (typeof spec === "string") {
+    const key = spec.indexOf("./") === 0 ? spec.slice(2) : spec;
+    if (spec.indexOf("node:") === 0 || Object.prototype.hasOwnProperty.call(__modules, key)) {
+      const m = __require(spec); return m && m.__esModule ? m : Object.assign({ default: m }, m);
+    }
+  }
+  if (typeof __preludeImport === "function") return __preludeImport(spec);
+  const m = __require(spec); return m && m.__esModule ? m : Object.assign({ default: m }, m);
+}); };
 __define("accounts.mjs", function(module, exports, __require){
 const __m0 = __require("node:crypto");
 const __m1 = __require("./wire.mjs");
 const __m2 = __require("./fetch.mjs");
 const __m3 = __require("./auth-record.mjs");
 return (async function(){
+
 
 
 
@@ -38,7 +54,7 @@ async function getAuth() {
   const cached = known.get(key)
   const stamp = fingerprint(record.secret)
   if (cached?.persisted === stamp) {
-    const saved = await __m1["rpc"]("store.update", { account: context.account, expect: record.secret, secret: cached.auth, public: publicAccount(cached.auth) })
+    const saved = await __m1["rpc"]("store.update", { account: context.account, expect: record.secret, secret: cached.auth, public: __m3["publicAccount"](cached.auth) })
     known.delete(key)
     if (!saved.updated) return getAuth()
     record.secret = cached.auth
@@ -68,7 +84,7 @@ async function setAuth(id, auth) {
   const next = clone(auth)
   const key = context.provider + "\n" + context.account
   known.set(key, { persisted: fingerprint(expected), auth: next })
-  const result = await __m1["rpc"]("store.update", { account: context.account, expect: expected, secret: next, public: publicAccount(next) })
+  const result = await __m1["rpc"]("store.update", { account: context.account, expect: expected, secret: next, public: __m3["publicAccount"](next) })
   if (!result.updated) {
     const current = await __m1["rpc"]("store.get", { provider: context.provider, account: context.account })
     known.delete(key)
@@ -168,16 +184,15 @@ function client(configuration = () => ({ provider: {} })) {
   })
   return wrap(known)
 }
-
 exports.__esModule = true;
+exports.normalized = __m3["normalized"];
+exports.publicAccount = __m3["publicAccount"];
 exports.getAuth = getAuth;
 exports.setAuth = setAuth;
 exports.refresh = refresh;
 exports.refreshLead = refreshLead;
 exports.noteSignIn = noteSignIn;
 exports.client = client;
-exports.normalized = normalized;
-exports.publicAccount = publicAccount;
 })();
 });
 __define("allowance.mjs", function(module, exports, __require){
@@ -185,7 +200,6 @@ const __m0 = __require("./accounts.mjs");
 const __m1 = __require("./wire.mjs");
 const __m2 = __require("./fetch.mjs");
 return (async function(){
-
 
 
 
@@ -223,7 +237,6 @@ async function preserveRefreshableSignIn(response, provider, before) {
   headers.set("x-magpie-sign-in", "kept")
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
-
 exports.__esModule = true;
 exports.checkAllowance = checkAllowance;
 exports.preserveRefreshableSignIn = preserveRefreshableSignIn;
@@ -232,7 +245,7 @@ exports.preserveRefreshableSignIn = preserveRefreshableSignIn;
 __define("auth-record.mjs", function(module, exports, __require){
 const __m0 = __require("node:crypto");
 const __m1 = __require("./fetch.mjs");
-
+return (async function(){
 
 
 const text = value => typeof value === "string" ? value.trim() : ""
@@ -278,16 +291,15 @@ function normalized(provider, value, name, single = false) {
   if (name) view.name = name
   return { identity, secret: auth, public: view, desktop: false }
 }
-
 exports.__esModule = true;
 exports.publicAccount = publicAccount;
 exports.normalized = normalized;
+})();
 });
 __define("catalog.mjs", function(module, exports, __require){
 const __m0 = __require("node:fs/promises");
 const __m1 = __require("./wire.mjs");
 return (async function(){
-
 
 
 const TTL = 3_600_000
@@ -360,7 +372,6 @@ function sdkDefault(npm) {
     "@ai-sdk/xai": "https://api.x.ai/v1",
   }[npm]
 }
-
 exports.__esModule = true;
 exports.loadCatalog = loadCatalog;
 exports.cachedCatalogResponse = cachedCatalogResponse;
@@ -372,7 +383,6 @@ __define("concurrency.mjs", function(module, exports, __require){
 const __m0 = __require("./accounts.mjs");
 const __m1 = __require("./fetch.mjs");
 return (async function(){
-
 
 
 const gates = new Map()
@@ -422,14 +432,13 @@ async function acquire(provider) {
     pump(key, gate)
   })
 }
-
 exports.__esModule = true;
 exports.acquire = acquire;
 })();
 });
 __define("diagnostics.mjs", function(module, exports, __require){
 const __m0 = __require("./fetch.mjs");
-
+return (async function(){
 
 function safeMessage(error, context = __m0["scope"].getStore()) {
   let message = String(error?.message || error || "Script plugin failed")
@@ -454,9 +463,9 @@ function safeMessage(error, context = __m0["scope"].getStore()) {
     .replace(/((?:wps_sid|cookie|authorization|x-api-key)\s*[:=]\s*)[^\r\n;]+/gi, "$1[redacted]")
   return message.slice(0, 2000)
 }
-
 exports.__esModule = true;
 exports.safeMessage = safeMessage;
+})();
 });
 __define("entries.mjs", function(module, exports, __require){
 const __m0 = __require("node:fs/promises");
@@ -464,7 +473,6 @@ const __m1 = __require("node:path");
 const __m2 = __require("node:url");
 const __m3 = __require("./opencode-v2.mjs");
 return (async function(){
-
 
 
 
@@ -531,9 +539,8 @@ async function bounded(work, milliseconds, description) {
 
 async function readManifest(directory) {
   const root = await __m0["realpath"](directory)
-  return { root, manifest: JSON.parse(await readFile(resolve(root, "package.json"), "utf8")) }
+  return { root, manifest: JSON.parse(await __m0["readFile"](__m1["resolve"](root, "package.json"), "utf8")) }
 }
-
 exports.__esModule = true;
 exports.manifestEntries = manifestEntries;
 exports.servers = servers;
@@ -546,7 +553,7 @@ exports.readManifest = readManifest;
 __define("environment.mjs", function(module, exports, __require){
 const __m0 = __require("./fetch.mjs");
 const __m1 = __require("./wire.mjs");
-
+return (async function(){
 
 
 const text = (value, size) => typeof value === "string" ? value.trim().slice(0, size) : ""
@@ -622,16 +629,16 @@ function updateSettings(record, values) {
   }
   return packageSettings(record)
 }
-
 exports.__esModule = true;
 exports.optionDefinitions = optionDefinitions;
 exports.pluginEnvironment = pluginEnvironment;
 exports.packageSettings = packageSettings;
 exports.updateSettings = updateSettings;
+})();
 });
 __define("errors.mjs", function(module, exports, __require){
 const __m0 = __require("./diagnostics.mjs");
-
+return (async function(){
 
 function retryAt(value) {
   if (typeof value !== "string") return null
@@ -673,11 +680,11 @@ function responseError(status, text, headers) {
     && !/quota|credit|balance|额度|积分|余额|usage.limit/i.test(text)) body.resetAt = Date.now() + 60_000
   return body
 }
-
 exports.__esModule = true;
 exports.retryAt = retryAt;
 exports.classify = classify;
 exports.responseError = responseError;
+})();
 });
 __define("fetch.mjs", function(module, exports, __require){
 const __m0 = __require("node:async_hooks");
@@ -693,11 +700,12 @@ return (async function(){
 
 
 
-
 const scope = new __m0["AsyncLocalStorage"]()
 
 function headersOf(input, init) {
   const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+  const outgoingBody = init?.body !== undefined ? init.body : (input instanceof Request ? input._body : undefined)
+  if (outgoingBody instanceof FormData && !headers.has("content-type")) headers.set("content-type", "multipart/form-data; boundary=" + outgoingBody._boundary)
   for (const name of ["x-panel-token", "x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent"]) headers.delete(name)
   headers.set("accept-encoding", "identity")
   const userAgent = scope.getStore()?.userAgent
@@ -847,18 +855,16 @@ async function cleanup(context) {
   await Promise.allSettled([...context.resources ?? []].map(id => __m2["rpc"]("script.http.close", { id })))
   context.resources?.clear()
 }
-
 exports.__esModule = true;
+exports.scope = scope;
 exports.untilCancelled = untilCancelled;
 exports.installFetch = installFetch;
 exports.cleanup = cleanup;
-exports.scope = scope;
 })();
 });
 __define("gemini.mjs", function(module, exports, __require){
 const __m0 = __require("./wire.mjs");
 return (async function(){
-
 
 const dataURL = value => {
   const match = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(value || "")
@@ -952,7 +958,6 @@ async function geminiRequest(chat, session) {
   for (const key of ["safetySettings", "cachedContent"]) if (chat[key] !== undefined) result[key] = chat[key]
   return result
 }
-
 exports.__esModule = true;
 exports.geminiRequest = geminiRequest;
 })();
@@ -965,7 +970,6 @@ const __m3 = __require("node:stream");
 const __m4 = __require("node:events");
 const __m5 = __require("./fetch.mjs");
 return (async function(){
-
 
 
 
@@ -1080,14 +1084,13 @@ function installHTTP2() {
     return session
   }
 }
-
 exports.__esModule = true;
 exports.installHTTP2 = installHTTP2;
 })();
 });
 __define("identity.mjs", function(module, exports, __require){
 const __m0 = __require("node:crypto");
-
+return (async function(){
 
 const valid = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id)
 
@@ -1110,9 +1113,222 @@ function allocateProvider(original, entry, occupied, claimed = {}) {
   occupied.add(id)
   return id
 }
-
 exports.__esModule = true;
 exports.allocateProvider = allocateProvider;
+})();
+});
+__define("images.mjs", function(module, exports, __require){
+const __m0 = __require("./accounts.mjs");
+const __m1 = __require("./fetch.mjs");
+const __m2 = __require("./catalog.mjs");
+const __m3 = __require("./local-provider.mjs");
+const __m4 = __require("./local-process.mjs");
+const __m5 = __require("./models.mjs");
+const __m6 = __require("./errors.mjs");
+const __m7 = __require("./allowance.mjs");
+const __m8 = __require("./wire.mjs");
+const __m9 = __require("./diagnostics.mjs");
+return (async function(){
+
+
+
+
+
+
+
+
+
+
+const MAX_IMAGE_RESPONSE_BYTES = 96 * 1024 * 1024
+const MAX_ERROR_BYTES = 2 * 1024 * 1024
+
+function resolveImageUrl(origin, operation) {
+  const trimmed = String(origin || "").trim().replace(/\/+$/, "")
+  const lower = trimmed.toLowerCase()
+  const base = lower.endsWith("/images/generations")
+    ? trimmed.slice(0, -"/images/generations".length)
+    : lower.endsWith("/images/edits")
+      ? trimmed.slice(0, -"/images/edits".length)
+      : trimmed
+  return base + (operation === "edit" ? "/images/edits" : "/images/generations")
+}
+
+function isGptImageModel(model) {
+  const bare = String(model || "").trim().split("/").pop()?.toLowerCase() || ""
+  return bare.startsWith("gpt-image")
+}
+
+function decodeDataUrl(raw) {
+  if (typeof raw !== "string" || !raw.startsWith("data:")) return null
+  const comma = raw.indexOf(",")
+  if (comma < 0) return null
+  const header = raw.slice(5, comma)
+  if (!/;base64$/i.test(header)) return null
+  const mime = header.replace(/;base64$/i, "").trim().toLowerCase() || "image/png"
+  const bytes = Buffer.from(raw.slice(comma + 1), "base64")
+  const ext = mime === "image/jpeg" || mime === "image/jpg" ? "jpg"
+    : mime === "image/webp" ? "webp"
+      : mime === "image/gif" ? "gif"
+        : "png"
+  return { mime, ext, bytes }
+}
+
+function cleanImageFields(rawBody, wireModel) {
+  const omitResponseFormat = isGptImageModel(wireModel)
+  const payload = {}
+  for (const [key, value] of Object.entries(rawBody ?? {})) {
+    if (key.startsWith("_wb_") || value === null || value === undefined) continue
+    if (key === "stream" || key === "partial_images") continue
+    if (omitResponseFormat && key === "response_format") continue
+    payload[key] = value
+  }
+  if (wireModel) payload.model = wireModel
+  return payload
+}
+
+function buildImageRequestBody(operation, rawBody, wireModel) {
+  const payload = cleanImageFields(rawBody, wireModel)
+  if (operation !== "edit") {
+    return { contentType: "application/json", body: JSON.stringify(payload) }
+  }
+  const items = Array.isArray(payload.images) ? payload.images : []
+  const decoded = items.map(item => decodeDataUrl(typeof item === "string" ? item : item?.image_url))
+  if (!decoded.length || decoded.some(item => !item)) {
+    return { contentType: "application/json", body: JSON.stringify(payload) }
+  }
+  const form = new FormData()
+  const fieldName = decoded.length === 1 ? "image" : "image[]"
+  decoded.forEach((file, index) => {
+    const name = decoded.length === 1 ? `image.${file.ext}` : `image_${index}.${file.ext}`
+    form.append(fieldName, new Blob([file.bytes], { type: file.mime }), name)
+  })
+  const maskDecoded = decodeDataUrl(typeof payload.mask === "string" ? payload.mask : payload.mask?.image_url)
+  if (maskDecoded) {
+    form.append("mask", new Blob([maskDecoded.bytes], { type: maskDecoded.mime }), `mask.${maskDecoded.ext}`)
+  }
+  for (const [key, value] of Object.entries(payload)) {
+    if (key === "images" || key === "mask") continue
+    form.append(key, typeof value === "string" ? value : String(value))
+  }
+  return { contentType: null, body: form }
+}
+
+async function forwardImages(provider, operation, params, call, helpers) {
+  await __m0["refresh"](provider)
+  const auth = await __m0["getAuth"]()
+  if (!auth) throw Object.assign(new Error("Account is signed out"), { signIn: "expired" })
+  if (__m3["isLocalProvider"](provider)) __m4["checkLocalProxy"](provider, __m1["scope"].getStore())
+  const modelID = params.wire_model || params.body?.model
+  if (!modelID) throw new Error("Model is required")
+  const model = await __m5["modelForRequest"](provider, modelID)
+  await __m7["checkAllowance"](modelID)
+  const info = __m5["providerInfo"](provider)
+  const options = await __m5["authOptions"](provider, info)
+  const origin = options.baseURL || model.api?.url || model.provider?.api || provider.config.api || __m2["sdkDefault"](model.api?.npm || provider.config.npm)
+  if (typeof origin !== "string" || !origin) throw new Error("Plugin did not declare an upstream address")
+  const url = new URL(resolveImageUrl(origin, operation))
+  if (!["https:", "http:"].includes(url.protocol) && !helpers.localAddress(provider, options, url)) {
+    throw new Error("Invalid upstream protocol")
+  }
+  const wireModel = model.api?.id || modelID
+  const { contentType, body } = buildImageRequestBody(operation, params.body, wireModel)
+  const headers = new Headers({ accept: "application/json" })
+  if (contentType) headers.set("content-type", contentType)
+  const key = options.apiKey || auth?.key
+  if (key) headers.set("authorization", `Bearer ${key}`)
+  for (const source of [options.headers, model.headers]) {
+    for (const [name, value] of Object.entries(source ?? {})) {
+      if (!contentType && name.toLowerCase() === "content-type") continue
+      headers.set(name, String(value))
+    }
+  }
+  helpers.pluginHeaders(headers, params, params.body ?? {})
+  const sessionID = params.session || ""
+  const input = {
+    sessionID,
+    agent: "build",
+    model: { ...model, id: modelID, providerID: provider.originalID || provider.id },
+    provider: { source: "custom", info, options },
+    message: { id: "", sessionID, role: "user", time: { created: Date.now() }, agent: "build", model: { providerID: provider.originalID || provider.id, modelID } },
+  }
+  for (const hooks of provider.hooksForHeaders ?? [provider.hooks]) {
+    if (typeof hooks["chat.headers"] !== "function") continue
+    const output = { headers: {} }
+    try { await hooks["chat.headers"](input, output) }
+    catch (error) { console.error(__m9["safeMessage"](error)) }
+    for (const [name, value] of Object.entries(output.headers)) {
+      if (!contentType && name.toLowerCase() === "content-type") continue
+      headers.set(name, String(value))
+    }
+  }
+  call.signal.throwIfAborted()
+  const context = __m1["scope"].getStore()
+  context.chat = { origin: url.origin, pathname: url.pathname, trace: params.script_trace }
+  const fetching = (options.fetch || fetch)(url.href, { method: "POST", headers, body, signal: call.signal })
+  void Promise.resolve(fetching).then(response => {
+    if (call.signal.aborted) void response?.body?.cancel().catch(() => {})
+  }, () => {})
+  try {
+    let response = helpers.normalizePluginResponse(await helpers.untilCancelled(fetching, call.signal))
+    if (!response) throw new Error("Plugin did not return an HTTP response")
+    response = await __m7["preserveRefreshableSignIn"](response, provider, auth)
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel()
+      throw new Error("Upstream redirected without a compatible plugin redirect handler")
+    }
+    await __m0["noteSignIn"](response.headers.get("x-magpie-sign-in"))
+    const upstreamProtocol = operation === "edit" ? "images_edits" : "images_generations"
+    await __m8["send"]({
+      id: call.id,
+      event: "head",
+      status: response.status,
+      headers: {
+        ...Object.fromEntries([...response.headers].filter(([name]) => name !== "set-cookie")),
+        "x-agent2api-upstream-protocol": upstreamProtocol,
+      },
+      upstream: "images",
+    })
+    const reader = response.body?.getReader()
+    if (!response.ok) {
+      const parts = []
+      let length = 0
+      try {
+        if (reader) for (;;) {
+          const { value, done } = await helpers.untilCancelled(reader.read(), call.signal)
+          if (done) break
+          length += value.byteLength
+          if (length > MAX_ERROR_BYTES) throw new Error("Upstream error body exceeded its limit")
+          parts.push(Buffer.from(value))
+        }
+      } finally { await reader?.cancel().catch(() => {}) }
+      await __m8["chunk"](call, Buffer.from(JSON.stringify(__m6["responseError"](response.status, Buffer.concat(parts).toString("utf8"), response.headers))))
+      return null
+    }
+    if (!reader) throw new Error("Upstream returned no response body")
+    let total = 0
+    try {
+      for (;;) {
+        const { value, done } = await helpers.untilCancelled(reader.read(), call.signal)
+        if (done) break
+        total += value.byteLength
+        if (total > MAX_IMAGE_RESPONSE_BYTES) throw new Error("Upstream image response exceeded its 96 MiB limit")
+        for (let start = 0; start < value.byteLength; start += __m8["MAX_CHUNK"]) {
+          await __m8["chunk"](call, value.subarray(start, start + __m8["MAX_CHUNK"]))
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {})
+    }
+    return null
+  } finally {
+    context.chat = null
+  }
+}
+exports.__esModule = true;
+exports.resolveImageUrl = resolveImageUrl;
+exports.buildImageRequestBody = buildImageRequestBody;
+exports.forwardImages = forwardImages;
+})();
 });
 __define("loader.mjs", function(module, exports, __require){
 const __m0 = __require("node:fs/promises");
@@ -1144,7 +1360,6 @@ return (async function(){
 
 
 
-
 const providers = new Map()
 const packages = []
 
@@ -1153,8 +1368,8 @@ const displayName = value => typeof value === "string" && value.trim() && Buffer
 
 function packageList() {
   return packages.map(record => ({ id: record.id, providers: record.providers, aliases: record.aliases,
-    execution: Object.fromEntries(record.items.map(provider => [provider.id, executionMetadata(provider)])),
-    icon: record.icon, providerIcons: record.providerIcons, error: record.error, settings: packageSettings(record) }))
+    execution: Object.fromEntries(record.items.map(provider => [provider.id, __m6["executionMetadata"](provider)])),
+    icon: record.icon, providerIcons: record.providerIcons, error: record.error, settings: __m7["packageSettings"](record) }))
 }
 
 async function load(entries, options = {}) {
@@ -1180,7 +1395,7 @@ async function load(entries, options = {}) {
         await __m0["mkdir"](directory, { recursive: true })
         const configuration = { provider: structuredClone(entry.options?.provider ?? {}) }
         const loaded = [], headerHooks = []
-        const input = { client: client(() => configuration), directory, worktree: directory,
+        const input = { client: __m2["client"](() => configuration), directory, worktree: directory,
           project: { id: "agent2api", worktree: directory, vcs: undefined, time: { created: Date.now() } },
           experimental_workspace: { register() {} }, serverUrl: new URL(options.serverURL || "http://127.0.0.1:4096"),
           $: Bun.$, magpie: record.environment }
@@ -1246,7 +1461,7 @@ async function load(entries, options = {}) {
         const declared = [hooks.auth.maxConcurrency, manifest.magpie?.maxConcurrency].find(value => Number.isSafeInteger(value) && value > 0)
         const maxAccounts = [hooks.auth.maxAccounts, manifest.magpie?.maxAccounts].find(value => Number.isSafeInteger(value) && value > 0)
         const provider = { id, originalID, package: entry.id, packageName: manifest.name, hooks, config, record,
-          catalogSource: !!catalogProvider(originalID), concurrencyDefault: declared === undefined ? 0 : Math.min(1000, declared),
+          catalogSource: !!__m12["catalogProvider"](originalID), concurrencyDefault: declared === undefined ? 0 : Math.min(1000, declared),
           maxAccounts: maxAccounts || 0, hooksForHeaders: headerHooks,
           name: displayName(config.name) || displayName(declaration.name)
             || (loaded.length === 1 ? displayName(entry.displayName) || displayName(manifest.magpie?.name) : "") || originalID,
@@ -1290,7 +1505,7 @@ async function reloadCatalog() {
         provider.records = __m4["modelRecords"](models)
       }
     }
-    return { id: provider.id, models: modelRecords(provider.seedModels) }
+    return { id: provider.id, models: __m4["modelRecords"](provider.seedModels) }
   })
 }
 
@@ -1299,21 +1514,20 @@ function provider(id) {
   if (!item) throw new Error("Provider is not loaded")
   return item
 }
-
 exports.__esModule = true;
+exports.providers = providers;
+exports.packages = packages;
 exports.packageList = packageList;
 exports.load = load;
 exports.reloadCatalog = reloadCatalog;
 exports.provider = provider;
-exports.providers = providers;
-exports.packages = packages;
 })();
 });
 __define("local-process.mjs", function(module, exports, __require){
 const __m0 = __require("node:child_process");
 const __m1 = __require("node:path");
 const __m2 = __require("./fetch.mjs");
-
+return (async function(){
 
 
 
@@ -1528,12 +1742,12 @@ function installLocalProcesses() {
 function stopLocalProcesses() {
   for (const { child } of children) stop(child)
 }
-
 exports.__esModule = true;
 exports.proxyAddress = proxyAddress;
 exports.checkLocalProxy = checkLocalProxy;
 exports.installLocalProcesses = installLocalProcesses;
 exports.stopLocalProcesses = stopLocalProcesses;
+})();
 });
 __define("local-provider.mjs", function(module, exports, __require){
 const __m0 = __require("node:crypto");
@@ -1541,7 +1755,6 @@ const __m1 = __require("node:fs");
 const __m2 = __require("node:os");
 const __m3 = __require("node:path");
 return (async function(){
-
 
 
 
@@ -1787,14 +2000,13 @@ function localRequest(provider, params, body) {
   const headers = params.headers || {}
   const client = [headers.authorization || "", headers["x-api-key"] || "", headers["x-goog-api-key"] || ""]
   const discriminator = JSON.stringify([provider.id, params.account, client, session])
-  body.metadata = { ...body.metadata, user_id: createHash("sha256").update(discriminator).digest("hex") }
+  body.metadata = { ...body.metadata, user_id: __m0["createHash"]("sha256").update(discriminator).digest("hex") }
 }
 
 function localErrorPolicy(provider) {
   return isLocalProvider(provider)
     ? { stop: true, reason: "本机客户端会话失败时不自动重发，也不切换到其他接入方式。" } : {}
 }
-
 exports.__esModule = true;
 exports.isLocalProvider = isLocalProvider;
 exports.ensureLocalCliReady = ensureLocalCliReady;
@@ -1806,8 +2018,7 @@ exports.localErrorPolicy = localErrorPolicy;
 })();
 });
 __define("localization.mjs", function(module, exports, __require){
-
-const languageKeys = {
+return (async function(){const languageKeys = {
   "zh-CN": ["zh-CN", "zh-Hans", "zh"],
   "zh-Hans": ["zh-Hans", "zh-CN", "zh"],
   "zh-Hant": ["zh-Hant", "zh-TW", "zh-HK"],
@@ -1824,13 +2035,12 @@ function localizedText(value, translations, locale = "zh-CN") {
   }
   return typeof value === "string" ? value : ""
 }
-
 exports.__esModule = true;
 exports.localizedText = localizedText;
+})();
 });
 __define("login-network.mjs", function(module, exports, __require){
-
-const EXCHANGE_PATH = "/deepai_code/desktop_auth/exchange/"
+return (async function(){const EXCHANGE_PATH = "/deepai_code/desktop_auth/exchange/"
 
 function loginNetwork(provider, authorization) {
   if (provider.id !== "deepaicode" || !authorization.url) return null
@@ -1853,18 +2063,17 @@ function loginNetworkError(context) {
     ? "浏览器授权已收到，但通过所选代理获取账号凭据失败。请检查该代理后重新登录。"
     : "浏览器授权已收到，但网关直连 DeepAI 失败。请在登录代理中填入系统代理或选择可用代理后重新登录。"
 }
-
 exports.__esModule = true;
 exports.loginNetwork = loginNetwork;
 exports.observeLoginRequest = observeLoginRequest;
 exports.loginNetworkError = loginNetworkError;
+})();
 });
 __define("login-policy.mjs", function(module, exports, __require){
 const __m0 = __require("./localization.mjs");
 const __m1 = __require("./login-prompts.mjs");
 const __m2 = __require("./fetch.mjs");
 return (async function(){
-
 
 
 
@@ -1966,9 +2175,9 @@ async function importCredential(provider, rawText, options = {}) {
   if (typeof provider.hooks.auth?.import === "function") {
     if (provider.hooks.auth?.cli) {
       const { ensureLocalCliReady } = await __import("./local-provider.mjs")
-      await ensureLocalCliReady(provider, undefined, options.signal, untilCancelled)
+      await ensureLocalCliReady(provider, undefined, options.signal, __m2["untilCancelled"])
     }
-    const imported = await provider.hooks.auth.__import([text], { signal: options.signal })
+    const imported = await provider.hooks.auth.import([text], { signal: options.signal })
     const list = Array.isArray(imported) ? imported : imported ? [imported] : []
     const hit = list.find(item => item?.type === "success")
     if (hit) return hit
@@ -2069,7 +2278,7 @@ function methodFile(method, prompts, dynamicPrompts) {
 function loginMethods(provider, locale = "zh-CN") {
   const original = provider.hooks.auth?.methods ?? []
   const methods = original.map((method, methodIndex) => ({ ...method, methodIndex,
-    label: localizedText(method.label, method.labels, locale) }))
+    label: __m0["localizedText"](method.label, method.labels, locale) }))
   if (provider.id === "wps-lingxi") {
     const paste = methods.find(method => method.type === "oauth" && method.prompts?.some(prompt => prompt.key === "cookie"))
     for (const method of methods) {
@@ -2290,8 +2499,9 @@ function checkedCallback(policy, raw) {
   fallback.hostname = "[::1]"
   return { primary: primary.href, fallback: fallback.href, port }
 }
-
 exports.__esModule = true;
+exports.DEFAULT_FILE_ACCEPT = DEFAULT_FILE_ACCEPT;
+exports.MAX_TEXT_FILE_BYTES = MAX_TEXT_FILE_BYTES;
 exports.importCredential = importCredential;
 exports.methodFile = methodFile;
 exports.loginMethods = loginMethods;
@@ -2301,8 +2511,6 @@ exports.validateInputs = validateInputs;
 exports.loopbackPorts = loopbackPorts;
 exports.authorizationPolicy = authorizationPolicy;
 exports.checkedCallback = checkedCallback;
-exports.DEFAULT_FILE_ACCEPT = DEFAULT_FILE_ACCEPT;
-exports.MAX_TEXT_FILE_BYTES = MAX_TEXT_FILE_BYTES;
 })();
 });
 __define("login-prompts.mjs", function(module, exports, __require){
@@ -2310,7 +2518,6 @@ const __m0 = __require("./login-policy.mjs");
 const __m1 = __require("./entries.mjs");
 const __m2 = __require("./fetch.mjs");
 return (async function(){
-
 
 
 
@@ -2333,9 +2540,9 @@ function promptView(provider, method, prompt) {
   return {
     key: prompt.key, type: prompt.type === "select" ? "select" : "text",
     label: prompt.message || prompt.label || prompt.key, placeholder: prompt.placeholder || "",
-    optional: promptOptional(provider, method, prompt), secret: promptSecret(prompt),
+    optional: __m0["promptOptional"](provider, method, prompt), secret: __m0["promptSecret"](prompt),
     options: (prompt.options ?? []).map(option => ({ value: option.value, label: option.label || option.value })),
-    ...(!promptSecret(prompt) && typeof prompt.default === "string" ? { default: prompt.default } : {}),
+    ...(!__m0["promptSecret"](prompt) && typeof prompt.default === "string" ? { default: prompt.default } : {}),
     ...(condition ? { when: condition } : {}),
   }
 }
@@ -2378,7 +2585,6 @@ async function resolvePrompts(provider, params) {
   }
   return { prompts }
 }
-
 exports.__esModule = true;
 exports.applies = applies;
 exports.promptView = promptView;
@@ -2406,13 +2612,12 @@ return (async function(){
 
 
 
-
 const flows = new Map()
 const starting = new Set()
 
 function methods(provider, locale = "zh-CN") {
   return {
-    methods: loginMethods(provider, locale).map(method => {
+    methods: __m7["loginMethods"](provider, locale).map(method => {
       const prompts = [
         ...[__m8["keyPrompt"](method)].filter(Boolean),
         ...(method.prompts ?? []).map(prompt => __m8["promptView"](provider, method, prompt)),
@@ -2458,7 +2663,7 @@ async function start(provider, params) {
       await __m7["validateInputs"](method, payload.inputs ?? {})
       if (provider.hooks.auth?.cli) {
         const { ensureLocalCliReady } = await __import("./local-provider.mjs")
-        await ensureLocalCliReady(provider, context, controller.signal, untilCancelled, index)
+        await ensureLocalCliReady(provider, context, controller.signal, __m4["untilCancelled"], index)
       }
       return __m4["untilCancelled"](method.authorize(method.prompts?.length || typeof method.ask === "function" ? payload.inputs ?? {} : undefined, { signal: controller.signal }), controller.signal)
     })
@@ -2509,7 +2714,7 @@ function run(flow, code) {
       }
       flow.result = { state: "done", account }
     } catch (error) {
-      flow.result = { state: "failed", message: safeMessage(flow.context.loginNetwork?.error || error, flow.context).slice(0, 1000) }
+      flow.result = { state: "failed", message: __m5["safeMessage"](flow.context.loginNetwork?.error || error, flow.context).slice(0, 1000) }
     } finally { await __m4["cleanup"](flow.context) }
   })
 }
@@ -2556,7 +2761,7 @@ async function callback(provider, params) {
   try {
     target = __m7["checkedCallback"](flow.policy, params.url)
   } catch (error) {
-    return { state: "pending", retryable: true, hint: safeMessage(error, flow.context) }
+    return { state: "pending", retryable: true, hint: __m5["safeMessage"](error, flow.context) }
   }
   flow.context.inputSecrets.push(params.url, params.code)
   flow.relaying = true
@@ -2616,7 +2821,6 @@ async function cancel(provider, id) {
 
 function stop() { for (const flow of flows.values()) { flow.controller.abort(); void __m4["cleanup"](flow.context) } flows.clear() }
 function active() { return [...flows.values()].some(flow => !flow.result) }
-
 exports.__esModule = true;
 exports.methods = methods;
 exports.start = start;
@@ -2639,7 +2843,6 @@ const __m7 = __require("./accounts.mjs");
 const __m8 = __require("./local-process.mjs");
 const __m9 = __require("./http2.mjs");
 return (async function(){
-
 
 
 
@@ -2706,14 +2909,14 @@ async function handle(frame) {
         const code = error?.signIn === "expired" ? "provider_http:" + JSON.stringify({ status: 401, signIn: "expired" })
           : typeof error?.code === "string" && error.code.startsWith("provider_http:") ? error.code
             : ["unsupported", "account_model_unavailable", "account_model_permissions_unknown", "local_precondition"].includes(error?.code) ? error.code : "internal"
-        reply = { id: frame.id, error: { code, message: safeMessage(error, call) } }
+        reply = { id: frame.id, error: { code, message: __m4["safeMessage"](error, call) } }
       } finally {
         await __m1["cleanup"](call)
       }
       await __m0["send"](reply)
     })
   } catch (error) {
-    await __m0["send"]({ id: frame.id, error: { code: error?.code === "local_precondition" ? error.code : "internal", message: safeMessage(error, call) } }).catch(() => {})
+    await __m0["send"]({ id: frame.id, error: { code: error?.code === "local_precondition" ? error.code : "internal", message: __m4["safeMessage"](error, call) } }).catch(() => {})
   } finally {
     __m0["forgetCall"](frame.id)
     if (stopping && frame.method === "shutdown") process.exit(0)
@@ -2724,13 +2927,11 @@ try { await __m0["listen"](handle) }
 catch { process.exitCode = 1 }
 finally { for (const item of __m2["packages"]) item.controller.abort(); __m5["stop"](); __m0["cancelAll"](); __m8["stopLocalProcesses"]() }
 process.exit(process.exitCode || 0)
-
 exports.__esModule = true;
 })();
 });
 __define("model-records.mjs", function(module, exports, __require){
-
-const kinds = ["text", "image", "audio", "video", "pdf"]
+return (async function(){const kinds = ["text", "image", "audio", "video", "pdf"]
 const modalities = values => Object.fromEntries(kinds.map(kind => [kind, (values ?? ["text"]).includes(kind)]))
 
 function normalizeModels(provider, models) {
@@ -2762,6 +2963,7 @@ function modelRecords(models, loads, privateRecord = false) {
     const load = loads?.get(id)
     return {
       id, name: model.name || id,
+      ...(typeof model.kind === "string" && model.kind ? { kind: model.kind } : {}),
       maxOutputTokens: model.limit?.output ?? 0, maxInputTokens: model.limit?.context ?? 0,
       supportsToolCall: caps.toolcall ?? model.tool_call ?? true,
       supportsImages: caps.input?.image ?? input.includes("image"),
@@ -2786,14 +2988,19 @@ function modelsFromRecords(records, provider) {
       ...(row.scriptApi ? { api: row.scriptApi } : {}), ...(row.scriptOptions ? { options: row.scriptOptions } : {}),
       ...(row.scriptProvider ? { provider: row.scriptProvider } : {}), cost: row.cost,
       limit: { context: row.maxInputTokens, output: row.maxOutputTokens }, tool_call: row.supportsToolCall,
-      reasoning: row.supportsReasoning, modalities: { input: row.supportsImages ? ["text", "image"] : ["text"], output: ["text"] },
+      ...(typeof row.kind === "string" && row.kind ? { kind: row.kind } : {}),
+      reasoning: row.supportsReasoning,
+      modalities: {
+        input: Array.isArray(row.input_modalities) && row.input_modalities.length ? row.input_modalities : (row.supportsImages ? ["text", "image"] : ["text"]),
+        output: Array.isArray(row.output_modalities) && row.output_modalities.length ? row.output_modalities : ["text"],
+      },
       variants: row.variants ?? {} } ])))
 }
-
 exports.__esModule = true;
 exports.normalizeModels = normalizeModels;
 exports.modelRecords = modelRecords;
 exports.modelsFromRecords = modelsFromRecords;
+})();
 });
 __define("models.mjs", function(module, exports, __require){
 const __m0 = __require("node:crypto");
@@ -2806,6 +3013,7 @@ const __m6 = __require("./model-records.mjs");
 const __m7 = __require("./catalog.mjs");
 const __m8 = __require("./entries.mjs");
 return (async function(){
+
 
 
 
@@ -2860,6 +3068,7 @@ function protocolOf(provider, model) {
   if (npm === "@ai-sdk/openai") return "responses"
   if (["@ai-sdk/google", "@ai-sdk/google-vertex"].includes(npm)) return "gemini"
   if (["@ai-sdk/openai-compatible", "@ai-sdk/groq", "@ai-sdk/deepseek", "@ai-sdk/xai", "@ai-sdk/mistral", "@ai-sdk/togetherai", "@ai-sdk/fireworks"].includes(npm)) return "chat"
+  if (["images", "@ai-sdk/images"].includes(npm)) return "images"
   throw Object.assign(new Error(`Unsupported provider protocol: ${npm}`), { code: "unsupported" })
 }
 
@@ -2913,7 +3122,7 @@ async function restoreModels(provider) {
   if (!account || known?.revision === provider.catalogRevision) return
   const cached = await __m3["rpc"]("store.ledger_get", { account, kind: CATALOG_KEY }).catch(() => null)
   if (cached?.revision !== provider.catalogRevision || !Array.isArray(cached?.models)) return
-  provider.catalogs.set(account, { models: modelsFromRecords(cached.models, provider), at: cached.at || 0,
+  provider.catalogs.set(account, { models: __m6["modelsFromRecords"](cached.models, provider), at: cached.at || 0,
     stamp: cached.stamp || "", confirmed: cached.confirmed === true, revision: cached.revision })
 }
 
@@ -2977,7 +3186,7 @@ async function refreshModelCatalog(provider, auth, context) {
   provider.remote = true
   provider.refreshedAt = fetchedAt
   if (account) await __m3["rpc"]("store.ledger_put", { account, kind: CATALOG_KEY,
-    value: { ...value, models: modelRecords(models, undefined, true), stamp: value.stamp } })
+    value: { ...value, models: __m6["modelRecords"](models, undefined, true), stamp: value.stamp } })
   const records = listModels(provider).models
   if (cachedCatalog) void __m3["rpc"]("notify", { kind: "models_changed", payload: { provider: provider.id, account } }).catch(() => {})
   return { refreshed: !cachedCatalog, count: records.length, models: records,
@@ -3000,7 +3209,7 @@ async function modelForRequest(provider, id) {
   }
   const models = catalog?.models ?? provider.seedModels ?? provider.models
   if (catalog?.confirmed && !Object.hasOwn(models, id)) throw Object.assign(new Error("当前账号未提供所选模型"), { code: "account_model_unavailable" })
-  return structuredClone(models[id] ?? { id, api: { id, url: provider.config.api || sdkDefault(provider.config.npm), npm: provider.config.npm } })
+  return structuredClone(models[id] ?? { id, api: { id, url: provider.config.api || __m7["sdkDefault"](provider.config.npm), npm: provider.config.npm } })
 }
 
 async function warmCatalogs(provider) {
@@ -3019,10 +3228,10 @@ function listModels(provider) {
   const models = {}
   for (const catalog of provider.catalogs.values()) Object.assign(models, catalog.models)
   const selected = provider.catalogs.size ? models : provider.models
-  return { models: modelRecords(selected, provider.loads), meta: { remote: provider.remote || provider.catalogs.size > 0, refreshed_at: provider.refreshedAt } }
+  return { models: __m6["modelRecords"](selected, provider.loads), meta: { remote: provider.remote || provider.catalogs.size > 0, refreshed_at: provider.refreshedAt } }
 }
-
 exports.__esModule = true;
+exports.modelRecords = __m6["modelRecords"];
 exports.metadata = metadata;
 exports.providerInfo = providerInfo;
 exports.protocolOf = protocolOf;
@@ -3032,7 +3241,6 @@ exports.refreshModels = refreshModels;
 exports.modelForRequest = modelForRequest;
 exports.warmCatalogs = warmCatalogs;
 exports.listModels = listModels;
-exports.modelRecords = modelRecords;
 })();
 });
 __define("opencode-v2.mjs", function(module, exports, __require){
@@ -3043,7 +3251,6 @@ const __m3 = __require("./fetch.mjs");
 const __m4 = __require("./wire.mjs");
 const __m5 = __require("./diagnostics.mjs");
 return (async function(){
-
 
 
 
@@ -3677,7 +3884,6 @@ async function loadOpenCodeV2(definitions, { entry, directory, client, configura
   }
   return loaded
 }
-
 exports.__esModule = true;
 exports.ensureOpenCodeV2Resolver = ensureOpenCodeV2Resolver;
 exports.isV2Definition = isV2Definition;
@@ -3697,7 +3903,6 @@ const __m6 = __require("./login-policy.mjs");
 const __m7 = __require("./wire.mjs");
 const __m8 = __require("./pi-protocol.mjs");
 return (async function(){
-
 
 
 
@@ -3912,7 +4117,7 @@ function uiOf(base) {
         message: [title, message].filter(Boolean).join("\n"),
         options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
       })
-      return __m8["answer"] === "yes"
+      return answer === "yes"
     },
     async input(title, placeholder) {
       if (!asking.getStore()) return undefined
@@ -4427,7 +4632,7 @@ async function loadPiPackage({ root, manifest, dataDir, piRuntimeDir, configurat
       const opts = {
         signal: init?.signal,
         maxTokens: max && model.maxTokens > 0 ? Math.min(max, model.maxTokens) : max ?? (model.maxTokens || undefined),
-        reasoning: levelOf(body, model, ai.clampThinkingLevel),
+        reasoning: __m8["levelOf"](body, model, ai.clampThinkingLevel),
         ...(typeof body.temperature === "number" ? { temperature: body.temperature } : {}),
         ...(body.tool_choice?.type === "none" ? { toolChoice: "none" } : body.tools?.length ? { toolChoice: "auto" } : {}),
         onResponse: response => { res = response },
@@ -4493,7 +4698,6 @@ async function loadPiPackage({ root, manifest, dataDir, piRuntimeDir, configurat
   if (!loaded.length) throw new Error("Pi 扩展包未注册任何可用提供商")
   return loaded
 }
-
 exports.__esModule = true;
 exports.isPiPackage = isPiPackage;
 exports.loadPiPackage = loadPiPackage;
@@ -4502,7 +4706,6 @@ exports.loadPiPackage = loadPiPackage;
 __define("pi-protocol.mjs", function(module, exports, __require){
 const __m0 = __require("node:async_hooks");
 return (async function(){
-
 
 // Gemini 等上游在工具调用中附带的思考签名，Anthropic tool_use 本身无对应字段，按调用 id 短期记忆。
 const callSigs = new Map()
@@ -4921,15 +5124,14 @@ async function answer(events, { model, stream, res, seen }) {
   })
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } })
 }
-
 exports.__esModule = true;
 exports.contextOf = contextOf;
 exports.levelOf = levelOf;
 exports.statusOf = statusOf;
 exports.failure = failure;
+exports.said = said;
 exports.watchFetch = watchFetch;
 exports.answer = answer;
-exports.said = said;
 })();
 });
 __define("provider.mjs", function(module, exports, __require){
@@ -4946,12 +5148,15 @@ const __m9 = __require("./allowance.mjs");
 const __m10 = __require("./wire.mjs");
 const __m11 = __require("./concurrency.mjs");
 const __m12 = __require("./diagnostics.mjs");
-const __m13 = __require("./login-policy.mjs");
-const __m14 = __require("./reports.mjs");
-const __m15 = __require("./usage-policy.mjs");
-const __m16 = __require("./local-provider.mjs");
-const __m17 = __require("./local-process.mjs");
+const __m13 = __require("./images.mjs");
+const __m14 = __require("./login-policy.mjs");
+const __m15 = __require("./reports.mjs");
+const __m16 = __require("./usage-policy.mjs");
+const __m17 = __require("./local-provider.mjs");
+const __m18 = __require("./local-process.mjs");
 return (async function(){
+
+
 
 
 
@@ -5014,7 +5219,7 @@ async function conversation(provider, params, call) {
   await __m0["refresh"](provider)
   const auth = await __m0["getAuth"]()
   if (!auth) throw Object.assign(new Error("Account is signed out"), { signIn: "expired" })
-  if (__m16["isLocalProvider"](provider)) __m17["checkLocalProxy"](provider, __m2["scope"].getStore())
+  if (__m17["isLocalProvider"](provider)) __m18["checkLocalProxy"](provider, __m2["scope"].getStore())
   const modelID = params.wire_model || params.body?.model
   if (!modelID) throw new Error("Model is required")
   const model = await __m4["modelForRequest"](provider, modelID)
@@ -5028,7 +5233,7 @@ async function conversation(provider, params, call) {
   const suffix = protocol === "gemini" ? `models/${encodeURIComponent(model.api?.id || modelID)}:streamGenerateContent?alt=sse`
     : { anthropic: "messages", responses: "responses", chat: "chat/completions" }[protocol]
   const url = new URL(origin.replace(/\/+$/, "") + "/" + suffix)
-  if (!["https:", "http:"].includes(url.protocol) && !__m16["localAddress"](provider, options, url)) throw new Error("Invalid upstream protocol")
+  if (!["https:", "http:"].includes(url.protocol) && !__m17["localAddress"](provider, options, url)) throw new Error("Invalid upstream protocol")
   const nativeProtocol = params.native_protocol === "chat_completions" ? "chat" : params.native_protocol
   const native = nativeProtocol === protocol
   if (params.native_protocol && !native) throw unsupported("Account model protocol differs from the requested native protocol")
@@ -5038,7 +5243,7 @@ async function conversation(provider, params, call) {
   const body = native ? { ...source, model: model.api?.id || modelID } : protocol === "gemini" ? await __m5["geminiRequest"](source, signatureSession)
     : await __m10["rpc"]("script.protocol.request", { protocol, model: model.api?.id || modelID, body: source })
   __m6["variantOptions"](protocol, model, params.body?.reasoning_effort, body)
-  __m16["localRequest"](provider, params, body)
+  __m17["localRequest"](provider, params, body)
   if (protocol === "chat") body.stream_options = { ...body.stream_options, include_usage: true }
   const headers = new Headers({ "content-type": "application/json", accept: provider.originalID === "joycode" ? "*/*" : "text/event-stream" })
   const key = options.apiKey || auth?.key
@@ -5105,8 +5310,8 @@ async function conversation(provider, params, call) {
       if (done) break
       count += value.byteLength
       if (!response.ok && count > 2 * 1024 * 1024) throw new Error("Upstream error body exceeded its limit")
-      for (let start = 0; __m3["start"] < value.byteLength; __m3["start"] += __m10["MAX_CHUNK"]) {
-        const part = value.subarray(__m3["start"], __m3["start"] + __m10["MAX_CHUNK"])
+      for (let start = 0; start < value.byteLength; start += __m10["MAX_CHUNK"]) {
+        const part = value.subarray(start, start + __m10["MAX_CHUNK"])
         const bytes = convert ? Buffer.from((await __m10["rpc"]("script.stream.push", { id: convert.id, data: Buffer.from(part).toString("base64") })).data, "base64") : part
         await __m10["chunk"](call, bytes)
       }
@@ -5134,17 +5339,17 @@ async function normalize(provider, params) {
     if (!content.trim() || content.includes("\0")) throw new Error("此脚本插件只接受有效的文本凭据文件")
     context.inputSecrets = [content]
     context.loginAuth = { key: content }
-    const allMethods = __m13["loginMethods"](provider)
+    const allMethods = __m14["loginMethods"](provider)
     const fileMethod = allMethods.find(method => method.type === "api" && method.file)
     const apiMethod = fileMethod || allMethods.find(method => method.type === "api" && !method.keyless)
     let result
     if (apiMethod && typeof apiMethod.authorize === "function") {
       const field = typeof apiMethod.file?.field === "string" ? apiMethod.file.field : (apiMethod.prompts?.[0]?.key || "key")
       const inputs = { [field]: content, ...(field !== "key" ? { key: content } : {}) }
-      await __m13["validateInputs"](apiMethod, inputs)
+      await __m14["validateInputs"](apiMethod, inputs)
       result = await apiMethod.authorize(inputs, { signal: context.signal, fileName: source.file_name })
     } else {
-      result = await __m13["importCredential"](provider, content, { signal: context.signal })
+      result = await __m14["importCredential"](provider, content, { signal: context.signal })
     }
     if (result?.type !== "success") throw new Error(result?.error || "Plugin rejected the credentials")
     context.signal.throwIfAborted()
@@ -5155,17 +5360,17 @@ async function normalize(provider, params) {
   if (payload.methodIndex === undefined) {
     const raw = JSON.stringify(payload)
     context.inputSecrets = Object.values(payload).filter(value => typeof value === "string" && value)
-    const result = await __m13["importCredential"](provider, raw, { signal: context.signal })
+    const result = await __m14["importCredential"](provider, raw, { signal: context.signal })
     if (result?.type !== "success") throw new Error(result?.error || "Plugin rejected the credentials")
     context.signal.throwIfAborted()
     return __m0["normalized"](provider.id, result, params.name, provider.hooks.auth?.single === true)
   }
-  const method = __m13["loginMethods"](provider).find(method => method.methodIndex === payload.methodIndex)
+  const method = __m14["loginMethods"](provider).find(method => method.methodIndex === payload.methodIndex)
   if (method?.type !== "api") throw unsupported("Select an API key method declared by this plugin")
   const inputs = payload.inputs ?? {}
   context.inputSecrets = Object.values(inputs).filter(value => typeof value === "string" && value)
   if (typeof inputs.key === "string") context.loginAuth = { key: inputs.key }
-  await __m13["validateInputs"](method, inputs)
+  await __m14["validateInputs"](method, inputs)
   const synthesizedKey = Boolean(__m1["keyPrompt"](method))
   const rawKey = typeof inputs.key === "string" ? inputs.key.trim() : ""
   if (synthesizedKey && !rawKey) throw new Error("请填写 API Key")
@@ -5179,7 +5384,7 @@ async function normalize(provider, params) {
   const result = typeof method.authorize === "function"
     ? await method.authorize(authorizeInputs, { signal: context.signal })
     : (isJsonKey || (provider.originalID || provider.id) === "commandcode-plan")
-      ? await __m13["importCredential"](provider, inputs.key, { signal: context.signal, inputs })
+      ? await __m14["importCredential"](provider, inputs.key, { signal: context.signal, inputs })
       : { type: "success", key: rawKey, metadata: cleanInputs }
   if (result?.type !== "success") throw new Error(result?.error || "Plugin rejected the credentials")
   context.signal.throwIfAborted()
@@ -5196,7 +5401,7 @@ async function normalize(provider, params) {
 const USAGE_CATALOG_WARM_TIMEOUT_MS = 2000
 
 async function warmUsageModels(provider) {
-  if (!__m16["isLocalProvider"](provider) || typeof provider.hooks.provider?.models !== "function") return
+  if (!__m17["isLocalProvider"](provider) || typeof provider.hooks.provider?.models !== "function") return
   const account = String(__m2["scope"].getStore()?.account ?? "")
   if (!provider.usageCatalogWarmed) provider.usageCatalogWarmed = new Set()
   if (provider.usageCatalogWarmed.has(account)) return
@@ -5226,46 +5431,63 @@ async function warmUsageModels(provider) {
 }
 
 async function dispatch(provider, method, params, call) {
-  if (__m16["isLocalProvider"](provider)) call.localProvider = provider
-  if (["conversation", "models.list", "models.refresh", "reasoning_patch"].includes(method)) await __m4["restoreModels"](provider)
+  if (__m17["isLocalProvider"](provider)) call.localProvider = provider
+  if (["conversation", "images.generate", "images.edit", "models.list", "models.refresh", "reasoning_patch"].includes(method)) await __m4["restoreModels"](provider)
   switch (method) {
     case "provider.info": return __m4["metadata"](provider)
     case "conversation": {
-      const release = await acquire(provider)
+      const release = await __m11["acquire"](provider)
       try { return await conversation(provider, params, call) } finally { release() }
     }
+    case "images.capabilities": {
+      const enabled = !__m17["isLocalProvider"](provider)
+      return { generation: enabled, editing: enabled }
+    }
+    case "images.generate":
+    case "images.edit": {
+      const release = await __m11["acquire"](provider)
+      const operation = method === "images.edit" ? "edit" : "generate"
+      try {
+        return await __m13["forwardImages"](provider, operation, params, call, {
+          normalizePluginResponse,
+          pluginHeaders: __m6["pluginHeaders"],
+          untilCancelled: __m2["untilCancelled"],
+          localAddress: __m17["localAddress"],
+        })
+      } finally { release() }
+    }
     case "models.list": return __m4["warmCatalogs"](provider)
-    case "models.refresh": { await warmCatalogs(provider); return refreshModels(provider) }
+    case "models.refresh": { await __m4["warmCatalogs"](provider); return __m4["refreshModels"](provider) }
     case "models.meta": return __m4["listModels"](provider).meta
-    case "token.ensure": { const auth = await refresh(provider); return auth?.access || auth?.key || "" }
-    case "token.refresh": { const auth = await refresh(provider, true); return auth?.access || auth?.key || "" }
+    case "token.ensure": { const auth = await __m0["refresh"](provider); return auth?.access || auth?.key || "" }
+    case "token.refresh": { const auth = await __m0["refresh"](provider, true); return auth?.access || auth?.key || "" }
     case "token.expiring": {
-      const auth = await getAuth()
+      const auth = await __m0["getAuth"]()
       const requested = Number.isFinite(params?.minLeadMs) && params.minLeadMs > 0 ? params.minLeadMs : 0
-      const lead = Math.max(refreshLead(provider), requested)
+      const lead = Math.max(__m0["refreshLead"](provider), requested)
       return auth?.type === "oauth" && Number.isFinite(auth.expires) && auth.expires > 0
         && provider.hooks.auth?.keepAlive !== false && auth.expires <= Date.now() + lead
     }
     case "usage.query": {
       if (typeof provider.hooks.auth?.usage !== "function") throw unsupported()
-      await refresh(provider)
+      await __m0["refresh"](provider)
       await warmUsageModels(provider)
       const context = __m2["scope"].getStore()
       context.emptyUsage = null
-      const value = compatibleUsageResult(await provider.hooks.auth.usage(__m0["getAuth"], structuredClone(providerInfo(provider))), context)
-      await noteSignIn(value?.signIn)
-      const report = usageReport(value, provider.id)
-      if (context.account) await rpc("store.ledger_put", { account: context.account, kind: "magpieUsage", value: { at: Date.now(), report } })
+      const value = __m16["compatibleUsageResult"](await provider.hooks.auth.usage(__m0["getAuth"], structuredClone(__m4["providerInfo"](provider))), context)
+      await __m0["noteSignIn"](value?.signIn)
+      const report = __m15["usageReport"](value, provider.id)
+      if (context.account) await __m10["rpc"]("store.ledger_put", { account: context.account, kind: "magpieUsage", value: { at: Date.now(), report } })
       return report
     }
     case "checkin.claim": {
       if (typeof provider.hooks.auth?.checkin !== "function") throw unsupported()
-      await refresh(provider)
-      return checkinReport(await provider.hooks.auth.checkin(__m0["getAuth"], structuredClone(providerInfo(provider))))
+      await __m0["refresh"](provider)
+      return __m15["checkinReport"](await provider.hooks.auth.checkin(__m0["getAuth"], structuredClone(__m4["providerInfo"](provider))))
     }
     case "account.normalize": return normalize(provider, params)
     case "account.view": return __m0["publicAccount"](params.secret)
-    case "account.identity": return { identity: normalized(provider.id, params.secret, undefined, provider.hooks.auth?.single === true).identity }
+    case "account.identity": return { identity: __m0["normalized"](provider.id, params.secret, undefined, provider.hooks.auth?.single === true).identity }
     case "login.start": return __m3["start"](provider, params)
     case "login.poll": return __m3["poll"](provider, params.flow)
     case "login.callback": return __m3["callback"](provider, params)
@@ -5278,7 +5500,7 @@ async function dispatch(provider, method, params, call) {
     case "is_error_response": return params.status < 200 || params.status >= 300
     case "refusal_markers": return { finishes: [], markers: [] }
     case "retry_advice": return null
-    case "error.policy": return __m16["localErrorPolicy"](provider)
+    case "error.policy": return __m17["localErrorPolicy"](provider)
     case "cooldown_models": return { models: [] }
     case "reasoning_patch": return Object.hasOwn(provider.models[params.model]?.variants ?? {}, params.level)
       ? { action: "set", field: "reasoning_effort", value: params.level }
@@ -5286,15 +5508,14 @@ async function dispatch(provider, method, params, call) {
     default: throw unsupported(`Unsupported plugin operation: ${method}`)
   }
 }
-
 exports.__esModule = true;
+exports.safeMessage = __m12["safeMessage"];
 exports.dispatch = dispatch;
-exports.safeMessage = safeMessage;
 })();
 });
 __define("reports.mjs", function(module, exports, __require){
 const __m0 = __require("./diagnostics.mjs");
-
+return (async function(){
 
 const number = value => typeof value === "number" && Number.isFinite(value) ? value : null
 function timestamp(value) {
@@ -5580,15 +5801,15 @@ function checkinReport(value) {
     ...(timestamp(value.retryAt) ? { retryAt: timestamp(value.retryAt) } : {}),
   }
 }
-
 exports.__esModule = true;
 exports.timestamp = timestamp;
 exports.usageReport = usageReport;
 exports.checkinReport = checkinReport;
+})();
 });
 __define("request.mjs", function(module, exports, __require){
 const __m0 = __require("node:crypto");
-
+return (async function(){
 
 function pluginHeaders(headers, params, body) {
   const source = new Headers(params.headers || {})
@@ -5640,16 +5861,14 @@ function variantOptions(protocol, model, level, body) {
   }
   return body
 }
-
 exports.__esModule = true;
 exports.pluginHeaders = pluginHeaders;
 exports.signatureScope = signatureScope;
 exports.variantOptions = variantOptions;
+})();
 });
 __define("usage-policy.mjs", function(module, exports, __require){
-
-return (async function(){
-const JOYCODE_EMPTY_ERROR = "JoyCode 暂未返回额度数据"
+return (async function(){const JOYCODE_EMPTY_ERROR = "JoyCode 暂未返回额度数据"
 
 function observeUsageResponse(response, url, context) {
   if (context.provider !== "joycode" || context.action !== "usage.query"
@@ -5679,7 +5898,6 @@ function compatibleUsageResult(value, context) {
     || value.balance != null || value.plan != null) return value
   return { windows: [], empty: true, emptyText: context.emptyUsage }
 }
-
 exports.__esModule = true;
 exports.observeUsageResponse = observeUsageResponse;
 exports.compatibleUsageResult = compatibleUsageResult;
@@ -5690,7 +5908,6 @@ const __m0 = __require("node:crypto");
 const __m1 = __require("./wire.mjs");
 const __m2 = __require("./fetch.mjs");
 return (async function(){
-
 
 
 
@@ -5706,7 +5923,7 @@ class GatewayWebSocket extends EventTarget {
   onmessage = null
   onerror = null
   onclose = null
-  #id = randomUUID()
+  #id = __m0["randomUUID"]()
   #url
   #protocol = ""
   #state = 0
@@ -5736,7 +5953,7 @@ class GatewayWebSocket extends EventTarget {
     if (options.proxy !== undefined || options.tls !== undefined || options.rejectUnauthorized !== undefined || options.perMessageDeflate) {
       throw new Error("WebSocket proxy and TLS settings are managed by the gateway")
     }
-    const context = scope.getStore()
+    const context = __m2["scope"].getStore()
     if (!context || context.closed) throw new Error("Plugin WebSocket requires an active request")
     context.signal.throwIfAborted()
     const headers = new Headers(options.headers)
@@ -5764,7 +5981,7 @@ class GatewayWebSocket extends EventTarget {
   set binaryType(value) { if (["blob", "arraybuffer", "nodebuffer"].includes(value)) this.#binaryType = value }
 
   #emit(event) {
-    scope.run(this.#context, () => {
+    __m2["scope"].run(this.#context, () => {
       const handler = this[`on${event.type}`]
       if (typeof handler === "function") {
         try { handler.call(this, event) } catch { console.error("Plugin WebSocket event handler failed") }
@@ -5774,19 +5991,19 @@ class GatewayWebSocket extends EventTarget {
   }
 
   async #run(protocols, headers) {
-    const opening = rpc("script.ws.open", { id: this.#id, url: this.#url, protocols, headers, proxy: this.#context.proxy ?? null })
+    const opening = __m1["rpc"]("script.ws.open", { id: this.#id, url: this.#url, protocols, headers, proxy: this.#context.proxy ?? null })
     let head
-    try { head = await untilCancelled(opening, this.#context.signal) }
+    try { head = await __m2["untilCancelled"](opening, this.#context.signal) }
     catch (error) {
-      void opening.then(() => rpc("script.ws.abort", { id: this.#id })).catch(() => {})
+      void opening.then(() => __m1["rpc"]("script.ws.abort", { id: this.#id })).catch(() => {})
       throw error
     }
-    if (this.#state !== 0) { await rpc("script.ws.abort", { id: this.#id }).catch(() => {}); return }
+    if (this.#state !== 0) { await __m1["rpc"]("script.ws.abort", { id: this.#id }).catch(() => {}); return }
     this.#protocol = head.protocol || ""
     this.#state = 1
     this.#emit(new Event("open"))
     while (this.#state !== 3) {
-      const part = await untilCancelled(rpc("script.ws.read", { id: this.#id }), this.#context.signal)
+      const part = await __m2["untilCancelled"](__m1["rpc"]("script.ws.read", { id: this.#id }), this.#context.signal)
       if (this.#state === 3) return
       if (part.type === "pending") continue
       if (part.type === "close") { this.#finish(part.code, part.reason || "", part.clean === true); return }
@@ -5823,7 +6040,7 @@ class GatewayWebSocket extends EventTarget {
     this.#tail = this.#tail.then(async () => {
       if (this.#state === 3) return
       if (data instanceof Blob) data = Buffer.from(await data.arrayBuffer())
-      await rpc("script.ws.send", { id: this.#id, type, data: type === "binary" ? data.toString("base64") : data })
+      await __m1["rpc"]("script.ws.send", { id: this.#id, type, data: type === "binary" ? data.toString("base64") : data })
     }).catch(() => this.#fail()).finally(() => { this.#buffered = Math.max(0, this.#buffered - size) })
   }
 
@@ -5837,7 +6054,7 @@ class GatewayWebSocket extends EventTarget {
     this.#timer = setTimeout(() => this.#finish(1006, "", false), 10_000)
     this.#timer.unref()
     this.#tail = this.#tail.then(() => {
-      if (this.#state !== 3) return rpc("script.ws.send", { id: this.#id, type: "close", code, reason })
+      if (this.#state !== 3) return __m1["rpc"]("script.ws.send", { id: this.#id, type: "close", code, reason })
     }).catch(() => this.#fail())
   }
 
@@ -5853,7 +6070,7 @@ class GatewayWebSocket extends EventTarget {
     clearTimeout(this.#timer)
     this.#context.signal.removeEventListener("abort", this.#abort)
     this.#context.sockets?.delete(this.#dispose)
-    const closed = rpc("script.ws.abort", { id: this.#id }).catch(() => {})
+    const closed = __m1["rpc"]("script.ws.abort", { id: this.#id }).catch(() => {})
     const event = new Event("close")
     Object.defineProperties(event, { code: { value: code }, reason: { value: reason }, wasClean: { value: clean } })
     this.#emit(event)
@@ -5862,7 +6079,6 @@ class GatewayWebSocket extends EventTarget {
 }
 
 function installWebSocket() { globalThis.WebSocket = GatewayWebSocket }
-
 exports.__esModule = true;
 exports.installWebSocket = installWebSocket;
 })();
@@ -5870,7 +6086,6 @@ exports.installWebSocket = installWebSocket;
 __define("wire.mjs", function(module, exports, __require){
 const __m0 = __require("node:events");
 return (async function(){
-
 
 const MAX_LINE = 128 * 1024 * 1024
 const MAX_CHUNK = 64 * 1024
@@ -5945,50 +6160,54 @@ async function listen(handler) {
   globalThis.__a2a_handler = handler
   if (globalThis.__a2a_ready) globalThis.__a2a_ready()
   for (;;) {
-    const line = await globalThis.__a2a_take()
-    await __a2a_process_line(line, handler)
+    const text = await globalThis.__a2a_take()
+    await __a2a_process_line(text, handler)
   }
 }
 
-async function __a2a_process_line(line, handler) {
-  {
-    const bytes = Buffer.from(line, "utf8")
-    let start = 0
-    for (;;) {
-      const end = bytes.indexOf(10, start)
-      if (end < 0) break
-      if (end - start + 1 > MAX_LINE) throw new Error("Plugin input exceeded its limit")
-      const line = bytes.subarray(start, end)
-      start = end + 1
-      if (!line.length) continue
-      const frame = JSON.parse(line.toString("utf8"))
-      if (!frame.method) {
-        const callback = pending.get(frame.id)
-        if (!callback) continue
-        pending.delete(frame.id); clearTimeout(callback.timer)
-        if (frame.error) callback.reject(Object.assign(new Error(frame.error.message), { code: frame.error.code }))
-        else callback.resolve(frame.result)
-        continue
-      }
-      if (frame.method === "credit") {
-        const call = calls.get(frame.params?.id)
-        if (call && Number.isSafeInteger(frame.params.n) && frame.params.n > 0) {
-          call.credit = Math.min(WINDOW, call.credit + frame.params.n)
-          for (const resume of call.waiters.splice(0)) resume()
-        }
-        continue
-      }
-      if (frame.method === "abort") {
-        cancel(frame.params?.id)
-        await send({ id: frame.id, result: null })
-        continue
-      }
-      void handler(frame).catch(() => {})
+async function __a2a_process_line(text, handler) {
+  const raw = Buffer.from(typeof text === "string" ? text : String(text), "utf8")
+  if (!raw.length) return
+  const bytes = raw[raw.length - 1] === 10 ? raw : Buffer.concat([raw, Buffer.from("\n")])
+  let start = 0
+  for (;;) {
+    const end = bytes.indexOf(10, start)
+    if (end < 0) break
+    if (end - start + 1 > MAX_LINE) throw new Error("Plugin input exceeded its limit")
+    const line = bytes.subarray(start, end)
+    start = end + 1
+    if (!line.length) continue
+    const frame = JSON.parse(line.toString("utf8"))
+    if (!frame.method) {
+      const callback = pending.get(frame.id)
+      if (!callback) continue
+      pending.delete(frame.id); clearTimeout(callback.timer)
+      if (frame.error) callback.reject(Object.assign(new Error(frame.error.message), { code: frame.error.code }))
+      else callback.resolve(frame.result)
+      continue
     }
+    if (frame.method === "credit") {
+      const call = calls.get(frame.params?.id)
+      if (call && Number.isSafeInteger(frame.params?.n) && frame.params.n > 0) {
+        call.credit = Math.min(WINDOW, call.credit + frame.params.n)
+        for (const resume of call.waiters.splice(0)) resume()
+      }
+      continue
+    }
+    if (frame.method === "abort") {
+      cancel(frame.params?.id)
+      await send({ id: frame.id, result: null })
+      continue
+    }
+    try {
+      const result = handler(frame)
+      if (result && typeof result.catch === "function") void result.catch(() => {})
+    } catch {}
   }
 }
 
 exports.__esModule = true;
+exports.MAX_CHUNK = MAX_CHUNK;
 exports.send = send;
 exports.rpc = rpc;
 exports.makeCall = makeCall;
@@ -5997,7 +6216,6 @@ exports.chunk = chunk;
 exports.cancel = cancel;
 exports.cancelAll = cancelAll;
 exports.listen = listen;
-exports.MAX_CHUNK = MAX_CHUNK;
 })();
 });
 })();

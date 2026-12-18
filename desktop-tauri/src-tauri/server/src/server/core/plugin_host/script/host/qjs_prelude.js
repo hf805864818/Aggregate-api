@@ -101,6 +101,8 @@
   var g = globalThis;
   function noop() {}
   var hasOwn = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+  if (!Array.prototype.at) Array.prototype.at = function (n) { n = Math.trunc(n) || 0; if (n < 0) n += this.length; return n < 0 || n >= this.length ? undefined : this[n]; };
+  if (!Object.hasOwn) Object.hasOwn = function (o, k) { return Object.prototype.hasOwnProperty.call(Object(o), k); };
 
   // ────────────────────────────────────────────────────────────────
   // 1. console / process / 定时器
@@ -356,8 +358,73 @@
   }
   g.ReadableStream = ReadableStreamE;
 
+  // FormData: multipart/form-data encoder used by host images.mjs edit uploads.
+  // fetch.mjs sets `content-type: multipart/form-data; boundary=<_boundary>` when
+  // a FormData body is passed without an explicit content-type header.
+  class FormDataE {
+    constructor() {
+      this._entries = [];
+      this._boundary = "----a2aformdata" + Math.random().toString(16).slice(2) + Date.now().toString(16);
+    }
+    append(name, value, filename) {
+      this._entries.push([String(name), value, filename === undefined ? undefined : String(filename)]);
+    }
+    set(name, value, filename) {
+      var n = String(name);
+      var next = [];
+      var replaced = false;
+      for (var i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === n) { if (!replaced) { next.push([n, value, filename === undefined ? undefined : String(filename)]); replaced = true; } }
+        else next.push(this._entries[i]);
+      }
+      if (!replaced) next.push([n, value, filename === undefined ? undefined : String(filename)]);
+      this._entries = next;
+    }
+    delete(name) { var n = String(name); this._entries = this._entries.filter(function (e) { return e[0] !== n; }); }
+    has(name) { var n = String(name); return this._entries.some(function (e) { return e[0] === n; }); }
+    get(name) { var n = String(name); for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === n) return this._entries[i][1]; return null; }
+    getAll(name) { var n = String(name); return this._entries.filter(function (e) { return e[0] === n; }).map(function (e) { return e[1]; }); }
+    forEach(fn, self) { for (var i = 0; i < this._entries.length; i++) fn.call(self, this._entries[i][1], this._entries[i][0], this); }
+    entries() { return this._entries.map(function (e) { return [e[0], e[1]]; })[Symbol.iterator](); }
+    keys() { return this._entries.map(function (e) { return e[0]; })[Symbol.iterator](); }
+    values() { return this._entries.map(function (e) { return e[1]; })[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+    _encode() {
+      var chunks = [];
+      var B = g.Buffer;
+      var q = function (s) { return String(s).replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A"); };
+      for (var i = 0; i < this._entries.length; i++) {
+        var entry = this._entries[i];
+        var name = q(entry[0]);
+        var value = entry[1];
+        var filename = entry[2];
+        var isBlob = value && typeof value === "object" && typeof value.arrayBuffer === "function";
+        chunks.push(g.__a2a_utf8encode("--" + this._boundary + "\r\n"));
+        if (isBlob) {
+          if (filename === undefined) filename = "blob";
+          chunks.push(g.__a2a_utf8encode("Content-Disposition: form-data; name=\"" + name + "\"; filename=\"" + q(filename) + "\"\r\n"));
+          chunks.push(g.__a2a_utf8encode("Content-Type: " + (value.type || "application/octet-stream") + "\r\n\r\n"));
+          var bytes;
+          if (typeof value._joined === "function") bytes = value._joined();
+          else if (value._parts) bytes = B.concat(value._parts);
+          else throw new Error("FormData blob is not synchronously readable");
+          chunks.push(bytes);
+          chunks.push(g.__a2a_utf8encode("\r\n"));
+        } else {
+          chunks.push(g.__a2a_utf8encode("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n"));
+          chunks.push(g.__a2a_utf8encode(String(value)));
+          chunks.push(g.__a2a_utf8encode("\r\n"));
+        }
+      }
+      chunks.push(g.__a2a_utf8encode("--" + this._boundary + "--\r\n"));
+      return B.concat(chunks);
+    }
+  }
+  g.FormData = g.FormData || FormDataE;
+  if (g.FormData !== FormDataE) g.FormData = FormDataE;
   function bodyTextOf(body) {
     if (body === undefined || body === null) return "";
+    if (g.FormData && body instanceof g.FormData) return g.__a2a_utf8decode(body._encode());
     if (typeof body === "string") return body;
     if (body instanceof ArrayBuffer) return g.__a2a_utf8decode(new Uint8Array(body));
     if (ArrayBuffer.isView(body)) return g.__a2a_utf8decode(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
@@ -365,6 +432,7 @@
   }
   function bodyBytesOf(body) {
     if (body === undefined || body === null) return new Uint8Array(0);
+    if (g.FormData && body instanceof g.FormData) return body._encode();
     if (typeof body === "string") return g.__a2a_utf8encode(body);
     if (body instanceof ArrayBuffer) return new Uint8Array(body);
     if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength));
@@ -659,6 +727,12 @@
     "node:util": { inspect: function (x) { try { return JSON.stringify(x); } catch (e) { return String(x); } }, format: function () { return Array.prototype.slice.call(arguments).map(String).join(" "); }, promisify: function (fn) { return fn; } },
     "node:assert": { ok: function (v, m) { if (!v) throw new Error(m || "assertion failed"); }, equal: function (a, b) { if (a != b) throw new Error("assert.equal"); }, strictEqual: function (a, b) { if (a !== b) throw new Error("assert.strictEqual"); } },
   };
+  for (var nmk in NODE_MODULES) {
+    if (hasOwn(NODE_MODULES, nmk)) {
+      var nmod = NODE_MODULES[nmk];
+      if (nmod && typeof nmod === "object" && nmod.default === undefined) nmod.default = nmod;
+    }
+  }
   g.__a2a_require = function (spec) {
     if (hasOwn(NODE_MODULES, spec)) return NODE_MODULES[spec];
     throw Object.assign(new Error("Cannot find module '" + spec + "'"), { code: "MODULE_NOT_FOUND" });
