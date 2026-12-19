@@ -119,7 +119,11 @@ public class LocalGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         let home = LocalGatewayPlugin.resolveHome(call.getString("home"))
-        let ui = (call.getString("ui") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // A2A-MOBILE-WEBUI-FIX：ui 为空时用 App bundle 里的 `public/`（Capacitor webDir 的
+        // 落盘位置，含 index.html + mobile.js）。这样 iOS 手机浏览器打开
+        // http://127.0.0.1:3065/ 也能看到移动端界面；是否托管由 lanPanel 开关决定。
+        let requestedUi = (call.getString("ui") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ui = requestedUi.isEmpty ? LocalGatewayPlugin.defaultUiDir() : requestedUi
 
         // 阻塞调用，必须离开主线程。闭包同时强引用 call 与 self：CAPPluginCall 因此
         // 活到 resolve 那一刻，插件实例由 bridge 持有，也不存在提前释放 —— 于是
@@ -246,6 +250,14 @@ public class LocalGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Documents 在 iOS 上会被「文件」App 暴露、并默认进 iCloud 备份，
     /// 一个几百 MB 的网关库放进去会让用户备份体积莫名膨胀。
     /// 它对应 Android 的 `context.filesDir`（同样是私有、不进媒体库）。
+    /// A2A-MOBILE-WEBUI-FIX：App bundle 里的 web 静态目录（`public/`，Capacitor webDir）。
+    /// 不存在时返回空串（服务端退回只跑 API）。
+    private static func defaultUiDir() -> String {
+        let dir = Bundle.main.resourceURL?.appendingPathComponent("public", isDirectory: true)
+        guard let dir else { return "" }
+        return dir.path
+    }
+
     private static func resolveHome(_ requested: String?) -> String {
         let trimmed = (requested ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {

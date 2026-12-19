@@ -70,6 +70,20 @@ export function storeApiKey(value: string): void {
   storeServerKey(activeServerId(), value)
 }
 
+/**
+ * A2A-MODEL-TEST-KEY-FIX：`/api/models/test`（测试 / 指纹）服务端只认网关 Key，不认
+ * 面板会话。`buildHeaders` 在没有任何网关 Key 时会回落到 `Authorization: Bearer
+ * <面板 access>` —— 对普通管理接口没问题，但模型测试接口会把这个面板 token 当 Key
+ * 校验，返回 `invalid_api_key`，界面误报「所选 API Key 已失效」。
+ *
+ * 所以测试/指纹这类「模型端点」请求在没有显式 apiKey、也没有已存网关 Key 时，
+ * 仍然照常发（由调用方决定怎么提示），但**不把面板 token 放进 Authorization/x-panel-token**，
+ * 避免服务端把面板会话误当 Key。
+ */
+function isModelTestPath(path: string): boolean {
+  return path === '/api/models/test' || path.startsWith('/api/models/test?')
+}
+
 export function readPanelAuth(): PanelAuth | null {
   return readServerAuth(activeServerId())
 }
@@ -256,6 +270,10 @@ async function requestApi<T>(
   if (init.apiKey !== undefined) {
     headers['x-api-key'] = init.apiKey
     headers.Authorization = `Bearer ${init.apiKey}`
+  } else if (isModelTestPath(path) && !headers['x-api-key']) {
+    // 没有网关 Key 时不把面板会话当模型 Key 送出去（服务端会判 invalid_api_key）。
+    delete headers.Authorization
+    delete headers['x-panel-token']
   }
   const requestInit: RequestInit = { method, headers, signal: init.signal }
   if (init.body !== undefined || method !== 'GET') {
@@ -308,7 +326,12 @@ async function requestApi<T>(
         onAuthLost?.('login')
       }
     } else if (type === 'invalid_api_key' && init.apiKey === undefined) {
-      onAuthLost?.('key')
+      // A2A-MODEL-TEST-KEY-FIX：模型测试/指纹走的是「没传 Key」时的兜底路径，绝不是
+      // 用户的登录 Key 失效 —— 不触发整页 authLost('key') 门禁，只把错误抛给调用方。
+      if (!isModelTestPath(path)) onAuthLost?.('key')
+    } else if (type === 'model_test_key_required') {
+      // 新服务端把「面板会话被当 Key」单独归类：原样把可读文案抛给弹窗，不做门禁。
+      // （不带 onAuthLost，避免把一次测试失败升级成整页登录/Key 丢失）
     }
   }
 

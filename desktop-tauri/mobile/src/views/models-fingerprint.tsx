@@ -10,6 +10,10 @@ import {
   type ModelTestResponse,
 } from '../core/api'
 import { copyText, providerDisplayName } from '../core/format'
+import { pickDefaultTestKeyId, readRememberedTestKeyId, rememberTestKeyId } from '../core/model-test-key'
+import { fetchModelAccessKeys, type ModelAccessKeyChoice } from '../core/models-api'
+import { modelAccessKeyCanTest } from '../core/models-test-logic'
+import { serverIdentity } from '../core/servers'
 import { t } from '../core/i18n'
 import { store } from '../core/store'
 import {
@@ -463,6 +467,7 @@ export function FingerprintBadge({
   onClick?: () => void
 }) {
   useSyncExternalStore(subscribeFingerprintStore, fingerprintStoreRevision)
+
   const badge = getLastFingerprint(provider, modelId)
   if (!badge) return null
   const meta = fingerprintVerdictMeta(badge.verdict)
@@ -512,10 +517,42 @@ export function ModelFingerprintSheet({
   const [now, setNow] = useState(() => Date.now())
   const [expanded, setExpanded] = useState(false)
   const [picker, setPicker] = useState<'model' | 'ref' | 'rounds' | null>(null)
+  // A2A-MODEL-TEST-KEY-FIX：指纹探针走 `POST /api/models/test`，服务端只认网关 API Key
+  // （面板会话不算）。这里与「在线测试」同一套：读 /api/model-access/keys，默认选
+  // 上次记住的 / 第一把可用管理员 Key，不选就提示，绝不把面板 token 当 Key。
+  const [accessKeys, setAccessKeys] = useState<ModelAccessKeyChoice[]>([])
+  const [testKeyId, setTestKeyId] = useState('')
+  const [keyPickerOpen, setKeyPickerOpen] = useState(false)
   const runTokenRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
 
   useSyncExternalStore(subscribeFingerprintStore, fingerprintStoreRevision)
+
+  // A2A-MODEL-TEST-KEY-FIX：指纹探针走 /api/models/test，服务端只认网关 API Key
+  // （面板会话不算）。读 /api/model-access/keys，默认选上次记住的 / 第一把可用管理员 Key。
+  const keyScope = serverIdentity()
+  const testableKeys = useMemo(
+    () => accessKeys.filter(modelAccessKeyCanTest).filter(key => Boolean(key.key)),
+    [accessKeys],
+  )
+  const testKey = testableKeys.find(key => (key.id || key.name || '') === testKeyId)
+
+  useEffect(() => {
+    let alive = true
+    void fetchModelAccessKeys()
+      .then(res => {
+        if (alive) setAccessKeys(Array.isArray(res?.keys) ? res.keys : [])
+      })
+      .catch(() => { /* 读不到 Key 列表时按无 Key 处理：测试前会提示 */ })
+    return () => { alive = false }
+  }, [])
+
+  useEffect(() => {
+    if (testKeyId) return
+    if (testableKeys.length === 0) return
+    const chosen = pickDefaultTestKeyId(testableKeys, readRememberedTestKeyId(keyScope))
+    if (chosen) setTestKeyId(chosen)
+  }, [testableKeys, testKeyId, keyScope])
 
   useEffect(() => {
     let alive = true
@@ -674,6 +711,15 @@ export function ModelFingerprintSheet({
       return
     }
     if (running) return
+    if (!testKey?.key) {
+      store.toast(
+        testableKeys.length === 0
+          ? t('没有可用的管理员 API Key：请先在「网关 Key」页创建一把 role=admin 的 Key 后再检测')
+          : t('请先选择一把管理员 API Key 再检测（右上角「API Key」）'),
+        'danger',
+      )
+      return
+    }
     if (bankStatus && !bankStatus.ready) {
       store.toast(t('指纹库尚未就绪，请先下载或检查更新。'), 'danger')
       return
@@ -741,6 +787,7 @@ export function ModelFingerprintSheet({
           response = await testModelOnline(
             request as unknown as Parameters<typeof testModelOnline>[0],
             controller.signal,
+            testKey?.key ? { apiKey: testKey.key } : undefined,
           )
         } catch (error) {
           if (controller.signal.aborted) return
@@ -852,6 +899,7 @@ export function ModelFingerprintSheet({
         const response = await testModelOnline(
           request as unknown as Parameters<typeof testModelOnline>[0],
           controller.signal,
+          testKey?.key ? { apiKey: testKey.key } : undefined,
         )
         parsed = parseProbeResult(roundNo, challenge, response, { startedAt: started, finishedAt: Date.now() })
       } catch (error) {
@@ -1004,6 +1052,23 @@ export function ModelFingerprintSheet({
             value={protocol}
             onChange={setProtocol}
           />
+        </div>
+
+        {/* A2A-MODEL-TEST-KEY-FIX：指纹探针走 /api/models/test，必须用网关 API Key（面板会话不算） */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>{t('API Key')}</span>
+          <PickerTrigger
+            valueLabel={testKey ? (testKey.name || testKey.id || '') : t('请选择管理员 API Key')}
+            placeholder={t('请选择管理员 API Key')}
+            disabled={running}
+            onClick={() => setKeyPickerOpen(true)}
+            ariaLabel={t('选择指纹检测使用的 API Key')}
+          />
+          <span style={{ fontSize: 11.5, lineHeight: 1.55, color: 'var(--fc-text-tertiary)' }}>
+            {testableKeys.length > 0
+              ? t('检测请求按所选 Key 计费并记入日志（带「测试」标记，不计入报表）。')
+              : t('没有可用的管理员 API Key：请先在「网关 Key」页创建一把 role=admin 的 Key。')}
+          </span>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -1160,6 +1225,27 @@ export function ModelFingerprintSheet({
         emptyTitle={t('没有找到匹配的模型')}
         onSelect={value => setRefModel(value)}
         onClose={() => setPicker(null)}
+      />
+      <PickerSheet<string>
+        open={keyPickerOpen}
+        title={t('选择指纹检测使用的 API Key')}
+        options={[
+          ...testableKeys.map(key => {
+            const id = key.id || key.name || ''
+            return {
+              value: id,
+              label: key.name || id,
+              subtitle: `${key.masked || ''}${key.source === 'env' ? ` · ${t('环境变量 Key')}` : key.role === 'admin' ? ` · ${t('管理员')}` : ''}`,
+            }
+          }),
+        ]}
+        value={testKeyId}
+        onSelect={value => {
+          setTestKeyId(value)
+          rememberTestKeyId(keyScope, value)
+          setKeyPickerOpen(false)
+        }}
+        onClose={() => setKeyPickerOpen(false)}
       />
       <PickerSheet<string>
         open={picker === 'rounds'}

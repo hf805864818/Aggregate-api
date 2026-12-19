@@ -285,6 +285,18 @@ export function ModelTestSheet({ model, onClose }: { model: ManageModel; onClose
 
   const handleRun = async () => {
     if (!modelId || !provider || busy || imageUnavailable) return
+    // A2A-MODEL-TEST-KEY-FIX：模型测试必须用一把可用的网关 API Key（服务端不认面板
+    // 会话）。没选中时不要空发请求 —— 否则服务端会把面板 token 当 Key 判成
+    // invalid_api_key，界面误报「所选 API Key 已失效」。
+    if (!selectedKey?.key) {
+      store.toast(
+        testableKeys.length === 0
+          ? t('没有可用的管理员 API Key：请先在「网关 Key」页创建一把 role=admin 的 Key 后再测试')
+          : t('请先在上方「管理员 API Key」里选择一把可用 Key 再测试'),
+        'danger',
+      )
+      return
+    }
     if (isImageEdit && !refImages.length) {
       store.toast(t('图片编辑需要至少选择 1 张参考图'), 'danger')
       return

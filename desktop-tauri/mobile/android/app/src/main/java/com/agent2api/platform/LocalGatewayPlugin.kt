@@ -48,7 +48,12 @@ class LocalGatewayPlugin : Plugin() {
     fun start(call: PluginCall) {
         val home = call.getString("home")?.takeIf { it.isNotBlank() }
             ?: context.filesDir.absolutePath
-        val ui = call.getString("ui").orEmpty()
+        // A2A-MOBILE-WEBUI-FIX：ui 为空时自动用 App 自带的 web 目录（Capacitor 的
+        // `android-www` 会由 cap sync 放进 APK 的 assets/public，启动时解压到 filesDir/ui）。
+        // 手机浏览器打开 http://127.0.0.1:3065/ 即可看到手机端界面；是否真的托管由
+        // 「设置 → 网关 → 同时开放网页管理面板」（lanPanel）决定。
+        val ui = call.getString("ui")?.takeIf { it.isNotBlank() }
+            ?: GatewayForegroundService.defaultUiDir(context)
         val port = call.getInt("port") ?: GatewayForegroundService.DEFAULT_PORT
         if (port < MIN_PORT || port > MAX_PORT) {
             call.reject("port 越界：$port（允许 $MIN_PORT–$MAX_PORT）")

@@ -41,7 +41,30 @@ pub fn authenticate(headers: &HeaderMap, client: &str) -> Result<ModelAccess, Ga
             .and_then(|value| value.to_str().ok())
             .map(crate::server::http::strip_bearer_prefix)
     };
+    // A2A-MODEL-TEST-KEY-FIX：模型端点（/api/models/test、指纹探针等）只认网关 API Key，
+    // 不认管理面板会话。客户端把面板 access 令牌放进 Authorization 时会落到这里 ——
+    // 以前被 generic 地判成「所选 API Key 已失效」，让刚对接好的用户以为自己的 Key 坏了。
+    // 这里先用面板会话校验把它认出来，给一条能直接照做的错误码/文案。
+    if headers.get("x-api-key").is_none() {
+        if let Some(auth) = presentable_bearer(headers) {
+            if crate::server::access::session_valid(&auth) {
+                return Err(GatewayError::with_status(
+                    401,
+                    "模型测试/指纹检测需要一把网关 API Key（管理面板会话不能代替）：请在弹窗右上角选择「管理员 API Key」后再试",
+                )
+                .with_code("model_test_key_required"));
+            }
+        }
+    }
     verify_presented_key(presented, client)
+}
+
+/// 构造一个只带 `Authorization: Bearer <token>` 的 HeaderMap，喂给 `access::session_valid` 判面板会话。
+fn presentable_bearer(headers: &HeaderMap) -> Option<HeaderMap> {
+    let value = headers.get(axum::http::header::AUTHORIZATION)?;
+    let mut map = HeaderMap::new();
+    map.insert(axum::http::header::AUTHORIZATION, value.clone());
+    Some(map)
 }
 
 /// `/v1beta/*` 专用只读鉴权：按 `x-goog-api-key` → `x-api-key` → `Bearer` → `?key=` 顺序提取，

@@ -186,7 +186,8 @@ class GatewayForegroundService : Service() {
     private fun readParams(intent: Intent): GatewayParams {
         val home = intent.getStringExtra(EXTRA_HOME)?.takeIf { it.isNotBlank() }
             ?: filesDir.absolutePath
-        val ui = intent.getStringExtra(EXTRA_UI).orEmpty()
+        val ui = intent.getStringExtra(EXTRA_UI)?.takeIf { it.isNotBlank() }
+            ?: defaultUiDir(this)
         val rawPort = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
         val port = if (rawPort in MIN_PORT..MAX_PORT) rawPort else DEFAULT_PORT
         return GatewayParams(home, ui, port)
@@ -206,7 +207,8 @@ class GatewayForegroundService : Service() {
         val home = saved.getString(KEY_HOME, null)?.takeIf { it.isNotBlank() } ?: return null
         val port = saved.getInt(KEY_PORT, -1)
         if (port !in MIN_PORT..MAX_PORT) return null
-        val ui = saved.getString(KEY_UI, "").orEmpty()
+        val ui = saved.getString(KEY_UI, "")?.takeIf { it.isNotBlank() }
+            ?: defaultUiDir(this)
         return GatewayParams(home, ui, port)
     }
 
@@ -354,6 +356,39 @@ class GatewayForegroundService : Service() {
 
         const val EXTRA_HOME: String = "com.agent2api.platform.extra.HOME"
         const val EXTRA_UI: String = "com.agent2api.platform.extra.UI"
+
+        /**
+         * A2A-MOBILE-WEBUI-FIX：App 自带的 web 静态目录（Capacitor webDir 的落盘位置）。
+         * 启动网关时若调用方没给 ui，就把这个目录传给 native（`assets/public` 解压到
+         * `filesDir/ui`，已存在则复用）。手机浏览器打开 `http://127.0.0.1:3065/` 就能看到
+         * 移动端界面；「同时开放网页管理面板」（lanPanel）开关控制是否托管。
+         */
+        fun defaultUiDir(context: Context): String {
+            val dir = java.io.File(context.filesDir, "ui")
+            try {
+                if (!java.io.File(dir, "index.html").isFile) {
+                    dir.mkdirs()
+                    copyAssets(context, "public", dir)
+                }
+            } catch (_: Throwable) {
+                // 解压失败不阻断网关启动：ui 目录不存在时服务端自然退回「只跑 API」
+            }
+            return if (dir.isDirectory) dir.absolutePath else ""
+        }
+
+        private fun copyAssets(context: Context, assetPath: String, target: java.io.File) {
+            val assets = context.assets
+            val children = assets.list(assetPath) ?: return
+            if (children.isEmpty()) {
+                // 文件
+                val out = java.io.File(target, assetPath.substringAfterLast('/'))
+                out.parentFile?.mkdirs()
+                assets.open(assetPath).use { input -> out.outputStream().use { output -> input.copyTo(output) } }
+                return
+            }
+            target.mkdirs()
+            for (child in children) copyAssets(context, "$assetPath/$child", target)
+        }
         const val EXTRA_PORT: String = "com.agent2api.platform.extra.PORT"
 
         /** 参数持久化：START_STICKY 重启时靠这组键回读 home/ui/port。 */
