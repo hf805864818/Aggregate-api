@@ -635,5 +635,8 @@
   "默认超时时间必须在 1–300 秒之间": "기본 제한 시간은 1~300초 사이여야 합니다",
   "默认超时（秒）": "기본 제한 시간 (초)",
   "默认配额": "기본 할당량",
-  "value1=选项 1, value2=选项 2": "value1=옵션 1, value2=옵션 2"
+  "value1=选项 1, value2=选项 2": "value1=옵션 1, value2=옵션 2",
+  "{count} 个任务#one": "{count} task",
+  "接下来 {count} 次运行#one": "Next {count} run",
+  "每 {n} 分钟#one": "Every {n} minute"
 }

@@ -1688,5 +1688,19 @@
   "（未指定）": "(지정 안 됨)",
   "（请下载与该平台对应的插件包）": "(이 플랫폼용 팩을 내려받으세요)",
   "（进行中）": "(진행 중)",
-  "（默认问候）": "(기본 인사말)"
+  "（默认问候）": "(기본 인사말)",
+  "{count} 个 Star#one": "{count} star",
+  "{count} 个插件#one": "{count} plugin",
+  "{count} 个插件文件缺失#one": "File is missing for {count} plugin",
+  "{count} 个条目#one": "{count} entry",
+  "{count} 家提供商#one": "{count} provider",
+  "{count} 项权限#one": "{count} permission",
+  "{n} 个账号启用#one": "{n} account enabled",
+  "{n} 项任务#one": "{n} task",
+  "共 {count} 个#one": "{count} item total",
+  "共 {count} 项#one": "{count} item in total",
+  "共 {n} 条记录#one": "{n} record",
+  "可更新 {count}#one": "{count} update",
+  "已装 {count}#one": "{count} plugin installed",
+  "有 {count} 个插件可更新#one": "{count} plugin has updates"
 }

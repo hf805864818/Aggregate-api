@@ -1766,5 +1766,10 @@
   "已更新账号出站代理": "アカウントの送信プロキシを更新しました",
   "其他订阅": "他のサブスクリプション",
   "{label}：{value} {unit}": "{label}：{value} {unit}",
-  "阈值必须是非负数字": "しきい値は 0 以上の数値で指定してください"
+  "阈值必须是非负数字": "しきい値は 0 以上の数値で指定してください",
+  "{n} 分钟前更新#one": "Updated {n} minute ago",
+  "{n} 个请求正在使用该账号（含还在下发内容的流式请求）#one": "{n} request is using this account (including streaming requests still sending content)",
+  "{n} 天后#one": "in {n} day",
+  "{n} 天前更新#one": "Updated {n} day ago",
+  "{n} 小时前更新#one": "Updated {n} hour ago"
 }

@@ -1766,5 +1766,10 @@
   "已更新账号出站代理": "계정 아웃바운드 프록시를 업데이트했습니다",
   "其他订阅": "기타 구독",
   "{label}：{value} {unit}": "{label}: {value} {unit}",
-  "阈值必须是非负数字": "임계값은 음수가 아닌 숫자여야 합니다"
+  "阈值必须是非负数字": "임계값은 음수가 아닌 숫자여야 합니다",
+  "{n} 分钟前更新#one": "Updated {n} minute ago",
+  "{n} 个请求正在使用该账号（含还在下发内容的流式请求）#one": "{n} request is using this account (including streaming requests still sending content)",
+  "{n} 天后#one": "in {n} day",
+  "{n} 天前更新#one": "Updated {n} day ago",
+  "{n} 小时前更新#one": "Updated {n} hour ago"
 }

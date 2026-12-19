@@ -297,5 +297,8 @@
   "缓存表现与活跃度": "캐시 성능 및 활성도",
   "完整报表 →": "전체 리포트 →",
   "{tokens} Token · {requests} 次 · {cost}": "{tokens} Token · {requests}회 · {cost}",
-  "{date} · {tokens} Token · {requests} 次请求": "{date} · {tokens} Token · {requests}건 요청"
+  "{date} · {tokens} Token · {requests} 次请求": "{date} · {tokens} Token · {requests}건 요청",
+  "{n} 项#one": "{n} item",
+  "{n} 次请求#one": "{n} request",
+  "区间共 {n} 天#one": "{n} day in range"
 }

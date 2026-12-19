@@ -297,5 +297,8 @@
   "缓存表现与活跃度": "キャッシュパフォーマンスとアクティビティ",
   "完整报表 →": "完全なレポート →",
   "{tokens} Token · {requests} 次 · {cost}": "{tokens} Token · {requests} 回 · {cost}",
-  "{date} · {tokens} Token · {requests} 次请求": "{date} · {tokens} Token · {requests} 件のリクエスト"
+  "{date} · {tokens} Token · {requests} 次请求": "{date} · {tokens} Token · {requests} 件のリクエスト",
+  "{n} 项#one": "{n} item",
+  "{n} 次请求#one": "{n} request",
+  "区间共 {n} 天#one": "{n} day in range"
 }
