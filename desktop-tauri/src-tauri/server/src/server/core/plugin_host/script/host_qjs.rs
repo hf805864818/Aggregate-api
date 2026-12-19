@@ -524,13 +524,13 @@ mod imp {
 
             let f_random = Function::new(js.clone(), move |len: i32| -> Vec<u8> {
                 let n = if len > 0 && len < 1_048_576 { len as usize } else { 0 };
-                random_bytes(n)
+                bridges::random_bytes(n)
             });
             match f_random { Ok(f) => { if let Err(e) = globals.set("__a2a_random", f) { out_err = Some(format!("注册 __a2a_random 失败：{e}")); } } Err(e) => { out_err = Some(format!("创建 __a2a_random 失败：{e}")); } }
 
             let f_uuid = Function::new(js.clone(), move || -> String {
                 let mut b = [0u8; 16];
-                let rnd = random_bytes(16);
+                let rnd = bridges::random_bytes(16);
                 b.copy_from_slice(&rnd[..16]);
                 b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
                 format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15])
