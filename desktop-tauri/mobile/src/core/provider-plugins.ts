@@ -7,6 +7,8 @@ import {
   type PluginStoreFailure,
 } from './plugin-store'
 import { isEmbeddedScriptEngine, normalizeBunRuntime, sameScriptOperation, type ScriptOperation, type ScriptRuntimeState } from './plugins-bun-model'
+import type { PluginStartupSnapshot } from '../../../ui-shared/plugin-startup'
+import { countHiddenMissingAccounts, normalizePluginStartup } from './plugins-diagnostics'
 
 /**
  * 提供商插件（Agent / 网页插件）—— 手机端数据层。
@@ -313,7 +315,7 @@ function fromCatalogEntry(
     category,
     homepage: text(raw.homepage),
     repository: text(raw.repository),
-    notes: text(raw.notes),
+    notes: text(raw.notes) || text(raw.releaseNotes) || text(raw.changelog),
     prerelease: flag(raw.prerelease),
     error: flag(raw.error),
     reason: text(raw.reason),
@@ -357,7 +359,7 @@ function fromInstalledPack(raw: unknown): ProviderPlugin | null {
     category: text(raw.providerCategory),
     homepage: text(raw.homepage),
     repository: '',
-    notes: '',
+    notes: text(raw.notes) || text(raw.releaseNotes) || text(raw.changelog),
     prerelease: false,
     error: false,
     reason: '',
@@ -452,6 +454,9 @@ export function fromScriptRecommendation(raw: unknown): ProviderPlugin | null {
   const installable = raw.installable !== false
   const unavailableReason = text(raw.unavailableReason)
   const repository = text(raw.repository)
+  const publisher =
+    text(raw.publisher) ||
+    (flag(raw.magpieOfficial) ? 'official' : flag(raw.magpieRecommended) ? 'recommended' : 'third-party')
   return {
     id: `magpie:${installSource}`,
     name: text(raw.label) || name || installSource,
@@ -472,20 +477,20 @@ export function fromScriptRecommendation(raw: unknown): ProviderPlugin | null {
     category: 'agent',
     homepage: '',
     repository: repository ? `https://github.com/${repository}` : text(raw.repositoryUrl),
-    notes: '',
+    notes: text(raw.notes) || text(raw.releaseNotes) || text(raw.changelog),
     prerelease: false,
     // `installable === false` 的目录条目画成「暂不可安装」：复用 `error` 通道，
     // `isInstallable` 对 magpie 条目以 `error` / `unavailableReason` 判不可装。
     error: installable === false,
     reason: unavailableReason,
     providers,
-    origins: [],
+    origins: stringList(raw.origins ?? raw.wasmOrigins),
     protocol: 0,
     permissions: [],
     installedAt: 0,
     supportState: '',
     unavailableReason,
-    publisher: text(raw.publisher) || 'third-party',
+    publisher,
     installSource,
     installVersion: text(raw.selector) || text(raw.version),
   }
@@ -502,6 +507,9 @@ function fromScriptPackage(raw: unknown): ProviderPlugin | null {
   const providers = normalizeProviderEntries(raw.providers, true)
   const metadataSummary = scriptSummary(raw.summary)
   const packName = text(raw.name) || id
+  const publisher =
+    text(raw.publisher) ||
+    (flag(raw.magpieOfficial) ? 'official' : flag(raw.magpieRecommended) ? 'recommended' : 'third-party')
   return {
     id,
     name: text(raw.displayName) || text(raw.label) || packName,
@@ -517,23 +525,23 @@ function fromScriptPackage(raw: unknown): ProviderPlugin | null {
     enabled: flag(raw.enabled),
     updateAvailable: false,
     latestVersion: '',
-    verified: text(raw.publisher) === 'official' || text(raw.publisher) === 'recommended',
+    verified: publisher === 'official' || publisher === 'recommended',
     icon: text(raw.icon),
     category: 'agent',
     homepage: '',
     repository: repositoryUrl,
-    notes: '',
+    notes: text(raw.notes) || text(raw.releaseNotes) || text(raw.changelog),
     prerelease: false,
     error: Boolean(text(raw.error)),
     reason: text(raw.error),
     providers,
-    origins: [],
+    origins: stringList(raw.origins ?? raw.wasmOrigins),
     protocol: 0,
     permissions: [],
     installedAt: count(raw.installedAt),
     supportState: '',
     unavailableReason: text(raw.error),
-    publisher: text(raw.publisher) || 'third-party',
+    publisher,
     installSource: source
       ? source.kind === 'local'
         ? `file:${source.path}`
@@ -628,6 +636,8 @@ function mergeScriptPlugins(
         icon: pack.item.icon || item.icon,
         providers: pack.item.providers.length ? pack.item.providers : item.providers,
         origins: pack.item.origins.length ? pack.item.origins : item.origins,
+        notes: item.notes || pack.item.notes,
+        publisher: item.publisher !== 'third-party' ? item.publisher : pack.item.publisher,
         protocol: pack.item.protocol || item.protocol,
         installedAt: pack.item.installedAt,
       })
@@ -955,6 +965,13 @@ export type ProviderCatalogSnapshot = {
    * 「内置脚本引擎」；旧服务端 / 未返回时为 null，界面按 Bun 原口径走。
    */
   scriptRuntime: ScriptRuntimeState | null
+  /**
+   * 插件启动快照（`scope=installed` 的 `startup` 字段，形状同 `GET /api/plugins/startup`）。
+   * 旧服务端没有该字段时为 null；界面据此展示「启动异常」分区。
+   */
+  startup: PluginStartupSnapshot | null
+  /** 因插件缺失而暂未显示的账号数（`hiddenAccounts.providers`，reason=未安装 / 旧插件）。 */
+  missingAccounts: number
 }
 
 export { isEmbeddedScriptRuntime, readCatalogMeta, readScriptCatalogStatus, readScriptRuntime } from './script-catalog-meta'
@@ -967,14 +984,43 @@ import { readCatalogMeta, readScriptCatalogStatus } from './script-catalog-meta'
  * （网关刚起来、后台排期还没跑到）。后者要靠 `lastCheckedAt` / `checking` 说清，
  * 否则用户只看到「目录是空的」，不知道是等一等还是点一下刷新。
  */
+function catalogSnapshotFromRaw(store: unknown, installed: unknown): ProviderCatalogSnapshot {
+  const scripts = isObject(installed) && isObject(installed.scripts) ? installed.scripts : null
+  const scriptRuntime = scripts && isObject(scripts.runtime) ? normalizeBunRuntime(scripts.runtime) : null
+  const startup = isObject(installed) ? normalizePluginStartup(installed.startup) : null
+  const missingAccounts = countHiddenMissingAccounts(installed)
+  return {
+    plugins: mergeProviderPlugins(store, installed),
+    ...readCatalogMeta(store),
+    scriptRuntime,
+    startup,
+    missingAccounts,
+  }
+}
+
 export async function fetchProviderCatalogSnapshot(signal?: AbortSignal): Promise<ProviderCatalogSnapshot> {
   const [store, installed] = await Promise.all([
     apiCall<unknown>(listPath('store'), { signal }),
     apiCall<unknown>(listPath('installed'), { signal }),
   ])
-  const scripts = isObject(installed) && isObject(installed.scripts) ? installed.scripts : null
-  const scriptRuntime = scripts && isObject(scripts.runtime) ? normalizeBunRuntime(scripts.runtime) : null
-  return { plugins: mergeProviderPlugins(store, installed), ...readCatalogMeta(store), scriptRuntime }
+  return catalogSnapshotFromRaw(store, installed)
+}
+
+/**
+ * 同一次请求同时取回目录快照与原始 store / installed 响应：
+ * 供 `ProviderPluginsSection` 复用同一份数据计算「缺失插件」摘要，避免重复请求
+ * 两份目录（旧实现并发打了 4 个列表接口，且缺失项请求未 await / 未 abort）。
+ */
+export async function fetchProviderCatalogSnapshotWithMissing(signal?: AbortSignal): Promise<{
+  snapshot: ProviderCatalogSnapshot
+  store: unknown
+  installed: unknown
+}> {
+  const [store, installed] = await Promise.all([
+    apiCall<unknown>(listPath('store'), { signal }),
+    apiCall<unknown>(listPath('installed'), { signal }),
+  ])
+  return { snapshot: catalogSnapshotFromRaw(store, installed), store, installed }
 }
 
 /** 读目录 + 已装清单，合并成一张列表。空列表是合法结果（没有任何插件）。 */
@@ -1082,6 +1128,27 @@ export function isScriptPlugin(item: ProviderPlugin): boolean {
 }
 
 /**
+ * 安装 / 更新 Magpie 脚本插件前是否需要二次确认（脚本信任确认）。
+ *
+ * 桌面 `ScriptTrustConfirmDialog` 的口径：只有 `official` / `recommended` 档位视为
+ * 官方 / 推荐来源；`third-party`（以及缺失 publisher 的旧数据）一律要求确认。
+ * `verified` 对脚本条目表示「可作为提供商登录」（`providerVerified`），不是来源签名，
+ * 所以不参与判定；wasm 包不走脚本引擎确认。
+ */
+export function needsScriptTrustConfirm(item: { source?: string; publisher?: string } | null | undefined): boolean {
+  if (!item || item.source !== 'magpie') return false
+  return item.publisher !== 'official' && item.publisher !== 'recommended'
+}
+
+/**
+ * 提供商插件写动作统一闸门：单条动作（`busy`）与「全部更新」（`bulkBusy`）
+ * 以及文件安装共用同一份磁盘状态，任一在跑时其它入口都必须被挡住。
+ */
+export function providerMutationBlocked(busy: unknown, bulkBusy: boolean): boolean {
+  return Boolean(busy) || bulkBusy
+}
+
+/**
  * 安装 / 更新（按原来源重装）一个脚本插件。
  *
  * 请求形状与桌面 `plugins-scripts.tsx::confirmInstall` 一致：`source` 是安装来源串
@@ -1094,15 +1161,36 @@ export async function installScriptPlugin(
   signal?: AbortSignal,
 ): Promise<ScriptOperation | null> {
   const source = item.installSource || item.name
+  // 带 `id` = 按原来源更新 / 重装已装包（桌面 `reinstallRequest` 语义）。
+  return installScriptPluginSource(
+    {
+      id: item.installed && !item.id.startsWith('magpie:') ? item.id : undefined,
+      name: source,
+      source,
+      version: item.installVersion,
+    },
+    signal,
+  )
+}
+
+/**
+ * 直接按来源串安装 Magpie 脚本插件（缺失插件补全 / 批量安装用，不依赖完整的
+ * `ProviderPlugin` 归一对象）。请求形状与桌面 `plugins-batch-runner.ts` 同口径：
+ * `{ name, source, version, trusted, checkinAllowed }`，带 `id` 表示按已装包重装。
+ */
+export async function installScriptPluginSource(
+  input: { id?: string; name?: string; source: string; version?: string },
+  signal?: AbortSignal,
+): Promise<ScriptOperation | null> {
+  const source = input.source || input.name || ''
   const body: Record<string, unknown> = {
-    name: source,
+    name: input.name || source,
     source,
-    version: item.installVersion,
+    version: input.version || '',
     trusted: true,
     checkinAllowed: true,
   }
-  // 带 `id` = 按原来源更新 / 重装已装包（桌面 `reinstallRequest` 语义）。
-  if (item.installed && !item.id.startsWith('magpie:')) body.id = item.id
+  if (input.id) body.id = input.id
   const payload = await apiCall<unknown>('/api/plugins/scripts/install', { method: 'POST', body, signal })
   return readScriptOperation(isObject(payload) ? payload.operation : null)
 }
@@ -1180,6 +1268,53 @@ export async function setScriptPluginEnabled(
     body: { id, action: 'enable', enabled },
     signal,
   })
+}
+
+/** 单提供商启停（脚本包：`POST /api/plugins/scripts/change` `action: 'provider'`）。 */
+export async function setScriptProviderEnabled(
+  id: string,
+  providerId: string,
+  enabled: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  await apiCall<unknown>('/api/plugins/scripts/change', {
+    method: 'POST',
+    body: { id, action: 'provider', provider: providerId, enabled },
+    signal,
+  })
+}
+
+/** 重新加载脚本插件（`POST /api/plugins/scripts/change` `action: 'reload'`）。 */
+export async function reloadScriptPlugin(
+  id: string,
+  signal?: AbortSignal,
+): Promise<ScriptOperation | null> {
+  const payload = await apiCall<unknown>('/api/plugins/scripts/change', {
+    method: 'POST',
+    body: { id, action: 'reload' },
+    signal,
+  })
+  return readScriptOperation(isObject(payload) ? payload.operation : null)
+}
+
+/**
+ * 重新加载 wasm 提供商插件包（`POST /api/plugins/reload` `{ id }`）。
+ *
+ * 响应带 `hostError`（宿主机加载失败原因，成功时为 null）：旧实现直接丢弃响应，
+ * 加载失败也弹「已重新加载」。这里把 `hostError` 规整回传，由调用方按失败提示。
+ */
+export type ProviderReloadResult = { hostError: string }
+
+export async function reloadProviderPlugin(
+  id: string,
+  signal?: AbortSignal,
+): Promise<ProviderReloadResult> {
+  const payload = await apiCall<unknown>('/api/plugins/reload', {
+    method: 'POST',
+    body: { id },
+    signal,
+  })
+  return { hostError: isObject(payload) ? text(payload.hostError) : '' }
 }
 
 /** 卸载脚本插件（`action: remove`；账号数据由服务端保留）。 */

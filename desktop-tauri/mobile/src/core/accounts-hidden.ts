@@ -141,6 +141,15 @@ export function hiddenLoadingCount(hidden: HiddenAccountsSummary): number {
   return hidden.providers.filter(item => hiddenInFilter(item, 'loading')).length
 }
 
+/**
+ * 未显示账号抽屉里「去安装 / 去启用 / 查看原因 / 查看进度」是否应该打开
+ * 手机端「补全缺失的插件」层：只有 `not_installed` / `legacy_unsupported` 走补全，
+ * 其余原因（已停用 / 加载失败 / 加载中）与旧行为一致走插件页。
+ */
+export function hiddenOpensMissing(item: HiddenAccountProvider): boolean {
+  return hiddenInFilter(item, 'missing')
+}
+
 /** 抽屉打开时是否需要短轮询插件启动态（有待就绪 / 未加载的组）。 */
 export function hiddenNeedsPolling(hidden: HiddenAccountsSummary): boolean {
   return hidden.providers.some(item => item.reason !== 'replaced_by_template'

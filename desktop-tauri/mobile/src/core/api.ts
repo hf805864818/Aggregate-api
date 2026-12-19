@@ -541,7 +541,12 @@ export type DynamicLoginMethod = {
   embeddedOnly?: boolean
   manualCallback?: boolean
   callbackInput?: 'url' | 'code'
-  browserMode?: 'none' | 'external' | 'embedded'
+  /**
+   * 浏览器打开方式（服务端 `session.rs` + `script/host/login.mjs`）：
+   * none / external / embedded / choice / plugin。
+   * `plugin` = 插件在网关机器上自行启动浏览器（手机内嵌引擎无法提供）。
+   */
+  browserMode?: 'none' | 'external' | 'embedded' | 'choice' | 'plugin'
   prompts?: DynamicLoginField[]
   fields?: DynamicLoginField[]
   inputs?: DynamicLoginField[]

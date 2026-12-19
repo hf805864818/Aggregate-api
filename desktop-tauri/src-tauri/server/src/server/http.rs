@@ -261,6 +261,7 @@ fn plugin_routes() -> Router<ServerState> {
         .route("/api/plugins/progress", get(api::plugins::progress))
         .route("/api/plugins/scripts/install", post(api::plugins::install_script))
         .route("/api/plugins/scripts/change", post(api::plugins::change_script))
+        .route("/api/plugins/provider-alias", post(api::plugins::bind_provider_alias))
         .route("/api/plugins/scripts/settings", post(api::plugins::script_settings))
         .route(
             "/api/plugins/scripts/runtime",
@@ -3178,6 +3179,7 @@ mod user_key_read_tests {
             "/api/plugins/uninstall",
             "/api/plugins/reload",
             "/api/plugins/provider",
+            "/api/plugins/provider-alias",
             "/api/plugins/scripts/install",
             "/api/plugins/settings",
         ] {

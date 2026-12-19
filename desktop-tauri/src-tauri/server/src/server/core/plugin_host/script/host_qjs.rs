@@ -124,8 +124,9 @@ mod imp {
 #[cfg(target_os = "ios")]
 pub mod bridges {
     use base64::Engine as _;
-    use sha2::{Digest, Sha256, Sha512};
+    use sha2::{Digest, Sha256, Sha384, Sha512};
     use sha1::Sha1;
+    use md5::Md5;
     use hmac::{Hmac, Mac};
     use std::path::{Path, PathBuf};
 
@@ -195,16 +196,30 @@ pub mod bridges {
     pub fn digest(alg: &str, input: &[u8]) -> Vec<u8> {
         match alg {
             "sha256" | "sha-256" => Sha256::digest(input).to_vec(),
+            "sha384" | "sha-384" => Sha384::digest(input).to_vec(),
             "sha512" | "sha-512" => Sha512::digest(input).to_vec(),
             "sha1" | "sha-1" => Sha1::digest(input).to_vec(),
+            "md5" => Md5::digest(input).to_vec(),
             _ => Sha256::digest(input).to_vec(),
         }
     }
     pub fn hmac(alg: &str, key: &[u8], input: &[u8]) -> Vec<u8> {
         match alg {
             "sha512" | "sha-512" => { let mut m = <Hmac<Sha512> as Mac>::new_from_slice(key).unwrap(); m.update(input); m.finalize().into_bytes().to_vec() }
+            "sha384" | "sha-384" => { let mut m = <Hmac<Sha384> as Mac>::new_from_slice(key).unwrap(); m.update(input); m.finalize().into_bytes().to_vec() }
+            "sha1" | "sha-1" => { let mut m = <Hmac<Sha1> as Mac>::new_from_slice(key).unwrap(); m.update(input); m.finalize().into_bytes().to_vec() }
             _ => { let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap(); m.update(input); m.finalize().into_bytes().to_vec() }
         }
+    }
+    /// 密码学随机字节：优先进程系统熵源（getrandom，iOS 上为 SecRandomCopyBytes）；失败才退回时间种子 PRNG。
+    fn random_bytes(n: usize) -> Vec<u8> {
+        let mut out = vec![0u8; n];
+        if n > 0 && getrandom::getrandom(&mut out).is_ok() {
+            return out;
+        }
+        let mut s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15) ^ (n as u64);
+        for b in out.iter_mut() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *b = (s & 0xff) as u8; }
+        out
     }
     /// 用户插件模块加载：读文件 + 路径解析。返回 JSON 文本 { ok, source, here, path }。
     /// spec 可以是 file:///…、绝对路径、相对路径（fromDir 起）、裸包名（fromDir/node_modules/<pkg>）。
@@ -509,18 +524,14 @@ mod imp {
 
             let f_random = Function::new(js.clone(), move |len: i32| -> Vec<u8> {
                 let n = if len > 0 && len < 1_048_576 { len as usize } else { 0 };
-                let mut out = vec![0u8; n];
-                // rquickjs 的 no-op getrandom：用简单 PRNG 兜底（非加密级，UUID 只需不重复）
-                let mut s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15) ^ (n as u64);
-                for b in out.iter_mut() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *b = (s & 0xff) as u8; }
-                out
+                random_bytes(n)
             });
             match f_random { Ok(f) => { if let Err(e) = globals.set("__a2a_random", f) { out_err = Some(format!("注册 __a2a_random 失败：{e}")); } } Err(e) => { out_err = Some(format!("创建 __a2a_random 失败：{e}")); } }
 
             let f_uuid = Function::new(js.clone(), move || -> String {
-                let mut s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15);
                 let mut b = [0u8; 16];
-                for x in b.iter_mut() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *x = (s & 0xff) as u8; }
+                let rnd = random_bytes(16);
+                b.copy_from_slice(&rnd[..16]);
                 b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
                 format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15])
             });

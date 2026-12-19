@@ -15,26 +15,34 @@ import {
 import {
   describeProviderActionError,
   describeProviderInstallFailureText,
-  fetchProviderCatalogSnapshot,
+  fetchProviderCatalogSnapshotWithMissing,
   installProviderPlugin,
   installScriptPlugin,
   isInstallable,
   isLatestReleaseInstall,
   isScriptPlugin,
+  needsScriptTrustConfirm,
+  providerMutationBlocked,
   refreshProviderCatalog,
+  reloadProviderPlugin,
+  reloadScriptPlugin,
   setProviderPluginEnabled,
   setProviderEnabled,
+  setScriptProviderEnabled,
   setScriptPluginEnabled,
   uninstallProviderPlugin,
   uninstallScriptPlugin,
   updateProviderPlugin,
   waitForProviderOperation,
   waitForScriptOperation,
+  type ProviderCatalogSnapshot,
   type ProviderAction,
   type ProviderOperationWait,
   type ProviderPlugin,
   type ScriptOperationWait,
 } from '../core/provider-plugins'
+import { startupFailures, type StartupFailure } from '../core/plugins-diagnostics'
+import { useConfirm } from '../ui/confirm-dialog'
 import { formatDateTime } from '../core/format'
 import {
   describeFileInstallResult,
@@ -55,6 +63,13 @@ import {
   ZCodeCaptchaPoolSection,
 } from './PluginPackAdminSections'
 import { PluginsSourcesSheet } from './PluginsSourcesSheet'
+import { PluginsMissingSheet } from './PluginsMissingSheet'
+import { mergeMissingPluginsPayload } from '../core/plugins-missing'
+import {
+  missingAccountsTotal,
+  missingPluginItems,
+  pluginBatchItems,
+} from '../core/plugins-missing-model'
 
 /**
  * 插件商店 → **提供商插件**栏（手机端）。
@@ -336,6 +351,11 @@ export function ProviderPluginsSection({
   /** 文件安装当前停在哪一步；`null` 表示没在装。 */
   const [fileStage, setFileStage] = useState<PluginFileStage | null>(null)
   const [fileError, setFileError] = useState<PluginFileFailure | null>(null)
+  /** 缺失插件补全：来自 installed+store 合并 payload（含 hiddenAccounts / identities）。 */
+  const [missingPayload, setMissingPayload] = useState<Record<string, any> | null>(null)
+  const [missingOpen, setMissingOpen] = useState(false)
+  /** 批量更新（全部更新）在不在跑。 */
+  const [bulkBusy, setBulkBusy] = useState(false)
   /** 目录「立即刷新」在不在跑（服务端出网那一发，与列表 loading 分开）。 */
   const [refreshing, setRefreshing] = useState(false)
   /**
@@ -355,6 +375,13 @@ export function ProviderPluginsSection({
   const [scriptRuntime, setScriptRuntime] = useState<ScriptRuntimeState | null>(null)
   /** iOS 内置脚本引擎模式：Magpie 条目照常可装，只是说明「跑在 App 内嵌引擎上」。 */
   const embeddedScriptEngine = isEmbeddedScriptEngine(scriptRuntime)
+  /** 插件启动快照（来自 `scope=installed` 的 `startup` 字段），用于「启动异常」分区。 */
+  const [startupSnapshot, setStartupSnapshot] = useState<ProviderCatalogSnapshot['startup']>(null)
+  /** 正在重试的启动失败插件 id。 */
+  const [startupBusy, setStartupBusy] = useState<string | null>(null)
+  /** 脚本信任二次确认弹层（第三方 Magpie 脚本安装 / 更新前）。 */
+  const { confirm, dialog: confirmDialog } = useConfirm()
+  const confirmingRef = useRef(false)
   /** 空列表的 8 秒自动重试跑过没有（只自动重试一次，别变成轮询）。 */
   const [emptyRetryDone, setEmptyRetryDone] = useState(false)
   /** 8 秒等待窗口内：界面显示「正在从官方目录拉取…」。 */
@@ -407,6 +434,18 @@ export function ProviderPluginsSection({
     () => searchProviderPlugins(items, sourceFilter, searchQuery),
     [items, sourceFilter, searchQuery],
   )
+  const missingSummary = useMemo(() => {
+    if (!missingPayload) return { count: 0, accounts: 0 }
+    const missing = missingPluginItems(missingPayload, pluginBatchItems(missingPayload, t), t)
+    return {
+      count: missing.required.length + missing.bindable.length + missing.unresolved.length,
+      accounts: missingAccountsTotal(missing),
+    }
+  }, [missingPayload])
+  const updatableItems = useMemo(
+    () => items.filter(item => item.installed && item.updateAvailable),
+    [items],
+  )
   /** 当前分段内 0 命中、但其它分段有匹配时，空态给「查看全部」出口。 */
   const searchMatchesEverywhere = useMemo(
     () => (normalizedQuery ? countSearchMatchesEverywhere(items, searchQuery) : 0),
@@ -418,12 +457,17 @@ export function ProviderPluginsSection({
     if (!silent) setLoading(true)
     setListError(null)
     try {
-      const snapshot = await fetchProviderCatalogSnapshot(signal)
+      // 同一次请求同时取回目录快照与原始 store / installed 响应，缺失插件摘要直接
+      // 从同一份数据合并，不再重复打两份目录接口，也统一挂在同一个 signal 上。
+      const { snapshot, store: storeRaw, installed: installedRaw } =
+        await fetchProviderCatalogSnapshotWithMissing(signal)
       if (signal?.aborted) return
       setItems(snapshot.plugins)
       setCatalogCheckedAt(snapshot.lastCheckedAt)
       setMagpieError(snapshot.scriptCatalogError)
       setScriptRuntime(snapshot.scriptRuntime)
+      setStartupSnapshot(snapshot.startup)
+      setMissingPayload(mergeMissingPluginsPayload(installedRaw, storeRaw))
     } catch (error) {
       if (isAbort(error)) return
       // 目录级失败不带动作前缀：这里本来就没有「安装哪个插件」这回事，
@@ -553,8 +597,46 @@ export function ProviderPluginsSection({
     if (!selectedId) setConfirmUninstall(null)
   }, [selectedId])
 
+  /**
+   * 第三方 Magpie 脚本的信任二次确认（对齐桌面 `ScriptTrustConfirmDialog` 文案）。
+   *
+   * 只对非 official / recommended 档位的脚本弹；官方 / 推荐档位直接放行。
+   * 返回 true 表示用户确认继续，false 表示取消（或被另一次确认挡住）。
+   */
+  const confirmScriptTrust = async (
+    item: ProviderPlugin,
+    action: 'install' | 'update',
+  ): Promise<boolean> => {
+    if (!needsScriptTrustConfirm(item)) return true
+    if (confirmingRef.current) return false
+    confirmingRef.current = true
+    try {
+      const lines = [
+        t('脚本不是安全沙箱，可以访问网关所在电脑的文件和网络。不要安装来历不明的插件。'),
+        item.origins.length > 0
+          ? t('该脚本声明可访问的联网域名：{origins}', { origins: item.origins.join('、') })
+          : t('该脚本未声明联网域名白名单，运行时可能访问网关所在电脑的本地数据与网络。'),
+        t('Magpie 官方和社区插件均通过兼容方式接入 Agent2API，不保证 100% 可用。'),
+        t('我信任本次所选脚本插件的来源，并允许它们在网关电脑上运行。'),
+      ]
+      return await confirm({
+        title: action === 'update' ? t('确认更新脚本插件') : t('确认安装脚本插件'),
+        message: `${item.name}\n\n${lines.join('\n\n')}`,
+        confirmLabel: action === 'update' ? t('继续更新') : t('继续安装'),
+        cancelLabel: t('取消'),
+        danger: true,
+      })
+    } finally {
+      confirmingRef.current = false
+    }
+  }
+
   const runAction = async (kind: ProviderAction, item: ProviderPlugin): Promise<void> => {
-    if (busy) return
+    if (providerMutationBlocked(busy, bulkBusy)) return
+    if ((kind === 'install' || kind === 'update') && isScriptPlugin(item)) {
+      const trusted = await confirmScriptTrust(item, kind)
+      if (!trusted || providerMutationBlocked(busy, bulkBusy)) return
+    }
     setBusy({ id: item.id, kind })
     setActionError(null)
     const controller = new AbortController()
@@ -641,16 +723,20 @@ export function ProviderPluginsSection({
     }
   }
 
-  /** 包内单个提供商启停（`POST /api/plugins/provider`）。 */
+  /** 包内单个提供商启停（wasm：`POST /api/plugins/provider`；脚本：`/api/plugins/scripts/change`）。 */
   const runProviderToggle = async (item: ProviderPlugin, providerId: string, enabled: boolean): Promise<void> => {
     if (locked) return onGoLogin()
-    if (busy) return
+    if (providerMutationBlocked(busy, bulkBusy)) return
     setBusy({ id: item.id, kind: 'provider' })
     setActionError(null)
     const controller = new AbortController()
     actionControllerRef.current = controller
     try {
-      await setProviderEnabled(item.id, providerId, enabled, controller.signal)
+      if (isScriptPlugin(item)) {
+        await setScriptProviderEnabled(item.id, providerId, enabled, controller.signal)
+      } else {
+        await setProviderEnabled(item.id, providerId, enabled, controller.signal)
+      }
       store.toast(
         enabled
           ? t('已启用提供商 {name}', { name: providerId })
@@ -670,6 +756,140 @@ export function ProviderPluginsSection({
     }
   }
 
+  /** 全部更新：对每个可更新的已装插件顺序执行更新，单项失败不中断其它项。 */
+  const runUpdateAll = async (): Promise<void> => {
+    if (locked) return onGoLogin()
+    if (providerMutationBlocked(busy, bulkBusy) || updatableItems.length === 0) return
+    setBulkBusy(true)
+    setActionError(null)
+    const riskyScripts = updatableItems.filter(item => needsScriptTrustConfirm(item))
+    if (riskyScripts.length > 0) {
+      const trusted = await confirm({
+        title: t('确认更新脚本插件'),
+        message: t(
+          '以下脚本插件来自第三方来源：{names}\n\n脚本不是安全沙箱，可以访问网关所在电脑的文件和网络。不要安装来历不明的插件。\n\n我信任本次所选脚本插件的来源，并允许它们在网关电脑上运行。',
+          { names: riskyScripts.map(item => item.name).join('、') },
+        ),
+        confirmLabel: t('继续更新'),
+        cancelLabel: t('取消'),
+        danger: true,
+      })
+      if (!trusted) {
+        setBulkBusy(false)
+        return
+      }
+    }
+    const controller = new AbortController()
+    actionControllerRef.current = controller
+    let ok = 0
+    let failed = 0
+    for (const item of updatableItems) {
+      if (controller.signal.aborted) break
+      try {
+        if (isScriptPlugin(item)) {
+          const operation = await installScriptPlugin(item, controller.signal)
+          const settled = operation ? await waitForScriptOperation(operation, controller.signal) : null
+          if (settled?.state === 'done') ok += 1
+          else failed += 1
+        } else {
+          await updateProviderPlugin(item.id, controller.signal)
+          const settled = await waitForProviderOperation(item.id, controller.signal)
+          if (settled.state === 'done') ok += 1
+          else failed += 1
+        }
+      } catch (error) {
+        if (isAbort(error)) break
+        failed += 1
+      }
+    }
+    if (actionControllerRef.current === controller) actionControllerRef.current = null
+    setBulkBusy(false)
+    if (controller.signal.aborted) return
+    store.toast(
+      failed > 0
+        ? t('更新完成：成功 {ok} 个，失败 {failed} 个', { ok, failed })
+        : t('已更新 {ok} 个插件', { ok }),
+      failed > 0 ? 'danger' : 'success',
+    )
+    await load(undefined, true)
+    void store.refresh(true)
+  }
+
+  /**
+   * 启动异常「重试」：按插件类型调用真实可用接口。
+   *   · wasm 包：`POST /api/plugins/reload` `{ id }`
+   *   · Magpie 脚本：`POST /api/plugins/scripts/change` `{ id, action: 'reload' }`，并等后台任务结局
+   */
+  const runStartupReload = async (failure: StartupFailure): Promise<void> => {
+    if (locked) return onGoLogin()
+    if (startupBusy || providerMutationBlocked(busy, bulkBusy)) return
+    setStartupBusy(failure.id)
+    setActionError(null)
+    const controller = new AbortController()
+    actionControllerRef.current = controller
+    try {
+      if (failure.script) {
+        const operation = await reloadScriptPlugin(failure.id, controller.signal)
+        const settled = operation
+          ? await waitForScriptOperation(operation, controller.signal)
+          : null
+        if (settled?.state === 'failed') {
+          throw new Error(settled.operation?.error || t('重新加载失败'))
+        }
+        if (settled?.state === 'done') {
+          store.toast(t('已重新加载 {name}', { name: failure.name }), 'success')
+        } else {
+          store.toast(t('已请求重新加载 {name}，请稍后刷新', { name: failure.name }), 'info')
+        }
+      } else {
+        const result = await reloadProviderPlugin(failure.id, controller.signal)
+        if (result.hostError) {
+          // 响应里的 hostError 表示宿主加载失败：按失败提示，不能误报成功。
+          const label = failure.name || failure.id
+          const detail = result.hostError
+          const info: PluginStoreFailure = {
+            kind: 'action-failed',
+            messageKey: '重新加载「{name}」失败：{reason}',
+            message: t('重新加载「{name}」失败：{reason}', {
+              name: label,
+              reason: detail.length > 120 ? `${detail.slice(0, 120)}…` : detail,
+            }),
+            detail,
+            status: 0,
+            needsLogin: false,
+          }
+          setActionError(info)
+          store.toast(info.message, 'danger')
+        } else {
+          store.toast(t('已重新加载 {name}', { name: failure.name }), 'success')
+        }
+      }
+      await load(undefined, true)
+      void store.refresh(true)
+    } catch (error) {
+      if (isAbort(error)) return
+      const label = failure.name || failure.id
+      const base = describeProviderActionError(error, 'toggle', label)
+      const detail = base.detail || ''
+      const info =
+        base.kind === 'action-failed' && detail
+          ? {
+              ...base,
+              messageKey: '重新加载「{name}」失败：{reason}',
+              message: t('重新加载「{name}」失败：{reason}', {
+                name: label,
+                reason: detail.length > 120 ? `${detail.slice(0, 120)}…` : detail,
+              }),
+            }
+          : base
+      setActionError(info)
+      store.toast(info.message, 'danger')
+    } finally {
+      if (actionControllerRef.current === controller) actionControllerRef.current = null
+      setStartupBusy(null)
+    }
+  }
+
   /* ─── 从文件安装 ─────────────────────────────────────── */
 
   /**
@@ -680,7 +900,7 @@ export function ProviderPluginsSection({
    * 东西不一样 —— 换文件、查网络、还是等网关。
    */
   const runFileInstall = async (file: File): Promise<void> => {
-    if (busy || fileStage) return
+    if (providerMutationBlocked(busy, bulkBusy) || fileStage) return
     setFileError(null)
     setActionError(null)
     let stage: PluginFileStage = 'read'
@@ -798,8 +1018,88 @@ export function ProviderPluginsSection({
     )
   }
 
+  /**
+   * 「启动异常」分区：仅当 `GET /api/plugins/startup` 快照里有 failed / timeout 插件
+   * （或全局启动错误）时出现。逐条给插件名、错误摘要与真实可用的重试入口。
+   */
+  const renderStartupFailures = () => {
+    const failures = startupFailures(startupSnapshot)
+    const globalError = startupSnapshot?.error?.trim() || ''
+    if (failures.length === 0 && !globalError) return null
+    return (
+      <div className='fc-plugin-error' style={{ borderColor: 'var(--fc-warning)' }}>
+        <GlyphIcon name='alert' size={14} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontWeight: 600 }}>{t('启动异常')}</div>
+          {globalError ? <div className='fc-plugin-error-detail'>{globalError}</div> : null}
+          {failures.map(failure => (
+            <div
+              key={failure.id}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                marginTop: 6,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ flex: 1, minWidth: 140 }}>
+                <div>
+                  {failure.name}
+                  {failure.script ? ` · ${t('脚本插件')}` : ''}
+                </div>
+                <div className='fc-plugin-error-detail'>
+                  {failure.error ||
+                    (failure.phase === 'timeout' ? t('初始化超时') : t('加载失败'))}
+                </div>
+              </div>
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                disabled={providerMutationBlocked(busy, bulkBusy) || Boolean(startupBusy)}
+                {...writeProps(() => void runStartupReload(failure))}
+              >
+                {startupBusy === failure.id ? t('重试中…') : t('重试')}
+              </button>
+            </div>
+          ))}
+          <div style={{ marginTop: 8 }}>
+            <button
+              type='button'
+              className='fc-btn is-sm is-pill'
+              disabled={loading}
+              onClick={() => void load(undefined, true)}
+            >
+              {t('刷新状态')}
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   const renderEntry = () => (
     <>
+      {renderStartupFailures()}
+      {missingSummary.count > 0 ? (
+        <div className='fc-plugin-error' style={{ borderColor: 'var(--fc-warning)' }}>
+          <GlyphIcon name='alert' size={14} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            {missingSummary.accounts > 0
+              ? t('有 {accounts} 个账号因插件缺失暂未显示', { accounts: missingSummary.accounts })
+              : t('有 {count} 个插件缺失，部分账号暂不可用', { count: missingSummary.count })}
+          </div>
+          <button
+            type='button'
+            className='fc-btn is-tonal is-sm is-pill'
+            onClick={() => setMissingOpen(true)}
+          >
+            {missingSummary.accounts > 0
+              ? t('补全缺失插件（{count} 个账号）', { count: missingSummary.accounts })
+              : t('补全缺失插件（{count} 个）', { count: missingSummary.count })}
+          </button>
+        </div>
+      ) : null}
       <div className='fc-plugin-entry-row'>
         <button
           type='button'
@@ -812,12 +1112,25 @@ export function ProviderPluginsSection({
         <button
           type='button'
           className='fc-btn is-tonal is-sm is-pill'
-          disabled={Boolean(busy) || Boolean(fileStage)}
+          disabled={providerMutationBlocked(busy, bulkBusy) || Boolean(fileStage)}
           {...writeProps(openFilePicker)}
         >
           <GlyphIcon name='plus' size={14} />
           {fileStage ? t('安装中…') : t('从文件安装')}
         </button>
+        {updatableItems.length > 0 ? (
+          <button
+            type='button'
+            className='fc-btn is-tonal is-sm is-pill'
+            disabled={Boolean(busy) || Boolean(fileStage) || bulkBusy}
+            {...writeProps(() => void runUpdateAll())}
+          >
+            <GlyphIcon name='refresh' size={14} />
+            {bulkBusy
+              ? t('更新中…')
+              : t('全部更新（{count}）', { count: updatableItems.length })}
+          </button>
+        ) : null}
       </div>
 
       {fileStage ? (
@@ -1075,11 +1388,12 @@ export function ProviderPluginsSection({
     if (!selected) return <EmptyBlock icon='cube' title={t('插件已不在目录里')} />
     const item = selected
     const pending = busy && busy.id === item.id ? busy.kind : null
-    const disabled = Boolean(busy)
+    const disabled = providerMutationBlocked(busy, bulkBusy)
     const installable = isInstallable(item)
 
     return (
       <>
+        {renderStartupFailures()}
         <div className='fc-plugin-hero'>
           <div className='fc-plugin-hero-head'>
             {item.icon ? (
@@ -1293,18 +1607,24 @@ export function ProviderPluginsSection({
           )}
         </div>
 
-        {item.installed && !isScriptPlugin(item) && item.providers.length > 0 ? (
+        {item.providers.length > 0 ? (
           <div className='fc-plugin-perm-block'>
             <div className='fc-plugin-block-head'>
               <span className='fc-plugin-block-title'>
                 <GlyphIcon name='cube' size={14} />
-                {t('提供商启停')}
+                {item.installed ? t('提供商启停') : t('提供商')}
               </span>
               <span className='fc-plugin-block-count'>
-                {item.providers.filter(provider => provider.enabled && !provider.overriddenBy).length}/{item.providers.length} {t('已启用')}
+                {item.installed
+                  ? `${item.providers.filter(provider => provider.enabled && !provider.overriddenBy).length}/${item.providers.length} ${t('已启用')}`
+                  : t('{count} 个', { count: item.providers.length })}
               </span>
             </div>
-            <div className='fc-plugin-note'>{t('这个包提供的提供商（可单独停用某一家）')}</div>
+            <div className='fc-plugin-note'>
+              {item.installed
+                ? t('这个包提供的提供商（可单独停用某一家）')
+                : t('这个包声明的提供商')}
+            </div>
             {item.providers.map(provider => {
               const overridden = Boolean(provider.overriddenBy)
               const checked = item.enabled && provider.enabled && !overridden
@@ -1315,40 +1635,47 @@ export function ProviderPluginsSection({
                 >
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 13, wordBreak: 'break-word' }}>{t(provider.label)}</div>
+                    <div className='fc-plugin-row-source fc-mono'>{provider.id}</div>
                     {overridden ? (
                       <div className='fc-plugin-row-source'>
                         {t('已由其他插件接管，请到对应插件中管理。')}
                       </div>
-                    ) : provider.enabled && !provider.loaded ? (
+                    ) : item.installed && provider.enabled && !provider.loaded ? (
                       <div className='fc-plugin-row-source'>{t('未加载')}</div>
                     ) : null}
                   </div>
-                  <CommonSwitch
-                    checked={checked}
-                    disabled={
-                      Boolean(busy) ||
-                      !item.enabled ||
-                      Boolean(item.unavailableReason) ||
-                      overridden
-                    }
-                    locked={locked}
-                    onChange={next => void runProviderToggle(item, provider.id, next)}
-                  />
+                  {item.installed ? (
+                    <CommonSwitch
+                      checked={checked}
+                      disabled={
+                        providerMutationBlocked(busy, bulkBusy) ||
+                        !item.enabled ||
+                        Boolean(item.unavailableReason) ||
+                        overridden
+                      }
+                      locked={locked}
+                      onChange={next => void runProviderToggle(item, provider.id, next)}
+                    />
+                  ) : null}
                 </div>
               )
             })}
           </div>
         ) : null}
 
-        {item.installed && item.origins.length > 0 ? (
-          <div className='fc-plugin-perm-block'>
-            <div className='fc-plugin-block-head'>
-              <span className='fc-plugin-block-title'>
-                <GlyphIcon name='globe' size={14} />
-                {t('联网域名白名单（{count}）', { count: item.origins.length })}
-              </span>
-            </div>
-            <div className='fc-plugin-note'>{t('插件运行时可访问的域名清单（来自包内声明）。')}</div>
+        <div className='fc-plugin-perm-block'>
+          <div className='fc-plugin-block-head'>
+            <span className='fc-plugin-block-title'>
+              <GlyphIcon name='globe' size={14} />
+              {t('可访问域名（{count}）', { count: item.origins.length })}
+            </span>
+          </div>
+          <div className='fc-plugin-note'>
+            {isScriptPlugin(item) && item.origins.length === 0
+              ? t('脚本插件未声明联网域名白名单；脚本可访问网关所在电脑的文件和网络。')
+              : t('插件运行时可访问的域名清单（来自包内声明）。')}
+          </div>
+          {item.origins.length > 0 ? (
             <ul className='fc-plugin-perm-list'>
               {item.origins.map(origin => (
                 <li key={origin} className='fc-plugin-perm-item'>
@@ -1361,8 +1688,10 @@ export function ProviderPluginsSection({
                 </li>
               ))}
             </ul>
-          </div>
-        ) : null}
+          ) : (
+            <div className='fc-plugin-note'>{t('未声明')}</div>
+          )}
+        </div>
 
         {item.installed && !isScriptPlugin(item) ? (
           <>
@@ -1449,6 +1778,15 @@ export function ProviderPluginsSection({
         onChange={onFileChosen}
       />
 
+      <PluginsMissingSheet
+        open={missingOpen}
+        onClose={() => setMissingOpen(false)}
+        onBack={() => setMissingOpen(false)}
+        onChanged={() => {
+          void load(undefined, true)
+        }}
+      />
+
       <PluginsSourcesSheet
         open={sourcesOpen}
         onClose={() => setSourcesOpen(false)}
@@ -1460,6 +1798,8 @@ export function ProviderPluginsSection({
           void load(undefined, true)
         }}
       />
+
+      {confirmDialog}
     </>
   )
 }

@@ -10,6 +10,7 @@ import {
 } from '../core/api'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
+import { formatLoginError } from '../core/login-browser-hint'
 import { openExternalUrl } from '../core/servers'
 import { store } from '../core/store'
 import { CommonCard } from '../ui/components'
@@ -113,7 +114,7 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
       setCaptcha(null)
       setCaptchaGeneration(v => v + 1)
     } catch (err) {
-      setError(err instanceof Error ? t(err.message) : t('提交失败，请重试'))
+      setError(err instanceof Error ? formatLoginError(t(err.message), t) : t('提交失败，请重试'))
       setCaptcha(null)
       setCaptchaGeneration(v => v + 1)
     } finally {
@@ -131,7 +132,7 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
     try {
       const res = await submitDynamicCallback(stateToken, callbackText.trim())
       if (res.retryable === true) {
-        store.toast(res.hint ? t(res.hint) : t('回调未被接受，请重新复制本次登录的完整回调地址'), 'danger')
+        store.toast(res.hint ? formatLoginError(t(res.hint), t) : t('回调未被接受，请重新复制本次登录的完整回调地址'), 'danger')
         setCallbackText('')
       } else if (typeof res.nextUrl === 'string' && res.nextUrl.startsWith('https://')) {
         setNextAuthUrl(res.nextUrl)
@@ -142,7 +143,7 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
         setCallbackText('')
       }
     } catch (err) {
-      store.toast(err instanceof Error ? t(err.message) : t('回调提交失败'), 'danger')
+      store.toast(err instanceof Error ? formatLoginError(t(err.message), t) : t('回调提交失败'), 'danger')
     } finally {
       setBusy(false)
       onBusyChange(false)

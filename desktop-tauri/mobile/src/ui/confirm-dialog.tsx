@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { createConfirmQueue, type ConfirmQueue, type ConfirmQueueEntry } from '../core/confirm-queue'
 import { t } from '../core/i18n'
 
 export type ConfirmDialogProps = {
@@ -131,19 +132,33 @@ export function useConfirm(): {
   confirm: (options: ConfirmOptions) => Promise<boolean>
   dialog: ReactNode
 } {
-  const [pending, setPending] = useState<{ options: ConfirmOptions; resolve: (ok: boolean) => void } | null>(null)
+  const queueRef = useRef<ConfirmQueue<ConfirmOptions> | null>(null)
+  if (!queueRef.current) queueRef.current = createConfirmQueue<ConfirmOptions>()
+  const [pending, setPending] = useState<ConfirmQueueEntry<ConfirmOptions> | null>(null)
   const confirm = useCallback(
     (options: ConfirmOptions) =>
       new Promise<boolean>(resolve => {
-        setPending({ options, resolve })
+        const queue = queueRef.current
+        if (!queue) {
+          resolve(false)
+          return
+        }
+        // 已有确认弹层待处理：新请求立即 false，绝不覆盖旧 Promise（旧请求必然被结算）。
+        if (!queue.request(options, resolve)) return
+        setPending(queue.current())
       }),
     [],
   )
+  // 组件卸载（或 hook 所在页面被关闭）时结算未决请求，避免 await 永久挂起。
+  useEffect(
+    () => () => {
+      queueRef.current?.cancelAll()
+    },
+    [],
+  )
   const close = (ok: boolean) => {
-    if (!pending) return
-    const { resolve } = pending
+    if (!queueRef.current?.settle(ok)) return
     setPending(null)
-    resolve(ok)
   }
   const dialog = pending ? (
     <ConfirmDialog

@@ -48,6 +48,14 @@ import { MobileCredentialField, type MobileCredentialSpec } from './MobileCreden
 import { MobileInteractionPanel } from './MobileInteractionPanel'
 import { MobileSmsLogin } from './MobileSmsLogin'
 import { runSmsSuccessActions, smsSuccessActions } from '../core/sms-login-flow'
+import { fetchBunRuntime } from '../core/plugins-bun'
+import { isEmbeddedScriptEngine } from '../core/plugins-bun-model'
+import {
+  desktopBrowserLoginHint,
+  formatLoginError,
+  isDesktopBrowserLoginMethod,
+  pickDefaultLoginMethodIndex,
+} from '../core/login-browser-hint'
 import { store, useStore } from '../core/store'
 import {
   BottomSheet,
@@ -263,6 +271,14 @@ export function AddAccountSheet({
    * （手机端实测故障）。现拉那一份才知道「插件已经 ready」。
    */
   const [liveProviders, setLiveProviders] = useState<ProviderSummary[] | null>(null)
+  /**
+   * iOS 内嵌脚本引擎（`engine === 'qjs'`）：脚本插件里「自己 spawn 电脑浏览器」的登录
+   * 方式在这类环境下必然失败（未找到 Chrome 或 Edge）。探测一次运行时（quiet GET），
+   * 失败按非内嵌处理，不影响其它登录方式。
+   */
+  const [embeddedEngine, setEmbeddedEngine] = useState(false)
+  const embeddedRef = useRef(false)
+  embeddedRef.current = embeddedEngine
   const providerSummaries = useMemo(
     () => mergeProviderSummaries(session?.accounts?.providers, liveProviders),
     [session?.accounts?.providers, liveProviders],
@@ -272,6 +288,20 @@ export function AddAccountSheet({
     [providerSummaries],
   )
   const [addTab, setAddTab] = useState<'plugin' | 'preset' | 'custom' | 'import'>(initialTab)
+  useEffect(() => {
+    if (addTab !== 'plugin') return
+    let cancelled = false
+    void fetchBunRuntime()
+      .then(runtime => {
+        if (!cancelled) setEmbeddedEngine(isEmbeddedScriptEngine(runtime))
+      })
+      .catch(() => {
+        /* 旧网关没有运行时接口：保持非内嵌行为 */
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [addTab])
 
   const [selectedProvider, setSelectedProvider] = useState(
     () => defaultProvider || providers[0]?.id || 'codebuddy',
@@ -386,7 +416,7 @@ export function AddAccountSheet({
       .then(res => {
         const list = res.methods || []
         setMethods(list)
-        setMethodIdx(0)
+        setMethodIdx(pickDefaultLoginMethodIndex(list, embeddedRef.current))
         setInputs({})
         setUploads([])
         setBundlePassword('')
@@ -413,7 +443,7 @@ export function AddAccountSheet({
         } else if (res.error) {
           clearInterval(timer)
           activeFlowRef.current = ''
-          setStatusMsg(res.error)
+          setStatusMsg(formatLoginError(res.error, t))
         }
       } catch {
         /* ignore transient poll error */
@@ -447,8 +477,20 @@ export function AddAccountSheet({
   const isSmsMethod = methodKind === 'sms' && Boolean(currentMethod?.sms)
   const isDesktopMethod = methodKind === 'desktop' || Boolean(currentMethod?.desktopOnly)
   const isOAuthMethod = !isSmsMethod && !isDesktopMethod && methodKind !== 'api'
+  /** 内嵌引擎 + 需要电脑本机浏览器（插件自启 Chrome/Edge）：阻止发起并给出替代指引。 */
+  const desktopBrowserBlocked = embeddedEngine && isDesktopBrowserLoginMethod(currentMethod)
   const methodUnavailableReason = currentMethod?.unavailableReason
-    || (isDesktopMethod ? t('此登录方式需在电脑桌面端本机读取，手机端暂不支持') : '')
+    || (isDesktopMethod && !desktopBrowserBlocked
+      ? t('此登录方式需在电脑桌面端本机读取，手机端暂不支持')
+      : '')
+  useEffect(() => {
+    if (!embeddedEngine || methods.length === 0) return
+    setMethodIdx(previous =>
+      methods[previous] && isDesktopBrowserLoginMethod(methods[previous])
+        ? pickDefaultLoginMethodIndex(methods, true)
+        : previous,
+    )
+  }, [embeddedEngine, methods])
 
   const primaryCredential: MobileCredentialSpec | undefined = (() => {
     if (currentMethod?.file) {
@@ -480,6 +522,10 @@ export function AddAccountSheet({
   const plannedAccountCount = primaryCredential ? totalAccountCount(uploads, primaryText) : 0
 
   const handleStartOAuth = async () => {
+    if (desktopBrowserBlocked) {
+      store.toast(desktopBrowserLoginHint(t), 'danger')
+      return
+    }
     if (busy || methodUnavailableReason) return
     setBusy(true)
     setStatusMsg('')
@@ -502,13 +548,20 @@ export function AddAccountSheet({
         void openExternalUrl(authUrl)
       }
     } catch (err) {
-      store.toast(err instanceof Error ? err.message : t('启动登录失败'), 'danger')
+      store.toast(
+        formatLoginError(err instanceof Error ? err.message : t('启动登录失败'), t),
+        'danger',
+      )
     } finally {
       setBusy(false)
     }
   }
 
   const handleDirectSubmit = async () => {
+    if (desktopBrowserBlocked) {
+      store.toast(desktopBrowserLoginHint(t), 'danger')
+      return
+    }
     if (busy || methodUnavailableReason) return
     const parsedProxy = readProxyDraft(proxyDraft)
     if (!parsedProxy.ok) {
@@ -745,8 +798,17 @@ export function AddAccountSheet({
                 }}
               >
                 {m.label || m.title || t('方式 {n}', { n: idx + 1 })}
+                {embeddedEngine && isDesktopBrowserLoginMethod(m) ? ' ⚠' : ''}
               </button>
             ))}
+          </div>
+        ) : null}
+        {embeddedEngine && isDesktopBrowserLoginMethod(currentMethod) ? (
+          <div
+            role='status'
+            style={{ fontSize: 12.5, color: 'var(--fc-danger)', lineHeight: 1.5, marginTop: 4 }}
+          >
+            {desktopBrowserLoginHint(t)}
           </div>
         ) : null}
       </CommonCard>
@@ -764,7 +826,11 @@ export function AddAccountSheet({
               </div>
             ) : null}
 
-            {methodUnavailableReason ? (
+            {desktopBrowserBlocked ? (
+              <div className='fc-inner-block' style={{ fontSize: 12.5, color: 'var(--fc-danger)', lineHeight: 1.5 }}>
+                {desktopBrowserLoginHint(t)}
+              </div>
+            ) : methodUnavailableReason ? (
               <div className='fc-inner-block' style={{ fontSize: 12.5, color: 'var(--fc-danger)', lineHeight: 1.5 }}>
                 {methodUnavailableReason}
               </div>

@@ -24,6 +24,7 @@ import {
   hiddenBrokenCount,
   hiddenFilterCounts,
   hiddenLoadingCount,
+  hiddenOpensMissing,
   mergeHiddenWithStartup,
 } from '../core/accounts-hidden'
 import { t } from '../core/i18n'
@@ -46,6 +47,7 @@ export function AccountsHiddenSheet({
   onRefreshHidden,
   onChanged,
   onOpenPlugins,
+  onOpenMissing,
   onOpenTemplate,
 }: {
   open: boolean
@@ -54,6 +56,8 @@ export function AccountsHiddenSheet({
   onRefreshHidden: () => Promise<void>
   onChanged: () => void
   onOpenPlugins: () => void
+  /** 「去安装」：打开手机端「补全缺失的插件」层（带该提供商 id 聚焦）。 */
+  onOpenMissing?: (providerId: string) => void
   onOpenTemplate: (item: ReturnType<typeof mergeHiddenWithStartup>['providers'][number]) => void
 }) {
   const [filter, setFilter] = useState<HiddenFilter>('all')
@@ -244,7 +248,10 @@ export function AccountsHiddenSheet({
                         <button
                           type='button'
                           className='fc-btn is-sm is-tonal'
-                          onClick={onOpenPlugins}
+                          onClick={() => {
+                            if (onOpenMissing && hiddenOpensMissing(item)) onOpenMissing(item.id)
+                            else onOpenPlugins()
+                          }}
                         >
                           {hiddenAction(item, t)}
                         </button>

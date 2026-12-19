@@ -165,6 +165,138 @@ pub async fn change_script(headers: HeaderMap, body: Bytes) -> Response {
     }
 }
 
+/// 校验「provider 别名绑定」的目标：`to` 必须由某个已安装的脚本插件包或
+/// wasm 插件包声明（`package_id` 给出时还要求来自该包）。
+///
+/// 纯函数（输入是已收集好的清单），便于单测；`Ok` 返回目标插件类型
+/// `"script"` / `"wasm"`，用于响应里的 `targetKind`。
+pub(crate) fn provider_alias_target_kind(
+    to: &str,
+    package_id: Option<&str>,
+    script_providers: &[(String, String)],
+    wasm_packs: &[(String, Vec<String>, bool)],
+) -> Result<&'static str, String> {
+    if to.starts_with(crate::server::core::custom_providers::ID_PREFIX) {
+        return Err("目标必须是已安装插件声明的提供商，不能是自定义提供商".to_string());
+    }
+    let package_matches = |pkg: &str| package_id.is_none_or(|wanted| wanted == pkg);
+    if script_providers
+        .iter()
+        .any(|(provider, pkg)| provider == to && package_matches(pkg))
+    {
+        return Ok("script");
+    }
+    if wasm_packs.iter().any(|(pkg, providers, supported)| {
+        *supported && package_matches(pkg) && providers.iter().any(|id| id == to)
+    }) {
+        return Ok("wasm");
+    }
+    if package_id.is_some() {
+        Err(format!("指定的插件包未提供提供商「{to}」"))
+    } else {
+        Err(format!(
+            "提供商「{to}」不属于任何已安装插件（请先安装对应插件，或检查 provider id）"
+        ))
+    }
+}
+
+/// `POST /api/plugins/provider-alias` —— 把某个旧 / 未知 provider id 下的账号
+/// 重映射到某个**已安装插件**声明的 provider id（wasm 包与 Magpie 脚本包都支持）。
+///
+/// 请求体：
+/// `{ "from": "<旧 provider id>", "to": "<目标 provider id>", "packageId"?: "<限定插件包 id>" }`
+/// （兼容别名键：`from` 可写 `alias`/`source`，`to` 可写 `provider`/`target`）。
+///
+/// 响应：`{ from, provider, to, moved, accounts: [账号 id], updatedAt, targetKind }`。
+/// 账号库中没有 `from` 账号、目标不是已安装插件的 provider、或目标下已有同身份
+/// 账号时返回 400 且不修改任何账号。
+///
+/// 与桌面端既有的脚本冲突别名绑定（`POST /api/plugins/scripts/change` 的
+/// `action: "bind_alias"`，只接受脚本包且别名必须是 `original` / `original-plugin`
+/// / `original-plugin-<hash>` 同源派生名）互补：这条新接口面向「任意旧 provider
+/// id → 已安装插件 provider id」，wasm 与脚本插件均可。
+pub async fn bind_provider_alias(
+    axum::extract::State(state): axum::extract::State<crate::server::ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = write_denied(&headers) {
+        return response;
+    }
+    let payload = match parse_body(&body) {
+        Ok(payload) => payload,
+        Err(error) => return management_error(400, error.message),
+    };
+    let text = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| payload.get(*key).and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let from = text(&["from", "alias", "source"]);
+    let to = text(&["to", "provider", "target"]);
+    if from.is_empty() || to.is_empty() {
+        return management_error(
+            400,
+            "缺少 from（旧 provider id）或 to（已安装插件的 provider id）",
+        );
+    }
+    if from == to {
+        return management_error(400, "源与目标提供商相同，无需绑定别名");
+    }
+    // 防误操作：from 只应是「待补全插件」的旧/未知 provider id（隐藏账号），不能搬走内置/订阅/当前可见提供商的账号。
+    if from.starts_with(crate::server::core::custom_providers::ID_PREFIX) {
+        return management_error(400, "源必须是待补全插件的旧 provider id，不能是自定义提供商");
+    }
+    if crate::server::core::providers::kind_from_id(&from).is_some()
+        || crate::server::core::providers::subscriptions::contains(&from)
+        || crate::server::core::providers::is_executable_provider(&from)
+    {
+        return management_error(
+            400,
+            format!("提供商「{from}」是当前可用的内置 / 插件提供商，不需要关联恢复"),
+        );
+    }
+    let package_id = payload
+        .get("packageId")
+        .or_else(|| payload.get("package_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let script_providers = plugin_host::script::installed_provider_packages();
+    let wasm_packs: Vec<(String, Vec<String>, bool)> = plugin_host::list_packs()
+        .into_iter()
+        .map(|pack| {
+            (
+                pack.id.clone(),
+                pack.providers.iter().map(|provider| provider.id.clone()).collect(),
+                matches!(pack.support_state, plugin_host::PackSupportState::Supported),
+            )
+        })
+        .collect();
+    let target_kind = match provider_alias_target_kind(
+        &to,
+        package_id,
+        &script_providers,
+        &wasm_packs,
+    ) {
+        Ok(kind) => kind,
+        Err(message) => return management_error(400, message),
+    };
+    match crate::server::core::account_transfer::remap_provider_accounts(
+        state.store(),
+        &from,
+        &to,
+    ) {
+        Ok(mut result) => {
+            result["targetKind"] = json!(target_kind);
+            ok_json(result)
+        }
+        Err(message) => management_error(400, message),
+    }
+}
+
 /// 脚本插件的「检查更新」：立刻去问一遍上游（分发索引 / npm / GitHub），
 /// 返回刷新后的结果。与本体插件的 `GET /api/plugins/update` 同一分工 ——
 /// 界面点一次，后台算一轮，页面自己轮询。
@@ -763,5 +895,50 @@ mod catalog_refresh_tests {
         assert_eq!(errors.len(), 2, "两路各报一条错误：{errors:?}");
         assert!(errors.iter().any(|item| item.as_str() == Some("官网插件目录暂不可用")));
         assert!(errors.iter().any(|item| item.as_str() == Some("源 A：超时")));
+    }
+}
+
+#[cfg(test)]
+mod provider_alias_tests {
+    use super::*;
+
+    #[test]
+    fn alias_target_requires_installed_script_or_supported_wasm_provider() {
+        let scripts = vec![("phanthy".to_string(), "script-abc".to_string())];
+        let wasm = vec![
+            (
+                "agent2api-wasm-foo".to_string(),
+                vec!["foo".to_string()],
+                true,
+            ),
+            (
+                "agent2api-wasm-legacy".to_string(),
+                vec!["bar".to_string()],
+                false,
+            ),
+        ];
+        assert_eq!(
+            provider_alias_target_kind("phanthy", None, &scripts, &wasm).unwrap(),
+            "script"
+        );
+        assert_eq!(
+            provider_alias_target_kind("phanthy", Some("script-abc"), &scripts, &wasm).unwrap(),
+            "script"
+        );
+        assert_eq!(
+            provider_alias_target_kind("foo", None, &scripts, &wasm).unwrap(),
+            "wasm"
+        );
+        assert_eq!(
+            provider_alias_target_kind("foo", Some("agent2api-wasm-foo"), &scripts, &wasm).unwrap(),
+            "wasm"
+        );
+        assert!(provider_alias_target_kind("phanthy", Some("other-pkg"), &scripts, &wasm).is_err());
+        assert!(
+            provider_alias_target_kind("bar", None, &scripts, &wasm).is_err(),
+            "legacy_unsupported 的包不算可绑定目标"
+        );
+        assert!(provider_alias_target_kind("missing", None, &scripts, &wasm).is_err());
+        assert!(provider_alias_target_kind("custom-x", None, &scripts, &wasm).is_err());
     }
 }

@@ -105,6 +105,776 @@
   if (!Object.hasOwn) Object.hasOwn = function (o, k) { return Object.prototype.hasOwnProperty.call(Object(o), k); };
 
   // ────────────────────────────────────────────────────────────────
+  // 0. Intl 轻量 polyfill（QuickJS 无 Intl；插件模块顶层常用 Intl.NumberFormat/DateTimeFormat）
+  //    A2A-QJS-INTL-FIX：仅当宿主未提供 Intl 时安装；纯标准 JS，不依赖 Node/浏览器 API。
+  // ────────────────────────────────────────────────────────────────
+  if (!g.Intl) {
+    var IntlPolyfill = (function () {
+      var DEFAULT_LOCALE = "en-US";
+      var SUPPORTED_LANGS = ["en", "zh", "ja", "ko", "fr", "de", "es", "pt", "ru", "it", "nl", "sv", "da", "fi", "nb", "ar", "hi", "th", "vi", "id", "tr", "pl", "uk"];
+
+      function toLocaleList(locales) {
+        if (typeof locales === "string") return [locales];
+        if (locales && typeof locales.length === "number") {
+          var a = [];
+          for (var i = 0; i < locales.length; i++) if (typeof locales[i] === "string") a.push(locales[i]);
+          return a;
+        }
+        return [];
+      }
+      function normLocale(locales) {
+        var list = toLocaleList(locales);
+        var s = list.length ? String(list[0]).trim() : "";
+        if (!s) return DEFAULT_LOCALE;
+        s = s.replace(/_/g, "-");
+        var low = s.toLowerCase();
+        if (low === "en") return "en-US";
+        if (low === "zh" || low === "zh-hans" || low === "zh-cn") return "zh-CN";
+        if (low === "zh-hant" || low === "zh-tw") return "zh-TW";
+        return s;
+      }
+      function langOf(loc) { return String(loc || DEFAULT_LOCALE).split("-")[0].toLowerCase(); }
+      function pad2(n) { return n < 10 ? "0" + n : "" + n; }
+      function supportedLocalesOf(locales) {
+        var list = toLocaleList(locales), out = [];
+        for (var i = 0; i < list.length; i++) {
+          var s = list[i].replace(/_/g, "-");
+          var lang = s.split("-")[0].toLowerCase();
+          if (SUPPORTED_LANGS.indexOf(lang) >= 0) out.push(s);
+        }
+        return out;
+      }
+      function getCanonicalLocales(locales) {
+        var list = toLocaleList(locales), out = [];
+        for (var i = 0; i < list.length; i++) {
+          var s = list[i].replace(/_/g, "-");
+          if (!/^[A-Za-z0-9-]+$/.test(s)) throw new RangeError("Invalid language tag: " + list[i]);
+          out.push(s);
+        }
+        return out;
+      }
+
+      // ── NumberFormat ────────────────────────────────────────────
+      var CURRENCY_SYMBOLS = {
+        USD: "$", CNY: "¥", RMB: "¥", EUR: "€", JPY: "¥", GBP: "£", HKD: "HK$", TWD: "NT$",
+        KRW: "₩", INR: "₹", AUD: "A$", CAD: "C$", SGD: "S$", NZD: "NZ$", CHF: "CHF",
+        RUB: "₽", BRL: "R$", THB: "฿", VND: "₫", PHP: "₱", IDR: "Rp", MYR: "RM",
+        SEK: "kr", NOK: "kr", DKK: "kr", PLN: "zł", TRY: "₺", ILS: "₪", AED: "AED",
+        SAR: "SAR", MXN: "MX$", ZAR: "R"
+      };
+      var CURRENCY_NAMES = {
+        USD: ["US dollar", "US dollars", "美元"], CNY: ["Chinese yuan", "Chinese yuan", "人民币"],
+        EUR: ["euro", "euros", "欧元"], JPY: ["Japanese yen", "Japanese yen", "日元"],
+        GBP: ["British pound", "British pounds", "英镑"], HKD: ["Hong Kong dollar", "Hong Kong dollars", "港币"],
+        TWD: ["New Taiwan dollar", "New Taiwan dollars", "新台币"], KRW: ["South Korean won", "South Korean won", "韩元"],
+        INR: ["Indian rupee", "Indian rupees", "印度卢比"], AUD: ["Australian dollar", "Australian dollars", "澳大利亚元"],
+        CAD: ["Canadian dollar", "Canadian dollars", "加拿大元"]
+      };
+      var CURRENCY_CODES = ["USD", "CNY", "EUR", "JPY", "GBP", "HKD", "TWD", "KRW", "INR", "AUD", "CAD", "SGD", "CHF", "RUB", "BRL", "THB", "VND", "PHP", "IDR", "MYR", "NZD", "SEK", "NOK", "DKK", "PLN", "TRY", "ILS", "AED", "SAR", "MXN", "ZAR"];
+
+      function NumberFormat(locales, options) {
+        if (!(this instanceof NumberFormat)) return new NumberFormat(locales, options);
+        options = options || {};
+        this._locale = normLocale(locales);
+        var style = options.style || "decimal";
+        if (style !== "currency" && style !== "percent" && style !== "decimal") style = "decimal";
+        this._style = style;
+        this._currency = options.currency ? String(options.currency).toUpperCase() : (style === "currency" ? "USD" : undefined);
+        var cd = options.currencyDisplay || "symbol";
+        if (cd !== "symbol" && cd !== "code" && cd !== "name") cd = "symbol";
+        this._currencyDisplay = cd;
+        var defMin = style === "currency" ? 2 : 0;
+        var defMax = style === "currency" ? 2 : (style === "percent" ? 0 : 3);
+        var rawMin = options.minimumFractionDigits;
+        var rawMax = options.maximumFractionDigits;
+        var minF, maxF;
+        if (typeof rawMin === "number" && isFinite(rawMin)) minF = Math.floor(rawMin);
+        else if (typeof rawMax === "number" && isFinite(rawMax)) minF = Math.min(defMin, Math.floor(rawMax));
+        else minF = defMin;
+        if (typeof rawMax === "number" && isFinite(rawMax)) maxF = Math.floor(rawMax);
+        else maxF = Math.max(defMax, minF);
+        if (minF < 0) minF = 0; if (minF > 20) minF = 20;
+        if (maxF < 0) maxF = 0; if (maxF > 20) maxF = 20;
+        if (minF > maxF) maxF = minF;
+        this._minFrac = minF; this._maxFrac = maxF;
+        var mini = options.minimumIntegerDigits;
+        if (typeof mini !== "number" || !isFinite(mini)) mini = 1;
+        mini = Math.floor(mini);
+        if (mini < 1) mini = 1; if (mini > 21) mini = 21;
+        this._minIntegerDigits = mini;
+        this._useGrouping = options.useGrouping === false ? false : true;
+      }
+      NumberFormat.prototype._group = function (intStr) {
+        while (intStr.length < this._minIntegerDigits) intStr = "0" + intStr;
+        if (!this._useGrouping) return intStr;
+        var out = "", c = 0;
+        for (var i = intStr.length - 1; i >= 0; i--) {
+          out = intStr.charAt(i) + out;
+          c++;
+          if (c % 3 === 0 && i > 0) out = "," + out;
+        }
+        return out;
+      };
+      // 十进制 half-up（halfExpand）舍入：不依赖二进制 toFixed，避免 2.675→2.67 这类分位误差；≥1e21 用 BigInt 展开。
+      function decimalDigits(abs, maxFrac) {
+        if (abs >= 1e21) {
+          var es = String(abs);
+          var em = /^(\d+)(?:\.(\d+))?e\+(\d+)$/i.exec(es);
+          if (em) {
+            var ed = em[1] + (em[2] || "");
+            var ex = parseInt(em[3], 10) - (em[2] || "").length;
+            for (var ez = 0; ez < ex; ez++) ed += "0";
+            return { intPart: ed, frac: "" };
+          }
+          var big = typeof BigInt === "function" ? BigInt(Math.trunc(abs)).toString() : es.replace(/\.\d+$/, "");
+          return { intPart: big, frac: "" };
+        }
+        var str = String(abs);
+        if (str.indexOf("e") >= 0 || str.indexOf("E") >= 0) str = abs.toFixed(Math.min(20, maxFrac + 2));
+        var dot = str.indexOf(".");
+        var intP = dot >= 0 ? str.slice(0, dot) : str;
+        var frac = dot >= 0 ? str.slice(dot + 1) : "";
+        if (frac.length > maxFrac) {
+          var next = frac.charCodeAt(maxFrac) - 48;
+          var keep = frac.slice(0, maxFrac);
+          if (next >= 5) {
+            var digits = (intP + keep).split("");
+            var c = 1;
+            for (var x = digits.length - 1; x >= 0 && c; x--) {
+              var dv = (digits[x].charCodeAt(0) - 48) + c;
+              if (dv >= 10) { digits[x] = "0"; c = 1; } else { digits[x] = String(dv); c = 0; }
+            }
+            var all = (c ? "1" : "") + digits.join("");
+            if (maxFrac === 0) { intP = all; keep = ""; }
+            else {
+              if (all.length <= maxFrac) all = new Array(maxFrac - all.length + 2).join("0") + all;
+              intP = all.slice(0, all.length - maxFrac);
+              keep = all.slice(all.length - maxFrac);
+            }
+          }
+          frac = keep;
+        }
+        while (frac.length < maxFrac) frac += "0";
+        return { intPart: intP, frac: frac };
+      }
+      NumberFormat.prototype.formatToParts = function (value) {
+        var n = typeof value === "number" ? value : Number(value);
+        var parts = [];
+        var curPre = null;
+        if (this._style === "currency") {
+          var code0 = this._currency || "USD";
+          if (this._currencyDisplay === "code") curPre = code0 + " ";
+          else if (this._currencyDisplay === "symbol") curPre = CURRENCY_SYMBOLS[code0] || (code0 + " ");
+        }
+        if (isNaN(n)) {
+          if (curPre !== null) parts.push({ type: "currency", value: curPre });
+          parts.push({ type: "nan", value: "NaN" });
+          if (this._style === "percent") parts.push({ type: "percentSign", value: "%" });
+          return parts;
+        }
+        var neg = n < 0 || (n === 0 && 1 / n < 0);
+        var abs = Math.abs(n);
+        if (this._style === "percent") abs = abs * 100;
+        if (!isFinite(abs)) {
+          if (neg) parts.push({ type: "minusSign", value: "-" });
+          if (curPre !== null) parts.push({ type: "currency", value: curPre });
+          parts.push({ type: "infinity", value: "∞" });
+          if (this._style === "percent") parts.push({ type: "percentSign", value: "%" });
+          return parts;
+        }
+        var dd = decimalDigits(abs, this._maxFrac);
+        var intPart = dd.intPart, fracPart = dd.frac;
+        while (fracPart.length > this._minFrac && fracPart.charAt(fracPart.length - 1) === "0") fracPart = fracPart.slice(0, -1);
+        intPart = this._group(intPart);
+        var curVal = null, curPrefix = true;
+        if (this._style === "currency") {
+          var code = this._currency || "USD";
+          if (this._currencyDisplay === "code") { curVal = code + " "; curPrefix = true; }
+          else if (this._currencyDisplay === "name") {
+            var nm = CURRENCY_NAMES[code];
+            var zh = langOf(this._locale) === "zh";
+            curVal = " " + (nm ? (zh ? nm[2] : (abs === 1 ? nm[0] : nm[1])) : (code + " currency"));
+            curPrefix = false;
+          } else {
+            var sym = CURRENCY_SYMBOLS[code];
+            curVal = sym ? sym : (code + " ");
+            curPrefix = true;
+          }
+        }
+        if (neg) parts.push({ type: "minusSign", value: "-" });
+        if (curVal !== null && curPrefix) parts.push({ type: "currency", value: curVal });
+        var buf = "";
+        for (var i = 0; i < intPart.length; i++) {
+          var ch = intPart.charAt(i);
+          if (ch === ",") {
+            if (buf) { parts.push({ type: "integer", value: buf }); buf = ""; }
+            parts.push({ type: "group", value: "," });
+          } else buf += ch;
+        }
+        if (buf) parts.push({ type: "integer", value: buf });
+        if (fracPart.length) {
+          parts.push({ type: "decimal", value: "." });
+          parts.push({ type: "fraction", value: fracPart });
+        }
+        if (this._style === "percent") parts.push({ type: "percentSign", value: "%" });
+        if (curVal !== null && !curPrefix) parts.push({ type: "currency", value: curVal });
+        return parts;
+      };
+      NumberFormat.prototype.format = function (value) {
+        var parts = this.formatToParts(value);
+        var s = "";
+        for (var i = 0; i < parts.length; i++) s += parts[i].value;
+        return s;
+      };
+      NumberFormat.prototype.resolvedOptions = function () {
+        var o = {
+          locale: this._locale, numberingSystem: "latn", style: this._style,
+          minimumIntegerDigits: this._minIntegerDigits, minimumFractionDigits: this._minFrac,
+          maximumFractionDigits: this._maxFrac, useGrouping: this._useGrouping
+        };
+        if (this._style === "currency") { o.currency = this._currency; o.currencyDisplay = this._currencyDisplay; }
+        return o;
+      };
+      NumberFormat.supportedLocalesOf = supportedLocalesOf;
+
+      Number.prototype.toLocaleString = function (locales, options) {
+        return new NumberFormat(locales, options).format(Number(this));
+      };
+
+      // ── DateTimeFormat ──────────────────────────────────────────
+      var TZ_OFFSETS = {
+        UTC: 0, "Etc/UTC": 0, GMT: 0, "Etc/GMT": 0,
+        "Asia/Shanghai": 480, "Asia/Chongqing": 480, "Asia/Harbin": 480, "Asia/Urumqi": 360,
+        "Asia/Tokyo": 540, "Asia/Seoul": 540, "Asia/Singapore": 480, "Asia/Hong_Kong": 480,
+        "Asia/Macau": 480, "Asia/Taipei": 480, "Asia/Kolkata": 330, "Asia/Calcutta": 330,
+        "Asia/Kathmandu": 345, "Asia/Dubai": 240, "Asia/Bangkok": 420, "Asia/Karachi": 300,
+        "Asia/Jakarta": 420, "Asia/Manila": 480, "Asia/Tehran": 210,
+        "Europe/London": 0, "Europe/Dublin": 0, "Europe/Lisbon": 0,
+        "Europe/Paris": 60, "Europe/Berlin": 60, "Europe/Madrid": 60, "Europe/Rome": 60,
+        "Europe/Amsterdam": 60, "Europe/Brussels": 60, "Europe/Vienna": 60, "Europe/Stockholm": 60,
+        "Europe/Oslo": 60, "Europe/Copenhagen": 60, "Europe/Warsaw": 60, "Europe/Prague": 60,
+        "Europe/Zurich": 60, "Europe/Moscow": 180, "Europe/Istanbul": 180, "Europe/Athens": 120,
+        "Europe/Helsinki": 120, "Europe/Kyiv": 120, "Europe/Bucharest": 120,
+        "America/New_York": -300, "America/Toronto": -300, "America/Detroit": -300,
+        "America/Chicago": -360, "America/Denver": -420, "America/Phoenix": -420,
+        "America/Los_Angeles": -480, "America/Vancouver": -480, "America/Anchorage": -540,
+        "Pacific/Honolulu": -600, "America/Mexico_City": -360, "America/Sao_Paulo": -180,
+        "America/Argentina/Buenos_Aires": -180, "America/Bogota": -300, "America/Lima": -300,
+        "Australia/Sydney": 600, "Australia/Melbourne": 600, "Australia/Brisbane": 600,
+        "Australia/Perth": 480, "Pacific/Auckland": 720,
+        "Africa/Cairo": 120, "Africa/Johannesburg": 120, "Africa/Lagos": 60, "Africa/Nairobi": 180
+      };
+      var WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      var WEEKDAYS_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+      var WEEKDAYS_NARROW = ["S", "M", "T", "W", "T", "F", "S"];
+      var WEEKDAYS_ZH_SHORT = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+      var WEEKDAYS_ZH_LONG = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+      var WEEKDAYS_ZH_NARROW = ["日", "一", "二", "三", "四", "五", "六"];
+      var MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      var MONTHS_LONG = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+      var MONTHS_NARROW = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
+
+      function tzOffsetFor(tz, date) {
+        if (tz === undefined || tz === null || tz === "") return -date.getTimezoneOffset();
+        var key = String(tz);
+        if (hasOwn(TZ_OFFSETS, key)) return TZ_OFFSETS[key];
+        var low = key.toLowerCase();
+        for (var k in TZ_OFFSETS) if (hasOwn(TZ_OFFSETS, k) && k.toLowerCase() === low) return TZ_OFFSETS[k];
+        try { return -date.getTimezoneOffset(); } catch (e) { return 0; }
+      }
+      function localZoneName() {
+        var off = 0;
+        try { off = -new Date().getTimezoneOffset(); } catch (e) {}
+        var map = { "0": "UTC", "480": "Asia/Shanghai", "540": "Asia/Tokyo", "330": "Asia/Kolkata", "60": "Europe/Paris", "-300": "America/New_York", "-480": "America/Los_Angeles", "-360": "America/Chicago" };
+        if (hasOwn(map, off)) return map[off];
+        var sign = off < 0 ? "-" : "+";
+        var a = Math.abs(off);
+        return "UTC" + sign + pad2(Math.floor(a / 60)) + ":" + pad2(a % 60);
+      }
+      function dateFieldOrder(locale) {
+        var l = String(locale).toLowerCase();
+        if (l.indexOf("en-ca") === 0 || l.indexOf("zh") === 0 || l.indexOf("ja") === 0 || l.indexOf("ko") === 0 || l.indexOf("sv") === 0 || l.indexOf("lt") === 0) return "ymd";
+        if (l.indexOf("en-gb") === 0 || l.indexOf("en-au") === 0 || l.indexOf("en-nz") === 0 || l.indexOf("en-ie") === 0 || l.indexOf("en-in") === 0) return "dmy";
+        if (l.indexOf("en") === 0) return "mdy";
+        return "dmy";
+      }
+
+      function DateTimeFormat(locales, options) {
+        if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locales, options);
+        options = options || {};
+        this._locale = normLocale(locales);
+        this._tz = (options.timeZone !== undefined && options.timeZone !== null && options.timeZone !== "") ? String(options.timeZone) : localZoneName();
+        var o = {};
+        var fields = ["year", "month", "day", "weekday", "hour", "minute", "second", "dayPeriod", "timeZoneName"];
+        var anyDate = false, anyTime = false;
+        for (var i = 0; i < fields.length; i++) {
+          var f = fields[i];
+          if (options[f] !== undefined && options[f] !== false) {
+            o[f] = String(options[f]);
+            if (f === "year" || f === "month" || f === "day" || f === "weekday") anyDate = true;
+            if (f === "hour" || f === "minute" || f === "second" || f === "dayPeriod") anyTime = true;
+          }
+        }
+        if (!anyDate && !anyTime) { o.year = "numeric"; o.month = "numeric"; o.day = "numeric"; anyDate = true; }
+        this._opts = o; this._hasDate = anyDate; this._hasTime = anyTime;
+        var hc = options.hourCycle;
+        if (hc !== "h12" && hc !== "h23" && hc !== "h11" && hc !== "h24") hc = undefined;
+        if (typeof options.hour12 === "boolean") hc = options.hour12 ? "h12" : "h23";
+        if (!hc) hc = langOf(this._locale) === "zh" ? "h23" : (langOf(this._locale) === "en" ? "h12" : "h23");
+        this._hourCycle = hc;
+        this._hour12 = hc === "h12" || hc === "h11";
+      }
+      DateTimeFormat.prototype._weekdayValue = function (style, wday, lang) {
+        if (lang === "zh") {
+          if (style === "long") return WEEKDAYS_ZH_LONG[wday];
+          if (style === "narrow") return WEEKDAYS_ZH_NARROW[wday];
+          return WEEKDAYS_ZH_SHORT[wday];
+        }
+        if (style === "long") return WEEKDAYS_LONG[wday];
+        if (style === "narrow") return WEEKDAYS_NARROW[wday];
+        return WEEKDAYS_SHORT[wday];
+      };
+      DateTimeFormat.prototype._fieldValue = function (f, year, month, day) {
+        var style = this._opts[f];
+        if (f === "year") return style === "2-digit" ? pad2(year % 100) : String(year);
+        if (f === "month") {
+          if (style === "short") return MONTHS_SHORT[month - 1];
+          if (style === "long") return MONTHS_LONG[month - 1];
+          if (style === "narrow") return MONTHS_NARROW[month - 1];
+          if (style === "2-digit") return pad2(month);
+          return String(month);
+        }
+        if (f === "day") return style === "2-digit" ? pad2(day) : String(day);
+        return "";
+      };
+      DateTimeFormat.prototype.formatToParts = function (date) {
+        var d = date === undefined ? new Date() : (date && typeof date.getTime === "function" ? date : new Date(date));
+        var ms = d.getTime();
+        if (isNaN(ms)) throw new RangeError("Invalid time value");
+        var off = tzOffsetFor(this._tz, d);
+        var shifted = new Date(ms + off * 60000);
+        var year = shifted.getUTCFullYear(), month = shifted.getUTCMonth() + 1, day = shifted.getUTCDate();
+        var wday = shifted.getUTCDay();
+        var hour24 = shifted.getUTCHours(), minute = shifted.getUTCMinutes(), second = shifted.getUTCSeconds();
+        var o = this._opts, parts = [];
+        var lang = langOf(this._locale), zh = lang === "zh";
+
+        if (this._hasDate) {
+          var dateParts = [];
+          if (o.weekday !== undefined) dateParts.push({ type: "weekday", value: this._weekdayValue(o.weekday, wday, lang) });
+          var order = dateFieldOrder(this._locale);
+          var seq = order === "ymd" ? ["year", "month", "day"] : (order === "mdy" ? ["month", "day", "year"] : ["day", "month", "year"]);
+          var included = [];
+          for (var i = 0; i < seq.length; i++) {
+            var f = seq[i];
+            if (o[f] !== undefined) included.push({ type: f, value: this._fieldValue(f, year, month, day) });
+          }
+          var anyTextMonth = o.month === "short" || o.month === "long" || o.month === "narrow";
+          var sep;
+          if (order === "ymd") sep = this._locale.toLowerCase().indexOf("en-ca") === 0 ? "-" : "/";
+          else sep = "/";
+          if (included.length) {
+            if (anyTextMonth && order !== "ymd") {
+              for (var j = 0; j < included.length; j++) {
+                if (j > 0) dateParts.push({ type: "literal", value: included[j].type === "year" ? ", " : " " });
+                dateParts.push(included[j]);
+              }
+            } else {
+              for (var k = 0; k < included.length; k++) {
+                if (k > 0) dateParts.push({ type: "literal", value: sep });
+                dateParts.push(included[k]);
+              }
+            }
+          }
+          for (var dp = 0; dp < dateParts.length; dp++) parts.push(dateParts[dp]);
+          // 若 weekday 后紧跟日期，补上 ", " 分隔
+          if (o.weekday !== undefined && (o.year !== undefined || o.month !== undefined || o.day !== undefined)) {
+            var wi = -1;
+            for (var w = 0; w < parts.length; w++) if (parts[w].type === "weekday") { wi = w; break; }
+            if (wi >= 0 && parts[wi + 1] && parts[wi + 1].type !== "literal") parts.splice(wi + 1, 0, { type: "literal", value: ", " });
+          }
+        }
+
+        if (this._hasTime) {
+          var timeParts = [];
+          var h = hour24, dayPeriod = null;
+          if (this._hourCycle === "h12" || this._hourCycle === "h11") {
+            dayPeriod = hour24 < 12 ? (zh ? "上午" : "AM") : (zh ? "下午" : "PM");
+            h = hour24 % 12;
+            if (this._hourCycle === "h12" && h === 0) h = 12;
+          } else if (this._hourCycle === "h24") {
+            h = hour24 === 0 ? 24 : hour24;
+          }
+          var tseq = ["hour", "minute", "second"];
+          var tinc = [];
+          for (var t = 0; t < tseq.length; t++) {
+            var tf = tseq[t];
+            if (o[tf] === undefined) continue;
+            var val;
+            if (tf === "hour") val = o.hour === "2-digit" ? pad2(h) : String(h);
+            else if (tf === "minute") val = o.minute === "2-digit" ? pad2(minute) : String(minute);
+            else val = o.second === "2-digit" ? pad2(second) : String(second);
+            tinc.push({ type: tf, value: val });
+          }
+          if (this._hour12 && o.hour !== undefined && zh) timeParts.push({ type: "dayPeriod", value: dayPeriod });
+          for (var q = 0; q < tinc.length; q++) {
+            if (q > 0) timeParts.push({ type: "literal", value: ":" });
+            timeParts.push(tinc[q]);
+          }
+          if (this._hour12 && o.hour !== undefined && !zh) {
+            timeParts.push({ type: "literal", value: " " });
+            timeParts.push({ type: "dayPeriod", value: dayPeriod });
+          }
+          if (o.timeZoneName !== undefined) {
+            var tzn;
+            if (off === 0) tzn = "UTC";
+            else {
+              var sign = off < 0 ? "-" : "+";
+              var ao = Math.abs(off);
+              if (o.timeZoneName === "short") tzn = "GMT" + sign + (ao % 60 === 0 ? String(ao / 60) : pad2(Math.floor(ao / 60)) + ":" + pad2(ao % 60));
+              else tzn = "GMT" + sign + pad2(Math.floor(ao / 60)) + ":" + pad2(ao % 60);
+            }
+            timeParts.push({ type: "literal", value: " " });
+            timeParts.push({ type: "timeZoneName", value: tzn });
+          }
+          if (parts.length && timeParts.length) parts.push({ type: "literal", value: zh ? " " : ", " });
+          for (var tp = 0; tp < timeParts.length; tp++) parts.push(timeParts[tp]);
+        }
+        return parts;
+      };
+      DateTimeFormat.prototype.format = function (date) {
+        var parts = this.formatToParts(date);
+        var s = "";
+        for (var i = 0; i < parts.length; i++) s += parts[i].value;
+        return s;
+      };
+      DateTimeFormat.prototype.resolvedOptions = function () {
+        var o = { locale: this._locale, calendar: "gregory", numberingSystem: "latn", timeZone: this._tz, hourCycle: this._hourCycle, hour12: this._hour12 };
+        var keys = ["weekday", "year", "month", "day", "hour", "minute", "second", "dayPeriod", "timeZoneName"];
+        for (var i = 0; i < keys.length; i++) if (this._opts[keys[i]] !== undefined) o[keys[i]] = this._opts[keys[i]];
+        return o;
+      };
+      DateTimeFormat.supportedLocalesOf = supportedLocalesOf;
+
+      function copyOptions(options) {
+        var o = {};
+        if (!options) return o;
+        for (var k in options) if (hasOwn(options, k)) o[k] = options[k];
+        return o;
+      }
+      function hasAnyDateField(o) { return o.year !== undefined || o.month !== undefined || o.day !== undefined || o.weekday !== undefined; }
+      function hasAnyTimeField(o) { return o.hour !== undefined || o.minute !== undefined || o.second !== undefined || o.dayPeriod !== undefined; }
+      Date.prototype.toLocaleString = function (locales, options) {
+        var o = copyOptions(options);
+        if (!hasAnyDateField(o) && !hasAnyTimeField(o)) {
+          o.year = "numeric"; o.month = "numeric"; o.day = "numeric";
+          o.hour = "numeric"; o.minute = "numeric"; o.second = "numeric";
+        }
+        return new DateTimeFormat(locales, o).format(this);
+      };
+      Date.prototype.toLocaleDateString = function (locales, options) {
+        var o = copyOptions(options);
+        delete o.hour; delete o.minute; delete o.second; delete o.dayPeriod;
+        if (!hasAnyDateField(o)) { o.year = "numeric"; o.month = "numeric"; o.day = "numeric"; }
+        return new DateTimeFormat(locales, o).format(this);
+      };
+      Date.prototype.toLocaleTimeString = function (locales, options) {
+        var o = copyOptions(options);
+        delete o.year; delete o.month; delete o.day; delete o.weekday;
+        if (!hasAnyTimeField(o)) { o.hour = "numeric"; o.minute = "numeric"; o.second = "numeric"; }
+        return new DateTimeFormat(locales, o).format(this);
+      };
+
+      // ── Collator ────────────────────────────────────────────────
+      function Collator(locales, options) {
+        if (!(this instanceof Collator)) return new Collator(locales, options);
+        options = options || {};
+        this._locale = normLocale(locales);
+        this._sensitivity = options.sensitivity || "variant";
+        this._numeric = !!options.numeric;
+        this._caseFirst = options.caseFirst || "false";
+        this._ignorePunctuation = !!options.ignorePunctuation;
+        this._usage = options.usage || "sort";
+      }
+      Collator.prototype.compare = function (a, b) {
+        var x = a === undefined ? "" : String(a), y = b === undefined ? "" : String(b);
+        if (this._ignorePunctuation) {
+          var punct = /[.,!?;:'"()\[\]{}\-_\/\\@#$%^&*+=|~`<>]/g;
+          x = x.replace(punct, ""); y = y.replace(punct, "");
+        }
+        if (this._sensitivity === "base" || this._sensitivity === "accent") { x = x.toLowerCase(); y = y.toLowerCase(); }
+        if (this._numeric) {
+          var ax = x.match(/(\d+|\D+)/g) || [], ay = y.match(/(\d+|\D+)/g) || [];
+          var n = Math.min(ax.length, ay.length);
+          for (var i = 0; i < n; i++) {
+            var p = ax[i], q = ay[i];
+            var pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+            if (pn && qn) {
+              var dp = Number(p) - Number(q);
+              if (dp !== 0) return dp < 0 ? -1 : 1;
+              if (p.length !== q.length) return p.length < q.length ? -1 : 1;
+            } else if (p !== q) return p < q ? -1 : 1;
+          }
+          if (ax.length !== ay.length) return ax.length < ay.length ? -1 : 1;
+          return 0;
+        }
+        if (x === y) return 0;
+        return x < y ? -1 : 1;
+      };
+      Collator.prototype.resolvedOptions = function () {
+        return { locale: this._locale, usage: this._usage, sensitivity: this._sensitivity, ignorePunctuation: this._ignorePunctuation, collation: "default", numeric: this._numeric, caseFirst: this._caseFirst };
+      };
+      Collator.supportedLocalesOf = supportedLocalesOf;
+      String.prototype.localeCompare = function (that, locales, options) {
+        return new Collator(locales, options).compare(String(this), that === undefined ? "" : String(that));
+      };
+
+      // ── RelativeTimeFormat ──────────────────────────────────────
+      var RT_UNITS = ["second", "minute", "hour", "day", "week", "month", "year"];
+      var RT_UNIT_ZH = { second: "秒", minute: "分钟", hour: "小时", day: "天", week: "周", month: "个月", year: "年" };
+      function normUnit(unit) {
+        var u = String(unit);
+        if (u.length > 1 && u.charAt(u.length - 1) === "s") u = u.slice(0, -1);
+        if (RT_UNITS.indexOf(u) < 0) throw new RangeError("Invalid unit: " + unit);
+        return u;
+      }
+      function RelativeTimeFormat(locales, options) {
+        if (!(this instanceof RelativeTimeFormat)) return new RelativeTimeFormat(locales, options);
+        options = options || {};
+        this._locale = normLocale(locales);
+        this._numeric = options.numeric === "auto" ? "auto" : "always";
+        this._style = options.style || "long";
+      }
+      RelativeTimeFormat.prototype.format = function (value, unit) {
+        var v = Number(value), u = normUnit(unit);
+        if (isNaN(v)) throw new RangeError("Invalid value");
+        var zh = langOf(this._locale) === "zh";
+        var abs = Math.abs(v);
+        var isInt = Math.floor(v) === v;
+        if (this._numeric === "auto" && isInt) {
+          if (zh) {
+            if (u === "day") { if (v === -1) return "昨天"; if (v === 0) return "今天"; if (v === 1) return "明天"; }
+            if (u === "second" && v === 0) return "现在";
+            if (v === 0) return "本" + RT_UNIT_ZH[u];
+          } else {
+            if (u === "day") { if (v === -1) return "yesterday"; if (v === 0) return "today"; if (v === 1) return "tomorrow"; }
+            if (u === "second" && v === 0) return "now";
+            if (v === 0) return "this " + u;
+          }
+        }
+        if (zh) return String(abs) + RT_UNIT_ZH[u] + (v < 0 ? "前" : "后");
+        var plural = abs === 1 ? u : u + "s";
+        return v < 0 ? String(abs) + " " + plural + " ago" : "in " + String(abs) + " " + plural;
+      };
+      RelativeTimeFormat.prototype.formatToParts = function (value, unit) {
+        return [{ type: "literal", value: this.format(value, unit) }];
+      };
+      RelativeTimeFormat.prototype.resolvedOptions = function () {
+        return { locale: this._locale, style: this._style, numeric: this._numeric, numberingSystem: "latn" };
+      };
+      RelativeTimeFormat.supportedLocalesOf = supportedLocalesOf;
+
+      // ── PluralRules ─────────────────────────────────────────────
+      function PluralRules(locales, options) {
+        if (!(this instanceof PluralRules)) return new PluralRules(locales, options);
+        options = options || {};
+        this._locale = normLocale(locales);
+        this._type = options.type === "ordinal" ? "ordinal" : "cardinal";
+        var mi = typeof options.minimumIntegerDigits === "number" ? Math.floor(options.minimumIntegerDigits) : 1;
+        this._minInt = mi < 1 ? 1 : (mi > 21 ? 21 : mi);
+        var mf = typeof options.minimumFractionDigits === "number" ? Math.floor(options.minimumFractionDigits) : 0;
+        this._minFrac = mf < 0 ? 0 : (mf > 20 ? 20 : mf);
+        var xf = typeof options.maximumFractionDigits === "number" ? Math.floor(options.maximumFractionDigits) : Math.max(this._minFrac, 3);
+        this._maxFrac = xf < this._minFrac ? this._minFrac : (xf > 20 ? 20 : xf);
+      }
+      PluralRules.prototype.select = function (n) {
+        n = Number(n);
+        if (isNaN(n)) return "other";
+        var lang = langOf(this._locale);
+        if (lang === "zh" || lang === "ja" || lang === "ko" || lang === "vi" || lang === "th" || lang === "id") return "other";
+        var a = Math.abs(n);
+        if (this._type === "ordinal") {
+          if (lang === "en") {
+            var t = a % 10, h = a % 100;
+            if (t === 1 && h !== 11) return "one";
+            if (t === 2 && h !== 12) return "two";
+            if (t === 3 && h !== 13) return "few";
+          }
+          return "other";
+        }
+        if (lang === "fr" || lang === "pt") return (a === 0 || a === 1) ? "one" : "other";
+        return a === 1 ? "one" : "other";
+      };
+      PluralRules.prototype.resolvedOptions = function () {
+        return {
+          locale: this._locale, type: this._type,
+          pluralCategories: this._type === "cardinal" ? ["one", "other"] : ["one", "two", "few", "other"],
+          minimumIntegerDigits: this._minInt, minimumFractionDigits: this._minFrac, maximumFractionDigits: this._maxFrac
+        };
+      };
+      PluralRules.supportedLocalesOf = supportedLocalesOf;
+
+      // ── ListFormat ──────────────────────────────────────────────
+      function ListFormat(locales, options) {
+        if (!(this instanceof ListFormat)) return new ListFormat(locales, options);
+        options = options || {};
+        this._locale = normLocale(locales);
+        this._type = options.type === "disjunction" ? "disjunction" : (options.type === "unit" ? "unit" : "conjunction");
+        this._style = options.style || "long";
+      }
+      ListFormat.prototype.formatToParts = function (list) {
+        var arr = [];
+        if (list && typeof list.length === "number") for (var i = 0; i < list.length; i++) arr.push(String(list[i]));
+        if (!arr.length) return [];
+        if (arr.length === 1) return [{ type: "element", value: arr[0] }];
+        var zh = langOf(this._locale) === "zh";
+        var parts = [];
+        var lastConn;
+        if (zh) lastConn = this._type === "disjunction" ? "或" : (this._type === "unit" ? "、" : "和");
+        else if (this._type === "unit") lastConn = this._style === "narrow" ? " " : ", ";
+        else {
+          var word = this._type === "disjunction" ? "or" : (this._style === "narrow" ? "&" : "and");
+          lastConn = (this._style === "narrow" && this._type !== "disjunction" ? " " : (arr.length > 2 ? ", " : " ")) + word + " ";
+        }
+        for (var j = 0; j < arr.length; j++) {
+          if (j > 0) {
+            if (j === arr.length - 1) {
+              if (zh) parts.push({ type: "literal", value: lastConn });
+              else parts.push({ type: "literal", value: lastConn });
+            } else {
+              parts.push({ type: "literal", value: zh ? "、" : ", " });
+            }
+          }
+          parts.push({ type: "element", value: arr[j] });
+        }
+        return parts;
+      };
+      ListFormat.prototype.format = function (list) {
+        var parts = this.formatToParts(list), s = "";
+        for (var i = 0; i < parts.length; i++) s += parts[i].value;
+        return s;
+      };
+      ListFormat.prototype.resolvedOptions = function () {
+        return { locale: this._locale, type: this._type, style: this._style };
+      };
+      ListFormat.supportedLocalesOf = supportedLocalesOf;
+
+      // ── Segmenter ───────────────────────────────────────────────
+      function Segmenter(locales, options) {
+        if (!(this instanceof Segmenter)) return new Segmenter(locales, options);
+        options = options || {};
+        this._locale = normLocale(locales);
+        var g = options.granularity;
+        this._granularity = (g === "word" || g === "sentence" || g === "grapheme") ? g : "grapheme";
+      }
+      function segmentsFor(str, granularity) {
+        var s = String(str === undefined ? "" : str);
+        var segs = [];
+        if (granularity === "word") {
+          var re = /\S+|\s+/g, m;
+          while ((m = re.exec(s)) !== null) segs.push(m[0]);
+        } else if (granularity === "sentence") {
+          var re2 = /[^.!?。！？]+[.!?。！？]*\s*/g, m2;
+          while ((m2 = re2.exec(s)) !== null) {
+            if (m2[0]) segs.push(m2[0]);
+            if (re2.lastIndex === m2.index) re2.lastIndex++;
+          }
+        } else {
+          if (typeof Array.from === "function") segs = Array.from(s);
+          else for (var i = 0; i < s.length; i++) segs.push(s.charAt(i));
+        }
+        return segs;
+      }
+      Segmenter.prototype.segment = function (input) {
+        var str = String(input === undefined ? "" : input);
+        var segs = segmentsFor(str, this._granularity);
+        var items = [], idx = 0;
+        for (var i = 0; i < segs.length; i++) {
+          items.push({ segment: segs[i], index: idx, input: str });
+          idx += segs[i].length;
+        }
+        return {
+          [Symbol.iterator]: function () {
+            var k = 0;
+            return {
+              next: function () {
+                if (k < items.length) return { value: items[k++], done: false };
+                return { value: undefined, done: true };
+              }
+            };
+          },
+          containing: function (codeUnitIndex) {
+            var q = Number(codeUnitIndex) || 0;
+            for (var j = 0; j < items.length; j++) {
+              var it = items[j];
+              if (q >= it.index && q < it.index + it.segment.length) return it;
+            }
+            return undefined;
+          }
+        };
+      };
+      Segmenter.prototype.resolvedOptions = function () {
+        return { locale: this._locale, granularity: this._granularity };
+      };
+      Segmenter.supportedLocalesOf = supportedLocalesOf;
+
+      // ── DisplayNames（极简）─────────────────────────────────────
+      function DisplayNames(locales, options) {
+        if (!(this instanceof DisplayNames)) return new DisplayNames(locales, options);
+        options = options || {};
+        this._locale = normLocale(locales);
+        this._type = options.type || "language";
+        this._style = options.style || "long";
+      }
+      DisplayNames.prototype.of = function (code) { return code === undefined ? undefined : String(code); };
+      DisplayNames.prototype.resolvedOptions = function () {
+        return { locale: this._locale, style: this._style, type: this._type, fallback: "code" };
+      };
+      DisplayNames.supportedLocalesOf = supportedLocalesOf;
+
+      function supportedValuesOf(key) {
+        var k = String(key);
+        if (k === "timeZone") {
+          var tz = [];
+          for (var z in TZ_OFFSETS) if (hasOwn(TZ_OFFSETS, z)) tz.push(z);
+          return tz;
+        }
+        if (k === "calendar") return ["buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "gregory", "hebrew", "indian", "islamic", "islamic-civil", "islamic-rgsa", "islamic-tbla", "islamic-umalqura", "iso8601", "japanese", "persian", "roc"];
+        if (k === "currency") return CURRENCY_CODES.slice();
+        if (k === "numberingSystem") return ["arab", "arabext", "beng", "deva", "fullwide", "gujr", "guru", "hanidec", "khmr", "knda", "laoo", "latn", "limb", "mlym", "mong", "mymr", "orya", "tamldec", "telu", "thai", "tibt"];
+        if (k === "collation") return ["big5han", "compat", "dict", "emoji", "eor", "gb2312", "gbp", "guru", "han", "hani", "hebr", "hira", "jamo", "java", "jpnyc", "kana", "kana-qwerty", "khmer", "korean", "latin", "latn", "mymr", "phonebk", "phonetic", "pinyin", "reformed", "search", "searchjl", "stroke", "tamil", "telu", "thai", "tibt", "trad", "unihan", "zhuyin"];
+        if (k === "unit") return ["acre", "bit", "byte", "celsius", "centimeter", "day", "degree", "fahrenheit", "fluid-ounce", "foot", "gallon", "gigabyte", "gram", "hectare", "hour", "inch", "kilobyte", "kilogram", "kilometer", "liter", "megabyte", "meter", "mile", "milliliter", "millimeter", "millisecond", "minute", "month", "ounce", "percent", "petabyte", "pound", "second", "stone", "terabyte", "ton", "week", "yard", "year"];
+        return [];
+      }
+
+      // 原生 Intl 的 format 是 bound 函数，可解构/传回调（如 [1,2].map(new Intl.NumberFormat().format)）。这里为每个实例绑定。
+      function bindFormat(Ctor) {
+        function Wrapped(a, b) {
+          var inst = new Ctor(a, b);
+          inst.format = function (v) { return Ctor.prototype.format.call(inst, v); };
+          return inst;
+        }
+        Wrapped.prototype = Ctor.prototype;
+        for (var k in Ctor) if (hasOwn(Ctor, k)) Wrapped[k] = Ctor[k];
+        return Wrapped;
+      }
+      return {
+        NumberFormat: bindFormat(NumberFormat),
+        DateTimeFormat: bindFormat(DateTimeFormat),
+        Collator: Collator,
+        RelativeTimeFormat: RelativeTimeFormat,
+        PluralRules: PluralRules,
+        ListFormat: bindFormat(ListFormat),
+        Segmenter: Segmenter,
+        DisplayNames: DisplayNames,
+        getCanonicalLocales: getCanonicalLocales,
+        supportedValuesOf: supportedValuesOf
+      };
+    })();
+    g.Intl = IntlPolyfill;
+  }
+
+  // ────────────────────────────────────────────────────────────────
   // 1. console / process / 定时器
   // ────────────────────────────────────────────────────────────────
   if (!g.console) g.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop, trace: noop, assert: noop, time: noop, timeEnd: noop, dir: noop };
@@ -150,22 +920,52 @@
     for (var id in timers.map) { var t = timers.map[id]; if (t.at <= now) { try { t.fn.apply(null, t.args); } catch (e) {} if (t.interval) t.at = now + t.interval; else delete timers.map[id]; } }
   };
 
+  // A2A-QJS-CRYPTO-FIX：Rust 桥参数类型适配。
+  //   · __a2a_digest / __a2a_hmac 的 bytes/key 是 rquickjs `Vec<u8>`，只接受 JS 普通 Array，
+  //     传 Uint8Array 会抛 "Error converting from js 'object' into type 'array'" → 统一经 bridgeU8 转数组；
+  //   · __a2a_random(len: i32) -> Vec<u8> 每次最多 1_048_575 字节，返回新数组 → 统一分块（≤1_000_000）取值回填。
+  function bridgeU8(x) {
+    x = x || [];
+    var out = new Array(x.length);
+    for (var i = 0; i < x.length; i++) out[i] = x[i] & 255;
+    return out;
+  }
+  function bridgeFillRandom(target, count) {
+    var filled = 0;
+    while (filled < count) {
+      var part = Math.min(65536, count - filled);
+      var chunk = globalThis.__a2a_random ? globalThis.__a2a_random(part) : null;
+      if (!chunk || typeof chunk.length !== "number" || chunk.length === 0) throw new Error("random bridge unavailable");
+      var take = Math.min(part, chunk.length);
+      for (var k = 0; k < take; k++) target[filled + k] = chunk[k] & 255;
+      filled += take;
+    }
+    return target;
+  }
+
+  // WebCrypto 的 getRandomValues 只接受整数 TypedArray（Uint8/Int16/Uint16/Int32/Uint32），按字节视图填充整个 buffer。
+  function fillRandomView(arr) {
+    if (!arr || typeof arr !== "object" || !arr.buffer || typeof arr.byteLength !== "number") throw new TypeError("getRandomValues requires an integer typed array");
+    var tag = Object.prototype.toString.call(arr);
+    if (tag === "[object DataView]") throw new TypeError("getRandomValues does not accept DataView");
+    var bpe = arr.BYTES_PER_ELEMENT;
+    if (bpe !== 1 && bpe !== 2 && bpe !== 4) throw new TypeError("getRandomValues requires an integer typed array");
+    var view = new Uint8Array(arr.buffer, arr.byteOffset || 0, arr.byteLength);
+    bridgeFillRandom(view, view.length);
+    return arr;
+  }
   // WebCrypto-lite（插件常用 crypto.randomUUID() / crypto.getRandomValues()；Node 用户可从 node:crypto 走完整桥）
   if (!g.crypto) {
     g.crypto = {
-      getRandomValues: function (arr) {
-        if (!arr || typeof arr.length !== "number") throw new TypeError("getRandomValues requires a typed array");
-        var bytes = g.__a2a_random(arr.byteLength || arr.length || 0);
-        for (var i = 0; i < (arr.length || 0); i++) arr[i] = bytes[i] & 255;
-        return arr;
-      },
+      getRandomValues: function (arr) { return fillRandomView(arr); },
       randomUUID: function () { return g.__a2a_uuid(); },
       subtle: {
         digest: function (alg, data) {
           try {
             var name = typeof alg === "string" ? alg : (alg && alg.name) || "";
+            if (data === null || data === undefined || typeof data.byteLength !== "number") return Promise.reject(new TypeError("subtle.digest requires a BufferSource"));
             var view = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength);
-            var out = g.__a2a_digest(String(name).toLowerCase().replace("-", ""), Array.prototype.slice.call(view));
+            var out = g.__a2a_digest(normHashAlg(name), Array.prototype.slice.call(view));
             return Promise.resolve(new Uint8Array(out).buffer);
           } catch (e) { return Promise.reject(e); }
         },
@@ -542,38 +1342,44 @@
       if (enc === "latin1" || enc === "binary") { var a = new Uint8Array(data.length); for (var j = 0; j < data.length; j++) a[j] = data.charCodeAt(j) & 255; return a; }
       return g.__a2a_utf8encode(data);
     }
+    if (Array.isArray(data)) return new Uint8Array(bridgeU8(data));
     if (data instanceof Uint8Array) return data;
     if (data instanceof ArrayBuffer) return new Uint8Array(data);
     if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     return g.__a2a_utf8encode(String(data));
   }
+  var HASH_ALGS = { sha256: 1, sha512: 1, sha384: 1, sha1: 1, md5: 1 };
+  var HMAC_ALGS = { sha256: 1, sha512: 1, sha384: 1, sha1: 1 };
+  function normHashAlg(alg) { return String(alg).toLowerCase().replace(/-/g, ""); }
   function Hash(alg) {
-    this._alg = String(alg).toLowerCase().replace("-", "");
+    this._alg = normHashAlg(alg);
+    if (!HASH_ALGS[this._alg]) throw new Error("Digest method not supported: " + alg);
     this._chunks = []; this._len = 0;
   }
   Hash.prototype.update = function (data, enc) { var b = bytesOfChunk(data, enc); this._chunks.push(b); this._len += b.length; return this; };
   Hash.prototype.digest = function (enc) {
     var joined = new Uint8Array(this._len), off = 0; for (var i = 0; i < this._chunks.length; i++) { joined.set(this._chunks[i], off); off += this._chunks[i].length; }
-    var out = globalThis.__a2a_digest ? globalThis.__a2a_digest(this._alg, joined) : null; // Rust 注入：返回 Uint8Array（原始字节）
+    var out = globalThis.__a2a_digest ? globalThis.__a2a_digest(this._alg, bridgeU8(joined)) : null; // Rust 注入：返回原始字节数组
     if (!out) throw new Error("digest bridge unavailable: " + this._alg);
     this._chunks = []; this._len = 0;
-    if (!enc) return out;
+    if (!enc) return new BufferE(bridgeU8(out));
     if (enc === "hex") { var s = ""; for (var k = 0; k < out.length; k++) s += (out[k] < 16 ? "0" : "") + out[k].toString(16); return s; }
     if (enc === "base64" || enc === "base64url") return g.__a2a_b64encode(out, enc);
     if (enc === "latin1" || enc === "binary") { var r = ""; for (var m = 0; m < out.length; m++) r += String.fromCharCode(out[m]); return r; }
     return out;
   };
   function Hmac(alg, key) {
+    this._alg = normHashAlg(alg);
+    if (!HMAC_ALGS[this._alg]) throw new Error("Hmac algorithm not supported: " + alg);
     var keyB = bytesOfChunk(typeof key === "object" && key !== null && typeof key.byteLength === "number" ? key : key);
-    this._alg = String(alg).toLowerCase().replace("-", "");
     this._key = keyB; this._chunks = []; this._len = 0;
   }
   Hmac.prototype.update = function (data, enc) { var b = bytesOfChunk(data, enc); this._chunks.push(b); this._len += b.length; return this; };
   Hmac.prototype.digest = function (enc) {
     var joined = new Uint8Array(this._len), off = 0; for (var i = 0; i < this._chunks.length; i++) { joined.set(this._chunks[i], off); off += this._chunks[i].length; }
-    var out = globalThis.__a2a_hmac ? globalThis.__a2a_hmac(this._alg, this._key, joined) : null;
+    var out = globalThis.__a2a_hmac ? globalThis.__a2a_hmac(this._alg, bridgeU8(this._key), bridgeU8(joined)) : null;
     if (!out) throw new Error("hmac bridge unavailable: " + this._alg);
-    if (!enc) return out;
+    if (!enc) return new BufferE(bridgeU8(out));
     if (enc === "hex") { var s = ""; for (var k = 0; k < out.length; k++) s += (out[k] < 16 ? "0" : "") + out[k].toString(16); return s; }
     if (enc === "base64" || enc === "base64url") return g.__a2a_b64encode(out, enc);
     return out;
@@ -583,14 +1389,29 @@
     createHmac: function (alg, key) { return new Hmac(alg, key); },
     randomUUID: function () { return globalThis.__a2a_uuid ? globalThis.__a2a_uuid() : "00000000-0000-4000-8000-000000000000".replace(/[08]/g, function () { return Math.floor(Math.random() * 16).toString(16); }); },
     randomBytes: function (n, cb) {
+      if (n === undefined) n = 0;
+      n = Number(n);
+      if (!isFinite(n) || n < 0 || Math.floor(n) !== n) throw new RangeError("randomBytes: n must be a non-negative integer");
+      if (n > 268435456) throw new RangeError("randomBytes: n too large");
       var out = new Uint8Array(n);
-      for (var i = 0; i < n; i += 65536) globalThis.__a2a_random(out, i, Math.min(n, i + 65536));
-      if (typeof cb === "function") { cb(null, g.Buffer.from(out)); return; }
-      return g.Buffer.from(out);
+      bridgeFillRandom(out, n);
+      var buf = g.Buffer.from(out);
+      if (typeof cb === "function") { cb(null, buf); return; }
+      return buf;
     },
-    getRandomValues: function (arr) { globalThis.__a2a_random(arr, 0, arr.length); return arr; },
+    getRandomValues: function (arr) { return fillRandomView(arr); },
+    randomFillSync: function (buf, off, len) {
+      if (buf === null || buf === undefined || typeof buf.byteLength !== "number") throw new TypeError("randomFillSync requires an ArrayBufferView");
+      var view = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+      var start = typeof off === "number" ? off : 0;
+      var count = typeof len === "number" ? len : view.length - start;
+      if (start < 0 || count < 0 || start + count > view.length) throw new RangeError("randomFillSync: out of range");
+      bridgeFillRandom(view.subarray(start, start + count), count);
+      return buf;
+    },
     timingSafeEqual: function (a, b) { if (a.length !== b.length) return false; var r = 0; for (var i = 0; i < a.length; i++) r |= a[i] ^ b[i]; return r === 0; },
   };
+  nodeCrypto.webcrypto = { subtle: g.crypto.subtle, getRandomValues: function (arr) { return fillRandomView(arr); } };
   nodeCrypto.default = nodeCrypto;
 
   // ────────────────────────────────────────────────────────────────

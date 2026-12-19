@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { formatSmsNotice, safeHttpsUrl } from '../../../ui-shared/plugin-captcha-frames'
 import { fetchLoginInteraction, startDynamicLogin, submitLoginInteraction, waitDynamicLogin, type SmsConfig, type SmsInteractionStep } from '../core/api'
 import { t } from '../core/i18n'
+import { formatLoginError } from '../core/login-browser-hint'
 import { openExternalUrl } from '../core/servers'
 import { judgeSmsLogin, smsCountdownRemaining, smsSendButtonLabel } from '../core/sms-login-flow'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
@@ -18,8 +19,8 @@ type Props = {
 }
 
 function errorText(cause: unknown): string {
-  if (cause instanceof Error && cause.message.trim()) return t(cause.message.trim())
-  if (typeof cause === 'string' && cause.trim()) return t(cause.trim())
+  if (cause instanceof Error && cause.message.trim()) return formatLoginError(t(cause.message.trim()), t)
+  if (typeof cause === 'string' && cause.trim()) return formatLoginError(t(cause.trim()), t)
   return t('短信登录失败，请重试')
 }
 

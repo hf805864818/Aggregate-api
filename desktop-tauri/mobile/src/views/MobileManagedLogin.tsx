@@ -3,6 +3,7 @@ import { loadAliyunCaptchaApi, safeHttpsUrl } from '../../../ui-shared/plugin-ca
 import { submitLoginInteraction, type ManagedInteractionStep } from '../core/api'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
+import { formatLoginError } from '../core/login-browser-hint'
 import { openExternalUrl } from '../core/servers'
 import { store } from '../core/store'
 
@@ -75,7 +76,7 @@ export function MobileManagedStep({
       if (cause instanceof Error && ['CaptchaCancelledError', 'AbortError'].includes(cause.name)) {
         setNotice(t('已取消人机验证，可点击下方按钮重新开始。'))
       } else {
-        setError(cause instanceof Error && cause.message ? t(cause.message) : t('登录验证未完成，请刷新当前步骤后重试。'))
+        setError(cause instanceof Error && cause.message ? formatLoginError(t(cause.message), t) : t('登录验证未完成，请刷新当前步骤后重试。'))
       }
     } finally {
       if (controller.current === abort) controller.current = null
@@ -105,7 +106,7 @@ export function MobileManagedStep({
       }
     } catch (cause) {
       if (alive.current) {
-        setError(cause instanceof Error && cause.message ? t(cause.message) : t('回调提交失败'))
+        setError(cause instanceof Error && cause.message ? formatLoginError(t(cause.message), t) : t('回调提交失败'))
       }
     } finally {
       if (alive.current) setBusy(false)

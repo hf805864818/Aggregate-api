@@ -83,6 +83,30 @@ pub fn is_package(id: &str) -> bool {
     id.starts_with("script-")
 }
 
+/// 已安装脚本插件包（含停用）当前声明的 `(provider, packageId)` 列表。
+///
+/// 供 `POST /api/plugins/provider-alias` 校验「目标 provider 确实属于某个已安装
+/// 脚本插件」——与 wasm 包一侧的 `plugin_host::list_packs()` 对称。
+pub(crate) fn installed_provider_packages() -> Vec<(String, String)> {
+    let Ok(registry) = storage::read() else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for package in &registry.packages {
+        let aliases = identities::package_aliases(package);
+        let mut providers: Vec<String> = aliases.values().cloned().collect();
+        for id in &package.providers {
+            if !providers.contains(id) {
+                providers.push(id.clone());
+            }
+        }
+        for provider in providers {
+            result.push((provider, package.id.clone()));
+        }
+    }
+    result
+}
+
 fn root() -> std::path::PathBuf {
     crate::server::config::config_dir().join("script-plugins")
 }

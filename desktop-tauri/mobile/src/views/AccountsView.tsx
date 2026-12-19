@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   fetchAccountConnections,
   fetchAccountSorting,
@@ -79,6 +79,7 @@ import {
   type AccountFilters,
 } from './AccountsFilterSheet'
 import { AccountsHiddenSheet } from './AccountsHiddenSheet'
+import { PluginsMissingSheet } from './PluginsMissingSheet'
 import { AccountsWarmupBanner, AccountsWarmupSheet, WarmupRecordSheet } from './AccountsWarmupSheet'
 import { CreditDetailSheet } from './AccountUsageSheets'
 
@@ -158,6 +159,8 @@ export function AccountsView() {
     normalizeHiddenSummary(session?.accounts?.hiddenAccounts),
   )
   const [hiddenOpen, setHiddenOpen] = useState(false)
+  const [missingOpen, setMissingOpen] = useState(false)
+  const [missingFocusProvider, setMissingFocusProvider] = useState<string | undefined>(undefined)
   const [warmupOpen, setWarmupOpen] = useState(false)
   const [warmupAccountIds, setWarmupAccountIds] = useState<string[]>([])
   const [recordRunId, setRecordRunId] = useState('')
@@ -618,6 +621,11 @@ export function AccountsView() {
   const handleHiddenOpenPlugins = () => {
     setHiddenOpen(false)
     store.openSheet({ kind: 'plugin-store' })
+  }
+
+  const handleHiddenOpenMissing = (providerId: string) => {
+    setMissingFocusProvider(providerId)
+    setMissingOpen(true)
   }
 
   const handleHiddenOpenTemplate = () => {
@@ -1493,7 +1501,20 @@ export function AccountsView() {
           void store.refresh(true)
         }}
         onOpenPlugins={handleHiddenOpenPlugins}
+        onOpenMissing={handleHiddenOpenMissing}
         onOpenTemplate={handleHiddenOpenTemplate}
+      />
+
+      <PluginsMissingSheet
+        open={missingOpen}
+        focusProvider={missingFocusProvider}
+        onClose={() => setMissingOpen(false)}
+        onBack={() => setMissingOpen(false)}
+        onChanged={() => {
+          void loadAccounts()
+          void refreshHidden().catch(() => {})
+          void store.refresh(true)
+        }}
       />
 
       <AccountsWarmupSheet
