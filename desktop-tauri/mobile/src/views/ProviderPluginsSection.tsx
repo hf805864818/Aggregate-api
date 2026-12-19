@@ -1029,6 +1029,7 @@ export function ProviderPluginsSection({
     return (
       <div className='fc-plugin-source-switch'>
         <SegmentedControl<ProviderSourceFilter>
+          scrollable
           options={[
             { id: 'all', label: t('全部 {count}', { count: sourceCounts.all }) },
             { id: 'installed', label: t('已安装 {count}', { count: sourceCounts.installed }) },

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { t } from './core/i18n'
 import { isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
 import { runBackHandler, store, useStore } from './core/store'
+import { hasStoredCredential } from './core/client'
 import { ConnectionBanner } from './ui/ConnectionBanner'
 import { ProfileHintBanner } from './ui/ProfileHintBanner'
 import { NavigationDock, ToastHost } from './ui/components'
@@ -339,6 +340,21 @@ export function App() {
           onClose={() => store.setAuthLost(null)}
           closeLabel={t('返回')}
         />
+        <ConnectionBanner />
+        <ActiveSheetHost />
+        <ToastHost />
+      </>
+    )
+  }
+
+  // A2A-MOBILE-WEBUI-FIX：手机自带的浏览器直接打开网关（http://127.0.0.1:3065/）时
+  // `packaged` 为假、activeServer 就是当前 origin；未登录（没有面板会话/Key）时
+  // 首屏直接落到登录门禁（AuthGateView 的 login 模式），而不是一个空壳主界面。
+  // 原生 App 形态（packaged=true）不走这里：App 自己的登录/首装流程由上面分支处理。
+  if (!packaged && !hasStoredCredential()) {
+    return (
+      <>
+        <AuthGateView mode='login' onClose={() => undefined} />
         <ConnectionBanner />
         <ActiveSheetHost />
         <ToastHost />

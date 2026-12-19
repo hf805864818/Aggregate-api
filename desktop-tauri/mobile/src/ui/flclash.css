@@ -638,3 +638,26 @@ textarea {
   color: var(--fc-on-primary);
   font-weight: 700;
 }
+
+/* A2A-MOBILE-SEGMENT-SCROLL-FIX：可横滑分段（插件商城 6 个来源格）：外层横向滚动、
+ * 格子按内容宽度排布（不再 ellipsis 截断），滚动条隐藏但可触摸滑动；选中的格子会
+ * 自动滚入可见区（SegmentedControl scrollable 分支用 scrollTo）。 */
+.fc-segmented-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  border-radius: var(--fc-r-full);
+}
+.fc-segmented-scroll::-webkit-scrollbar {
+  display: none;
+}
+.fc-segmented-scroll .fc-segmented {
+  min-width: 100%;
+}
+.fc-segmented-scroll .fc-segmented-btn {
+  overflow: visible;
+  text-overflow: clip;
+  padding: 0 10px;
+  min-width: 64px;
+}

@@ -1265,7 +1265,7 @@ export function ChatView() {
         <input
           ref={fileInputRef}
           type='file'
-          accept='image/*,application/json,.json,.info'
+          accept='image/*,application/pdf,.pdf,application/json,.json,.txt,.md,.py,.js,.ts,.rs,.go,.java,.c,.cpp,.h,.hpp,.info,application/xml,.xml,text/csv,.csv,application/zip,.zip,application/gzip,.gz'
           multiple
           style={{ display: 'none' }}
           onChange={e => void handlePickFiles(e.currentTarget.files || [])}

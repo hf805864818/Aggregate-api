@@ -301,15 +301,71 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   inCard = false,
+  scrollable = false,
 }: {
   options: ReadonlyArray<{ id: T; label: string }>
   value: T
   onChange: (next: T) => void
   inCard?: boolean
+  /** 标签较多时（如插件商城的 6 个来源格）可左右滑动、不截断标签文字。 */
+  scrollable?: boolean
 }) {
   const count = Math.max(1, options.length)
   const matchedIdx = options.findIndex(item => item.id === value)
   const activeIdx = Math.max(0, matchedIdx)
+
+  // A2A-MOBILE-SEGMENT-SCROLL-FIX：可横滑形态——外层横向滚动容器，内层 grid 按内容宽度
+  // 排布（每格 `minmax(76px, max-content)`），滑块用内联宽度 + translateX 跟随。
+  if (scrollable) {
+    const scrollerRef = useRef<HTMLDivElement | null>(null)
+    useEffect(() => {
+      const scroller = scrollerRef.current
+      if (!scroller) return
+      const buttons = scroller.querySelectorAll<HTMLButtonElement>('.fc-segmented-btn')
+      const active = buttons[activeIdx]
+      if (!active) return
+      // 把当前选中的格子滚进可见区（水平居中）
+      try {
+        const target = active.offsetLeft - scroller.clientWidth / 2 + active.offsetWidth / 2
+        scroller.scrollTo({ left: Math.max(0, target), behavior: 'smooth' })
+      } catch { /* 老 WebView 不支持 smooth scrollTo */ }
+    }, [activeIdx, count])
+    const gridTemplateColumns = options.map(() => 'minmax(max-content, 1fr)').join(' ')
+    return (
+      <div className='fc-segmented-scroll' ref={scrollerRef}>
+        <div
+          className={`fc-segmented ${inCard ? 'in-card' : ''}`}
+          style={{
+            gridTemplateColumns,
+            width: 'max-content',
+            minWidth: '100%',
+          }}
+        >
+          <div
+            className='fc-segmented-thumb'
+            style={{
+              width: `calc((100% - 8px) / ${count})`,
+              transform: `translateX(${activeIdx * 100}%)`,
+              opacity: matchedIdx >= 0 ? 1 : 0,
+            }}
+          />
+          {options.map(item => {
+            const active = item.id === value
+            return (
+              <button
+                key={item.id}
+                type='button'
+                className={`fc-segmented-btn ${active ? 'is-active' : ''}`}
+                onClick={() => onChange(item.id)}
+              >
+                {item.label}
+              </button>
+            )
+          })}
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div

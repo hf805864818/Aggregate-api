@@ -1392,12 +1392,27 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
                 if crate::server::config::lan_panel_setting() == Some(false) {
                     return not_found(request).await;
                 }
-                // 未登录打开面板首页 → 先去登录页（见 `panel_boot_redirect`）。
-                // 必须排在出 index.html 之前：主界面一加载就会由 app.js 与各页面岛
-                // 并发打出十几条 `/api/*`，未登录时它们全部 401，等于空跑一轮。
-                if let Some(response) = panel_boot_redirect(&request) {
-                    return response;
+                // A2A-MOBILE-WEBUI-FIX：手机端 ui 目录是移动端 SPA（apk.html → index.html +
+                // mobile.js），**没有 login.html**（登录页由 SPA 内部 AuthGateView 承担）。
+                // 对这类目录不能再走 `panel_boot_redirect`（会把 / 302 到不存在的 /login），也
+                // 不能让 /login 404 —— /login 直接回退到 index.html，由 SPA 自己显示登录。
+                let mobile_ui = ui_dir.as_ref().is_some_and(|dir| !dir.join("login.html").is_file());
+                if !mobile_ui {
+                    // 未登录打开面板首页 → 先去登录页（见 `panel_boot_redirect`）。
+                    // 必须排在出 index.html 之前：主界面一加载就会由 app.js 与各页面岛
+                    // 并发打出十几条 `/api/*`，未登录时它们全部 401，等于空跑一轮。
+                    if let Some(response) = panel_boot_redirect(&request) {
+                        return response;
+                    }
                 }
+                // A2A-MOBILE-WEBUI-FIX：手机 SPA 没有 login.html，/login 当 SPA 首页处理。
+                let request = if mobile_ui && matches!(request.uri().path(), "/login" | "/login/") {
+                    let mut r = request;
+                    *r.uri_mut() = "/".parse().unwrap_or_else(|_| r.uri().clone());
+                    r
+                } else {
+                    request
+                };
                 if let Some(dir) = ui_dir {
                     super::static_files::serve(request, dir).await
                 } else if let Some(assets) = ui_assets {

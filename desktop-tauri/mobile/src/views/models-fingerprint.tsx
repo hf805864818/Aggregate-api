@@ -141,10 +141,10 @@ function PhaseCard({ slot, now, onAbort }: { slot: FingerprintSlot; now: number;
           aria-hidden='true'
         />
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div className='fc-mono' style={{ fontSize: 13.5, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <div className='fc-mono' style={{ fontSize: 13.5, fontWeight: 700, lineHeight: 1.45, wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
             {slot.model}
           </div>
-          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', lineHeight: 1.5, wordBreak: 'break-word' }}>
             {providerDisplayName(slot.provider)}
             {slot.accountLabel ? ` · ${slot.accountLabel}` : ''}
           </div>
@@ -185,10 +185,10 @@ function ErrorCard({
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <TonalChip tone='danger'>{status || t('失败')}</TonalChip>
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div className='fc-mono' style={{ fontSize: 13, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <div className='fc-mono' style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.45, wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
             {slot.model}
           </div>
-          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', lineHeight: 1.5, wordBreak: 'break-word' }}>
             {providerDisplayName(slot.provider)}
           </div>
         </div>
@@ -252,41 +252,57 @@ function ResultCard({
 
   return (
     <CommonCard>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <TonalChip tone={meta.tone}>{t(meta.labelKey)}</TonalChip>
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div className='fc-mono' style={{ fontSize: 13, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {slot.model}
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-            {providerDisplayName(slot.provider)}
-            {slot.accountLabel ? ` · ${t('测试账号')}：${slot.accountLabel}` : ` · ${t('自动选号')}`}
+      {/* A2A-MOBILE-FP-LAYOUT-FIX：结果卡头部改为两行——第一行：结论 chip + 模型名（可换行不截断）；
+          第二行：提供商/账号 与 轮次/耗时/token 标签自动换行，窄屏也不挤掉信息。 */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+          <TonalChip tone={meta.tone}>{t(meta.labelKey)}</TonalChip>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div
+              className='fc-mono'
+              style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.45, wordBreak: 'break-word', overflowWrap: 'anywhere' }}
+            >
+              {slot.model}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', lineHeight: 1.5, wordBreak: 'break-word' }}>
+              {providerDisplayName(slot.provider)}
+              {slot.accountLabel ? ` · ${t('测试账号')}：${slot.accountLabel}` : ` · ${t('自动选号')}`}
+            </div>
           </div>
         </div>
-        <span className='fc-mono' style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', flexShrink: 0 }}>
-          {t('{rounds} 轮 · {time}', { rounds: slot.rounds.length, time: formatMs(totalDurationMs) })}
-          {totalTokens > 0 ? ` · ${totalTokens.toLocaleString()} tok` : ''}
-        </span>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 10px', fontSize: 11.5, color: 'var(--fc-text-secondary)' }}>
+          <span className='fc-mono'>
+            {t('{rounds} 轮 · {time}', { rounds: slot.rounds.length, time: formatMs(totalDurationMs) })}
+            {totalTokens > 0 ? ` · ${totalTokens.toLocaleString()} tok` : ''}
+          </span>
+        </div>
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           {analysis.prediction ? (
             <>
-              <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>{t('最接近指纹')}</span>
-              <span className='fc-mono' style={{ fontSize: 14, fontWeight: 700 }}>
-                {analysis.prediction_name || analysis.prediction}
-              </span>
-              {analysis.family_prediction_name ? (
-                <TonalChip>{analysis.family_prediction_name}</TonalChip>
-              ) : null}
-              {calibrated ? (
-                <span className='fc-mono' style={{ fontSize: 13, fontWeight: 700 }}>
-                  {formatPercent(analysis.probability as number)}
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '2px 8px' }}>
+                <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>{t('最接近指纹')}</span>
+                <span
+                  className='fc-mono'
+                  style={{ fontSize: 14, fontWeight: 700, lineHeight: 1.45, wordBreak: 'break-word', overflowWrap: 'anywhere' }}
+                >
+                  {analysis.prediction_name || analysis.prediction}
                 </span>
-              ) : (
-                <TonalChip>{t('仅排序 · 补测 3 轮算置信度')}</TonalChip>
-              )}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                {analysis.family_prediction_name ? (
+                  <TonalChip>{analysis.family_prediction_name}</TonalChip>
+                ) : null}
+                {calibrated ? (
+                  <span className='fc-mono' style={{ fontSize: 13, fontWeight: 700 }}>
+                    {formatPercent(analysis.probability as number)}
+                  </span>
+                ) : (
+                  <TonalChip>{t('仅排序 · 补测 3 轮算置信度')}</TonalChip>
+                )}
+              </div>
             </>
           ) : (
             <span style={{ fontSize: 13, fontWeight: 700 }}>{analysis.evidence?.label}</span>
@@ -332,32 +348,25 @@ function ResultCard({
                   ...(isTop ? highlight : null),
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                  <span className='fc-mono' style={{ width: 22, flexShrink: 0, color: 'var(--fc-text-secondary)' }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 12 }}>
+                  <span className='fc-mono' style={{ width: 22, flexShrink: 0, color: 'var(--fc-text-secondary)', lineHeight: 1.45 }}>
                     #{candidateRank(analysis, cand)}
                   </span>
-                  <span
-                    className='fc-mono'
-                    style={{
-                      minWidth: 0,
-                      flex: 1,
-                      fontWeight: 600,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {cand.display_name || cand.model}
-                  </span>
-                  {cand.family_name ? (
-                    <span style={{ flexShrink: 0, fontSize: 11, color: 'var(--fc-text-secondary)' }}>
-                      {cand.family_name}
+                  <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span
+                      className='fc-mono'
+                      style={{ fontWeight: 600, lineHeight: 1.45, wordBreak: 'break-word', overflowWrap: 'anywhere' }}
+                    >
+                      {cand.display_name || cand.model}
                     </span>
-                  ) : null}
-                  {isRef ? <TonalChip>{t('对照模型')}</TonalChip> : null}
-                  <span className='fc-mono' style={{ flexShrink: 0, fontSize: 11.5, fontWeight: 700 }}>
-                    {scoreText}
-                  </span>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '2px 8px' }}>
+                      {cand.family_name ? (
+                        <span style={{ fontSize: 11, color: 'var(--fc-text-secondary)' }}>{cand.family_name}</span>
+                      ) : null}
+                      {isRef ? <TonalChip>{t('对照模型')}</TonalChip> : null}
+                      <span className='fc-mono' style={{ fontSize: 11.5, fontWeight: 700 }}>{scoreText}</span>
+                    </div>
+                  </div>
                 </div>
                 <MeterBar percent={pct} tone={isTop ? topTone : 'muted'} />
               </div>
@@ -366,26 +375,26 @@ function ResultCard({
         </div>
       ) : null}
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
         <button
           type='button'
           className='fc-btn is-ghost is-sm'
-          style={{ flex: 1, justifyContent: 'flex-start' }}
+          style={{ flex: '1 1 200px', minWidth: 0, justifyContent: 'flex-start', textAlign: 'left', whiteSpace: 'normal', height: 'auto', minHeight: 32, paddingTop: 6, paddingBottom: 6 }}
           aria-expanded={expanded}
           onClick={onToggle}
         >
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <span style={{ lineHeight: 1.45, wordBreak: 'break-word' }}>
             {t('探针明细（有效 {used}/{total} 轮 · 对照：{ref}）', {
               used: analysis.used_outputs,
               total: analysis.total_outputs,
               ref: analysis.reference_model || t('未指定'),
             })}
           </span>
-          <span aria-hidden='true' style={{ marginLeft: 'auto', fontSize: 10 }}>
+          <span aria-hidden='true' style={{ marginLeft: 'auto', fontSize: 10, flexShrink: 0 }}>
             {expanded ? '▲' : '▼'}
           </span>
         </button>
-        <button type='button' className='fc-btn is-ghost is-sm' onClick={onCopyJson}>
+        <button type='button' className='fc-btn is-ghost is-sm' style={{ flexShrink: 0 }} onClick={onCopyJson}>
           <GlyphIcon name='copy' size={13} />
           <span>{t('复制 JSON')}</span>
         </button>
