@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { fetchGatewaySystemInfo, type GatewaySystemInfo } from '../core/api-gateway'
+import { fetchGatewaySystemInfo, setGatewayLanPanel, type GatewaySystemInfo } from '../core/api-gateway'
 import { t } from '../core/i18n'
 import { serverIdentity } from '../core/servers'
 import { store, useStore } from '../core/store'
@@ -53,8 +53,27 @@ export function GatewaySection() {
   }, [server?.base, revision])
 
   const status = statusText(info)
-  const uiHosted = info?.deployment?.uiHosted === true
+  const [panelBusy, setPanelBusy] = useState(false)
+  const [panelError, setPanelError] = useState('')
+  // 手机端（本机网关 / 远程手机）读取 lanPanel 配置：手机内嵌网关的 ui 目录与
+  // lanPanel 持久化在网关 config.json 里（见 server config::lan_panel_enabled），
+  // 由本开关直接切换，不再显示「需在桌面端修改」。
+  const lanPanel = info?.deployment?.lanPanel === true
+  const uiHosted = info?.deployment?.uiHosted === true || lanPanel
   const base = (server?.base || '').replace(/\/$/, '')
+  const toggleLanPanel = async (next: boolean) => {
+    if (panelBusy) return
+    setPanelBusy(true)
+    setPanelError('')
+    try {
+      const result = await setGatewayLanPanel(next)
+      setInfo(prev => prev ? { ...prev, deployment: { ...(prev.deployment || {}), ...(result.deployment || {}), lanPanel: next } } : prev)
+    } catch (error) {
+      setPanelError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setPanelBusy(false)
+    }
+  }
 
   return (
     <>
@@ -75,9 +94,26 @@ export function GatewaySection() {
         <ListItem
           icon='globe'
           title={t('同时开放网页管理面板')}
-          subtitle={info ? `${uiHosted ? t('已开启') : t('已关闭')} · ${t('需在桌面端修改')}` : t('检测中…')}
+          subtitle={
+            panelError
+              ? t('修改失败：{error}', { error: panelError })
+              : info
+                ? `${uiHosted ? t('已开启') : t('已关闭')} · ${t('手机端可直接切换')}`
+                : t('检测中…')
+          }
           trailing={
-            <TonalChip tone={uiHosted ? 'success' : 'neutral'}>{uiHosted ? t('已开启') : t('已关闭')}</TonalChip>
+            info ? (
+              <button
+                type='button'
+                className={`fc-btn is-sm is-pill ${lanPanel ? 'is-primary' : 'is-tonal'}`}
+                disabled={panelBusy}
+                onClick={() => void toggleLanPanel(!lanPanel)}
+              >
+                {panelBusy ? t('处理中…') : lanPanel ? t('关闭') : t('开启')}
+              </button>
+            ) : (
+              <TonalChip tone='neutral'>{failed ? t('不可用') : t('检测中…')}</TonalChip>
+            )
           }
         />
         {base ? (

@@ -366,13 +366,28 @@ function TrendSection({ summary, loading, error }: { summary: ReportSummary | nu
 
 /* ─── 用量分布 ─────────────────────────────────────────── */
 
+/**
+ * 「模型合并管理 / 提供商合并管理」抽屉。
+ *
+ * ── 为什么它不再挂在 `DistSection` 的 `DashboardCard` 里面 ─────────────
+ * 旧实现把 `MergeSheet` 写在 `DistSection` 的 JSX 里（`DashboardCard` 的
+ * `children` 内），`BottomSheet` 走 `createPortal(..., document.body)`。
+ * 在 iOS WKWebView 上它看起来正常；但在 Android WebView 上出现过「只能点
+ * `<select>`，点关闭 / 遮罩 / 返回键都没反应」—— 外层重建把 Portal 里的
+ * 节点挪来挪去、以及遮罩 `onClick` 没判 `target === currentTarget` 时
+ * 气泡被内部重渲染吞掉。现在：① 抽屉由 `ReportSheet` 顶层持有并渲染（不再
+ * 随 `DistSection` 的 loading/summary 分支抖动重挂）；② 用一个全局 `open`
+ * 状态驱动；③ `BottomSheet` 同时注册返回键 + 遮罩 target 判定。
+ */
 function MergeSheet({
+  open,
   kind,
   rawList,
   rules,
   onChange,
   onClose,
 }: {
+  open: boolean
   kind: MergeKind
   rawList: ReportGroup[] | undefined
   rules: MergeRules
@@ -382,6 +397,7 @@ function MergeSheet({
   const unknown = kind === 'model' ? t('未知模型') : t('未知')
   const options = useMemo(() => mergeOptions(rawList, kind, unknown), [rawList, kind, unknown])
   const labels = useMemo(() => new Map(options.map(item => [item.key, item.label])), [options])
+  if (!open) return null
   return (
     <BottomSheet open title={kind === 'model' ? t('模型合并管理') : t('提供商合并管理')} onClose={onClose}>
       <p style={{ margin: 0, fontSize: 12, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
@@ -447,13 +463,28 @@ function MergeSheet({
   )
 }
 
-function DistSection({ summary, loading, error }: { summary: ReportSummary | null; loading: boolean; error: string | null }) {
+function DistSection({
+  summary,
+  loading,
+  error,
+  modelRules,
+  providerRules,
+  onModelRulesChange,
+  onProviderRulesChange,
+  onManageMerge,
+}: {
+  summary: ReportSummary | null
+  loading: boolean
+  error: string | null
+  modelRules: MergeRules
+  providerRules: MergeRules
+  onModelRulesChange: (next: MergeRules) => void
+  onProviderRulesChange: (next: MergeRules) => void
+  onManageMerge: (kind: MergeKind) => void
+}) {
   const [kind, setKind] = useState<MergeKind>('model')
   const [mergeEnabled, setMergeEnabled] = useState(true)
   const [threshold, setThreshold] = useState(1)
-  const [modelRules, setModelRules] = useState<MergeRules>(() => readMergeRules('model'))
-  const [providerRules, setProviderRules] = useState<MergeRules>(() => readMergeRules('provider'))
-  const [mergeOpen, setMergeOpen] = useState(false)
   const [expandedOther, setExpandedOther] = useState(false)
 
   const rawModels = summary?.models
@@ -488,7 +519,7 @@ function DistSection({ summary, loading, error }: { summary: ReportSummary | nul
         <button
           type='button'
           className='fc-btn is-tonal is-sm is-pill'
-          onClick={() => setMergeOpen(true)}
+          onClick={() => onManageMerge(kind)}
         >
           {ruleCount > 0 ? t('合并管理（{n}）', { n: formatNumber(ruleCount) }) : t('合并管理')}
         </button>
@@ -596,13 +627,6 @@ function DistSection({ summary, loading, error }: { summary: ReportSummary | nul
               </p>
             </>
           )}
-          <MergeSheet
-            kind={kind}
-            rawList={kind === 'model' ? rawModels : rawProviders}
-            rules={rules}
-            onChange={next => { if (kind === 'model') setModelRules(next); else setProviderRules(next) }}
-            onClose={() => setMergeOpen(false)}
-          />
         </>
       )}
     </DashboardCard>
@@ -1478,6 +1502,11 @@ export function ReportSheet({ onClose }: { onClose: () => void }) {
   const [summary, setSummary] = useState<ReportSummary | null>(null)
   const [summaryLoading, setSummaryLoading] = useState(true)
   const [summaryError, setSummaryError] = useState<string | null>(null)
+  // 「模型合并管理 / 提供商合并管理」抽屉由整页顶层持有：kind 决定用哪套规则与数据源，
+  // 抽屉内容由 report 数据实时算，不和 DistSection 的局部状态耦合（避免重挂/丢事件）。
+  const [mergeDialog, setMergeDialog] = useState<{ kind: MergeKind } | null>(null)
+  const [modelRulesTop, setModelRulesTop] = useState<MergeRules>(() => readMergeRules('model'))
+  const [providerRulesTop, setProviderRulesTop] = useState<MergeRules>(() => readMergeRules('provider'))
   const [credit, setCredit] = useState<ReportCreditReport | null>(null)
   const [creditLoading, setCreditLoading] = useState(true)
   const [creditError, setCreditError] = useState<string | null>(null)
@@ -1599,7 +1628,16 @@ export function ReportSheet({ onClose }: { onClose: () => void }) {
 
         <OverviewSection summary={summary} loading={summaryLoading} error={summaryError} />
         <TrendSection summary={summary} loading={summaryLoading} error={summaryError} />
-        <DistSection summary={summary} loading={summaryLoading} error={summaryError} />
+        <DistSection
+          summary={summary}
+          loading={summaryLoading}
+          error={summaryError}
+          modelRules={modelRulesTop}
+          providerRules={providerRulesTop}
+          onModelRulesChange={setModelRulesTop}
+          onProviderRulesChange={setProviderRulesTop}
+          onManageMerge={kind => setMergeDialog(prev => (prev ? null : { kind }))}
+        />
         <HeatmapSection summary={summary} loading={summaryLoading} error={summaryError} />
         <CacheSection summary={summary} loading={summaryLoading} error={summaryError} />
         <CreditsSection report={credit} loading={creditLoading} error={creditError} />
@@ -1613,6 +1651,17 @@ export function ReportSheet({ onClose }: { onClose: () => void }) {
           origin={origin}
         />
       </CommonScaffold>
+      <MergeSheet
+        open={mergeDialog !== null}
+        kind={mergeDialog?.kind ?? 'model'}
+        rawList={mergeDialog?.kind === 'provider' ? summary?.providers : summary?.models}
+        rules={mergeDialog?.kind === 'provider' ? providerRulesTop : modelRulesTop}
+        onChange={next => {
+          if ((mergeDialog?.kind ?? 'model') === 'model') setModelRulesTop(next)
+          else setProviderRulesTop(next)
+        }}
+        onClose={() => setMergeDialog(null)}
+      />
     </div>
   )
 }

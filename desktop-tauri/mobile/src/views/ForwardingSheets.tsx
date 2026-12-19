@@ -53,6 +53,9 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
   const [models, setModels] = useState<ManageModel[]>([])
   const [alias, setAlias] = useState('')
   const [target, setTarget] = useState('')
+  /** 当前选中的平台（provider）筛选：只影响「选择目标模型」的候选范围；空串 = 全部平台。 */
+  const [providerFilter, setProviderFilter] = useState('')
+  const [providerPickerOpen, setProviderPickerOpen] = useState(false)
   const [mapSearch, setMapSearch] = useState('')
   const [targetPickerOpen, setTargetPickerOpen] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -83,17 +86,26 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
     if (!alias.trim() || !target.trim() || busy) return
     setBusy(true)
     try {
-      const matchedModel = models.find(m => (m.id || m.name) === target.trim())
+      const matchedModel = models.find(
+        m => (m.id || m.name) === target.trim() && (!providerFilter || String(m.provider || '') === providerFilter),
+      ) || models.find(m => (m.id || m.name) === target.trim())
+      const provider = providerFilter || matchedModel?.provider
+      // 「按平台前缀」：选了平台时别名自动带 `<provider>/` 前缀（已带则不重复加）；
+      // 后端映射按 (alias, target, provider) 存储，provider 限定该别名只走这个平台。
+      const rawAlias = alias.trim()
+      const finalAlias = providerFilter && !rawAlias.startsWith(`${providerFilter}/`)
+        ? `${providerFilter}/${rawAlias}`
+        : rawAlias
       const updated = await saveModelMapping({
-        alias: alias.trim(),
+        alias: finalAlias,
         target: target.trim(),
-        provider: matchedModel?.provider,
+        provider,
         enabled: true,
         create: true,
       })
       setMappings(updated.mappings || [])
       setAlias('')
-      store.toast('已添加模型别名映射', 'success')
+      store.toast(providerFilter ? t('已添加模型别名映射：{alias}（平台 {name}）', { alias: finalAlias, name: selectedProviderLabel }) : t('已添加模型别名映射：{alias}', { alias: finalAlias }), 'success')
       void store.refresh(true)
     } catch (err) {
       store.toast(err instanceof Error ? err.message : '保存映射失败', 'danger')
@@ -139,7 +151,11 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
   const filteredMappings = activeMappings.filter(m => {
     const q = mapSearch.trim().toLowerCase()
     if (!q) return true
-    return (m.alias || '').toLowerCase().includes(q) || (m.target || '').toLowerCase().includes(q)
+    return (
+      (m.alias || '').toLowerCase().includes(q) ||
+      (m.target || '').toLowerCase().includes(q) ||
+      (m.provider || '').toLowerCase().includes(q)
+    )
   })
 
   const handleRemoveDangling = async (m: ManageMapping) => {
@@ -201,7 +217,25 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const modelOptions: PickerOption[] = models
+  // 平台（provider）清单：按 models 的 provider 去重，供「平台前缀」选择用。
+  const providerEntries = useMemo(() => {
+    const map = new Map<string, { id: string; label: string }>()
+    for (const m of models) {
+      const id = String(m.provider || '')
+      if (!id || map.has(id)) continue
+      map.set(id, { id, label: providerDisplayName(id, m.providerLabel) })
+    }
+    return [...map.values()].sort((a, b) => a.label.localeCompare(b.label))
+  }, [models])
+  const providerPickerOptions: PickerOption[] = [
+    { value: '', label: '全部平台', subtitle: '不限定归属平台' },
+    ...providerEntries.map(p => ({ value: p.id, label: p.label, subtitle: p.id })),
+  ]
+  // 目标模型候选：按选中的平台过滤 —— 即「对对应平台下的模型」做映射。
+  const scopedModels = providerFilter
+    ? models.filter(m => String(m.provider || '') === providerFilter)
+    : models
+  const modelOptions: PickerOption[] = scopedModels
     .map(m => {
       const id = m.id || m.name || ''
       return {
@@ -211,6 +245,11 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
       }
     })
     .filter(item => Boolean(item.value))
+  /** 平台前缀：把别名写成 `<provider>/<alias>` 这种带平台前缀的对外名。
+   *  勾选后在新增映射时自动把 alias 加上 `<provider>/` 前缀（若还没带）。 */
+  const selectedProviderLabel = providerFilter
+    ? providerDisplayName(providerFilter)
+    : ''
 
   return (
     <BottomSheet
@@ -230,12 +269,26 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
     >
       <CommonCard>
         <div style={{ fontSize: 13.5, fontWeight: 700 }}>新增映射规则</div>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button
+            type='button'
+            className={`fc-btn is-sm is-pill ${providerFilter ? 'is-primary' : 'is-tonal'}`}
+            style={{ flex: 1, justifyContent: 'space-between' }}
+            onClick={() => setProviderPickerOpen(true)}
+          >
+            <span>{providerFilter ? `平台：${selectedProviderLabel}` : '全部平台（不限定归属）'}</span>
+            <GlyphIcon name='chevron-down' size={14} />
+          </button>
+        </div>
         <input
           type='text'
           className='fc-input'
           value={alias}
-          onChange={e => setAlias(e.target.value)}
-          placeholder='客户端请求的模型名（例如 gpt-4o）'
+          onChange={e => {
+            const raw = e.target.value
+            setAlias(raw)
+          }}
+          placeholder={providerFilter ? '客户端请求的模型名（如 my-alias），将带平台前缀' : '客户端请求的模型名（例如 gpt-4o）'}
         />
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <input
@@ -244,7 +297,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
             style={{ flex: 1 }}
             value={target}
             onChange={e => setTarget(e.target.value)}
-            placeholder='转发到的目标上游模型 ID'
+            placeholder={providerFilter ? `平台 ${selectedProviderLabel} 下的目标模型 ID` : '转发到的目标上游模型 ID'}
           />
           {modelOptions.length > 0 ? (
             <button
@@ -256,6 +309,20 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
             </button>
           ) : null}
         </div>
+        {providerFilter ? (
+          <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.5 }}>
+            {t('已限定平台「{name}」：别名会写成 {name}/{alias} 形式并归属该平台，仅对该平台下的目标模型生效。', {
+              name: selectedProviderLabel,
+            })}
+            <div style={{ marginTop: 2 }} className='fc-mono'>
+              {t('实际别名：{alias}', {
+                alias: alias.trim() && !alias.trim().startsWith(`${providerFilter}/`)
+                  ? `${providerFilter}/${alias.trim()}`
+                  : (alias.trim() || `${providerFilter}/…`),
+              })}
+            </div>
+          </div>
+        ) : null}
         <button
           type='button'
           className='fc-btn is-primary'
@@ -453,8 +520,25 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         ))
       )}
       <PickerSheet
+        open={providerPickerOpen}
+        title='选择平台（provider）'
+        searchable
+        searchPlaceholder='搜索平台名称或 ID'
+        options={providerPickerOptions}
+        value={providerFilter}
+        onSelect={value => {
+          setProviderFilter(value)
+          // 切换平台时，若目标模型不在该平台下则清空，避免误选
+          if (value) {
+            const match = models.find(m => (m.id || m.name) === target.trim())
+            if (match && String(match.provider || '') !== value) setTarget('')
+          }
+        }}
+        onClose={() => setProviderPickerOpen(false)}
+      />
+      <PickerSheet
         open={targetPickerOpen}
-        title='选择目标模型'
+        title={providerFilter ? `选择 ${selectedProviderLabel} 下的目标模型` : '选择目标模型'}
         searchable
         searchPlaceholder='搜索模型 ID 或提供商'
         options={modelOptions}

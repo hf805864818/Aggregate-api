@@ -1,7 +1,7 @@
-import type { CSSProperties, ReactNode } from 'react'
+import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { t } from '../core/i18n'
-import { store, useStore, type TabId } from '../core/store'
+import { pushBackHandler, store, useStore, type TabId } from '../core/store'
 import { GlyphIcon, type IconName } from './icons'
 
 /**
@@ -483,11 +483,23 @@ export function BottomSheet({
   footer?: ReactNode
   children: ReactNode
 }) {
+  // 嵌套 BottomSheet（如报表里的「模型合并管理」）没有走 store.sheet 的
+  // backButton 分支，这里统一把「返回键 → 关闭」压进 backHandler 栈：先于外层
+  // App 的 closeSheet 执行，Android 返回键可逐层关掉抽屉。
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => {
+    if (!open) return
+    return pushBackHandler(() => onCloseRef.current())
+  }, [open])
   if (!open) return null
   const sheet = (
     <div
       className='fc-sheet-backdrop'
       onClick={e => {
+        // 只有点在遮罩本身（不是面板内部冒泡上来）才关闭：嵌套抽屉关闭后
+        // 不应把外层整页也一起关掉。
+        if (e.target !== e.currentTarget) return
         e.stopPropagation()
         onClose()
       }}

@@ -88,6 +88,27 @@ test('provider_list_filters_by_source', async t => {
     )
   })
 
+  await t.test('已安装：横跨各来源的状态筛选（不是第六个来源桶）', () => {
+    const installedList = [
+      { id: 'official-x', source: 'official', installed: true },
+      { id: 'community-x', source: 'community_wasm', installed: false },
+      { id: 'magpie-x', source: 'magpie', installed: true },
+      { id: 'custom-x', source: 'custom_source', installed: true },
+      { id: 'local-y', source: 'local', installed: undefined },
+    ]
+    assert.deepEqual(filterProviderPlugins(installedList, 'installed').map(entry => entry.id), [
+      'official-x',
+      'magpie-x',
+      'custom-x',
+    ])
+    assert.ok(matchesProviderSourceFilter({ id: 'a', source: 'official', installed: true }, 'installed'))
+    assert.ok(!matchesProviderSourceFilter({ id: 'b', source: 'official', installed: false }, 'installed'))
+    // 来源桶恒等式不受影响：installed 不计入官方/社区/Magpie/自定义，只额外统计
+    const counts = countProviderSources(installedList)
+    assert.equal(counts.official + counts.community + counts.magpie + counts.custom, counts.all)
+    assert.equal(counts.installed, 3)
+  })
+
   await t.test('筛选保持原顺序，且不改动入参', () => {
     const before = list.map(entry => entry.id)
     const filtered = filterProviderPlugins(list, 'community')
@@ -109,7 +130,7 @@ test('provider_list_filters_by_source', async t => {
   })
 
   await t.test('空目录：五个桶都是 0，不会除零或返回 undefined', () => {
-    assert.deepEqual(countProviderSources([]), { all: 0, official: 0, community: 0, magpie: 0, custom: 0 })
+    assert.deepEqual(countProviderSources([]), { all: 0, official: 0, community: 0, magpie: 0, custom: 0, installed: 0 })
     assert.deepEqual(filterProviderPlugins([], 'official'), [])
     assert.deepEqual(filterProviderPlugins([], 'magpie'), [])
   })

@@ -37,6 +37,10 @@ pub use super::plugins_list::ListQuery;
 /// 判据、403 文案与 `plugin_store.rs` 共用一份（`Role` / `may_write` /
 /// `denied_message`），手机端把两类插件画在同一页时不会出现「一类能装、一类装不了」
 /// 的口径漂移。
+pub(crate) fn write_denied_for_headers(headers: &HeaderMap) -> Option<Response> {
+    write_denied(headers)
+}
+
 fn write_denied(headers: &HeaderMap) -> Option<Response> {
     super::plugin_store::write_gate(headers).err()
 }

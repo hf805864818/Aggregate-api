@@ -40,6 +40,8 @@ export type SystemInfo = {
     port?: number | null
     panelPort?: number | null
     uiHosted?: boolean | null
+    lanPanel?: boolean | null
+    lanAccess?: boolean | null
     localPanel?: boolean | null
     configDir?: string | null
     dbFile?: string | null

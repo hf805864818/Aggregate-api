@@ -37,6 +37,17 @@ export function fetchGatewaySystemInfo(
 }
 
 /**
+ * 手机端：切换「同时开放网页管理面板」（`config.json` 的 `lanPanel`）。
+ * POST /api/gateway/lan-panel { panel: boolean } → { ok, deployment }。
+ */
+export async function setGatewayLanPanel(
+  panel: boolean,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; deployment?: Record<string, unknown> }> {
+  return apiCall('/api/gateway/lan-panel', { method: 'POST', body: { panel }, signal })
+}
+
+/**
  * 与桌面端 `islands/settings-client-identification.ts` 同一套三调用。
  * 保存带 revision 做并发校验（服务端 409 时会把「请重新读取」原样抛回来）。
  */

@@ -26,7 +26,7 @@ import type { ProviderPlugin, ProviderPluginSource } from './provider-plugins'
  */
 
 /** 分段筛选的五个取值（`all` 是默认）。 */
-export type ProviderSourceFilter = 'all' | 'official' | 'community' | 'magpie' | 'custom'
+export type ProviderSourceFilter = 'all' | 'official' | 'community' | 'magpie' | 'custom' | 'installed'
 
 /** 条数表：键与分段一一对应，界面直接拿它拼「官方 51」。 */
 export type ProviderSourceCounts = Record<ProviderSourceFilter, number>
@@ -52,7 +52,10 @@ export function providerSourceOf(item: {
 
 /** 这条插件是不是命中当前筛选。 */
 export function matchesProviderSourceFilter(item: ProviderPlugin, filter: ProviderSourceFilter): boolean {
-  return filter === 'all' || providerSourceBucket(providerSourceOf(item)) === filter
+  if (filter === 'all') return true
+  // 「已安装」不是来源桶，而是一个横跨各来源的状态筛选（官方 / 社区 / Magpie / 自定义 都可能装过）。
+  if (filter === 'installed') return item.installed === true
+  return providerSourceBucket(providerSourceOf(item)) === filter
 }
 
 /** 筛出当前分段要显示的条目（顺序原样保留：已装在前、其余按目录顺序）。 */
@@ -68,7 +71,10 @@ export function filterProviderPlugins(
  * 异常情况算错，而「全部」本来就该等于「我现在看得见多少条」。
  */
 export function countProviderSources(list: readonly ProviderPlugin[]): ProviderSourceCounts {
-  const counts: ProviderSourceCounts = { all: list.length, official: 0, community: 0, magpie: 0, custom: 0 }
-  for (const item of list) counts[providerSourceBucket(providerSourceOf(item))] += 1
+  const counts: ProviderSourceCounts = { all: list.length, official: 0, community: 0, magpie: 0, custom: 0, installed: 0 }
+  for (const item of list) {
+    counts[providerSourceBucket(providerSourceOf(item))] += 1
+    if (item.installed === true) counts.installed += 1
+  }
   return counts
 }

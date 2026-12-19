@@ -151,6 +151,8 @@ pub async fn get_system_info(
             "port": state.port,
             "panelPort": state.panel_port,
             "uiHosted": state.ui_hosted(),
+            "lanPanel": config::lan_panel_enabled(),
+            "lanAccess": state.host.to_string() == "0.0.0.0" || config::lan_access_enabled(),
             "localPanel": state.local_panel,
             "configDir": show(&config_dir),
             "dbFile": show(&db_file),
@@ -227,4 +229,43 @@ fn env_flag(name: &str) -> bool {
     std::env::var(name)
         .map(|value| value.trim() == "1")
         .unwrap_or(false)
+}
+
+/// A2A-LAN-PANEL-FIX：`POST /api/gateway/lan-panel` 请求体 `{ "panel": bool }`。
+///
+/// 手机端本机网关的「同时开放网页管理面板」开关：写入 config.json 顶层
+/// `lanPanel`（持久化，重启后仍生效），随后把最新部署快照回给界面。与桌面壳
+/// `change_lan_access(panel)` 的区别是只切面板托管、不动监听地址 —— 手机端
+/// 监听地址（127.0.0.1）本来就不需要改。
+pub async fn set_lan_panel(
+    State(state): State<ServerState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = crate::server::api::plugins::write_denied_for_headers(&headers) {
+        return response;
+    }
+    let payload = match crate::server::http::parse_body(&body) {
+        Ok(payload) => payload,
+        Err(error) => return crate::server::errors::management_error(400, error.message),
+    };
+    let Some(panel) = payload.get("panel").and_then(Value::as_bool) else {
+        return crate::server::errors::management_error(400, "缺少布尔字段 panel");
+    };
+    if !config::set_lan_panel_enabled(panel) {
+        return crate::server::errors::management_error(500, "保存 lanPanel 配置失败");
+    }
+    crate::server::logging::log(
+        "[Config]",
+        &format!("[A2A-LAN-PANEL-FIX] 网页管理面板（lanPanel）已{}", if panel { "开启" } else { "关闭" }),
+    );
+    let static_available = state.ui_static_available();
+    ok_json(json!({
+        "ok": true,
+        "deployment": {
+            "lanPanel": config::lan_panel_enabled(),
+            "uiHosted": static_available && config::lan_panel_enabled(),
+            "staticAvailable": static_available,
+        },
+    }))
 }

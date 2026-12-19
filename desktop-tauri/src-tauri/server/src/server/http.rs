@@ -640,6 +640,12 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // `?hideUsername=1` 是**纯展示**参数（主目录前缀换成 `~`），由后端做
         // 脱敏，这样界面「复制全部信息」拿到的也是脱敏后的文本。
         .route("/api/system-info", get(api::system_info::get_system_info))
+        // A2A-LAN-PANEL-FIX：手机端「设置 → 网关 → 同时开放网页管理面板」开关；
+        // 写身份走 plugin_store::write_gate（管理员会话 / 管理员 Key）。
+        .route(
+            "/api/gateway/lan-panel",
+            post(api::system_info::set_lan_panel),
+        )
         // ── 数据结构升级（旧 JSON/JSONL → 统一 SQLite 库）──
         // 启动时**不自动迁移**，由用户在弹窗里点「升级」触发（需求：必须让用户
         // 知道数据换了存储形态、旧数据保留）。挂 protected：run 会写库里的
@@ -1380,6 +1386,10 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
             let ui_assets = ui_assets.clone();
             async move {
                 if ui_dir.is_none() && ui_assets.is_none() {
+                    return not_found(request).await;
+                }
+                // A2A-LAN-PANEL-FIX：显式关闭（config.json lanPanel=false）时退回「仅 API」。
+                if crate::server::config::lan_panel_setting() == Some(false) {
                     return not_found(request).await;
                 }
                 // 未登录打开面板首页 → 先去登录页（见 `panel_boot_redirect`）。

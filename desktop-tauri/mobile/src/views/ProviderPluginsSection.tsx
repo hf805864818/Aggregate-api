@@ -265,6 +265,11 @@ let rememberedSourceFilter: ProviderSourceFilter = 'all'
  */
 function filterEmptyCopy(filter: ProviderSourceFilter): { title: string; description: string } {
   switch (filter) {
+    case 'installed':
+      return {
+        title: t('还没有已安装的插件'),
+        description: t('在全部 / 官方 / 社区 / Magpie / 自定义 里找到插件并安装后，会出现在这里'),
+      }
     case 'official':
       return {
         title: t('官方源里还没有插件'),
@@ -434,10 +439,19 @@ export function ProviderPluginsSection({
    * 搜索覆盖全量 `items`（官方目录 / 社区 wasm / Magpie 推荐 / 自定义源），
    * 「全部」分段下即跨全部数据源。
    */
-  const visibleItems = useMemo(
-    () => searchProviderPlugins(items, sourceFilter, searchQuery),
-    [items, sourceFilter, searchQuery],
-  )
+  const visibleItems = useMemo(() => {
+    const matched = searchProviderPlugins(items, sourceFilter, searchQuery)
+    if (sourceFilter !== 'installed') return matched
+    return [...matched].sort((left, right) => {
+      const lu = left.updateAvailable ? 0 : 1
+      const ru = right.updateAvailable ? 0 : 1
+      if (lu !== ru) return lu - ru
+      const le = left.enabled ? 0 : 1
+      const re = right.enabled ? 0 : 1
+      if (le !== re) return le - re
+      return left.name.localeCompare(right.name)
+    })
+  }, [items, sourceFilter, searchQuery])
   const missingSummary = useMemo(() => {
     if (!missingPayload) return { count: 0, accounts: 0 }
     const missing = missingPluginItems(missingPayload, pluginBatchItems(missingPayload, t), t)
@@ -1017,6 +1031,7 @@ export function ProviderPluginsSection({
         <SegmentedControl<ProviderSourceFilter>
           options={[
             { id: 'all', label: t('全部 {count}', { count: sourceCounts.all }) },
+            { id: 'installed', label: t('已安装 {count}', { count: sourceCounts.installed }) },
             { id: 'official', label: t('官方 {count}', { count: sourceCounts.official }) },
             { id: 'community', label: t('社区 {count}', { count: sourceCounts.community }) },
             { id: 'magpie', label: t('Magpie {count}', { count: sourceCounts.magpie }) },
