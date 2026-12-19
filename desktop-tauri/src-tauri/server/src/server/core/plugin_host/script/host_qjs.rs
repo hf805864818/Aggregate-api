@@ -212,7 +212,7 @@ pub mod bridges {
         }
     }
     /// 密码学随机字节：优先进程系统熵源（getrandom，iOS 上为 SecRandomCopyBytes）；失败才退回时间种子 PRNG。
-    fn random_bytes(n: usize) -> Vec<u8> {
+    pub fn random_bytes(n: usize) -> Vec<u8> {
         let mut out = vec![0u8; n];
         if n > 0 && getrandom::getrandom(&mut out).is_ok() {
             return out;
