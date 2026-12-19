@@ -19,7 +19,7 @@
 //   网关→JS 通道 → `__a2a_deliver` 里 resolve 对应 `pending`（wire.mjs 的 `rpc`）。
 //
 // ── 编译门控 ─────────────────────────────────────────────────────
-// 真实实现在 `#[cfg(target_os = "ios")]` 的 `imp` 里；非 iOS 平台 `imp::start` 直接返回明确错误（桌面/Android
+// 真实实现在 `#[cfg(any(target_os = "ios", target_os = "android"))]` 的 `imp` 里；非 iOS 平台 `imp::start` 直接返回明确错误（桌面/Android
 // 的 `Embedded` 引擎恒为 false，`lifecycle::start` 不会走到这里）。`hq_tests`（非 iOS 也能跑）是静态单元测试：
 // bundle 存在 / 模块齐全 / wire 已改写 / PRELUDE 含关键名字 / 用户改写器等，不依赖 QuickJS 运行时。
 //
@@ -109,7 +109,7 @@ mod hq_tests {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod imp {
     use super::super::super::Host;
     use std::sync::Arc;
@@ -121,7 +121,7 @@ mod imp {
 
 /// A2A-BUN-IOS-FIX (v2)：Rust 桥 —— JS 侧 prelude 调用的同步函数（文件系统 / 摘要 / 随机 / 用户模块加载）。
 /// 挂到 rquickjs 全局：__a2a_fs / __a2a_digest / __a2a_hmac / __a2a_random / __a2a_uuid / __a2a_user_load。
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub mod bridges {
     use base64::Engine as _;
     use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -291,7 +291,7 @@ pub mod bridges {
 }
 
 // A2A-BUN-IOS-FIX (v2) — iOS imp 内嵌引擎（完整）
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod imp {
     use super::{HOST_BUNDLE, HOST_PRELUDE, USER_REWRITE};
     use super::super::super::{Host, process};

@@ -40,7 +40,7 @@ export function isDesktopBrowserLoginMethod(method: LoginMethodLike | null | und
 }
 
 export function desktopBrowserLoginHint(t: Translate): string {
-  return t('此方式需要电脑上的 Chrome / Edge；手机请改用「网页令牌」或「API Key」登录')
+  return t('此方式需要电脑上的 Chrome / Edge；手机请改用「粘贴令牌 / 网页令牌」或「API Key」登录')
 }
 
 /** 默认选中的登录方式下标：内嵌引擎上跳过需要电脑浏览器的项（含不可用项），退回 0。 */
@@ -62,7 +62,11 @@ export function isDesktopBrowserLoginError(message: string): boolean {
   const lower = text.toLowerCase()
   if (text.includes('未找到 Chrome') || lower.includes('未找到 chrome')) return true
   if (text.includes('Chrome 或 Edge') || lower.includes('chrome 或 edge')) return true
-  if (lower.includes('gogoqingxiang_browser')) return true
+  if (text.includes('找不到 Chrome') || lower.includes('找不到 chrome')) return true
+  if (/chrome\s*\/\s*edge/i.test(text)) return true
+  if (lower.includes('gogoqingxiang_browser') || lower.includes('astudio_chrome_path')) return true
+  if (/_(CHROME|BROWSER|EDGE)_PATH/.test(text)) return true
+  if (lower.includes('browserexecutable')) return true
   if (/spawn[^\n]*not supported/i.test(text)) return true
   if (lower.includes('enoent') && (lower.includes('chrome') || lower.includes('edge'))) return true
   return false
@@ -73,5 +77,5 @@ export function formatLoginError(message: string, t: Translate): string {
   const text = (message || '').trim()
   if (!text || !isDesktopBrowserLoginError(text)) return text
   if (text.includes('手机端无法启动电脑浏览器')) return text
-  return `${text}${t('（手机端无法启动电脑浏览器：请改用该插件的「网页令牌」或「API Key」登录方式）')}`
+  return `${text}${t('（手机端无法启动电脑浏览器：请改用该插件的「粘贴令牌 / 网页令牌」或「API Key」登录方式）')}`
 }

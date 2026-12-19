@@ -386,6 +386,10 @@ export function ProviderPluginsSection({
   const [emptyRetryDone, setEmptyRetryDone] = useState(false)
   /** 8 秒等待窗口内：界面显示「正在从官方目录拉取…」。 */
   const [emptyRetryPending, setEmptyRetryPending] = useState(false)
+  /** Magpie 推荐目录后台自动重试（首进商城为空 / 服务端目录刷新在途时轮询）。 */
+  const [magpieAutoPending, setMagpieAutoPending] = useState(false)
+  const [magpiePollTick, setMagpiePollTick] = useState(0)
+  const magpieAutoTriesRef = useRef(0)
   /**
    * 自动重试后仍然空着，是否已经自动帮用户点过一次「立即刷新」。
    *
@@ -468,6 +472,7 @@ export function ProviderPluginsSection({
       setScriptRuntime(snapshot.scriptRuntime)
       setStartupSnapshot(snapshot.startup)
       setMissingPayload(mergeMissingPluginsPayload(installedRaw, storeRaw))
+      setMagpiePollTick(t => t + 1)
     } catch (error) {
       if (isAbort(error)) return
       // 目录级失败不带动作前缀：这里本来就没有「安装哪个插件」这回事，
@@ -524,6 +529,32 @@ export function ProviderPluginsSection({
     void load(controller.signal)
     return () => controller.abort()
   }, [load, reloadToken])
+
+  /**
+   * Magpie 推荐目录自动刷新：首次进入商城时网关可能还在后台拉目录（或启动时网络未就绪
+   * 首拉失败），`scope=store` 先返回空 recommendations。这里在 Magpie 条数为 0 时每隔
+   * 1.2s→2.5s 静默重拉（GET 会触发服务端 ensure_loaded 的空缓存快速重试），最多 12 次，
+   * 目录到达后自动出现，不需要用户手点「重试」。
+   */
+  useEffect(() => {
+    if (loading || listError || items.length === 0) { setMagpieAutoPending(false); return }
+    if (sourceCounts.magpie > 0) {
+      magpieAutoTriesRef.current = 0
+      setMagpieAutoPending(false)
+      return
+    }
+    if (magpieAutoTriesRef.current >= 12) { setMagpieAutoPending(false); return }
+    setMagpieAutoPending(true)
+    const delay = magpieAutoTriesRef.current === 0 ? 1200 : 2500
+    const timer = setTimeout(() => {
+      magpieAutoTriesRef.current += 1
+      void load(undefined, true)
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [loading, listError, items.length, sourceCounts.magpie, magpiePollTick, reloadToken, load])
+
+  /** 外层刷新重新计时。 */
+  useEffect(() => { magpieAutoTriesRef.current = 0 }, [reloadToken])
 
   /**
    * 首次进来就是空的：8 秒后自动再读一次缓存。
@@ -1286,7 +1317,7 @@ export function ProviderPluginsSection({
       // Magpie 桶的三态：正在拉取 / 拉取失败（可重试）/ 真的还没有条目。
       // 失败与否只有 `scripts.catalog.marketError` 知道，`load` 时带进了 `magpieError`。
       const isMagpie = sourceFilter === 'magpie'
-      const magpieCopy = refreshing
+      const magpieCopy = refreshing || (magpieAutoPending && !magpieError)
         ? t('正在拉取 Magpie 目录…')
         : magpieError
           ? t('Magpie 目录拉取失败，点重试')

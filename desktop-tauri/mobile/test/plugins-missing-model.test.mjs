@@ -70,17 +70,18 @@ test('desktop browser login degradation: predicate, default pick, error suffix',
   )
 
   const hint = desktopBrowserLoginHint(t)
-  assert.equal(hint, '此方式需要电脑上的 Chrome / Edge；手机请改用「网页令牌」或「API Key」登录')
+  assert.equal(hint, '此方式需要电脑上的 Chrome / Edge；手机请改用「粘贴令牌 / 网页令牌」或「API Key」登录')
 
   const raw = '发起登录失败：未找到 Chrome 或 Edge，请设置 GOGOQINGXIANG_BROWSER 或使用网页令牌登录'
   assert.equal(isDesktopBrowserLoginError(raw), true)
   assert.equal(isDesktopBrowserLoginError('spawn chrome ENOENT'), true)
   assert.equal(isDesktopBrowserLoginError('spawn /bin/chrome not supported'), true)
+  assert.equal(isDesktopBrowserLoginError('找不到 Chrome/Edge；请安装其中一个，或用 ASTUDIO_CHROME_PATH 指到可执行文件'), true)
   assert.equal(isDesktopBrowserLoginError('网络超时'), false)
   const formatted = formatLoginError(raw, t)
   assert.equal(
     formatted,
-    `${raw}（手机端无法启动电脑浏览器：请改用该插件的「网页令牌」或「API Key」登录方式）`,
+    `${raw}（手机端无法启动电脑浏览器：请改用该插件的「粘贴令牌 / 网页令牌」或「API Key」登录方式）`,
   )
   // 幂等：已带兜底后不再重复追加
   assert.equal(formatLoginError(formatted, t), formatted)

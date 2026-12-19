@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -21,6 +21,21 @@ const PAGE_OPEN_COOLDOWN_MS: i64 = 30_000;
 const MIN_RETRY_MS: i64 = 5 * 60_000;
 const MAX_RETRY_MS: i64 = 60 * 60_000;
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+
+/// 空缓存（首次启动 / 启动时网络未就绪导致首拉失败）时的快速重试节流：
+/// 页面打开 / `ensure_loaded` 不再受 5~60 分钟失败冷却阻挡，最多每 15 秒强制重试一次，
+/// 这样进入插件商城后 Magpie 栏目能自动刷出来，不必让用户手动点「重试」。
+static EMPTY_WAKE_AT: AtomicI64 = AtomicI64::new(0);
+const EMPTY_WAKE_COOLDOWN_MS: i64 = 15_000;
+
+fn wake_empty_throttled(now: i64) {
+    let last = EMPTY_WAKE_AT.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < EMPTY_WAKE_COOLDOWN_MS {
+        return;
+    }
+    EMPTY_WAKE_AT.store(now, Ordering::Relaxed);
+    wake(true);
+}
 
 struct Worker {
     started: AtomicBool,
@@ -84,6 +99,10 @@ pub(super) fn wake_for_page_open() {
     }
     let previous = cache::snapshot();
     let now = crate::server::logging::now_ms();
+    if previous.market.is_empty() && previous.github.is_empty() {
+        wake_empty_throttled(now);
+        return;
+    }
     if previous.market_retry > now {
         return;
     }
@@ -120,6 +139,13 @@ pub(super) fn ensure_loaded() {
     let previous = cache::snapshot();
     let now = crate::server::logging::now_ms();
     let enabled = crate::server::config::scheduled_settings().magpie_plugin_check.enabled;
+    if !enabled {
+        return;
+    }
+    if previous.market.is_empty() && previous.github.is_empty() {
+        wake_empty_throttled(now);
+        return;
+    }
     if should_wake(&previous, now, enabled) {
         wake(false);
     }

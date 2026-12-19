@@ -53,6 +53,7 @@ import { isEmbeddedScriptEngine } from '../core/plugins-bun-model'
 import {
   desktopBrowserLoginHint,
   formatLoginError,
+  isDesktopBrowserLoginError,
   isDesktopBrowserLoginMethod,
   pickDefaultLoginMethodIndex,
 } from '../core/login-browser-hint'
@@ -548,10 +549,26 @@ export function AddAccountSheet({
         void openExternalUrl(authUrl)
       }
     } catch (err) {
-      store.toast(
-        formatLoginError(err instanceof Error ? err.message : t('启动登录失败'), t),
-        'danger',
-      )
+      const raw = err instanceof Error ? err.message : t('启动登录失败')
+      store.toast(formatLoginError(raw, t), 'danger')
+      // 手机端检测：登录方式依赖电脑上的 Chrome/Edge（插件自启本机浏览器 + CDP）→
+      // 自动切到下一个可在手机上完成的登录方式（粘贴令牌 / 网页令牌 / API Key）。
+      if (embeddedEngine && isDesktopBrowserLoginError(raw)) {
+        const fallbackIdx = methods.findIndex((m, i) =>
+          i !== methodIdx &&
+          !m.unavailableReason &&
+          !isDesktopBrowserLoginMethod(m) &&
+          (m.type || m.kind) !== 'desktop')
+        if (fallbackIdx >= 0) {
+          cancelActiveFlow()
+          setMethodIdx(fallbackIdx)
+          setUploads([])
+          setBundlePassword('')
+          setStatusMsg('')
+          const fallbackName = methods[fallbackIdx]?.label || methods[fallbackIdx]?.title || t('方式 {n}', { n: fallbackIdx + 1 })
+          store.toast(t('该方式依赖电脑上的浏览器，已自动切换到「{name}」', { name: fallbackName }), 'info')
+        }
+      }
     } finally {
       setBusy(false)
     }

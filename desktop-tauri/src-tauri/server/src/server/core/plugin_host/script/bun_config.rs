@@ -36,11 +36,11 @@ impl Engine {
 
     /// 当前编译目标实际要用的脚本宿主引擎。
     pub fn current() -> Self {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             Engine::Qjs
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             Engine::Bun
         }

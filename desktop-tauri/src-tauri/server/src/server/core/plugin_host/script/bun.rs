@@ -780,16 +780,16 @@ mod tests {
     /// 这里不调 `ensure()`（可能联网下载），只断言两种目标的引擎取值与内置标识。
     #[test]
     fn engine_selection_matches_target_and_embedded_id_exists() {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         assert_eq!(bun_config::Engine::current(), bun_config::Engine::Qjs);
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         assert_eq!(bun_config::Engine::current(), bun_config::Engine::Bun);
         assert_eq!(embedded_engine_id().to_string_lossy(), "<embedded>/script-engine/quickjs");
     }
 
     /// `ensure()` 在 iOS 上不碰网络、不报「Bun 暂无适用运行时」：直接返回内置引擎标识。
     /// 只在 iOS 编译时存在（非 iOS 会走真 Bun 分支，不能进单测）。
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     #[tokio::test]
     async fn ensure_returns_embedded_engine_on_ios() {
         assert_eq!(ensure().await.expect("iOS 不应因缺 Bun 而失败"), embedded_engine_id());
