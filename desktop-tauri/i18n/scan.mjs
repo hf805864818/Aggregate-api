@@ -110,6 +110,7 @@ const DOMAIN_RULES = [
     // 手机端插件商店（两个来源：定时任务插件 / 提供商插件）—— 文案与桌面插件页同类，
     // 登记进来就不会再报「未登记文件」的 warning，键也继续落 common。
     'plugin-store.ts', 'PluginStoreView.tsx', 'provider-plugins.ts', 'ProviderPluginsSection.tsx',
+    'plugin-counts.ts', 'plugins-diagnostics.ts', 'plugins-missing-model.ts', 'plugins-missing.ts', 'PluginsMissingSheet.tsx', 'PluginDiagnosticsSheet.tsx', 'confirm-queue.ts', 'login-browser-hint.ts',
     // 手机端插件设置写能力 / 用量采集 / 专属管理面板（G-10 + N-16）
     'PluginSettingsSheets.tsx', 'PluginCollectorsSection.tsx', 'PluginPackAdminSections.tsx', 'api-plugin-settings.ts'], prefixes: ['plugins-'] },
 ]

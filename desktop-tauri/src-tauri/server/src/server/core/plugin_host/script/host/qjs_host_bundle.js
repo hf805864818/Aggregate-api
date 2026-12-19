@@ -701,6 +701,17 @@ return (async function(){
 
 
 const scope = new __m0["AsyncLocalStorage"]()
+const BACKGROUND_CLEANUP_GRACE_MS = 30_000
+
+function hasOpenResources(context) {
+  return (context?.resources?.size ?? 0) > 0
+    || (context?.localCleanups?.size ?? 0) > 0
+    || (context?.sockets?.size ?? 0) > 0
+}
+
+function notifyDrained(context) {
+  if (!hasOpenResources(context)) context?.onDrain?.()
+}
 
 function headersOf(input, init) {
   const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
@@ -777,11 +788,13 @@ async function perform(input, init = {}) {
   } catch (error) {
     cancelOpening()
     context.resources?.delete(id)
+    notifyDrained(context)
     void opening.then(() => __m2["rpc"]("script.http.close", { id })).catch(() => {})
     if (context.network) context.network.tried = true
     if (loginExchange) __m4["loginNetworkError"](context)
     throw error
   } finally { signal.removeEventListener("abort", cancelOpening) }
+  if (head.id !== id) context.resources?.delete(id)
   context.resources?.add(head.id)
   if (context.network) {
     context.network.tried = true
@@ -796,6 +809,7 @@ async function perform(input, init = {}) {
     context.localCleanups?.delete(dispose)
     signal.removeEventListener("abort", abort)
     void __m2["rpc"]("script.http.close", { id: head.id }).catch(() => {})
+    notifyDrained(context)
   }
   const abort = () => {
     close()
@@ -854,12 +868,53 @@ async function cleanup(context) {
   context.sockets?.clear()
   await Promise.allSettled([...context.resources ?? []].map(id => __m2["rpc"]("script.http.close", { id })))
   context.resources?.clear()
+  notifyDrained(context)
+}
+
+function deferCleanup(context, graceMs = BACKGROUND_CLEANUP_GRACE_MS) {
+  if (!context) return Promise.resolve()
+  if (context.signal?.aborted || !hasOpenResources(context) || !(graceMs > 0)) {
+    return cleanup(context)
+  }
+  context.closed = true
+  let settled = false
+  let timer
+  const finish = () => {
+    if (settled) return
+    settled = true
+    if (timer) clearTimeout(timer)
+    context.lifetime?.removeEventListener("abort", onLifetimeAbort)
+    if (context.onDrain === checkDrain) context.onDrain = undefined
+  }
+  const checkDrain = () => {
+    if (!hasOpenResources(context)) finish()
+  }
+  const onLifetimeAbort = () => {
+    finish()
+    context.controller?.abort(context.lifetime?.reason)
+    void cleanup(context)
+  }
+  context.onDrain = checkDrain
+  if (context.lifetime) {
+    if (context.lifetime.aborted) {
+      finish()
+      return cleanup(context)
+    }
+    context.lifetime.addEventListener("abort", onLifetimeAbort, { once: true })
+  }
+  timer = setTimeout(() => {
+    finish()
+    void cleanup(context)
+  }, graceMs)
+  timer.unref?.()
+  return Promise.resolve()
 }
 exports.__esModule = true;
 exports.scope = scope;
 exports.untilCancelled = untilCancelled;
 exports.installFetch = installFetch;
 exports.cleanup = cleanup;
+exports.deferCleanup = deferCleanup;
 })();
 });
 __define("gemini.mjs", function(module, exports, __require){
@@ -2879,6 +2934,7 @@ async function handle(frame) {
     Object.assign(call, { provider: params.provider, account: params.account || "", proxy: params.proxy, action: frame.method })
     await __m1["scope"].run(call, async () => {
       let reply
+      let failed = false
       try {
         let result
         if (frame.method === "init") {
@@ -2906,12 +2962,14 @@ async function handle(frame) {
         }
         reply = { id: frame.id, result: result ?? null }
       } catch (error) {
+        failed = true
         const code = error?.signIn === "expired" ? "provider_http:" + JSON.stringify({ status: 401, signIn: "expired" })
           : typeof error?.code === "string" && error.code.startsWith("provider_http:") ? error.code
             : ["unsupported", "account_model_unavailable", "account_model_permissions_unknown", "local_precondition"].includes(error?.code) ? error.code : "internal"
         reply = { id: frame.id, error: { code, message: __m4["safeMessage"](error, call) } }
       } finally {
-        await __m1["cleanup"](call)
+        if (frame.method === "usage.query" && !failed) await __m1["deferCleanup"](call)
+        else await __m1["cleanup"](call)
       }
       await __m0["send"](reply)
     })
@@ -5525,6 +5583,31 @@ function timestamp(value) {
 }
 const text = value => typeof value === "string" ? __m0["safeMessage"](value).slice(0, 2000) : ""
 
+const BALANCE_STRING_RE = /^([+-])?\s*(?:(US\$|HK\$|NT\$|CN¥|[$¥￥€£])\s*)?([+-])?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*([^\d/\-+~·:|,;()（）\s][^\d/\-+~·:|,;()（）]*))?$/
+const PERCENT_UNIT_RE = /^(?:%|percent(?:age)?)$/i
+const MAGNITUDE_UNIT_RE = /^(?:[kKmMbB](?:$|\s)|[十百千万亿])/
+
+function parseBalance(value) {
+  const direct = number(value)
+  if (direct !== null) return { available: direct, unit: "" }
+  if (typeof value !== "string") return { available: null, unit: "" }
+  if (!value.trim()) return { available: null, unit: "" }
+  const raw = text(value).trim()
+  if (!raw) return { available: null, unit: "" }
+  const match = raw.match(BALANCE_STRING_RE)
+  if (!match) return { available: null, unit: "" }
+  const [, leadingSign, prefix = "", innerSign, digits, rawSuffix = ""] = match
+  if (leadingSign && innerSign) return { available: null, unit: "" }
+  const suffix = rawSuffix.trim()
+  const unit = suffix || prefix
+  if (unit && (PERCENT_UNIT_RE.test(unit) || MAGNITUDE_UNIT_RE.test(unit))) {
+    return { available: null, unit: "" }
+  }
+  const sign = leadingSign || innerSign || ""
+  const parsed = Number(`${sign}${digits.replace(/,/g, "")}`)
+  return Number.isFinite(parsed) ? { available: parsed, unit } : { available: null, unit: "" }
+}
+
 const WINDOW_DISPLAY = { "5h": "5 小时", daily: "每日", weekly: "每周", monthly: "每月" }
 const WINDOW_SPAN = { "5h": 5 * 3600, daily: 24 * 3600, weekly: 7 * 24 * 3600, monthly: 30 * 24 * 3600 }
 
@@ -5763,9 +5846,13 @@ function usageReport(value, providerId = "") {
     throw Object.assign(new Error(text(value.error) || "登录已过期，请重新登录"), { signIn: value.signIn })
   }
   const balanceView = value.balance == null ? null : text(String(value.balance))
+  const parsedBalance = parseBalance(value.balance)
+  const explicitUnit = typeof value.unit === "string" && value.unit.trim() ? text(value.unit).trim() : ""
+  const balanceUnit = explicitUnit || parsedBalance.unit
   const percentOnly = value.balance == null && windows.length > 0
     && windows.some(row => row.remainingPercent !== null)
     && windows.every(row => row.remaining === null && row.limit === null && !row.unit && !row.unlimited)
+  const unit = percentOnly ? "%" : balanceUnit
   const quotaSources = buildQuotaSources(windows, text(providerId))
   const collapsedModelQuotas = collapseModelQuotas(modelQuotas)
   const empty = value.empty === true && !hasReadings && !value.error
@@ -5773,13 +5860,13 @@ function usageReport(value, providerId = "") {
     success: true,
     windows,
     ...(collapsedModelQuotas.length ? { modelQuotas: collapsedModelQuotas } : {}),
-    ...(percentOnly ? { unit: "%" } : {}),
+    ...(unit ? { unit } : {}),
     ...(quotaSources.length ? { quotaSources } : {}),
     user: text(value.user),
     signIn: text(value.signIn),
     resets: value.resets && typeof value.resets === "object" ? value.resets : null,
     subscription: value.plan ? { planName: text(value.plan), expiresAt: timestamp(value.until), renew: text(value.renew) } : null,
-    available: number(value.balance),
+    available: parsedBalance.available,
     availableView: balanceView,
     balanceView,
     warnings: value.error ? [text(value.error)] : [],
