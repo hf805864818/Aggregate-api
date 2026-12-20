@@ -165,3 +165,5 @@ pub mod upstream_versions;
 pub(crate) mod user_agent;
 pub mod usage_query;
 pub mod usage_records;
+pub mod backup;
+pub mod profiles;

@@ -4,7 +4,7 @@ use crate::server::core::providers::adapter::{ProviderAdapter, UpstreamErrorClas
 use crate::server::errors::{parse_quota_reset_at, GatewayError};
 use crate::server::logging;
 
-use super::super as upstream;
+use crate::server::core::upstream as upstream;
 use super::budget::RetryBudget;
 use super::helpers::frame_policy_of;
 use upstream::connections::ConnectionGuard;

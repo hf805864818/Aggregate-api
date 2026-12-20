@@ -30,6 +30,10 @@
 //!     库之后，库才是真相来源，重装一次让本次运行就用上与库一致的那一份
 //!     （论证见 `config::reload`）。指纹脱敏开关也走这份快照（它读
 //!     `config::current().sanitize_fingerprints()`），因此随 config 一起生效。
+//!     紧随其后还要 `config::normalize_api_key_roles()`：导入进来的 `apiKeys`
+//!     是**迁移之后**才进库的，schema v50–v52 看不到这批条目 —— 缺 `role` 的
+//!     读完是 `user`（管理面 403），且会被下面 `account_bootstrap` 的
+//!     明文加密回写**固化**（见 `config::normalize_api_key_roles` 的说明）。
 //!   - `AccountStore` / `LogStore` / `RequestStats` / `debug_traffic`：**不需要**
 //!     额外处理。四者都持 `Db` 句柄、每次操作现读库（没有全量内存快照），
 //!     所以迁移导入的行下一个查询就能看到。
@@ -140,6 +144,13 @@ pub async fn run_upgrade(State(state): State<ServerState>) -> Response {
         if matches!(outcomes, Some(ref list) if !list.is_empty()) {
             // 配置快照必须重装：迁移把配置搬进库之后，库才是真相来源（见模块头）。
             crate::server::config::reload();
+            // 收口点 2：`config.json` 是**迁移之后**才导入 `kv` 的
+            // （`db::migrate::config`），所以 schema v50–v52 永远看不到这一批条目。
+            // 缺 `role` 的读完是 `user`（fail-closed）→ 管理面 403；更糟的是下面
+            // `account_bootstrap::run` 里的 `encrypt_legacy_keys` 会按读侧结果回写
+            // 整个列表（`to_value` 写显式 `"role":"user"`），一旦回写就**固化**了。
+            // 所以必须在它之前归一化；没有要补的条目时这一步一个字节都不写。
+            crate::server::config::normalize_api_key_roles();
             // 账号侧的启动期迁移必须**补做一次**（见 `account_bootstrap` 的
             // 模块头）：启动时它们被整块跳过了（那时 `accounts` 表还空着，
             // 跑它们会把 `import_accounts` 的幂等闸门永久关上）。现在账号已经

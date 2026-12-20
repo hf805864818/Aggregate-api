@@ -185,12 +185,18 @@ pub fn models_dev_enabled() -> bool {
 /// 而 `current()` 每次都会克隆整个 `raw` Map —— 循环里没必要。
 /// 读锁取一个 `Copy` 值即可。未初始化时给默认值。
 /// A2A-LAN-PANEL-FIX：手机端本机网关的「同时开放网页管理面板」开关。
+///
+/// 桌面壳把这个状态存在 `settings.lan_panel`（Tauri 侧），手机没有桌面壳，
+/// 但手机内嵌网关同样在进程内跑着 HTTP 服务 —— 手机端的 `LocalGateway.start`
+/// 会传 ui 目录（解析 WebView 的 assets），这里从 config.json 顶层键 `lanPanel`
+/// 读一个布尔值：一旦打开，`ui_hosted()` 返回 true、静态资源真正被托管；
+/// 关闭时沿用桌面壳「只有 API」的老行为。
 pub fn lan_panel_enabled() -> bool {
     lan_panel_setting().unwrap_or(true)
 }
 
-/// lanPanel 原始三态：None = 从未设置（桌面 / headless 向后兼容 -> 视为开启），
-/// Some(false) = 用户显式关掉了面板托管，Some(true) = 显式开启。
+/// `lanPanel` 原始三态：`None` = 从未设置（桌面 / headless 向后兼容 → 视为开启），
+/// `Some(false)` = 用户显式关掉了面板托管，`Some(true)` = 显式开启。
 pub fn lan_panel_setting() -> Option<bool> {
     crate::server::config::current()
         .raw
@@ -206,13 +212,13 @@ pub fn lan_panel_setting() -> Option<bool> {
         })
 }
 
-/// 写入 lanPanel 并落盘（只动这一个键，其余字段原样保留）。
+/// 写入 `lanPanel` 并落盘（只动这一个键，其余字段原样保留）。
 pub fn set_lan_panel_enabled(enabled: bool) -> bool {
     crate::server::config::update_raw_field("lanPanel", serde_json::Value::Bool(enabled))
 }
 
-/// 当前是否允许「允许其他设备访问网关」（桌面壳会写 lanAccess；手机端此键
-/// 只作为展示状态，真正决定监听地址的是进程启动时的 state.host）。
+/// 当前是否允许「允许其他设备访问网关」（桌面壳会写 `lanAccess`；手机端此键
+/// 只作为展示状态，真正决定监听地址的是进程启动时的 `state.host`）。
 pub fn lan_access_enabled() -> bool {
     crate::server::config::current()
         .raw
@@ -228,8 +234,7 @@ pub fn lan_access_enabled() -> bool {
         })
         .unwrap_or(false)
 }
-
-/// 写入 lanAccess（仅告知/记录；真正的监听地址切换需重启进程，手机端不重启）。
+/// 写入 `lanAccess`（仅告知/记录；真正的监听地址切换需重启进程，手机端不重启）。
 pub fn set_lan_access_enabled(enabled: bool) -> bool {
     crate::server::config::update_raw_field("lanAccess", serde_json::Value::Bool(enabled))
 }

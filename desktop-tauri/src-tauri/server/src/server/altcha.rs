@@ -88,6 +88,19 @@ fn random_range(min: u32, max: u32) -> u32 {
 /// HMAC 签名密钥：库里没有就现场生成并落库（幂等：库不可用时退化为
 /// 进程内随机 —— 桌面形态没有登录页，无所谓；headless 必有库）。
 fn secret() -> String {
+    // 进程内兜底：`access::kv_*` 依赖宿主是否把库交进来。库缺失时旧实现每调用一次
+    // 就重新随机一把密钥，签发与校验用的不是同一把 → 验证码 100% 失败且没有任何
+    // 日志。缓存一次即可让「库不可用」退化成「密钥不跨进程持久」，而不是全员失效。
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHE.get() {
+        return cached.clone();
+    }
+    let generated = secret_from_store();
+    let _ = CACHE.set(generated.clone());
+    generated
+}
+
+fn secret_from_store() -> String {
     let existing = access::kv_get(KV_SECRET_KEY);
     if let Some(value) = existing {
         return value;

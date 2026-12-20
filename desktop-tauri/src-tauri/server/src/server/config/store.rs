@@ -27,19 +27,54 @@ pub(super) static CONFIG: RwLock<Option<RuntimeConfig>> = RwLock::new(None);
 /// 东西搬进库」，而快照已经从旧文件读到了同样的值（`merge_legacy`），
 /// 重装只是白读一遍库。
 pub fn init(db: Option<Db>) -> RuntimeConfig {
-    let _update = plugin_task_grants::update_lock();
-    if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
-    // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
-    model_key_source::before_reload();
-    plugin_task_grants::before_reload();
-    let db = db.filter(|db| {
-        // 打不开的库句柄不该装进来（`Db` 只在打开成功时才有值，这里是防御）
-        let _ = db;
-        true
-    });
-    let _ = DB.set(db);
-    let (snapshot, _) = publish_reload_locked(read_raw(), true);
+    let snapshot = {
+        let _update = plugin_task_grants::update_lock();
+        if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
+        // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
+        model_key_source::before_reload();
+        plugin_task_grants::before_reload();
+        let db = db.filter(|db| {
+            // 打不开的库句柄不该装进来（`Db` 只在打开成功时才有值，这里是防御）
+            let _ = db;
+            true
+        });
+        let _ = DB.set(db);
+        publish_reload_locked(read_raw(), true).0
+    };
+    // 收口点 1（另两处见 api::upgrade_api::run_upgrade 与
+    // core::cloud_sync::snapshot::apply_conn）：配置在 kv 之外的三条形态
+    // 不会经过 schema v50–v52，缺 role 的条目读侧是 user（管理面 403）。
+    // update_lock 不可重入，所以放在上面那段释放之后。
+    if normalize_api_key_roles() {
+        return current();
+    }
     snapshot
+}
+
+/// API Key 角色归一化（OEM，schema v50–v52 收口点）：见 core::api_keys::normalize_missing_roles_in_raw。
+pub(crate) fn normalize_api_key_roles() -> bool {
+    let _update = plugin_task_grants::update_lock();
+    // 只克隆 raw（`current()` 会把整份快照连同 raw 深拷两次）；配置还没装进来时
+    // 没有 `apiKeys` 可归一化，直接早退。
+    let Some(mut raw) = with_raw(|raw| raw.clone()) else {
+        return false;
+    };
+    if !crate::server::core::api_keys::normalize_missing_roles_in_raw(&mut raw) {
+        return false;
+    }
+    // 先落盘再发布：写失败不影响本次运行（下面照样发布归一化后的内存值，
+    // 读侧立刻按正确角色判定），下次启动重试；写成功则库与内存逐字一致。
+    // 库不可用时连 `save_raw` 都不调（它会报一条「保存失败」，而这里根本不是
+    // 一次用户发起的保存 —— 那种噪音会把启动日志里的真错误盖住）。
+    let persisted = db().is_some() && save_raw(&raw);
+    let _ = publish_reload_locked(raw, true);
+    if !persisted {
+        crate::server::logging::log(
+            "[Keys]",
+            "⚠️  网关 Key 角色归一化仅本次运行生效（未能写库，下次启动会重试）",
+        );
+    }
+    true
 }
 
 /// 重读配置并替换内存快照（迁移跑完之后由调用点补一次）。

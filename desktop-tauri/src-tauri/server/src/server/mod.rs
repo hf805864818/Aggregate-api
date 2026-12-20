@@ -1017,12 +1017,21 @@ impl ServerState {
     }
 
     /// 是否已启用管理界面静态托管（磁盘目录或内嵌资源任一就绪）。
+    ///
+    /// A2A-LAN-PANEL-FIX：手机端本机网关没有桌面壳，但传了 ui 目录（assets 解压
+    /// 出来的 web 根）。是否真的托管由 config.json 的 `lanPanel` 开关决定 —— 与
+    /// 桌面壳的「同时开放网页管理面板」同一语义，手机在「设置 → 网关」里直接切。
     pub fn ui_static_available(&self) -> bool {
         self.ui_dir.is_some() || self.ui_assets.is_some()
     }
 
     pub fn ui_hosted(&self) -> bool {
         (self.ui_dir.is_some() || self.ui_assets.is_some()) && crate::server::config::lan_panel_enabled()
+    }
+
+    /// 手机端 / 界面展示用：配置里是否显式设置了 lanPanel（用于区分「默认」与「用户关」）。
+    pub fn lan_panel_explicit(&self) -> Option<bool> {
+        crate::server::config::lan_panel_setting()
     }
 }
 

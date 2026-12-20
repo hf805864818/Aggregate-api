@@ -11,7 +11,7 @@ use crate::server::core::account_store::priority::{
 };
 use crate::server::core::account_store::state::StoredAccount;
 use crate::server::core::providers::{
-    is_known_provider_id, kind_id, ProviderKind, DEFAULT_PROVIDER_ID,
+    kind_id, ProviderKind, DEFAULT_PROVIDER_ID,
 };
 
 /// 「这条记录带凭证吗」的已知凭证键（任一非空即算有）。
@@ -80,7 +80,16 @@ pub(super) fn is_desktop_item(item: &Map<String, Value>) -> bool {
 /// 解析记录声明的 provider。
 ///
 /// 缺字段 / null / 空串 → 历史数据兼容为 WorkBuddy（旧导出文件没有 provider）；
-/// 非空但不是注册表已知 id → Err（绝不把未知 id 当成 WorkBuddy 存进 WorkBuddy 组）。
+/// 非空但不是注册表已知 id → 原样返回该 id（待补全插件）。
+///
+/// ── 为什么未知 id 不再拒绝（2026-12，OEM 导入修复）────────────────
+/// 备份来自装有插件/自定义源 wasm 或 Magpie 脚本插件的机器时，账号记录的
+/// provider 是插件声明的 id（如 `phanthy`、`phanthycode-plugin`）。目标机器
+/// 尚未安装对应插件时注册表不认识它 —— 旧实现对整条记录报「未知的提供商 id」
+/// 并丢弃，导致「导得出、导不回」。现在照常落库（按该 id 归属、不混进
+/// WorkBuddy 组），界面按「未显示的账号（未安装插件）」提示，安装对应插件后
+/// 自动恢复显示；也可通过 `POST /api/plugins/provider-alias` 把账号重映射到
+/// 已安装插件的 provider id。
 ///
 /// ── 拆家前的旧导出要按地区纠正（2026-10）──────────────────────
 /// WorkBuddy 拆家前只有一家，国际版账号在导出文件里长这样：
@@ -103,13 +112,6 @@ pub(crate) fn resolve_provider(item: &Map<String, Value>) -> Result<String, Stri
             if trimmed.is_empty() {
                 return Ok(DEFAULT_PROVIDER_ID.to_string());
             }
-            if !trimmed.starts_with(crate::server::core::custom_providers::ID_PREFIX)
-                && !is_known_provider_id(trimmed)
-            {
-                return Err(format!(
-                    "未知的提供商 id「{trimmed}」：注册表不认识，不能当作 WorkBuddy 导入"
-                ));
-            }
             if trimmed == DEFAULT_PROVIDER_ID && !item.get("pluginSecret").is_some_and(|value| !value.is_null()) {
                 let region = crate::server::core::providers::workbuddy::Region::from_edition_id(
                     item.get("edition").and_then(Value::as_str),
@@ -120,6 +122,16 @@ pub(crate) fn resolve_provider(item: &Map<String, Value>) -> Result<String, Stri
                 let record = StoredAccount::from_map(item.clone());
                 if let Some(region) = crate::server::core::account_store::qoder_accounts::migrated_region(&record) {
                     return Ok(region.provider_id().to_string());
+                }
+            }
+            // 未安装插件的 provider id 允许导入（待补全插件），但要挡住脏数据：过长 / 空白 / 控制字符 / 以 '.' 开头。
+            if !trimmed.starts_with(crate::server::core::custom_providers::ID_PREFIX)
+                && !crate::server::core::providers::is_known_provider_id(trimmed)
+            {
+                let len_ok = trimmed.chars().count() <= 128;
+                let chars_ok = trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '@' | '+'));
+                if !len_ok || !chars_ok || trimmed.starts_with('.') {
+                    return Err(format!("provider 字段不是合法的提供商 id：「{trimmed}」"));
                 }
             }
             Ok(trimmed.to_string())
@@ -209,6 +221,48 @@ mod tests {
 
     fn item(fields: serde_json::Value) -> Map<String, Value> {
         fields.as_object().expect("对象").clone()
+    }
+
+    /// 未知 provider id（未安装插件 / 自定义源 wasm / Magpie 脚本插件声明的 id）
+    /// 原样保留，不再整条拒绝；其余分支（空值默认、WorkBuddy 地区纠正、非字符串
+    /// 报错、自定义前缀原样保留）逐字不变。
+    #[test]
+    fn resolve_provider_keeps_unknown_plugin_ids_for_later_plugin_completion() {
+        assert_eq!(
+            resolve_provider(&item(json!({ "provider": "phanthy" }))).expect("未知插件 id 应可导入"),
+            "phanthy"
+        );
+        assert_eq!(
+            resolve_provider(&item(json!({ "provider": "phanthycode-plugin" })))
+                .expect("旧别名 / 脚本派生 id 应可导入"),
+            "phanthycode-plugin"
+        );
+        assert_eq!(
+            resolve_provider(&item(json!({ "provider": "  phanthy  " }))).expect("应 trim"),
+            "phanthy"
+        );
+        // 缺省 / 空串仍兼容为 WorkBuddy
+        assert_eq!(resolve_provider(&item(json!({}))).unwrap(), DEFAULT_PROVIDER_ID);
+        assert_eq!(
+            resolve_provider(&item(json!({ "provider": Value::Null }))).unwrap(),
+            DEFAULT_PROVIDER_ID
+        );
+        assert_eq!(
+            resolve_provider(&item(json!({ "provider": "   " }))).unwrap(),
+            DEFAULT_PROVIDER_ID
+        );
+        // WorkBuddy 地区纠正不变
+        assert_eq!(
+            resolve_provider(&item(json!({ "provider": "workbuddy", "edition": "intl" }))).unwrap(),
+            "workbuddy-intl"
+        );
+        // 非字符串仍报错
+        assert!(resolve_provider(&item(json!({ "provider": 42 }))).is_err());
+        // 自定义前缀原样保留（存在性校验由 import_one_item 负责）
+        assert_eq!(
+            resolve_provider(&item(json!({ "provider": "custom-missing" }))).unwrap(),
+            "custom-missing"
+        );
     }
 
     #[test]

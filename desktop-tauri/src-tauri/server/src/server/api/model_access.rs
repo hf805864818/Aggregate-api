@@ -59,7 +59,7 @@ pub fn authenticate(headers: &HeaderMap, client: &str) -> Result<ModelAccess, Ga
     verify_presented_key(presented, client)
 }
 
-/// 构造一个只带 Authorization: Bearer <token> 的 HeaderMap，喂给 access::session_valid 判面板会话。
+/// 构造一个只带 `Authorization: Bearer <token>` 的 HeaderMap，喂给 `access::session_valid` 判面板会话。
 fn presentable_bearer(headers: &HeaderMap) -> Option<HeaderMap> {
     let value = headers.get(axum::http::header::AUTHORIZATION)?;
     let mut map = HeaderMap::new();

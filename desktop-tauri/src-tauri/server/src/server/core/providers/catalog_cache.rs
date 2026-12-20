@@ -116,6 +116,59 @@ fn db() -> Option<Db> {
     DB.get().and_then(|slot| slot.as_ref()).cloned()
 }
 
+/// A2A-PLATFORM S2-A ─────────────────────────────────────────────
+///
+/// 缓存按**接入档案的代数**分键：`g{generation}:{scope}`。
+///
+/// 为什么必须这样：一台设备可以有多条接入方式（本机 / 不同网关），而模型目录、
+/// 头像、会话缓存都来自「某一条接入方式」。切到另一条之后仍读旧键，用户会看到
+/// 上一个网关的模型清单与头像 —— 这就是「切了服务器还显示旧数据」。
+/// `profiles::activate` 每次切换都把 `generation` +1，于是旧键自然失效；
+/// 旧键不立刻删（只在超过 7 天后清掉）——但**切回去也不会命中**：每次激活
+/// 都会把代数推进一代，旧代只用于「切走前的短暂回退」这一种场景，
+/// 不承诺「切回同一档案复用旧缓存」。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn scope_key(db: &Db, scope: &str) -> String {
+    let generation = crate::server::core::profiles::generation(db);
+    format!("g{generation}:{scope}")
+}
+
+/// `g12:workbuddy` → `workbuddy`；不带代前缀的旧键原样返回。
+fn strip_generation(key: &str) -> String {
+    match key.split_once(':') {
+        Some((prefix, scope))
+            if prefix.starts_with('g')
+                && prefix.len() > 1
+                && prefix[1..].chars().all(|c| c.is_ascii_digit()) =>
+        {
+            scope.to_string()
+        }
+        _ => key.to_string(),
+    }
+}
+
+/// 清掉**非当前代**且超过 7 天的条目（当前代永不清理）。
+fn prune_other_generations(all: &mut Map<String, Value>, current: &str) {
+    const STALE_MS: i64 = 7 * 86_400_000;
+    let now = now_ms();
+    all.retain(|key, entry| {
+        let Some((prefix, _)) = key.split_once(':') else {
+            return true;
+        };
+        if !prefix.starts_with('g') || prefix == current {
+            return true;
+        }
+        let at = entry.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
+        now.saturating_sub(at) <= STALE_MS
+    });
+}
+
 /// 读一份缓存。库不可用 / 键不存在 / 值不是合法 JSON / 这一家没有条目 → `None`。
 ///
 /// `None` 的语义是「没有可用的缓存」，调用方据此保持原状（各家回落到静态
@@ -124,7 +177,9 @@ fn db() -> Option<Db> {
 pub fn load(scope: &str) -> Option<CachedCatalog> {
     let db = db()?;
     let all = db.with(read_all).flatten()?;
-    let entry = all.get(scope)?;
+    // A2A-PLATFORM S2-A：按当前接入档案的代数取键。
+    let key = scope_key(&db, scope);
+    let entry = all.get(&key)?;
     let models = entry.get("models").and_then(Value::as_array).cloned()?;
     // 空清单不算缓存：它表达的是「这次没拉到东西」，装回去等于把目录清空
     if models.is_empty() {
@@ -144,13 +199,13 @@ pub fn save(scope: &str, models: &[Value], fetched_at: i64) {
         return;
     }
     let Some(db) = db() else { return };
+    let key = scope_key(&db, scope);
+    let generation = key.split_once(':').map(|(p, _)| p.to_string()).unwrap_or_default();
     let written = db
         .with(|conn| {
             let mut all = read_all(conn).unwrap_or_default();
-            all.insert(
-                scope.to_string(),
-                json!({ "models": models, "fetchedAt": fetched_at }),
-            );
+            prune_other_generations(&mut all, &generation);
+            all.insert(key.clone(), json!({ "models": models, "fetchedAt": fetched_at }));
             write_all(conn, &all)
         })
         .unwrap_or(false);
@@ -168,9 +223,10 @@ pub fn load_legacy(provider: &str) -> Option<CachedCatalog> {
 
 pub fn save_migrated(scope: &str, cached: CachedCatalog) -> Option<CachedCatalog> {
     let Some(db) = db() else { return Some(cached) };
+    let key = scope_key(&db, scope);
     let (catalog, written) = db.with(|conn| {
         let mut all = read_all(conn).unwrap_or_default();
-        if let Some(entry) = all.get(scope) {
+        if let Some(entry) = all.get(&key) {
             if let Some(models) = entry.get("models").and_then(Value::as_array) {
                 if models.iter().any(|model| model.get("id").and_then(Value::as_str)
                     .is_some_and(|id| !id.trim().is_empty()))
@@ -182,7 +238,7 @@ pub fn save_migrated(scope: &str, cached: CachedCatalog) -> Option<CachedCatalog
                 }
             }
         }
-        all.insert(scope.to_string(), json!({ "models": cached.models, "fetchedAt": cached.fetched_at }));
+        all.insert(key.clone(), json!({ "models": cached.models, "fetchedAt": cached.fetched_at }));
         let written = write_all(conn, &all);
         (cached, written)
     })?;
@@ -203,7 +259,7 @@ pub fn cached_scopes() -> Vec<(String, i64)> {
                 return None;
             }
             let at = entry.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
-            Some((scope.clone(), at))
+            Some((strip_generation(scope), at))
         })
         .collect()
 }
@@ -249,4 +305,76 @@ fn write_all(conn: &Connection, all: &Map<String, Value>) -> bool {
         params![KV_KEY, text],
     )
     .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    //! 按代分键与旧代清理 —— 两处写错都不会报错，只会让用户看见上一个网关的
+    //! 模型清单（「切了服务器还显示旧数据」），所以按「键怎么拼」与「谁被清掉」
+    //! 各钉一条。
+    //!
+    //! 不走 `install` / `load` / `save`：`DB` 是进程级 `OnceLock`，测试并行执行
+    //! 时装进去的库只可能是第一个到达的用例的临时库，后面的用例会读到别人的数据。
+    //! 这里直接测决定行为的三处内部逻辑（`scope_key` / `strip_generation` /
+    //! `prune_other_generations`），不依赖进程级状态，也不改生产代码结构。
+
+    use super::{now_ms, prune_other_generations, scope_key, strip_generation, SCOPE_WORKBUDDY};
+    use crate::server::core::profiles;
+    use crate::server::db::test_temp::TempDb;
+    use serde_json::{json, Map, Value};
+
+    #[test]
+    fn cache_is_partitioned_by_profile_generation() {
+        // 缓存键带当前接入档案的代数：切一次档案就换一代，旧键自然不再命中。
+        let (db, _guard) = TempDb::open("catalog-cache-generation");
+        let first =
+            profiles::create(&db, profiles::KIND_LOCAL, "本机", "", "").expect("建第一条档案");
+        let second =
+            profiles::create(&db, profiles::KIND_LOCAL, "第二个", "", "").expect("建第二条档案");
+
+        profiles::activate(&db, &first.id).expect("激活第一条档案");
+        let first_key = scope_key(&db, SCOPE_WORKBUDDY);
+        assert_eq!(first_key, "g2:workbuddy", "激活后缓存键应带当前代");
+
+        profiles::activate(&db, &second.id).expect("切到第二条档案");
+        let second_key = scope_key(&db, SCOPE_WORKBUDDY);
+        assert_eq!(second_key, "g3:workbuddy", "切一次档案就要换一代");
+
+        assert_ne!(
+            first_key, second_key,
+            "不同代必须是不同缓存键，否则切换后仍命中旧缓存"
+        );
+        assert_eq!(strip_generation(&first_key), SCOPE_WORKBUDDY);
+        assert_eq!(strip_generation(&second_key), SCOPE_WORKBUDDY);
+        assert_eq!(
+            strip_generation(SCOPE_WORKBUDDY),
+            SCOPE_WORKBUDDY,
+            "不带代前缀的旧键应原样返回"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_current_and_drops_stale_old() {
+        // 当前代永不清理；非当前代超过 7 天才清 —— 7 天以内留着，切回旧档案时
+        // 还有一次短暂回退可用。
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let now = now_ms();
+        let mut all: Map<String, Value> = Map::new();
+        all.insert("g5:x".to_string(), json!({ "models": [], "fetchedAt": now }));
+        all.insert(
+            "g4:y".to_string(),
+            json!({ "models": [], "fetchedAt": now - 8 * DAY_MS }),
+        );
+        all.insert("g3:z".to_string(), json!({ "models": [], "fetchedAt": now }));
+
+        prune_other_generations(&mut all, "g5");
+
+        assert!(all.contains_key("g5:x"), "当前代必须保留");
+        assert!(!all.contains_key("g4:y"), "旧代超过 7 天应被清掉");
+        assert!(
+            all.contains_key("g3:z"),
+            "旧代 7 天以内要留着，切回旧档案才有短暂回退"
+        );
+        assert_eq!(all.len(), 2, "只应留下当前代与未过期的旧代");
+    }
 }

@@ -90,6 +90,35 @@ fn retain_wasm_platforms(item: &mut Value) {
     }
 }
 
+/// 官方条目没有发布版本时，标注成「安装时按仓库最新 Release 解析」（B）。
+///
+/// ── 为什么不是「暂时无法安装」──────────────────────────────────
+/// `catalog.json` 现在 51 条全部 `version: null`：官网不在目录里写版本，版本只
+/// 存在于各自的 GitHub Releases。旧文案把这件事说成「当前通道暂无可安装的版本」，
+/// 界面据此画成死路（手机端详情页那颗灰按钮）。这里把状态改成可区分的标记：
+/// `installMode: "latest_release"` + `latestRelease: null`（真正解析发生在安装
+/// 时，见 [`resolve_release_platform`]），界面就能把按钮画成「安装最新版」。
+fn mark_unversioned_official(item: &mut Value) {
+    if item["version"].as_str().is_some_and(|version| !version.is_empty()) {
+        return;
+    }
+    // 注意这里**不看** `error`：官方目录「解析失败且没有可回退的旧版本」恰好就是
+    // `error: true` + `version: null` 这一格（`fetch_catalog` 的 `Err` 分支只回填
+    // 旧版本字段，没有旧版本就什么都不填）。它正是「没有版本」这条死路本身 ——
+    // 只要还留着 `repository`，安装时就还能按仓库的 Release 现查一次。
+    if item["repository"].as_str().is_none_or(str::is_empty) {
+        return;
+    }
+    let Some(object) = item.as_object_mut() else { return };
+    object.insert("installMode".to_string(), json!("latest_release"));
+    object.insert("latestRelease".to_string(), Value::Null);
+    // 旧缓存里带着这句「当前通道暂无可安装的版本」；留着它会让界面把可安装的条目
+    // 说成不可安装，与 installMode 自相矛盾。
+    if object.get("reason").and_then(Value::as_str) == Some("当前通道暂无可安装的版本") {
+        object.insert("reason".to_string(), Value::Null);
+    }
+}
+
 fn snapshot_from_state(channels: crate::server::config::UpdateChannels, state: &task_state::TaskState) -> Value {
     let mut result = state
         .value
@@ -106,6 +135,7 @@ fn snapshot_from_state(channels: crate::server::config::UpdateChannels, state: &
     if let Some(items) = result["plugins"].as_array_mut() {
         for item in items.iter_mut() {
             retain_wasm_platforms(item);
+            mark_unversioned_official(item);
             if let Some(object) = item.as_object_mut() {
                 object.remove("official");
                 if let Some(Value::String(name)) = object.get_mut("name") {
@@ -140,6 +170,25 @@ fn snapshot_from_state(channels: crate::server::config::UpdateChannels, state: &
     result
 }
 
+/// 冷启动重试的底：缓存空且从未成功过时，两轮之间至少隔这么久。
+///
+/// 不设这个底，「空缓存就立刻跑」会在上游不可用时变成每 10 秒打一次 CDN
+/// （`spawn` 的循环间隔）。60 秒够把「网关刚起来、网还没通」那种几秒级抖动
+/// 抹平，又不至于让界面等一个完整的 20 分钟间隔。
+const COLD_START_MIN_GAP_MS: i64 = 60_000;
+
+/// 这一份缓存里到底有没有目录条目。
+///
+/// 只认 `plugins` 数组：`value` 存在但 `plugins` 为空（刷新成功、官网真的
+/// 一条都没有）也算「空」—— 对界面来说这两种没有区别。
+fn cache_is_empty(state: &task_state::TaskState) -> bool {
+    state
+        .value
+        .as_ref()
+        .and_then(|value| value["plugins"].as_array())
+        .is_none_or(|items| items.is_empty())
+}
+
 pub(crate) fn claim_refresh(
     manual: bool,
 ) -> Result<(String, crate::server::config::UpdateChannels, Claim), String> {
@@ -147,8 +196,22 @@ pub(crate) fn claim_refresh(
     let channels = settings.channels();
     let channel_key = key_for(channels);
     let interval = settings.interval * 60_000;
-    let backoff = if manual { ManualBackoff::Bypass } else { ManualBackoff::Respect };
-    let claim = task_state::claim(&channel_key, interval, manual, backoff, 0)?;
+    // ── 空缓存 + 从未成功过 → 这一轮立刻跑（C2）────────────────────
+    // 刚装好 / 刚升级的机器上这个键还没有值，而 `next_run_at` 可能已经落在
+    // 未来：上一轮失败留下的冷却，或者 `reschedule()` 把排期推到了下一个
+    // 间隔。那时后台循环每 10 秒拿一次 `Deferred` 空转，界面看到的就是
+    // 「目录一直是空的」。这里把它当成手动触发（跳过普通排期与失败冷却），
+    // 但**留 60 秒底** —— 上游真挂了仍然要退避，不能拿空缓存当免死金牌。
+    let cold = !manual
+        && task_state::read(&channel_key)
+            .is_ok_and(|state| state.last_success_at == 0 && cache_is_empty(&state));
+    let backoff = if manual || cold {
+        ManualBackoff::Bypass
+    } else {
+        ManualBackoff::Respect
+    };
+    let min_gap = if cold { COLD_START_MIN_GAP_MS } else { 0 };
+    let claim = task_state::claim(&channel_key, interval, manual || cold, backoff, min_gap)?;
     Ok((channel_key, channels, claim))
 }
 
@@ -409,6 +472,393 @@ async fn fetch_catalog(channels: crate::server::config::UpdateChannels) -> Resul
     plugins.sort_by(|left, right| left["order"].as_u64().unwrap_or(100).cmp(&right["order"].as_u64().unwrap_or(100))
         .then_with(|| left["id"].as_str().cmp(&right["id"].as_str())));
     Ok(json!({ "plugins": plugins }))
+}
+
+// ─── 安装来源解析（A / B）────────────────────────────────────────
+//
+// 线上现象：手机端点「安装」只带一个 id 打到 `/api/plugins/install-from-release`，
+// 而这条路径过去**只在官网目录里**按 id 找包（`operations::start`）。于是社区目录
+// （`community-wasm.json`，实测 5 条）里的条目一律得到「插件索引里没有这个包」——
+// 条目明明来自社区商店，报的却是「索引里没有」。桌面端没有这个坑：它按条目的
+// `sourceKind` 分流到 `/api/plugins/third-party/prepare`。手机端没有那条分流，
+// 服务端也没有兜底，两头都只认官方目录。
+//
+// 这里把「按 id 找安装来源」收敛成一个函数：官方 → 社区 → 自定义源，命中哪层就
+// 按哪层的资产走；一层都没命中时，错误文案写清查过哪几层（否则用户看到的仍是那句
+// 「索引里没有」，而他就站在社区商店里）。
+
+/// 一次「按 id 找安装来源」命中的目录层。
+#[derive(Clone, Debug)]
+pub(crate) enum InstallEntry {
+    /// 官方目录（`catalog.json`）。
+    Official(Value),
+    /// 社区目录（`community-wasm.json` / `community-plugins.json`）。
+    Community(Value),
+    /// 用户自定义插件源。
+    Custom {
+        source_id: String,
+        source_name: String,
+        entry: Value,
+    },
+}
+
+impl InstallEntry {
+    /// 目录层名，与 `PackInstallSource` / `sourceKind` 同名同义。
+    pub(crate) fn source_kind(&self) -> &'static str {
+        match self {
+            Self::Official(_) => "official",
+            Self::Community(_) => "community_wasm",
+            Self::Custom { .. } => "custom_source",
+        }
+    }
+
+    pub(crate) fn entry(&self) -> &Value {
+        match self {
+            Self::Official(entry) | Self::Community(entry) => entry,
+            Self::Custom { entry, .. } => entry,
+        }
+    }
+
+    pub(crate) fn source_id(&self) -> Option<&str> {
+        match self {
+            Self::Custom { source_id, .. } => Some(source_id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn source_name(&self) -> Option<&str> {
+        match self {
+            Self::Custom { source_name, .. } => Some(source_name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 官方层才算「官方包」（要过可信签名）；社区 / 自定义源按条目自己的平台声明。
+    pub(crate) fn is_official(&self) -> bool {
+        matches!(self, Self::Official(_))
+    }
+}
+
+/// 这一轮查过哪几层目录。错误文案要把这几层写全。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SearchedCatalogs {
+    pub official: bool,
+    pub community: bool,
+    pub custom_sources: usize,
+}
+
+impl SearchedCatalogs {
+    /// 只查了官方目录（`operations::start` 的旧入口用得上）。
+    pub(crate) fn official_only() -> Self {
+        Self { official: true, community: false, custom_sources: 0 }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.official {
+            parts.push("官方目录".to_string());
+        }
+        if self.community {
+            parts.push("社区目录".to_string());
+        }
+        if self.custom_sources > 0 {
+            parts.push(format!("{} 个自定义源", self.custom_sources));
+        }
+        if parts.is_empty() {
+            "已缓存目录".to_string()
+        } else {
+            parts.join("、")
+        }
+    }
+}
+
+/// 「索引里没有这个包」的完整说法：哪个 id、查了哪几层。
+pub(crate) fn missing_entry_message(id: &str, searched: &SearchedCatalogs) -> String {
+    format!("插件索引里没有这个包：{id}（已查 {}）", searched.label())
+}
+
+fn entry_by_id<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
+    snapshot
+        .get("plugins")
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().find(|item| item["id"].as_str() == Some(id)))
+}
+
+/// 纯函数：在已加载的三层目录快照里按 id 找安装来源。
+///
+/// 输入是**快照**而不是全局状态，冒烟测试因此可以直接喂假缓存（不打公网）。
+pub(crate) fn pick_install_entry(
+    official: &Value,
+    community: &Value,
+    custom_sources: &Value,
+    id: &str,
+) -> (Option<InstallEntry>, SearchedCatalogs) {
+    let community_enabled = community["enabled"] != false;
+    let sources: Vec<&Value> = custom_sources
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|source| source["enabled"] != false)
+        .collect();
+    let searched = SearchedCatalogs {
+        official: true,
+        community: community_enabled,
+        custom_sources: sources.len(),
+    };
+    if let Some(entry) = entry_by_id(official, id) {
+        return (Some(InstallEntry::Official(entry.clone())), searched);
+    }
+    if community_enabled {
+        if let Some(entry) = entry_by_id(community, id) {
+            return (Some(InstallEntry::Community(entry.clone())), searched);
+        }
+    }
+    for source in sources {
+        if let Some(entry) = entry_by_id(source, id) {
+            return (
+                Some(InstallEntry::Custom {
+                    source_id: source["id"].as_str().unwrap_or_default().to_string(),
+                    source_name: source["name"].as_str().unwrap_or_default().to_string(),
+                    entry: entry.clone(),
+                }),
+                searched,
+            );
+        }
+    }
+    (None, searched)
+}
+
+/// 一次查找的结果：命中哪层（可能没有）+ 查过哪几层。
+pub(crate) struct InstallLookup {
+    pub hit: Option<InstallEntry>,
+    pub searched: SearchedCatalogs,
+}
+
+/// 按 id 在**全部**已缓存目录里找安装来源（官方 → 社区 → 自定义源）。
+///
+/// 缓存没就绪的那一层会按需刷一次（安装是用户动作，代价可接受；这里只刷「从未
+/// 成功过」的层，已有的缓存不会被一轮安装请求无谓改写）。刷新失败不抛错：退回
+/// 缓存继续找，找完仍然没有才由调用方报「索引里没有」。
+///
+/// `only` 可以把查找限制在某一层（接口可显式指定 `source`）。
+pub(crate) async fn resolve_install_entry(
+    id: &str,
+    only: Option<&str>,
+) -> Result<InstallLookup, String> {
+    let official_wanted = matches!(only, None | Some("official"));
+    let community_wanted = matches!(only, None | Some("community_wasm"));
+    let custom_wanted = matches!(only, None | Some("custom_source"));
+    if !official_wanted && !community_wanted && !custom_wanted {
+        return Err(format!(
+            "不支持的插件来源：{only:?}（应为 official / community_wasm / custom_source）"
+        ));
+    }
+    let official = if official_wanted {
+        official_snapshot_ready().await?
+    } else {
+        json!({ "plugins": [] })
+    };
+    let community = if community_wanted {
+        community_snapshot_ready().await
+    } else {
+        json!({ "enabled": false, "plugins": [] })
+    };
+    let custom = if custom_wanted {
+        custom_sources_ready().await
+    } else {
+        json!([])
+    };
+    let (hit, searched) = pick_install_entry(&official, &community, &custom, id);
+    Ok(InstallLookup { hit, searched })
+}
+
+async fn official_snapshot_ready() -> Result<Value, String> {
+    let cached = snapshot();
+    if cached["checked"] == true && cached["stale"] != true {
+        return Ok(cached);
+    }
+    match refresh(true).await {
+        Ok(value) => Ok(value),
+        // 目录刷新失败：缓存里一条都没有时把刷新失败原样抛上去（「官网插件目录暂不可用」
+        // 比「索引里没有这个包」更接近真相）；有缓存则退回缓存继续找。
+        Err(error) if cached["plugins"].as_array().is_none_or(|items| items.is_empty()) => Err(error),
+        Err(_) => Ok(cached),
+    }
+}
+
+async fn community_snapshot_ready() -> Value {
+    let cached = super::third_party::catalog::community_snapshot();
+    if cached["enabled"] == false || cached["checked"] == true {
+        return cached;
+    }
+    let _ = super::third_party::catalog::refresh_community_wasm(true).await;
+    super::third_party::catalog::community_snapshot()
+}
+
+async fn custom_sources_ready() -> Value {
+    let sources = super::third_party::sources::list();
+    let pending: Vec<_> = {
+        let states = task_state::read_all_shared().unwrap_or_default();
+        let snapshot = super::third_party::catalog::custom_sources_snapshot_with_states(&states);
+        sources
+            .iter()
+            .filter(|source| source.enabled)
+            .filter(|source| {
+                snapshot
+                    .as_array()
+                    .and_then(|items| items.iter().find(|item| item["id"] == source.id.as_str()))
+                    .is_none_or(|item| item["checked"] != true)
+            })
+            .cloned()
+            .collect()
+    };
+    for source in &pending {
+        let _ = super::third_party::catalog::refresh_custom_source(source, true).await;
+    }
+    let states = task_state::read_all_shared().unwrap_or_default();
+    super::third_party::catalog::custom_sources_snapshot_with_states(&states)
+}
+
+/// 官方条目没有版本时的兜底（B）：从 GitHub Releases 里挑本平台那一版。
+///
+/// 纯函数版本：输入已经取回来的 `/releases` 列表，测试可以直接喂假 JSON。
+pub(crate) fn release_platform_from(
+    id: &str,
+    entry: &Value,
+    releases: &Value,
+    channels: crate::server::config::UpdateChannels,
+) -> Result<(String, Value), String> {
+    if entry["repository"].as_str().is_none_or(str::is_empty) {
+        return Err("目录没有给出发布版本，也没有可用于解析的插件仓库".to_string());
+    }
+    // 按**包 id** 挑：官方插件构建仓库是批量发布，一个 tag 里挂着几十个插件的包，
+    // 版本也要取资产名里的那一段而不是 tag（见 `pick_plugin_release`）。
+    let release = super::third_party::catalog::pick_plugin_release(releases, id, channels)?;
+    if release.target != super::wasm::manifest::TARGET {
+        return Err(format!(
+            "该仓库的 Release 里没有 {id} 的 {} 平台安装包（只找到 {}）",
+            super::wasm::manifest::TARGET,
+            release.target
+        ));
+    }
+    Ok((
+        release.version.clone(),
+        json!({
+            "current": true,
+            "target": release.target,
+            "name": release.name,
+            "url": release.url,
+            "size": release.size,
+            "sha256": release.sha256,
+            // 官方包必须过可信签名校验；这一格决定下载后是否允许未签名包。
+            "requireSigned": true,
+        }),
+    ))
+}
+
+/// [`release_platform_from`] 的定时任务版：资产目标必须是 `task-script`。
+///
+/// 官方目录的 `scheduled_task` 条目发的是任务脚本包
+/// （`<id>-<version>-task-script.zip`），不是 wasm 提供商包；
+/// `pick_plugin_release` 两种后缀都认，这里按目标收口 —— 认错了平台等于把
+/// wasm 包塞进 `task_plugins` 表，`looks_like_task_plugin_zip` 那一关会拦住它，
+/// 但报错会晚一跳、还浪费一次下载。
+pub(crate) fn release_task_platform_from(
+    id: &str,
+    entry: &Value,
+    releases: &Value,
+    channels: crate::server::config::UpdateChannels,
+) -> Result<(String, Value), String> {
+    if entry["repository"].as_str().is_none_or(str::is_empty) {
+        return Err("目录没有给出发布版本，也没有可用于解析的插件仓库".to_string());
+    }
+    let task_target = crate::server::core::task_plugins::types::TASK_SCRIPT_TARGET;
+    // 生成端按目标过滤：批量发布仓库同一 tag 里 wasm 包与任务脚本包混着挂，
+    // `release_candidates` 的 find_map 会把排在前面的 wasm 包认走，生成后过滤
+    // 拿到的必然是空集 —— 必须在资产匹配那一段就只认 task-script 后缀。
+    let release = super::third_party::catalog::pick_plugin_release_for_target(
+        releases,
+        id,
+        task_target,
+        channels,
+    )?;
+    if release.target != task_target {
+        return Err(format!(
+            "该仓库的 Release 里没有 {id} 的 {task_target} 安装包（只找到 {}）",
+            release.target
+        ));
+    }
+    Ok((
+        release.version.clone(),
+        json!({
+            "current": true,
+            "target": release.target,
+            "name": release.name,
+            "url": release.url,
+            "size": release.size,
+            "sha256": release.sha256,
+            // 官方包必须过可信签名校验；这一格决定下载后是否允许未签名包。
+            "requireSigned": true,
+        }),
+    ))
+}
+
+/// 按条目自带的 `repository` 现查一次 GitHub Releases（B）。
+///
+/// 目录里 51 条全部 `version: null`，版本只在各自仓库的 Release 里。在这里现查
+/// 一次，比在每轮目录刷新里打 51 发包（还要吃 GitHub 限速）现实得多。
+pub(crate) async fn resolve_release_platform(
+    id: &str,
+    entry: &Value,
+) -> Result<(String, Value), String> {
+    let repository = entry["repository"].as_str().map(str::trim).unwrap_or("");
+    if repository.is_empty() {
+        return Err("目录没有给出发布版本，也没有可用于解析的插件仓库".to_string());
+    }
+    let repo = super::third_party::catalog::parse_github_repo(repository)?;
+    // 100 条：批量发布仓库里每个插件自己的 release 会被后续批次挤到后面，窗口太小
+    // 就只能看到批次版本。体积上限与超时按第三方公网读取的同一档设置。
+    let releases = super::third_party::net::fetch_public_json(
+        &format!("https://api.github.com/repos/{repo}/releases?per_page=100"),
+        2 * 1024 * 1024,
+        45_000,
+    )
+    .await
+    .map_err(|error| {
+        format!("解析 {repo} 的最新 Release 失败（GitHub 不可达或该仓库不支持）：{error}")
+    })?;
+    release_platform_from(id, entry, &releases, settings::current().channels())
+        .map_err(|error| format!("{error}（仓库 {repo}）"))
+}
+
+/// 按条目自带的 `repository` 现查一次 GitHub Releases，解析 `task-script` 平台。
+///
+/// 与 [`resolve_release_platform`] 同一套读取（2 MiB / 45 s / GitHub `/releases`
+/// 列表），只是平台目标不同：官方定时任务条目的安装包是任务脚本 zip。官方层
+/// 条目（`version: null`）装进 `task_plugins` 表前靠它解析出版本与资产。
+pub(crate) async fn resolve_task_release_platform(
+    id: &str,
+    entry: &Value,
+) -> Result<(String, Value), String> {
+    let repository = entry["repository"].as_str().map(str::trim).unwrap_or("");
+    if repository.is_empty() {
+        return Err("目录没有给出发布版本，也没有可用于解析的插件仓库".to_string());
+    }
+    let repo = super::third_party::catalog::parse_github_repo(repository)?;
+    // 100 条：批量发布仓库里每个插件自己的 release 会被后续批次挤到后面，窗口太小
+    // 就只能看到批次版本。体积上限与超时按第三方公网读取的同一档设置。
+    let releases = super::third_party::net::fetch_public_json(
+        &format!("https://api.github.com/repos/{repo}/releases?per_page=100"),
+        2 * 1024 * 1024,
+        45_000,
+    )
+    .await
+    .map_err(|error| {
+        format!("解析 {repo} 的最新 Release 失败（GitHub 不可达或该仓库不支持）：{error}")
+    })?;
+    release_task_platform_from(id, entry, &releases, settings::current().channels())
+        .map_err(|error| format!("{error}（仓库 {repo}）"))
 }
 
 pub fn updates() -> Value {
@@ -706,16 +1156,341 @@ pub fn spawn() {
             let settings = settings::current();
             let state = task_state::read(&key()).unwrap_or_default();
             let network_enabled = settings.auto_check;
-            if network_enabled && !state.running() && logging::now_ms() >= state.due_at() {
+            // 冷启动（缓存空 + 从未成功过）不受排期挡：上一轮失败留下的冷却会把
+            // `due_at()` 推到未来，而这时界面上一行目录都还没有。真正的节流由
+            // `claim_refresh` 里的 60 秒底负责。
+            let cold = state.last_success_at == 0 && cache_is_empty(&state);
+            if network_enabled && !state.running() && (cold || logging::now_ms() >= state.due_at()) {
                 if let Err(error) = refresh(false).await {
                     logging::verbose("[Plugin]", &format!("插件自动检查：{error}"));
                 }
-                super::third_party::catalog::refresh_all(false).await;
             }
+            // 社区 / 自定义源目录不在这一轮里了：它们有自己的排期键与循环
+            // （`third_party::catalog::spawn`），官网目录是否到期不该决定它们跑不跑。
             tokio::select! {
                 _ = signal().notified() => {},
                 _ = tokio::time::sleep(Duration::from_secs(10)) => {},
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channels() -> crate::server::config::UpdateChannels {
+        crate::server::config::UpdateChannels { stable: true, beta: false }
+    }
+
+    /// 官方目录快照：一条「没有版本」的条目 —— 与实测的 `catalog.json` 同形
+    /// （51 条全部 `version: null`，版本只在各自 GitHub Releases 里）。
+    fn official_snapshot() -> Value {
+        json!({
+            "plugins": [{
+                "id": "agent2api-wasm-officeace",
+                "name": "OfficeAce",
+                "category": "agent",
+                "repository": "agent2builder/officeace",
+                "version": Value::Null,
+                "platforms": [],
+                "error": false,
+                "reason": "当前通道暂无可安装的版本",
+            }]
+        })
+    }
+
+    /// 社区目录快照：形状取自实测的 `community-wasm.json`（5 条，含 scnet）。
+    fn community_snapshot() -> Value {
+        json!({
+            "enabled": true,
+            "plugins": [{
+                "id": "scnet-agent2api",
+                "name": "SCNet",
+                "category": "agent",
+                "repository": "hf805864818/scnet-agent2api",
+                "version": "0.1.0",
+                "platforms": [{
+                    "target": super::super::wasm::manifest::TARGET,
+                    "url": "https://agent2api.dev/api/plugins/community-plugins/download?repo=hf805864818%2Fscnet-agent2api&tag=v0.1.0&asset=scnet-agent2api-0.1.0-wasm32-unknown-unknown.zip",
+                    "size": 2048,
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "current": true,
+                    "requireSigned": false,
+                }],
+                "error": false,
+            }]
+        })
+    }
+
+    fn custom_sources_snapshot() -> Value {
+        json!([
+            { "id": "src-a", "name": "内网源", "enabled": true, "plugins": [] },
+            { "id": "src-b", "name": "备用源", "enabled": true, "plugins": [] },
+            { "id": "src-off", "name": "停用源", "enabled": false, "plugins": [] },
+        ])
+    }
+
+    // ── ⓪ 官方定时任务条目的 Release 解析（task-script 平台）────────
+
+    /// 官方 scheduled_task 条目的 Release 里挂的是任务脚本包；解析必须挑
+    /// `task-script` 资产而不是 wasm 资产。
+    #[test]
+    fn official_task_release_resolves_the_task_script_platform() {
+        let entry = json!({
+            "id": "task-daily",
+            "repository": "Agent2Builder/agent2api-task-plugins",
+        });
+        let releases = json!([
+            {
+                "tag_name": "v1.2.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "task-daily-1.2.0-wasm32-unknown-unknown.zip",
+                        "size": 4096,
+                        "browser_download_url": "https://github.com/Agent2Builder/agent2api-task-plugins/releases/download/v1.2.0/task-daily-1.2.0-wasm32-unknown-unknown.zip",
+                    },
+                    {
+                        "name": "task-daily-1.2.0-task-script.zip",
+                        "size": 2048,
+                        "browser_download_url": "https://github.com/Agent2Builder/agent2api-task-plugins/releases/download/v1.2.0/task-daily-1.2.0-task-script.zip",
+                        "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    },
+                ],
+            }
+        ]);
+        let (version, platform) = release_task_platform_from("task-daily", &entry, &releases, channels())
+            .expect("要解析出 task-script 资产");
+        assert_eq!(version, "1.2.0", "版本取资产名里的那一段，不是 tag");
+        assert_eq!(platform["target"], "task-script", "平台目标必须是 task-script");
+        assert_eq!(platform["url"], "https://github.com/Agent2Builder/agent2api-task-plugins/releases/download/v1.2.0/task-daily-1.2.0-task-script.zip");
+        assert_eq!(platform["sha256"], "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        assert_eq!(platform["requireSigned"], true, "官方包必须过可信签名校验");
+
+        // 只有 wasm 资产时：明确报错，而不是把 wasm 包当任务脚本装。
+        let wasm_only = json!([
+            {
+                "tag_name": "v1.2.0", "draft": false, "prerelease": false,
+                "assets": [{
+                    "name": "task-daily-1.2.0-wasm32-unknown-unknown.zip",
+                    "size": 4096,
+                    "browser_download_url": "https://github.com/Agent2Builder/agent2api-task-plugins/releases/download/v1.2.0/task-daily-1.2.0-wasm32-unknown-unknown.zip",
+                }],
+            }
+        ]);
+        let error = release_task_platform_from("task-daily", &entry, &wasm_only, channels())
+            .expect_err("没有 task-script 资产必须报错");
+        assert!(error.contains("task-script"), "报错要指出缺的是 task-script 平台：{error}");
+    }
+
+    // ── ① 社区条目必须从社区目录解析出来（A）────────────────────
+
+    /// 现象 1 的回归：点社区商店里的 SCNet → 「插件索引里没有这个包」。
+    /// 根因是安装只查了官方目录，而这条来自 `community-wasm.json`。
+    #[test]
+    fn installing_a_community_catalog_entry_resolves_from_the_community_catalog() {
+        let official = official_snapshot();
+        let community = community_snapshot();
+
+        // 旧行为：只查官方目录 → 必然返回 None（用户看到的就是那句「索引里没有」）。
+        let (official_only, _) = pick_install_entry(
+            &official,
+            &json!({ "enabled": true, "plugins": [] }),
+            &json!([]),
+            "scnet-agent2api",
+        );
+        assert!(official_only.is_none(), "官方目录里没有 scnet-agent2api —— 这正是旧实现报错的场景");
+
+        // 新行为：按 id 查三层目录，命中社区目录那一条。
+        let (hit, searched) = pick_install_entry(
+            &official,
+            &community,
+            &custom_sources_snapshot(),
+            "scnet-agent2api",
+        );
+        let hit = hit.expect("社区目录里应当命中 scnet-agent2api");
+        assert_eq!(hit.source_kind(), "community_wasm", "来源必须记成社区，而不是官方");
+        assert!(!hit.is_official());
+        assert_eq!(hit.source_id(), None, "社区层没有自定义源 id");
+
+        let entry = hit.entry();
+        assert_eq!(entry["version"].as_str(), Some("0.1.0"));
+        assert_eq!(
+            entry["repository"].as_str(),
+            Some("hf805864818/scnet-agent2api"),
+            "命中后要按这条自己的 repository / 资产走"
+        );
+        let platform = entry["platforms"]
+            .as_array()
+            .and_then(|items| items.first())
+            .expect("社区条目自带下载资产");
+        assert_eq!(platform["target"], super::super::wasm::manifest::TARGET);
+        assert!(
+            platform["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("https://agent2api.dev/api/plugins/community-plugins/download")),
+            "下载地址必须来自社区受控分发路径"
+        );
+        assert!(searched.community);
+    }
+
+    // ── ② 官方条目没有版本 → 用仓库最新 Release 解析（B）──────────
+
+    /// 现象 2 的回归：OfficeAce 详情页「这个插件在目录里没有版本，暂时无法安装」。
+    #[test]
+    fn installing_an_official_entry_without_version_resolves_the_latest_release() {
+        let entry = official_snapshot()["plugins"][0].clone();
+        assert!(entry["version"].is_null(), "官方目录给的版本就是 null");
+
+        // 目录快照要把这种条目标成「安装时按最新 Release 解析」，而不是死路。
+        let mut marked = entry.clone();
+        mark_unversioned_official(&mut marked);
+        assert_eq!(marked["installMode"].as_str(), Some("latest_release"));
+        assert!(marked["reason"].is_null(), "不能留着让人以为装不了的旧原因");
+
+        // 「解析失败且没有可回退的旧版本」= `error: true` + `version: null`，恰恰就是
+        // 线上那条「没有版本」死路本身（`fetch_catalog` 的 `Err` 分支只回填旧版本字段）。
+        // 只要还留着 `repository`，安装时仍能按仓库现查一次 —— 所以这里也要标。
+        let mut failed = entry.clone();
+        failed["error"] = json!(true);
+        failed["reason"] = json!("官网插件版本或附件格式无效");
+        mark_unversioned_official(&mut failed);
+        assert_eq!(failed["installMode"].as_str(), Some("latest_release"));
+        assert_eq!(
+            failed["reason"].as_str(),
+            Some("官网插件版本或附件格式无效"),
+            "目录自己的原因（协议 / 附件格式）不能被这条标记抹掉"
+        );
+
+        // 假的 GitHub `/repos/{repo}/releases` 响应，按**真实形态**造：
+        //  · 一条批量发布（`v3.6.2` 一个 tag 挂着几十个插件的包，含别的高版本插件）；
+        //  · 一条本插件自己的发布（版本更新）；
+        //  · 一条 draft（不能被选中）。
+        // 官方插件构建仓库就是这样混排的，所以「挑哪一份」必须按包 id 过滤资产、
+        // 版本取资产名里的那一段 —— 拿 tag 当版本会装到别的插件、或装回旧版本。
+        let wasm = super::super::wasm::manifest::TARGET;
+        let releases = json!([
+            {
+                "tag_name": "v3.6.2",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/agent2builder/officeace/releases/tag/v3.6.2",
+                "body": "整批构建",
+                "assets": [
+                    {
+                        "name": format!("agent2api-other-9.9.9-{wasm}.zip"),
+                        "size": 2048,
+                        "browser_download_url": "https://github.com/agent2builder/officeace/releases/download/v3.6.2/agent2api-other-9.9.9-wasm32-unknown-unknown.zip",
+                    },
+                    {
+                        "name": format!("agent2api-wasm-officeace-0.1.2-{wasm}.zip"),
+                        "size": 4096,
+                        "browser_download_url": "https://github.com/agent2builder/officeace/releases/download/v3.6.2/agent2api-wasm-officeace-0.1.2-wasm32-unknown-unknown.zip",
+                    }
+                ],
+            },
+            {
+                "tag_name": "wasm-officeace-v0.1.3",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/agent2builder/officeace/releases/tag/wasm-officeace-v0.1.3",
+                "body": "新版",
+                "assets": [{
+                    "name": format!("agent2api-wasm-officeace-0.1.3-{wasm}.zip"),
+                    "size": 8192,
+                    "digest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                    "browser_download_url": "https://github.com/agent2builder/officeace/releases/download/wasm-officeace-v0.1.3/agent2api-wasm-officeace-0.1.3-wasm32-unknown-unknown.zip",
+                }],
+            },
+            {
+                "tag_name": "wasm-officeace-v0.4.0",
+                "draft": true,
+                "prerelease": false,
+                "assets": [],
+            },
+        ]);
+
+        let (version, platform) = release_platform_from(
+            entry["id"].as_str().unwrap_or_default(),
+            &entry,
+            &releases,
+            channels(),
+        )
+        .expect("应按仓库解析出最新版");
+        assert_eq!(version, "0.1.3", "版本取资产名里的那一段（批量 tag 是整批的版本）");
+        assert_eq!(platform["target"], wasm);
+        assert_eq!(platform["size"].as_u64(), Some(8192));
+        assert_eq!(
+            platform["requireSigned"], true,
+            "官方包仍要过可信签名校验，这一步不能因为换了解析路径而放宽"
+        );
+        assert!(
+            platform["sha256"].as_str().is_some_and(|digest| digest.len() == 64),
+            "release 的 digest 要带下来，下载前按它比对"
+        );
+        assert!(
+            platform["url"]
+                .as_str()
+                .is_some_and(|url| url.contains("wasm-officeace-v0.1.3")),
+            "资产要来自这个插件自己的发布，而不是同批里别的插件：{}",
+            platform["url"]
+        );
+
+        // 仓库里没有这个包（只有别的插件）时，原因要说清是哪个包没有安装包，
+        // 而不是回到「暂时无法安装」。
+        let others = json!([{
+            "tag_name": "v3.6.2",
+            "draft": false,
+            "assets": [{
+                "name": format!("agent2api-other-9.9.9-{wasm}.zip"),
+                "size": 2048,
+                "browser_download_url": "https://github.com/agent2builder/officeace/releases/download/v3.6.2/agent2api-other-9.9.9-wasm32-unknown-unknown.zip",
+            }],
+        }]);
+        let error = release_platform_from(
+            entry["id"].as_str().unwrap_or_default(),
+            &entry,
+            &others,
+            channels(),
+        )
+        .expect_err("没有本包的资产要报错");
+        assert!(
+            error.contains("agent2api-wasm-officeace"),
+            "错误文案要指出是哪个包找不到安装包：{error}"
+        );
+    }
+
+    // ── ③ 找不到时必须说清查过哪几层（D）─────────────────────────
+
+    #[test]
+    fn missing_id_reports_which_catalogs_were_searched() {
+        let (hit, searched) = pick_install_entry(
+            &official_snapshot(),
+            &community_snapshot(),
+            &custom_sources_snapshot(),
+            "no-such-plugin",
+        );
+        assert!(hit.is_none());
+        assert_eq!(
+            searched,
+            SearchedCatalogs { official: true, community: true, custom_sources: 2 },
+            "停用的自定义源不算查过"
+        );
+
+        let message = missing_entry_message("no-such-plugin", &searched);
+        assert!(message.contains("no-such-plugin"), "文案要带上 id：{message}");
+        for needle in ["官方目录", "社区目录", "2 个自定义源"] {
+            assert!(
+                message.contains(needle),
+                "错误文案要说清查过哪几层，缺「{needle}」；实际：{message}"
+            );
+        }
+
+        // 只查官方目录的那条旧入口同样不能含糊。
+        let official_only = missing_entry_message("no-such-plugin", &SearchedCatalogs::official_only());
+        assert!(official_only.contains("官方目录"));
+        assert!(!official_only.contains("社区目录"));
+    }
 }

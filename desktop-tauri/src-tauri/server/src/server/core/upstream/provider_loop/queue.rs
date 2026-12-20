@@ -8,7 +8,7 @@ use crate::server::core::providers::adapter::UpstreamErrorClass;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use super::super as upstream;
+use crate::server::core::upstream as upstream;
 use super::account_send::{send_for_account, AccountSendArgs};
 use super::budget::RetryBudget;
 use super::custom_stateful::{attempt_custom, attempt_stateful};

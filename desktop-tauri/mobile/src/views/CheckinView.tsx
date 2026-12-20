@@ -6,6 +6,7 @@ import {
   checkinPlanProgress,
   checkinStatusLabel,
   checkinStatusTone,
+  checkinStoppedNote,
   checkinSummary,
   getFullCheckinCenter,
   modesOf,
@@ -134,7 +135,7 @@ export function CheckinView() {
           ok: s.succeeded,
           skip: s.skipped,
           fail: s.failed,
-        }),
+        }) + checkinStoppedNote(res),
         s.failed > 0 ? 'danger' : 'success',
       )
       await refreshAll()

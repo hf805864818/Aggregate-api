@@ -18,7 +18,8 @@ const STDERR_LINE_CHARS: usize = 512;
 pub(super) struct ProcessRun {
     pub generation: u64,
     pub pid: Option<u32>,
-    child: tokio::sync::Mutex<tokio::process::Child>,
+    /// `None` = 进程内引擎（iOS QuickJS，A2A-BUN-IOS-FIX）：没有子进程可等，池在退出上仍用它占位。
+    child: Option<tokio::sync::Mutex<tokio::process::Child>>,
     guard: Mutex<Option<super::process_guard::ProcessGuard>>,
     expected_exit: Mutex<Option<Instant>>,
     pub failed: AtomicBool,
@@ -118,7 +119,7 @@ impl ProcessRun {
         Self {
             generation,
             pid: child.id(),
-            child: tokio::sync::Mutex::new(child),
+            child: Some(tokio::sync::Mutex::new(child)),
             guard: Mutex::new(None),
             expected_exit: Mutex::new(None),
             failed: AtomicBool::new(false),
@@ -170,8 +171,36 @@ impl ProcessRun {
         if let Ok(mut failure) = self.failure.lock() { *failure = Some(message.to_string()); }
     }
 
+    /// 进程内引擎（A2A-BUN-IOS-FIX）用的占位「代次」：没有子进程，`reap` 直接回一份
+    /// 已退出报告（`forced: true`）让 `Host` 的状态机照常收尾，`record_exit` 也不会
+    /// 把它当「异常退出」报错（调用方在 expected_exit 之后才 reap）。
+    pub fn embedded(generation: u64) -> Self {
+        Self {
+            generation,
+            pid: None,
+            child: None,
+            guard: Mutex::new(None),
+            expected_exit: Mutex::new(None),
+            failed: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            failure: Mutex::new(None),
+            exit_report: Mutex::new(None),
+            started: Instant::now(),
+            ended: Mutex::new(None),
+            diagnostic: Mutex::new(Diagnostic::default()),
+        }
+    }
+
     pub async fn reap(&self, grace: Duration) -> ExitReport {
-        let mut child = self.child.lock().await;
+        let Some(child_lock) = &self.child else {
+            // 进程内引擎：没有 OS 进程可等。第一次 reap 记下「已结束」时刻，返回一份
+            // 带退出码 0 的报告（`forced` 只在真被信号终止时为真）。
+            if let Ok(mut ended) = self.ended.lock() { ended.get_or_insert_with(Instant::now); }
+            let report = ExitReport { status: None, forced: false, wait_error: None };
+            if let Ok(mut saved) = self.exit_report.lock() { *saved = Some(report.clone()); }
+            return report;
+        };
+        let mut child = child_lock.lock().await;
         if let Some(report) = self.exit_report.lock().ok().and_then(|report| report.clone()) {
             if report.status.is_some() { return report; }
         }

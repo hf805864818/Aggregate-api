@@ -13,7 +13,10 @@ pub(super) fn receive(store: &AccountStore, level: &str, message: &str, context:
     {
         return;
     }
-    logging::console_line("[Plugin]", message);
+    // 插件自报的文案里常常带着上游错误原文（其中可能有密钥 / 令牌）：控制台与
+    // 日志库两个出口都用同一份脱敏结果，避免只堵其中一半。
+    let message = logging::redact_text(message);
+    logging::console_line("[Plugin]", &message);
     let mut data = Map::new();
     data.insert("source".to_string(), json!("plugin"));
     for key in [
@@ -76,7 +79,17 @@ pub(super) fn receive(store: &AccountStore, level: &str, message: &str, context:
     logging::log_event(
         &record.level,
         &record.category,
-        &record.message,
-        Some(Value::Object(data)),
+        &logging::redact_text(&record.message),
+        Some(redact_value(Value::Object(data))),
     );
+}
+
+/// 把一个 JSON 值按 `logging::redact_text` 的口径脱敏后还原成 JSON。
+///
+/// `logging::redact_json_value` 是模块私有的，这里用「序列化 → `redact_text`
+/// → 反序列化」达到同一效果：`redact_text` 对合法 JSON 走的就是
+/// `redact_json_value` + 重新序列化。任何合法 `Value` 的 `to_string()` 都能
+/// 解析回来，`unwrap_or(Value::Null)` 只是兜底 —— 它只会丢字段，不会漏原文。
+fn redact_value(value: Value) -> Value {
+    serde_json::from_str(&logging::redact_text(&value.to_string())).unwrap_or(Value::Null)
 }

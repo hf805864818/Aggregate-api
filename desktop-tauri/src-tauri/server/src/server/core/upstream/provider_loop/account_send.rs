@@ -8,7 +8,7 @@ use crate::server::core::providers::readiness;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use super::super as upstream;
+use crate::server::core::upstream as upstream;
 use super::budget::{defer_to_next_account, take_switch, RetryBudget};
 use super::helpers::model_of;
 use upstream::payload::{send_body, ProviderContext, SendBody};
