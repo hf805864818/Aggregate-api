@@ -72,6 +72,11 @@ jobs:
         # 沿用仓库既有归零门禁 scripts/i18n-check.mjs（--max-missing 0）。
         run: node scripts/i18n-check.mjs --max-missing 0
 
+      # 上游 v3.7.4：补跑上游同款词典一致性校验（对应上游 `npm --prefix desktop-tauri/i18n run check`）。
+      # 与上一步的「缺词归零」门禁互补：check.mjs 覆盖冗余键/域文件齐平/空译文/占位符不一致等维度。
+      - name: 多语言词典一致性校验
+        run: node desktop-tauri/i18n/check.mjs
+
       - name: 前端核心链路单元测试
         run: npm --prefix desktop-tauri/ui-islands test
 

@@ -24,6 +24,23 @@ fn waiting_message(state: &TaskState) -> String {
     state.waiting_message()
 }
 
+
+/// OEM 归属闸门：不属于 OEM 的 release（如上游 3.7.4）一律折成 None，
+/// 不进 `guard.latest`、不进落盘快照、不参与 `hasUpdate` 判断。
+fn oem_gate(picked: Option<Value>) -> Option<Value> {
+    let release = picked?;
+    if version::is_oem_release(&release) {
+        return Some(release);
+    }
+    let tag = release
+        .get("tag_name")
+        .or_else(|| release.get("tag"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    logging::log("[Update]", &format!("忽略非 OEM 发布 {tag}：不进入更新缓存，也不作为可安装目标"));
+    None
+}
+
 impl UpdateManager {
     /// 官网结果按产物标识隔离；排期与检查使用同一个键。
     pub(super) fn check_key(&self) -> String {
@@ -375,6 +392,8 @@ impl UpdateManager {
                     version::pick_listed_release(items, channels).cloned()
                 };
                 if picked.is_some() || required.is_none() {
+                    // OEM 闸门：先判归属，再记校验值与进缓存
+                    let picked = oem_gate(picked);
                     return Ok(into_fetched_release(picked, repository));
                 }
             }
@@ -412,6 +431,8 @@ impl UpdateManager {
                 || version::is_prerelease_version(payload["tag_name"].as_str().unwrap_or(""));
             (payload["draft"] != true && channels.accepts(prerelease)).then_some(payload)
         };
+        // OEM 闸门：三条分支（指定版本 / beta 列表 / latest）在这里合流
+        let raw = oem_gate(raw);
         Ok(into_fetched_release(raw, repository))
     }
 }

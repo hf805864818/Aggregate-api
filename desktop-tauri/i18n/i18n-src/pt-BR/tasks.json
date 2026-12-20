@@ -542,7 +542,6 @@
   "多选下拉": "Seleção múltipla suspensa",
   "套用模板": "Usar modelo",
   "定时拉取目标页面内容，匹配关键词或内容变化后自动推送系统通知。": "Busca a página de destino periodicamente e envia uma notificação do sistema quando uma palavra-chave corresponde ou o conteúdo muda.",
-  "定时查询积分": "Consulta agendada de pontos",
   "定时规则无效": "Agendamento inválido",
   "定时计划必须是 5 段 Cron 表达式（分 时 日 月 周）": "A agenda deve ser uma expressão cron de 5 campos (minuto hora dia mês dia da semana)",
   "密码 / 密钥（加密）": "Senha / segredo (criptografado)",

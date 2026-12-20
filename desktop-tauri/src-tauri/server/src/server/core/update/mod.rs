@@ -33,10 +33,10 @@ use crate::server::{config, logging};
 
 pub use version::{
     api_base, asset_suffixes, assert_downloadable, compare_versions, desktop_shell,
-    installer_kind, installer_suffixes, is_prerelease_version, parse_version, pick_android_apk,
-    pick_asset_by_name, pick_installer, pick_ios_ipa, pick_listed_release, safe_file_name,
-    server_bundle_name, set_desktop_shell, UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES,
-    SOURCE_REPO,
+    installer_kind, installer_suffixes, is_oem_release, is_oem_version, is_prerelease_version,
+    parse_version, pick_android_apk, pick_asset_by_name, pick_installer, pick_ios_ipa,
+    pick_listed_release, safe_file_name, server_bundle_name, set_desktop_shell, update_repo,
+    UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES, SOURCE_REPO,
 };
 pub use integrity::{
     cached_for_url, download_plan, parse_digest, DigestStore, DIGEST_FETCH_TIMEOUT_MS,
@@ -149,7 +149,8 @@ pub struct UpdateManager {
 impl UpdateManager {
     pub fn new(directory: PathBuf) -> Self {
         let app_index = index::cached();
-        let repository = app_index.repo.clone();
+        // OEM：初始更新源只认 OEM_REPO（或 AGENT2API_UPDATE_REPO 显式覆写），不采信官网策略里的 repo。
+        let repository = version::update_repo().unwrap_or_else(|| DEFAULT_REPO.to_string());
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 task: None,
@@ -191,7 +192,10 @@ impl UpdateManager {
             guard.index_checked_at = now;
         }
         let resolved = index::resolve().await;
-        let repository = resolved.repo.clone();
+        // OEM：官网策略里的 repo 不再采信（它会把 OEM 客户端带去上游仓库），
+        // 仓库只认 update_repo()（AGENT2API_UPDATE_REPO → 内置 OEM_REPO）；强制更新规则照常采纳。
+        let repository = version::update_repo().unwrap_or_else(|| DEFAULT_REPO.to_string());
+        let redirected = !resolved.repo.is_empty() && resolved.repo != repository;
         let changed = {
             let mut guard = self.lock();
             let changed = guard.repository != repository;
@@ -199,7 +203,8 @@ impl UpdateManager {
             guard.app_index = resolved;
             changed
         };
-        if changed { logging::verbose("[Update]", &format!("更新源仓库改为 {repository}（来自官网更新策略）")); }
+        if redirected { logging::log("[Update]", &format!("忽略更新源改指（非 OEM 仓库），OEM 版本只从 {repository} 取更新")); }
+        if changed { logging::verbose("[Update]", &format!("更新源仓库改为 {repository}（OEM 固定）")); }
         repository
     }
 
@@ -232,10 +237,11 @@ impl UpdateManager {
         };
         let channels = config::update_channels();
         let force_update = self.force_update(current_version);
+        // OEM：非 OEM 归属的 release 一律按「无候选」处理（即使更新源被改指或盘上有旧快照）。
         let latest = latest.filter(|release| {
             let prerelease = release["prerelease"] == true
                 || version::is_prerelease_version(release["tag"].as_str().unwrap_or(""));
-            force_update.is_some() || channels.accepts(prerelease)
+            version::is_oem_release(release) && (force_update.is_some() || channels.accepts(prerelease))
         });
         let latest_tag = latest
             .as_ref()
@@ -500,7 +506,10 @@ static GLOBAL: std::sync::OnceLock<UpdateManager> = std::sync::OnceLock::new();
 /// 更新检查的排期按仓库隔离，缓存里的版本比较仍使用当前二进制版本。
 pub fn global_check_key() -> String {
     GLOBAL.get().map(UpdateManager::check_key)
-        .unwrap_or_else(|| format!("updateCheck:website:{DEFAULT_REPO}"))
+        .unwrap_or_else(|| {
+            let repository = version::update_repo().unwrap_or_else(|| DEFAULT_REPO.to_string());
+            format!("updateCheck:website:{repository}")
+        })
 }
 
 pub fn required_update() -> Option<Value> {

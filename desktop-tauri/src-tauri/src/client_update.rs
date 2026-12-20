@@ -20,7 +20,7 @@ use agent2api_server::server::core::update::{
     api_base, asset_suffixes, assert_downloadable, compare_versions, installer_kind,
     installer_suffixes, is_prerelease_version, pick_installer, pick_listed_release,
     safe_file_name, set_desktop_shell, website, DigestStore, DEFAULT_REPO, DIGEST_FETCH_TIMEOUT_MS,
-    MAX_INSTALLER_BYTES, SOURCE_REPO,
+    MAX_INSTALLER_BYTES, SOURCE_REPO, update_repo, is_oem_release,
 };
 use futures::StreamExt;
 use serde::Deserialize;
@@ -404,7 +404,9 @@ fn parse_app_index(value: &Value) -> Option<AppIndex> {
     if value.get("schema").and_then(Value::as_u64) != Some(1) {
         return None;
     }
-    let index: AppIndex = serde_json::from_value(value.get("app")?.clone()).ok()?;
+    let mut index: AppIndex = serde_json::from_value(value.get("app")?.clone()).ok()?;
+    // OEM：官网策略里的 repo 不再采信（会把 OEM 客户端带去上游仓库）；只认 update_repo()。
+    if let Some(repo) = update_repo() { index.repo = repo; }
     let mut parts = index.repo.split('/');
     let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
         return None;
@@ -543,7 +545,15 @@ fn release_json(payload: &Value, repository: &str) -> Value {
     })
 }
 
-async fn fetch_release(
+async 
+/// OEM 归属闸门：非 OEM release（典型是上游 3.7.4）不作为可升级目标。
+fn oem_release_gate(raw: Option<Value>) -> Option<Value> {
+    let release = raw?;
+    if is_oem_release(&release) { return Some(release); }
+    None
+}
+
+fn fetch_release(
     repository: &str,
     channels: UpdateChannels,
     required: Option<&Value>,
@@ -571,6 +581,7 @@ async fn fetch_release(
                 pick_listed_release(items, channels).cloned()
             };
             if picked.is_some() || required.is_none() {
+                let picked = oem_release_gate(picked);
                 if let Some(release) = picked.as_ref() {
                     remember_release_digests(release, repository);
                 }
@@ -626,6 +637,7 @@ async fn fetch_release(
             || is_prerelease_version(payload["tag_name"].as_str().unwrap_or(""));
         (payload["draft"] != true && channels.accepts(prerelease)).then_some(payload)
     };
+    let raw = oem_release_gate(raw);
     if let Some(release) = raw.as_ref() {
         remember_release_digests(release, repository);
     }
