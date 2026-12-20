@@ -327,7 +327,7 @@ pub async fn chat(State(state): State<ServerState>, headers: HeaderMap, body: By
 
     let outcome = state
         .upstream()
-        .forward_assistant(ForwardRequest {
+        .forward_assistant_chat(ForwardRequest {
             body: upstream,
             stream: true,
             // 不去重：对话不是「同 body 的快速重试」，同一句再问一次就该再发一次

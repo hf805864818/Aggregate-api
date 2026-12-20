@@ -470,6 +470,13 @@ impl UpstreamService {
         self.forward_request(request, None, false, false, None, true, None).await
     }
 
+    /// OEM：内置对话使用。与 `forward_assistant` 的区别是**不跳过**「设置 → 系统提示词」
+    /// 的网关提示词规则（`preserve_system_prompt = false`），让 App 内对话和模型接口
+    /// 走同一套提示词注入/替换/追加逻辑；分类器与标题总结仍用 `forward_assistant`。
+    pub async fn forward_assistant_chat(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
+        self.forward_request(request, None, false, false, None, false, None).await
+    }
+
     pub async fn generate_images(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
         self.forward_request(request, Some(crate::server::core::providers::images::ImageOperation::Generate), false, false, None, false, None).await
     }

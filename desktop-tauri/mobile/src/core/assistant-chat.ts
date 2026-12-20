@@ -29,6 +29,9 @@ export type AssistantTextFile = {
   name: string
   size: number
   text: string
+  /** 二进制附件（zip/pdf/图片以外的任意二进制）以 base64 保存于 text */
+  binary?: boolean
+  mime?: string
 }
 
 export type AssistantImageAsset = {
@@ -64,7 +67,8 @@ export type AssistantStreamEvent =
 export const MAX_IMAGES = 6
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 export const MAX_TEXT_FILES = 3
-export const MAX_TEXT_FILE_BYTES = 512 * 1024
+// OEM：解除文本/凭证文件 0.5MB 的体积限制（任意大小文件均可作为对话附件）
+export const MAX_TEXT_FILE_BYTES = Number.MAX_SAFE_INTEGER
 export const MAX_IMAGE_EDGE = 1600
 export const MAX_IMAGE_CHARS = 1_200_000
 export const MAX_FILE_PREVIEW_CHARS = 1200
@@ -107,8 +111,9 @@ export function isTextCredentialFile(file: { name?: string; type?: string }): bo
 
 export function classifyIncomingFile(file: IncomingAttachment): 'image' | 'text' | 'unsupported' {
   if (isImageAttachment(file)) return 'image'
-  if (isTextCredentialFile(file)) return 'text'
-  return 'unsupported'
+  // OEM：解除「只支持 JSON / .info」限制 —— 任意扩展名的文件都作为附件接收。
+  // 文本类按 UTF-8 读取；二进制（zip/pdf/…）由 ChatView 转 base64 存进 text。
+  return 'text'
 }
 
 /**
@@ -140,9 +145,8 @@ export function planAttachmentBatch(
       }
       continue
     }
-    if (file.size > MAX_TEXT_FILE_BYTES) {
-      plan.skipped.push({ kind, name: file.name, reason: 'file_too_large' })
-    } else if (fileRoom <= 0) {
+    // OEM：取消文本/凭证附件 0.5MB 体积上限，只保留数量限制。
+    if (fileRoom <= 0) {
       plan.skipped.push({ kind, name: file.name, reason: 'file_limit' })
     } else {
       plan.textFiles.push(file)
@@ -215,6 +219,8 @@ export function assistantFiles(value: unknown): AssistantTextFile[] {
     name: file.name,
     size: Number.isFinite(file.size) ? Number(file.size) : file.text.length,
     text: file.text,
+    ...(file.binary ? { binary: true } : {}),
+    ...(file.mime ? { mime: file.mime } : {}),
   }))
 }
 
@@ -274,8 +280,6 @@ export function jsonTopLevelKeys(text: string): string[] {
 
 function fileBlock(file: AssistantTextFile, index: number): string {
   const ordinal = index + 1
-  const keys = jsonTopLevelKeys(file.text)
-  const shape = keys.length ? `顶层字段：${keys.join(', ')}` : '不是合法 JSON（可先用 read_attachment 读取，再修正结构）'
   const truncated = file.text.length > MAX_FILE_PREVIEW_CHARS
   const preview = truncated
     ? `${file.text.slice(0, MAX_FILE_PREVIEW_CHARS)}\n…（预览已截断，剩余 ${file.text.length - MAX_FILE_PREVIEW_CHARS} 字符）`
@@ -283,6 +287,19 @@ function fileBlock(file: AssistantTextFile, index: number): string {
   const hint = truncated
     ? `完整内容请用 read_attachment 工具读取附件 ${ordinal}；导入时可直接用 attachment:${ordinal} 引用。`
     : `完整内容已在上方；导入时可引用 attachment:${ordinal}，也可以用 read_attachment 重新读取。`
+  if (file.binary) {
+    return [
+      `【附件 ${ordinal}：${file.name}（${formatFileSize(file.size)}，二进制 ${file.mime || 'application/octet-stream'}，base64 ${file.text.length} 字符）】`,
+      '这是二进制文件（不是 JSON），已用 base64 编码保存，请按需用 read_attachment 分页读取。',
+      '',
+      '--- 内容开始 ---',
+      preview,
+      '--- 内容结束 ---',
+      hint,
+    ].join('\n')
+  }
+  const keys = jsonTopLevelKeys(file.text)
+  const shape = keys.length ? `顶层字段：${keys.join(', ')}` : '不是合法 JSON（可先用 read_attachment 读取，再修正结构）'
   return [
     `【附件 ${ordinal}：${file.name}（${formatFileSize(file.size)}，${file.text.length} 字符）】`,
     shape,

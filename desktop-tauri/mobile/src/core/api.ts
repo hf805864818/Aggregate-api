@@ -195,13 +195,13 @@ export type SessionPayload = {
 
 export function fetchSession(
   signal?: AbortSignal,
-  options?: { accountsIndex?: boolean; iconsRev?: string },
+  options?: { accountsIndex?: boolean; iconsRev?: string; quiet?: boolean },
 ): Promise<SessionPayload> {
   const params = new URLSearchParams()
   if (options?.accountsIndex !== false) params.set('accounts', 'index')
   if (options?.iconsRev) params.set('iconsRev', options.iconsRev)
   const qs = params.toString()
-  return apiCall<SessionPayload>(qs ? `/api/session?${qs}` : '/api/session', { signal })
+  return apiCall<SessionPayload>(qs ? `/api/session?${qs}` : '/api/session', { signal, quiet: options?.quiet })
 }
 
 export function fetchAccounts(signal?: AbortSignal): Promise<{

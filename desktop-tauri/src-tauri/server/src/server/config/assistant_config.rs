@@ -41,9 +41,9 @@ pub const KEY_ASSISTANT_CONFIG: &str = "assistantConfig";
 
 /// 系统提示词正文的长度上限（按字符）。
 ///
-/// 8000 与「模型测试」的提示词上限同一量级：助手提示词是**行为约束**，不是知识库，
-/// 写不下的内容应该进工具说明；再往上也没有意义，只会每轮都白送一次 token。
-pub const MAX_SYSTEM_PROMPT_CHARS: usize = 32000;
+/// OEM：解除长度限制，允许用户粘贴任意长度的系统提示词。
+/// 保留常量为 usize::MAX，使接口校验与配置加载的 clamp 都不再截断/拒绝。
+pub const MAX_SYSTEM_PROMPT_CHARS: usize = usize::MAX;
 
 /// 全部工具 id（**与前端 `assistant-tools.ts` 的 `ASSISTANT_TOOLS` 对齐**：
 /// 那里是权威定义（名称 / 参数 / 执行），这里只需要 id 列表 —— 用途只有一个：

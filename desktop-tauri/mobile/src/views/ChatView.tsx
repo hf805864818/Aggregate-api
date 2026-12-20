@@ -92,6 +92,18 @@ const QUICK_PROMPTS = [
 
 const MAX_TOOL_ROUNDS = 12
 
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      resolve(result.slice(result.indexOf(',') + 1))
+    }
+    reader.onerror = () => reject(reader.error || new Error('read failed'))
+    reader.readAsDataURL(file)
+  })
+}
+
 function skippedToast(item: SkippedAttachment): void {
   switch (item.reason) {
     case 'unsupported':
@@ -377,17 +389,37 @@ export function ChatView() {
         const file = fileByName.get(item.name)
         if (!file) continue
         try {
-          const raw = await file.text()
-          const normalized = normalizeTextFileContent(raw)
-          if (!normalized.ok) {
-            if (normalized.reason === 'empty') {
-              store.toast(t('「{name}」是空文件。', { name: file.name }), 'danger')
-            } else {
-              store.toast(t('「{name}」看起来是二进制文件，助手只接收 JSON 文本。', { name: file.name }), 'danger')
+          const bytes = new Uint8Array(await file.arrayBuffer())
+          let binary = false
+          let text = ''
+          if (bytes.includes(0)) {
+            binary = true
+          } else {
+            try {
+              text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+            } catch {
+              binary = true
             }
-            continue
           }
-          const record: AssistantTextFile = { name: file.name, size: file.size, text: normalized.text }
+          if (!binary) {
+            const normalized = normalizeTextFileContent(text)
+            if (!normalized.ok) {
+              if (normalized.reason === 'empty') {
+                store.toast(t('「{name}」是空文件。', { name: file.name }), 'danger')
+                continue
+              }
+              binary = true
+            } else {
+              text = normalized.text
+            }
+          }
+          if (binary) text = await readFileAsBase64(file)
+          const record: AssistantTextFile = {
+            name: file.name,
+            size: file.size,
+            text,
+            ...(binary ? { binary: true, mime: file.type || 'application/octet-stream' } : {}),
+          }
           setPendingFiles(prev => (prev.length >= MAX_TEXT_FILES ? prev : [...prev, record]))
         } catch (err) {
           store.toast(t('读取文件失败：{message}', { message: err instanceof Error ? err.message : String(err) }), 'danger')
@@ -1265,7 +1297,7 @@ export function ChatView() {
         <input
           ref={fileInputRef}
           type='file'
-          accept='image/*,application/pdf,.pdf,application/json,.json,.txt,.md,.py,.js,.ts,.rs,.go,.java,.c,.cpp,.h,.hpp,.info,application/xml,.xml,text/csv,.csv,application/zip,.zip,application/gzip,.gz'
+          accept='*/*'
           multiple
           style={{ display: 'none' }}
           onChange={e => void handlePickFiles(e.currentTarget.files || [])}

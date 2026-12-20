@@ -164,16 +164,17 @@ test('file_helpers_keep_desktop_contract', async t => {
 })
 
 test('attachment_planning_and_validation', async t => {
-  await t.test('classify 图片 / JSON 凭证 / 不支持', () => {
+    await t.test('OEM 附件策略：任意文件接收，仅图片有体积/数量限制', () => {
     assert.equal(classifyIncomingFile({ name: 'a.png', size: 1, type: 'image/png' }), 'image')
     assert.equal(classifyIncomingFile({ name: 'a.png', size: 1, type: '' }), 'image')
     assert.equal(classifyIncomingFile({ name: 'cred.json', size: 1, type: '' }), 'text')
     assert.equal(classifyIncomingFile({ name: 'cred.info', size: 1, type: '' }), 'text')
     assert.equal(classifyIncomingFile({ name: 'cred.json', size: 1, type: 'application/json' }), 'text')
-    assert.equal(classifyIncomingFile({ name: 'a.txt', size: 1, type: 'text/plain' }), 'unsupported')
+    assert.equal(classifyIncomingFile({ name: 'a.txt', size: 1, type: 'text/plain' }), 'text')
+    assert.equal(classifyIncomingFile({ name: 'bundle.zip', size: 5 * 1024 * 1024, type: 'application/zip' }), 'text')
   })
 
-  await t.test('planAttachmentBatch 独立限额与跳过原因', () => {
+  await t.test('planAttachmentBatch：文本附件取消 0.5MB 上限，仅保留数量上限', () => {
     const plan = planAttachmentBatch([
       { name: '1.png', size: 10, type: 'image/png' },
       { name: 'big.png', size: 11 * 1024 * 1024, type: 'image/png' },
@@ -185,24 +186,16 @@ test('attachment_planning_and_validation', async t => {
       { name: 'd.json', size: 10, type: 'application/json' },
       { name: 'e.json', size: 10, type: 'application/json' },
       { name: 'x.txt', size: 10, type: 'text/plain' },
-    ], 4, 2)
+    ], 4, 0)
     assert.deepEqual(plan.images.map(item => item.name), ['1.png', '2.png'])
-    assert.deepEqual(plan.textFiles.map(item => item.name), ['a.json'])
+    assert.deepEqual(plan.textFiles.map(item => item.name), ['a.json', 'b.info', 'c.json'])
     assert.deepEqual(
       plan.skipped.map(item => `${item.name}:${item.reason}`),
-      [
-        'big.png:image_too_large',
-        '3.png:image_limit',
-        'b.info:file_limit',
-        'c.json:file_too_large',
-        'd.json:file_limit',
-        'e.json:file_limit',
-        'x.txt:unsupported',
-      ],
+      ['big.png:image_too_large', '3.png:image_limit', 'd.json:file_limit', 'e.json:file_limit', 'x.txt:file_limit'],
     )
   })
 
-  await t.test('normalizeTextFileContent 去 BOM / 空文件 / 二进制', () => {
+await t.test('normalizeTextFileContent 去 BOM / 空文件 / 二进制', () => {
     assert.deepEqual(normalizeTextFileContent('\uFEFF{"a":1}'), { ok: true, text: '{"a":1}' })
     assert.deepEqual(normalizeTextFileContent('   \n'), { ok: false, reason: 'empty' })
     assert.deepEqual(normalizeTextFileContent('a\u0000b'), { ok: false, reason: 'binary' })

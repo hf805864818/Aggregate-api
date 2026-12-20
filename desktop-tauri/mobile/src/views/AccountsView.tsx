@@ -22,7 +22,10 @@ import {
   groupAccountsForView,
   groupProviderCounts,
   normalizeGroupFilter,
+  orderProviders,
   providerGroupColorHex,
+  providerGroupMeta,
+  providerMatchesGroup,
   type AccountSorting,
   type ProviderGroupsSettings,
 } from '../core/accounts-groups'
@@ -84,6 +87,32 @@ import { AccountsWarmupBanner, AccountsWarmupSheet, WarmupRecordSheet } from './
 import { CreditDetailSheet } from './AccountUsageSheets'
 
 const MAX_AUTO_PAGES = 50
+const COLLAPSED_PROVIDERS_KEY = 'agent2api.mobile.accounts.collapsed'
+
+function loadCollapsedProviders(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_PROVIDERS_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(
+      parsed
+        .filter((item): item is string => typeof item === 'string')
+        .map(item => item.trim())
+        .filter(Boolean),
+    )
+  } catch {
+    return new Set()
+  }
+}
+
+function persistCollapsedProviders(next: ReadonlySet<string>): void {
+  try {
+    localStorage.setItem(COLLAPSED_PROVIDERS_KEY, JSON.stringify([...next]))
+  } catch {
+    /* ignore storage failures in private browsing */
+  }
+}
 
 const QUICK_FILTERS: ReadonlyArray<{ id: AccountStatusFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -138,6 +167,10 @@ export function AccountsView() {
   const [keyword, setKeyword] = useState('')
   const [filters, setFilters] = useState<AccountFilters>(DEFAULT_ACCOUNT_FILTERS)
   const [filterOpen, setFilterOpen] = useState(false)
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => loadCollapsedProviders())
+  const [expandingProviders, setExpandingProviders] = useState<Set<string>>(() => new Set())
+  const customLabelsRef = useRef<Map<string, string>>(new Map())
+  const querySeqRef = useRef(0)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [refreshingTokens, setRefreshingTokens] = useState(false)
   const [matchedTotal, setMatchedTotal] = useState<number | null>(null)
@@ -190,28 +223,36 @@ export function AccountsView() {
     [],
   )
 
+  const collapsedLower = useMemo(
+    () => new Set([...collapsed].map(item => item.toLowerCase())),
+    [collapsed],
+  )
+  const collapsedList = useMemo(() => [...collapsed].sort(), [collapsed])
+  const collapsedKey = collapsedList.join(',')
+
   const queryPayload = (offset: number) => ({
     q: keyword.trim() || undefined,
     status: filters.status,
     providers: filters.providers.length ? filters.providers : undefined,
+    collapsed: collapsedList.length ? collapsedList : undefined,
     expiry: filters.expiry,
     usage: filters.usage,
     offset,
     pageSize: queryPageSizeOf(prefs),
   })
 
-  const loadAccounts = async (signal?: AbortSignal) => {
+  const loadAccounts = async (signal?: AbortSignal, clearedExpanding?: ReadonlySet<string>) => {
     const id = serverIdentity()
     if (!server?.base) return
+    const seq = ++querySeqRef.current
     try {
-      const [qFirst, customRes, baseRes, groupRes, sortingRes] = await Promise.all([
+      const [qFirst, baseRes, groupRes, sortingRes] = await Promise.all([
         queryAccounts(queryPayload(0), signal).catch(() => null),
-        fetchCustomProviders(signal).catch(() => null),
         fetchAccounts(signal).catch(() => null),
         fetchProviderGroups(signal).catch(() => null),
         fetchAccountSorting(signal).catch(() => null),
       ])
-      if (serverIdentity() !== id) return
+      if (serverIdentity() !== id || seq !== querySeqRef.current) return
       if (groupRes) {
         setProviderGroups({
           groups: Array.isArray(groupRes.groups) ? groupRes.groups : [],
@@ -235,6 +276,7 @@ export function AccountsView() {
             : list.length
         let guard = 0
         while (list.length < total && guard < MAX_AUTO_PAGES) {
+          if (signal?.aborted || seq !== querySeqRef.current) return
           guard++
           const next = await queryAccounts({ ...queryPayload(list.length), pageSize: 200 }, signal)
             .catch(() => null)
@@ -246,11 +288,10 @@ export function AccountsView() {
         }
         qRes = { ...qFirst, accounts: list }
       }
-      if (serverIdentity() !== id) return
+      if (serverIdentity() !== id || seq !== querySeqRef.current) return
       if (qRes?.providers) syncProviderLabels(qRes.providers)
       if (baseRes?.providers) syncProviderLabels(baseRes.providers)
       if (session?.accounts?.providers) syncProviderLabels(session.accounts.providers)
-      if (customRes?.providers) syncProviderLabels(customRes.providers)
       if (qRes?.accounts) {
         setAccounts(qRes.accounts)
         setMatchedTotal(
@@ -274,23 +315,20 @@ export function AccountsView() {
         } else {
           setCounts(null)
         }
-        const labelById = new Map<string, string>()
+        const labelById = new Map<string, string>(customLabelsRef.current)
         for (const p of session?.accounts?.providers || []) {
           if (p.id && p.label) labelById.set(p.id.toLowerCase(), p.label)
         }
         for (const p of qRes.providers || []) {
           if (p.id && p.label) labelById.set(p.id.toLowerCase(), p.label)
         }
-        for (const p of customRes?.providers || []) {
-          const pname = p.label || p.name
-          if (p.id && pname) labelById.set(p.id.toLowerCase(), pname)
-        }
         setGroups(
           (qRes.groups || []).map(g => {
-            const gid = (g.id || g.provider || '').toLowerCase()
+            const rawId = (g.id || g.provider || '').trim()
+            const gid = rawId.toLowerCase()
             return {
               ...g,
-              label: g.label || labelById.get(gid) || providerDisplayName(gid),
+              label: g.label || labelById.get(gid) || providerDisplayName(rawId),
             }
           }),
         )
@@ -305,6 +343,16 @@ export function AccountsView() {
       }
     } catch {
       /* handled by store or fallback to session */
+    } finally {
+      if (!signal?.aborted && seq === querySeqRef.current) {
+        setExpandingProviders(prev => {
+          if (prev.size === 0) return prev
+          if (!clearedExpanding) return new Set()
+          const next = new Set(prev)
+          for (const key of clearedExpanding) next.delete(key)
+          return next.size === prev.size ? prev : next
+        })
+      }
     }
   }
 
@@ -337,11 +385,14 @@ export function AccountsView() {
     }
   }, [session, accounts.length, counts])
 
+  // 余额快照与自定义提供商标签仅随服务器或手动刷新拉取，避免折叠/展开分组时额外发请求
   useEffect(() => {
+    if (!server?.base) return
     const controller = new AbortController()
-    void loadAccounts(controller.signal)
+    const id = serverIdentity()
     fetchUsageSnapshot(controller.signal)
       .then(snap => {
+        if (serverIdentity() !== id) return
         const next: Record<string, UsageRow> = {}
         for (const row of snap.results || []) {
           if (row.id) next[row.id] = row
@@ -351,9 +402,35 @@ export function AccountsView() {
         setLimiterSnapshot(snap)
       })
       .catch(() => {})
+    fetchCustomProviders(controller.signal)
+      .then(customRes => {
+        if (serverIdentity() !== id) return
+        if (!customRes?.providers) return
+        syncProviderLabels(customRes.providers)
+        const nextLabels = new Map<string, string>()
+        for (const p of customRes.providers) {
+          const pname = p.label || p.name
+          if (p.id && pname) nextLabels.set(p.id.toLowerCase(), pname)
+        }
+        customLabelsRef.current = nextLabels
+        if (nextLabels.size > 0) {
+          setGroups(prev => prev.map(g => {
+            const rawId = (g.id || g.provider || '').trim()
+            const customLabel = nextLabels.get(rawId.toLowerCase())
+            return customLabel && !g.label ? { ...g, label: customLabel } : g
+          }))
+        }
+      })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [revision, server?.base])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadAccounts(controller.signal, new Set(expandingProviders))
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revision, server?.base, keyword, filters, prefs.pageSize])
+  }, [revision, server?.base, keyword, filters, prefs.pageSize, collapsedKey])
 
   // N-05：实时连接数（此刻正在使用该账号的请求数），显示开关打开时轮询。
   useEffect(() => {
@@ -426,10 +503,75 @@ export function AccountsView() {
     })
   }, [accounts, counts, keyword, filters, limiterSnapshot])
 
-  const grouped = useMemo(
-    () => groupAccountsForView(filtered, { sorting, groups: providerGroups, groupFilter }),
-    [filtered, sorting, providerGroups, groupFilter],
-  )
+  const grouped = useMemo<Array<{
+    provider: string
+    group: ReturnType<typeof providerGroupMeta>
+    accounts: Account[]
+    total: number
+    matchedCount: number
+    isCollapsed: boolean
+    label?: string
+  }>>(() => {
+    const base = groupAccountsForView(filtered, {
+      sorting,
+      groups: providerGroups,
+      groupFilter,
+    })
+    const byProvider = new Map<string, (typeof base)[number]>()
+    for (const section of base) byProvider.set(section.provider.toLowerCase(), section)
+    const sections: Array<{
+      provider: string
+      group: ReturnType<typeof providerGroupMeta>
+      accounts: Account[]
+      total: number
+      matchedCount: number
+      isCollapsed: boolean
+      label?: string
+    }> = []
+    const seen = new Set<string>()
+    if (groups.length > 0) {
+      for (const g of groups) {
+        const rawProvider = (g.provider || g.id || '').trim()
+        const key = rawProvider.toLowerCase()
+        if (!key || seen.has(key)) continue
+        if (!providerMatchesGroup(providerGroups, rawProvider, groupFilter)) continue
+        const existing = byProvider.get(key)
+        const list = existing?.accounts || []
+        const matchedCount = Math.max(typeof g.matched === 'number' ? g.matched : 0, list.length)
+        if (matchedCount === 0 && list.length === 0) continue
+        const isCollapsedNow = collapsedLower.has(key)
+        const isExpanding = expandingProviders.has(key)
+        if (list.length === 0 && !isCollapsedNow && !isExpanding) continue
+        seen.add(key)
+        sections.push({
+          provider: existing?.provider || rawProvider,
+          group: existing?.group ?? providerGroupMeta(providerGroups, rawProvider),
+          accounts: list,
+          total: existing?.total ?? list.length,
+          matchedCount,
+          isCollapsed: isCollapsedNow,
+          label: g.label,
+        })
+      }
+    }
+    for (const section of base) {
+      const key = section.provider.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      sections.push({
+        ...section,
+        matchedCount: section.accounts.length,
+        isCollapsed: collapsedLower.has(key),
+      })
+    }
+    const ordered = orderProviders(sections.map(section => section.provider), sorting)
+    const orderIndex = new Map(ordered.map((provider, index) => [provider.toLowerCase(), index]))
+    return sections.sort(
+      (a, b) =>
+        (orderIndex.get(a.provider.toLowerCase()) ?? 0)
+        - (orderIndex.get(b.provider.toLowerCase()) ?? 0),
+    )
+  }, [filtered, sorting, providerGroups, groupFilter, groups, collapsedLower, expandingProviders])
 
   useEffect(() => {
     const normalized = normalizeGroupFilter(groupFilter, providerGroups)
@@ -525,16 +667,65 @@ export function AccountsView() {
     })
   }
 
-  const collapsedSet = useMemo(() => new Set(prefs.collapsedGroups), [prefs.collapsedGroups])
-  const providerKeys = useMemo(() => grouped.map(section => section.provider), [grouped])
+  const allGroupProviders = useMemo(() => {
+    if (groups.length > 0) {
+      const seen = new Set<string>()
+      const list: string[] = []
+      for (const g of groups) {
+        const rawProvider = (g.provider || g.id || '').trim()
+        const providerKey = rawProvider.toLowerCase()
+        const count = g.total ?? g.count ?? g.matched ?? 0
+        if (!providerKey || count <= 0 || seen.has(providerKey)) continue
+        seen.add(providerKey)
+        list.push(rawProvider)
+      }
+      return list
+    }
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const acc of accounts) {
+      const rawProvider = (acc.provider || 'other').trim() || 'other'
+      const providerKey = rawProvider.toLowerCase()
+      if (seen.has(providerKey)) continue
+      seen.add(providerKey)
+      list.push(rawProvider)
+    }
+    return list
+  }, [groups, accounts])
 
-  const toggleCollapse = (provider: string) => {
-    updatePrefs({ collapsedGroups: updateCollapsedGroup(prefs.collapsedGroups, provider) })
+  const allCollapsed =
+    allGroupProviders.length > 0
+    && allGroupProviders.every(provider => collapsedLower.has(provider.toLowerCase()))
+
+  const handleToggleGroup = (provider: string) => {
+    const raw = provider.trim()
+    const key = raw.toLowerCase()
+    const wasCollapsed = collapsedLower.has(key)
+    const next = new Set([...collapsed].filter(item => item.toLowerCase() !== key))
+    if (!wasCollapsed) next.add(raw)
+    persistCollapsedProviders(next)
+    if (wasCollapsed) {
+      setExpandingProviders(prev => {
+        const updated = new Set(prev)
+        updated.add(key)
+        return updated
+      })
+    }
+    setCollapsed(next)
   }
 
-  const toggleAllCollapse = () => {
-    const allCollapsed = providerKeys.length > 0 && providerKeys.every(p => collapsedSet.has(p))
-    updatePrefs({ collapsedGroups: allCollapsed ? [] : providerKeys })
+  const handleToggleAllCollapsed = () => {
+    if (allGroupProviders.length === 0) return
+    const targetKeys = new Set(allGroupProviders.map(item => item.toLowerCase()))
+    const next = new Set([...collapsed].filter(item => !targetKeys.has(item.toLowerCase())))
+    if (allCollapsed) {
+      setExpandingProviders(new Set(targetKeys))
+    } else {
+      for (const provider of allGroupProviders) next.add(provider)
+      setExpandingProviders(new Set())
+    }
+    persistCollapsedProviders(next)
+    setCollapsed(next)
   }
 
   const exitSortMode = () => {
@@ -728,10 +919,11 @@ export function AccountsView() {
       const allInGroup = allAccountsPool.filter(
         acc => (acc.provider || 'other').toLowerCase() === key,
       )
+      const fallbackPool = allInGroup.length > 0 ? allInGroup : list
       const members = selectGroupTotalAccounts(
-        list,
-        allInGroup.length > 0 ? allInGroup : list,
-        accountPrefs.groupTotalFiltered,
+        list.length > 0 ? list : fallbackPool,
+        fallbackPool,
+        list.length > 0 && accountPrefs.groupTotalFiltered,
       )
       const balance = summarizeGroupBalance(
         members,
@@ -741,6 +933,7 @@ export function AccountsView() {
         allInGroup.length,
         list.length,
         groupMatchedMap.get(provider) ?? 0,
+        section.matchedCount,
       )
       map.set(provider, { ...balance, totalMembers })
     }
@@ -838,6 +1031,18 @@ export function AccountsView() {
             )
           })}
         </div>
+        {allGroupProviders.length > 0 ? (
+          <button
+            type='button'
+            className={`fc-filter-pill ${allCollapsed ? 'is-active' : ''}`}
+            style={{ flex: 'none' }}
+            title={allCollapsed ? t('展开全部分组') : t('折叠全部分组（只留组头）')}
+            onClick={handleToggleAllCollapsed}
+          >
+            <GlyphIcon name={allCollapsed ? 'chevron-down' : 'chevron-right'} size={14} />
+            <span>{allCollapsed ? t('展开') : t('折叠')}</span>
+          </button>
+        ) : null}
         <button
           type='button'
           className={`fc-filter-pill ${advCount > 0 ? 'is-active' : ''}`}
@@ -990,7 +1195,7 @@ export function AccountsView() {
           const provider = section.provider
           const list = section.accounts
           const groupMeta = section.group
-          const collapsed = collapsedSet.has(provider)
+          const isCollapsed = section.isCollapsed
           const groupBalance = groupBalanceMap.get(provider)
           const showGroupBalance = Boolean(
             groupBalance &&
@@ -1035,6 +1240,7 @@ export function AccountsView() {
             <SectionHeader
               title={
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <ProviderAvatar provider={provider} size={20} />
                   {groupMeta ? (
                     <span
                       style={{
@@ -1046,7 +1252,7 @@ export function AccountsView() {
                       }}
                     />
                   ) : null}
-                  <span>{providerDisplayName(provider)}</span>
+                  <span>{providerDisplayName(provider, section.label)}</span>
                   {groupMeta ? (
                     <span
                       style={{
@@ -1086,9 +1292,9 @@ export function AccountsView() {
                     </span>
                   ) : null}
                   <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
-                    {hasMore && (groupMatchedMap.get(provider) ?? 0) > list.length
-                      ? t('{shown} / {total} 个', { shown: list.length, total: groupMatchedMap.get(provider) ?? list.length })
-                      : t('{n} 个', { n: list.length })}
+                    {hasMore && section.matchedCount > list.length && !isCollapsed
+                      ? t('{shown} / {total} 个', { shown: list.length, total: section.matchedCount })
+                      : t('{n} 个', { n: section.matchedCount })}
                   </span>
                   <button
                     type='button'
@@ -1110,17 +1316,17 @@ export function AccountsView() {
                     type='button'
                     className='fc-tonal-icon-btn'
                     style={{ width: 28, height: 28, background: 'var(--fc-card)' }}
-                    aria-expanded={!collapsed}
-                    aria-label={collapsed ? t('展开分组') : t('折叠分组')}
-                    title={collapsed ? t('展开分组') : t('折叠分组')}
-                    onClick={() => toggleCollapse(provider)}
+                    aria-expanded={!isCollapsed}
+                    aria-label={isCollapsed ? t('展开分组') : t('折叠分组')}
+                    title={isCollapsed ? t('展开分组') : t('折叠分组')}
+                    onClick={() => handleToggleGroup(provider)}
                   >
-                    <GlyphIcon name={collapsed ? 'chevron-right' : 'chevron-down'} size={15} />
+                    <GlyphIcon name={isCollapsed ? 'chevron-right' : 'chevron-down'} size={15} />
                   </button>
                 </span>
               }
             />
-            {collapsed ? null : list.map(acc => {
+            {isCollapsed ? null : list.map(acc => {
               const title = accountTitle(acc)
               const shownTitle = displayAccountName(title, accountPrefs.namesHidden)
               const enabled = acc.enabled !== false
@@ -1459,10 +1665,10 @@ export function AccountsView() {
           <button
             type='button'
             className='fc-btn is-sm'
-            disabled={providerKeys.length === 0}
-            onClick={toggleAllCollapse}
+            disabled={allGroupProviders.length === 0}
+            onClick={handleToggleAllCollapsed}
           >
-            {providerKeys.length > 0 && providerKeys.every(p => collapsedSet.has(p))
+            {allCollapsed
               ? t('展开全部分组')
               : t('折叠全部分组（只留组头）')}
           </button>

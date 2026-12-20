@@ -2,8 +2,10 @@ import { useSyncExternalStore } from 'react'
 import {
   fetchCustomProviders,
   fetchGatewayConfig,
+  fetchSession,
   type Account,
   type GatewayKey,
+  type KeysPayload,
   type ManageModel,
   type SessionPayload,
 } from './api'
@@ -204,6 +206,7 @@ export type AppState = {
   server: ServerEntry | null
   servers: ServerEntry[]
   session: SessionPayload | null
+  keysData: KeysPayload | null
   loading: boolean
   sessionError: string
   authLost: 'login' | 'key' | null
@@ -317,6 +320,7 @@ let state: AppState = {
   server: activeServer(),
   servers: listServers(),
   session: null,
+  keysData: null,
   loading: false,
   sessionError: '',
   authLost: null,
@@ -348,6 +352,7 @@ function patchState(partial: Partial<AppState>): void {
 
 let toastSeq = 1
 let refreshAbort: AbortController | null = null
+let keysMutationSeq = 0
 
 /**
  * 最近一次由 store 主动发起（或已有请求在途）的会话刷新对应哪个地址。
@@ -685,6 +690,28 @@ export const store = {
     void ensureLocalGatewayOnBoot()
   },
 
+  getKeysMutationSeq(): number {
+    return keysMutationSeq
+  },
+
+  setKeysData(
+    keysData: KeysPayload | null,
+    options?: { mutation?: boolean; expectedSeq?: number },
+  ): void {
+    if (
+      !options?.mutation
+      && options?.expectedSeq !== undefined
+      && options.expectedSeq !== keysMutationSeq
+    ) {
+      return
+    }
+    if (options?.mutation) {
+      keysMutationSeq += 1
+    }
+    if (keysData?.providers) syncProviderLabels(keysData.providers)
+    patchState({ keysData })
+  },
+
   toast(text: string, tone: ToastItem['tone'] = 'info'): void {
     const id = toastSeq++
     patchState({ toasts: [...state.toasts.slice(-2), { id, text, tone }] })
@@ -702,12 +729,14 @@ export const store = {
 
   selectServer(id: string): void {
     setActiveServer(id)
+    keysMutationSeq += 1
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       ...profilesResetPatch(),
       server: activeServer(),
       servers: listServers(),
       session: null,
+      keysData: null,
       sessionError: '',
       authLost: null,
       mobileUpdate: null,
@@ -716,13 +745,6 @@ export const store = {
     syncKeepAliveGateway(activeServer()?.base)
   },
 
-  /**
-   * 写入（或更新）一台服务器并可选地设为当前。
-   *
-   * `deferRefresh` 给首装「本机接入」用：那一阶段还没有管理面板会话，立刻刷新会
-   * 先撞 401 被弹去整页登录拦截，把向导里可取消的登录压掉。此时只落地址、不发起
-   * 会话请求（App 的 `[server.base]` effect 也跳过），等登录成功后再统一刷新。
-   */
   upsertServer(
     input: { id?: string; name?: string; base: string },
     makeActive = true,
@@ -731,25 +753,42 @@ export const store = {
     // 切服务器的判据是 identity（id + base），不是「有没有传 makeActive」：
     // 同一个 id 改了地址，也是换了一台网关，旧的会话不能留着。
     const previousIdentity = serverIdentity()
+    const prevIdentity = previousIdentity
     const entry = saveServer(input)
     if (makeActive) {
       setActiveServer(entry.id)
-      syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
+    }
+    const nextServer = activeServer()
+    const nextIdentity = serverIdentity()
+    const targetChanged = nextIdentity !== prevIdentity
+    if (makeActive || targetChanged) {
+      syncNetworkTarget(nextIdentity, Boolean(nextServer?.base))
+    }
+    if (targetChanged) {
+      keysMutationSeq += 1
     }
     const identityChanged = makeActive && serverIdentity() !== previousIdentity
     patchState({
       ...profilesResetPatch(),
-      server: activeServer(),
+      server: nextServer,
       servers: listServers(),
+      ...(makeActive || targetChanged
+        ? {
+            sessionError: '',
+            authLost: null,
+            mobileUpdate: null,
+          }
+        : {}),
       // 旧网关的会话属于旧网关：切到新地址后不能继续拿它去判「有没有管理员会话」。
-      // `selectServer` 一直清这两个字段，`upsertServer` 漏了，于是切到本机后
-      // `ProfileSettingsSection` 的 `!session` 判断仍按旧网关的结果走。
-      ...(identityChanged ? { session: null } : {}),
-      sessionError: '',
-      authLost: null,
-      ...(makeActive ? { mobileUpdate: null } : {}),
+      ...(identityChanged || targetChanged ? { session: null } : {}),
+      ...(targetChanged
+        ? {
+            keysData: null,
+            revision: state.revision + 1,
+          }
+        : {}),
     })
-    if (makeActive && !options.deferRefresh) {
+    if ((makeActive || targetChanged) && !(makeActive && options.deferRefresh)) {
       void store.refresh(true)
       syncKeepAliveGateway(activeServer()?.base)
     } else if (makeActive) {
@@ -764,12 +803,14 @@ export const store = {
 
   deleteServer(id: string): void {
     removeServer(id)
+    keysMutationSeq += 1
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       ...profilesResetPatch(),
       server: activeServer(),
       servers: listServers(),
       session: null,
+      keysData: null,
       sessionError: '',
       authLost: null,
       mobileUpdate: null,
@@ -787,11 +828,13 @@ export const store = {
   clearCredentials(): void {
     clearPanelAuth()
     storeApiKey('')
+    keysMutationSeq += 1
     patchState({
       authLost: 'login',
       // 与 `setAuthLost` 同一条理由：登录页是没有层级的整页，覆盖层必须先卸掉。
       sheet: null,
       session: null,
+      keysData: null,
     })
   },
 
@@ -964,6 +1007,11 @@ export const store = {
       beginInitialConnecting(identity)
     }
 
+    const hadSession = Boolean(state.session)
+    const hadError = Boolean(state.sessionError)
+    const cachedIcons = state.session?.providerIcons
+    const iconsRev = cachedIcons ? state.session?.providerIconsRev : undefined
+
     patchState({
       loading: true,
       ...(force ? { sessionError: '' } : {}),
@@ -973,18 +1021,27 @@ export const store = {
       // 没有任何本机凭据时，401 只说明「还没登录」，不是凭证失守：quiet 让这条
       // 读只落 sessionError，不触发 authLost 硬门禁。同一请求在同源浏览器里
       // 仍会带上 cookie 会话，冷启动该读到的内容一样能读到。
-      const payload = await apiCall<SessionPayload>('/api/session', {
-        signal: controller.signal,
+      const payload = await fetchSession(controller.signal, {
+        accountsIndex: true,
+        iconsRev,
         quiet: !hasStoredCredential(),
       })
       if (serverIdentity() !== identity) return
-      syncProviderLabels(payload.accounts?.providers)
+      const mergedPayload: SessionPayload =
+        payload.providerIconsUnchanged && cachedIcons
+          ? {
+              ...payload,
+              providerIcons: cachedIcons,
+              providerIconsRev: payload.providerIconsRev || iconsRev,
+            }
+          : payload
+      syncProviderLabels(mergedPayload.accounts?.providers)
       patchState({
-        session: payload,
+        session: mergedPayload,
         loading: false,
         sessionError: '',
         authLost: null,
-        revision: state.revision + 1,
+        ...(hadSession || hadError ? { revision: state.revision + 1 } : {}),
       })
       // 会话就绪即读接入档案：首装（空列表）要进向导，已配置的要在设置里列出来。
       // 放在这里而不是 App 的 effect 里，是因为登录 / 切服务器 / 重连都会走 refresh，
@@ -1001,7 +1058,6 @@ export const store = {
           if (syncGatewayLocale(cfg?.locale)) {
             patchState({
               gatewayLocale: getGatewayLocale(),
-              revision: state.revision + 1,
             })
           }
         })
@@ -1010,7 +1066,7 @@ export const store = {
         .then(res => {
           if (serverIdentity() !== identity || controller.signal.aborted) return
           if (syncProviderLabels(res?.providers)) {
-            patchState({ revision: state.revision + 1 })
+            patchState({})
           }
         })
         .catch(() => {})
@@ -1028,7 +1084,7 @@ export const store = {
       patchState({
         loading: false,
         sessionError: message,
-        revision: state.revision + 1,
+        ...(hadSession || hadError ? { revision: state.revision + 1 } : {}),
       })
     } finally {
       if (refreshAbort === controller) {
