@@ -37,8 +37,7 @@ fn authorized(headers: &HeaderMap) -> bool {
         return true;
     }
     if let Ok(access) = model_access::authenticate(headers, "") {
-        // 管理面事件流只服务管理员：显式角色（含环境变量 Key 的 scope=None）。
-        return crate::server::core::key_scope::effective_role(access.scope.as_ref()).is_admin();
+        return !access.scope.as_ref().is_some_and(crate::server::core::key_scope::KeyScope::is_restricted);
     }
     !access::panel_gate() && !access::panel_auth_enabled()
         && crate::server::config::current().active_api_keys().is_empty()

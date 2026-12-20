@@ -377,12 +377,6 @@ async fn prepare_inner(
         );
     }
     let script = super::storage::host_files()?;
-    // A2A-BUN-IOS-FIX (v2)：iOS 内置 QuickJS 引擎时 `executable` 是占位标识（`<embedded>/...`），
-    // 不能交给 `Host` 去 `Command::new`；host_qjs 接管启动。判据用**显式引擎开关**（`bun_config::Engine::current()`）：
-    // 桌面/Android 恒为 `Engine::Bun` → false（行为与 v1 之前一致）；iOS 恒为 `Engine::Qjs` → true。
-    // 不再依赖 `!executable.exists()` 的文件探测副作用（桌面首次安装 Bun 前路径也可能短暂不存在）。
-    let embedded_engine = matches!(super::bun_config::Engine::current(), super::bun_config::Engine::Qjs)
-        || executable.to_string_lossy().starts_with("<embedded>/");
     let native_registry = plugin_host::PackRegistry::load();
     let native_owners = plugin_host::ownership::owners(&native_registry);
     let mut reserved: std::collections::HashSet<String> = native_owners.keys().cloned().collect();
@@ -437,11 +431,7 @@ async fn prepare_inner(
         ..HostOptions::new(executable)
     };
     let callbacks = Arc::new(StoreCallbacks::new(store.clone()));
-    let host = Arc::new(if embedded_engine {
-        Host::new_embedded_engine(options, callbacks.clone())
-    } else {
-        Host::new(options, callbacks.clone())
-    });
+    let host = Arc::new(Host::new(options, callbacks.clone()));
     attempt.attach(&host);
     plugin_host::runtime::install_pack(
         super::HOST_ID,

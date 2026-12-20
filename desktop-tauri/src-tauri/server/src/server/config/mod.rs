@@ -64,6 +64,7 @@ mod provider_groups;
 mod assistant_config;
 pub(crate) mod captcha;
 pub(crate) mod compact_routes;
+pub(crate) mod safeguards;
 pub(crate) mod error_policy;
 mod error_policy_types;
 mod load;
@@ -118,7 +119,7 @@ pub use sanitize_config::{
     PluginSanitizeOverride, SanitizePatch, SanitizeSettings, KEY_SANITIZE_PLUGIN_OVERRIDES,
     KEY_SANITIZE_PROVIDERS, KEY_SANITIZE_RULES, MAX_SANITIZE_PROVIDERS,
 };
-pub use routing_groups::{RoutingGroup, RoutingMember};
+pub use routing_groups::{MemberAccountScope, RoutingGroup, RoutingMember};
 pub use routing_profiles::{
     normalize_model as normalize_routing_model, routing_profiles, routing_snapshot, save_routing_profile,
     settings_for_model as routing_settings_for_model,
@@ -132,7 +133,6 @@ pub use store::{
     set_codex_default_service_tier, set_locale, set_new_accounts_disabled_by_default,
     storage_dirs, update_raw_field, with_raw, StorageDirs,
 };
-pub(crate) use store::normalize_api_key_roles;
 pub(crate) use store::{
     custom_providers_snapshot, model_rules_snapshot, shared_db, try_reload_from_db,
     update_raw_field_with, update_raw_fields,

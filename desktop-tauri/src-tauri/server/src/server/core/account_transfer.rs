@@ -13,11 +13,9 @@
 //!      Cline account / 自定义家 apiKey）。跨家绝不合并，也绝不改写他人
 //!      provider —— 各家的 id 与 uid 空间互相独立，只按 uid 匹配会把别家记录
 //!      整条覆写（连凭证一起丢）。
-//!   2. 导入文件**显式**写了 provider 时原样沿用：注册表未知的 id（尚未安装的
-//!      插件 / 自定义源 wasm / Magpie 脚本插件声明的 provider）不拒绝，按该 id
-//!      落库并归入「未显示的账号（未安装插件）」，装好对应插件后自动恢复显示；
-//!      `custom-` 前缀的自定义提供商仍要求定义真实存在（见下）；缺 provider
-//!      （旧导出文件）按 WorkBuddy 兼容，不继承命中记录的 provider。
+//!   2. 导入文件**显式**写了 provider 就必须是注册表已知 id 或 `custom-` 前缀的
+//!      自定义提供商（后者还要求定义真实存在，见下）；缺 provider（旧导出文件）
+//!      按 WorkBuddy 兼容，不继承命中记录的 provider。
 //!   3. **id 与业务身份在本机一一对应**：更新按身份命中后保留本机 id（导出文件里
 //!      的 id 只是新增时的取名建议，本机可能因全局冲突改过名）；新增时若 id 已被
 //!      同 provider 的另一身份占用则该条失败（不覆盖、不静默改名），被别家
@@ -177,86 +175,6 @@ pub fn export_accounts(store: &AccountStore) -> Value {
         payload["scriptPluginIdentities"] = identities;
     }
     payload
-}
-
-/// 把 `from` 提供商下的全部账号重映射到 `to`（已安装插件声明的 provider id）。
-///
-/// 用于「关联恢复」：备份从装有插件的机器导来，目标机器未安装对应插件时账号
-/// 落在旧 id 下成为隐藏账号；用户装好插件（或本来就装了同源插件，只是 provider
-/// 声明名不同，如 `phanthycode-plugin` 与 `phanthy`）后，通过
-/// `POST /api/plugins/provider-alias` 把账号归属改到已安装插件的 provider id。
-///
-/// - 只改 `provider` 与 `updatedAt`，凭证、身份字段、优先级、id 一概不动；
-/// - 目标 provider 下已有同 `id` 或同业务身份的账号时**整批拒绝**（不合并、不覆盖、
-///   不静默去重），避免把两个账号合成一个或覆盖凭证；
-/// - 调用方负责校验 `to` 确实由某个已安装插件提供（见 `api::plugins`）。
-pub fn remap_provider_accounts(
-    store: &AccountStore,
-    from: &str,
-    to: &str,
-) -> Result<Value, String> {
-    let from = from.trim();
-    let to = to.trim();
-    if from.is_empty() || to.is_empty() {
-        return Err("缺少源提供商 id 或目标提供商 id".to_string());
-    }
-    if from == to {
-        return Err("源与目标提供商相同，无需绑定别名".to_string());
-    }
-    store.with_lock(|guard| -> Result<Value, String> {
-        let mut state = store.load_locked(guard);
-        let indices: Vec<usize> = state
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| record.provider() == from)
-            .map(|(index, _)| index)
-            .collect();
-        if indices.is_empty() {
-            return Err(format!("账号库中没有等待恢复的「{from}」提供商账号"));
-        }
-        let targets: Vec<StoredAccount> = state
-            .accounts
-            .iter()
-            .filter(|record| record.provider() == to)
-            .cloned()
-            .collect();
-        for &index in &indices {
-            let source = &state.accounts[index];
-            if let Some(existing) = targets.iter().find(|existing| {
-                existing.id() == source.id()
-                    || crate::server::core::account_store::account_identity::same(
-                        to,
-                        existing.fields(),
-                        source.fields(),
-                    )
-            }) {
-                return Err(format!(
-                    "目标提供商「{to}」已有同身份账号「{}」，未执行重映射（请先处理重复账号）",
-                    existing.id()
-                ));
-            }
-        }
-        let now = crate::server::logging::now_ms();
-        let mut moved_ids = Vec::with_capacity(indices.len());
-        for index in &indices {
-            let record = &mut state.accounts[*index];
-            record.set_provider(to);
-            record.set("updatedAt", Value::from(now));
-            moved_ids.push(record.id().to_string());
-        }
-        store
-            .save_locked(&state, guard)
-            .map_err(|error| error.message)?;
-        Ok(json!({
-            "from": from,
-            "to": to,
-            "provider": to,
-            "moved": moved_ids.len(),
-            "accounts": moved_ids,
-            "updatedAt": now,
-        }))
-    })
 }
 
 /// 导入账号（导出文件的回流），merge 语义见文件头。
@@ -483,7 +401,7 @@ fn import_one_item(
         ));
     }
 
-    // ── provider 解析：返回声明值（未知 id 保留为待补全插件；自定义家下面再校验存在性）──
+    // ── provider 校验：显式 provider 必须是注册表已知 id 或已存在的自定义家 ──
     let provider = resolve_provider(object)?;
 
     // 自定义提供商的**存在性**校验（注册表不认识它，校验只能在这里做）：
@@ -664,172 +582,4 @@ fn import_one_item(
     // id 记入占用集合：同批后续记录不会分到同一个 id
     taken_ids.push(new_id.clone());
     Ok(ImportOutcome::Added(new_id))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn test_store(name: &str) -> (AccountStore, crate::server::db::test_temp::TempDb) {
-        let (db, guard) = crate::server::db::test_temp::TempDb::open(name);
-        crate::server::config::init(Some(db.clone()));
-        (AccountStore::with_db(Some(db)), guard)
-    }
-
-    fn exported_account<'a>(payload: &'a Value, id: &str) -> Option<&'a Value> {
-        payload["accounts"]
-            .as_array()?
-            .iter()
-            .find(|item| item["id"].as_str() == Some(id))
-    }
-
-    /// 未安装插件声明的 provider id 导入成功、可导出、往返幂等，并且被
-    /// 「未显示的账号」按 `not_installed` 统计。
-    #[test]
-    fn unknown_plugin_provider_import_export_roundtrip_and_hidden_not_installed() {
-        crate::test_support::isolated(
-            concat!(
-                module_path!(),
-                "::unknown_plugin_provider_import_export_roundtrip_and_hidden_not_installed"
-            ),
-            || {
-                let (store, _guard) = test_store("import-unknown-provider");
-                let payload = json!({
-                    "accounts": [
-                        {
-                            "id": "phanthy-1",
-                            "provider": "phanthycode-plugin",
-                            "name": "Phanthy",
-                            "uid": "u-1",
-                            "accessToken": "tok-1",
-                            "refreshToken": "ref-1"
-                        },
-                        {
-                            "id": "phanthy-2",
-                            "provider": "phanthy",
-                            "name": "Phanthy Work",
-                            "uid": "u-2",
-                            "pluginSecret": { "refreshToken": "secret-ref-2" },
-                            "pluginPublic": { "label": "PhanthyWork" }
-                        }
-                    ]
-                });
-                let result = import_accounts(&store, &payload).expect("导入不应因未知 provider 失败");
-                assert_eq!(result["failed"], 0, "errors={}", result["errors"]);
-                assert_eq!(result["added"], 2);
-                assert_eq!(result["updated"], 0);
-
-                // 落库并保留原 provider，不混进 WorkBuddy
-                let exported = export_accounts(&store);
-                let first = exported_account(&exported, "phanthy-1").expect("应能导出");
-                assert_eq!(first["provider"], json!("phanthycode-plugin"));
-                assert_eq!(first["accessToken"], json!("tok-1"));
-                let second = exported_account(&exported, "phanthy-2").expect("应能导出");
-                assert_eq!(second["provider"], json!("phanthy"));
-
-                // hidden 统计：两个未知 provider 都是 not_installed
-                let summary = store.plugin_account_summary();
-                assert_eq!(summary["counts"]["phanthycode-plugin"], 1);
-                assert_eq!(summary["counts"]["phanthy"], 1);
-                assert_eq!(summary["hidden"]["total"], 2);
-                assert_eq!(summary["hidden"]["byProvider"]["phanthycode-plugin"], 1);
-                assert_eq!(summary["hidden"]["byProvider"]["phanthy"], 1);
-                let providers = summary["hidden"]["providers"].as_array().expect("providers 数组");
-                let old = providers
-                    .iter()
-                    .find(|row| row["id"] == "phanthycode-plugin")
-                    .expect("旧别名应在 hidden 列表");
-                assert_eq!(old["reason"], "not_installed");
-                assert_eq!(old["count"], 1);
-                let target = providers
-                    .iter()
-                    .find(|row| row["id"] == "phanthy")
-                    .expect("未安装插件 provider 应在 hidden 列表");
-                assert_eq!(target["reason"], "not_installed");
-
-                // 导出再导入到空库：新增；同一份再导一次：按身份更新，不重复
-                let (store2, _guard2) = test_store("import-unknown-provider-2");
-                let first_import = import_accounts(&store2, &exported).expect("往返导入应成功");
-                assert_eq!(first_import["failed"], 0, "errors={}", first_import["errors"]);
-                assert_eq!(first_import["added"], 2);
-                let second_import = import_accounts(&store2, &exported).expect("重复导入应成功");
-                assert_eq!(second_import["failed"], 0, "errors={}", second_import["errors"]);
-                assert_eq!(second_import["added"], 0);
-                assert_eq!(second_import["updated"], 2);
-                let reexported = export_accounts(&store2);
-                assert_eq!(exported_account(&reexported, "phanthy-1").unwrap()["provider"], json!("phanthycode-plugin"));
-            },
-        );
-    }
-
-    /// 别名绑定：把旧 provider 下的隐藏账号重映射到已安装插件的 provider id；
-    /// 目标下已有同身份账号时整批拒绝且不改动任何账号。
-    #[test]
-    fn remap_provider_accounts_moves_accounts_and_rejects_identity_conflict() {
-        crate::test_support::isolated(
-            concat!(
-                module_path!(),
-                "::remap_provider_accounts_moves_accounts_and_rejects_identity_conflict"
-            ),
-            || {
-                let (store, _guard) = test_store("provider-alias-remap");
-                let payload = json!({
-                    "accounts": [
-                        { "id": "old-1", "provider": "phanthycode-plugin", "uid": "u-1", "accessToken": "tok-a", "name": "A" },
-                        { "id": "old-2", "provider": "phanthycode-plugin", "uid": "u-2", "accessToken": "tok-b", "name": "B" },
-                        { "id": "new-1", "provider": "phanthy", "uid": "u-9", "accessToken": "tok-c", "name": "C" }
-                    ]
-                });
-                let imported = import_accounts(&store, &payload).expect("导入应成功");
-                assert_eq!(imported["added"], 3, "errors={}", imported["errors"]);
-
-                let result = remap_provider_accounts(&store, "phanthycode-plugin", "phanthy")
-                    .expect("无冲突时应允许重映射");
-                assert_eq!(result["moved"], 2);
-                assert_eq!(result["from"], json!("phanthycode-plugin"));
-                assert_eq!(result["provider"], json!("phanthy"));
-                let moved = result["accounts"].as_array().expect("账号 id 数组");
-                assert!(moved.iter().any(|id| id == "old-1"));
-                assert!(moved.iter().any(|id| id == "old-2"));
-
-                let exported = export_accounts(&store);
-                for (id, token) in [("old-1", "tok-a"), ("old-2", "tok-b")] {
-                    let record = exported_account(&exported, id).expect("账号仍在");
-                    assert_eq!(record["provider"], json!("phanthy"), "归属应改为目标 provider");
-                    assert_eq!(record["accessToken"], json!(token), "凭证不得改动");
-                }
-                let summary = store.plugin_account_summary();
-                assert!(summary["hidden"]["byProvider"].get("phanthycode-plugin").is_none());
-                assert_eq!(summary["hidden"]["byProvider"]["phanthy"], 3);
-
-                // 再次重映射：源下已无账号 → 明确报错
-                assert!(remap_provider_accounts(&store, "phanthycode-plugin", "phanthy").is_err());
-                // 同源同目标 → 报错
-                assert!(remap_provider_accounts(&store, "phanthy", "phanthy").is_err());
-
-                // 冲突：目标 provider 下已有同业务身份账号（同 uid）
-                let (conflict_store, _guard2) = test_store("provider-alias-conflict");
-                let conflict_payload = json!({
-                    "accounts": [
-                        { "id": "dup-old", "provider": "phanthycode-plugin", "uid": "same-u", "accessToken": "tok-old" },
-                        { "id": "dup-new", "provider": "phanthy", "uid": "same-u", "accessToken": "tok-new" }
-                    ]
-                });
-                assert_eq!(
-                    import_accounts(&conflict_store, &conflict_payload).unwrap()["added"],
-                    2
-                );
-                let error = remap_provider_accounts(&conflict_store, "phanthycode-plugin", "phanthy")
-                    .expect_err("同身份冲突必须拒绝");
-                assert!(error.contains("同身份"), "错误应说明冲突：{error}");
-                let unchanged = export_accounts(&conflict_store);
-                assert_eq!(
-                    exported_account(&unchanged, "dup-old").unwrap()["provider"],
-                    json!("phanthycode-plugin"),
-                    "冲突时不得改动原账号"
-                );
-            },
-        );
-    }
 }

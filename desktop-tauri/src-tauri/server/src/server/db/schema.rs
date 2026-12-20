@@ -60,7 +60,7 @@
 //! 后加固定键名时**必须**回来核对一次：撞名的代价是用户的配置或状态被静默
 //! 覆盖，而两处代码离得很远（一个在本文件，一个在使用方）。
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 #[cfg(test)]
 #[path = "schema_tests.rs"]
@@ -223,6 +223,8 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     "accountWarmupState",
     // Codex 重置卡未决兑换记录（防网络超时重试重复扣卡，core::providers::codex_subscription::reset_credits）。
     "codexResetCreditPending",
+    // 模型行为指纹持久化探测结果（core::fingerprint::records）：本地探测记录，不进云同步，也不能在保存网关配置时被清空。
+    "modelFingerprintRecords",
 ];
 
 /// 这个键是否属于「其它零散状态」（即不归网关配置管）。
@@ -406,171 +408,24 @@ pub fn is_reserved(key: &str) -> bool {
 /// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
 /// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
 /// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
-///
-/// ── 版本 48：插件商店的安装记录（回滚点）（[`V48_SCHEMA`]）─────────
-/// 只记「这个包现在装的是哪个版本、从哪个版本升上来的」，供 `POST
-/// /api/plugin-store/{id}/rollback` 把上一版装回来。**这张表不参与「已装清单」
-/// 的判定** —— 装了什么是磁盘上的版本目录与 `plugins.json` 说了算
-/// （`plugin_host::list_packs`），否则用户在文件系统里删掉包目录之后界面会
-/// 继续显示「已安装」。同理，卸载会删行，装成功才写行。
-///
-/// ── 版本 49：安装记录补「回滚归档摘要」（[`V49_SCHEMA`]）──────────────
-/// 回滚要能回答一个问题：「缓存里这份字节，是不是当初装的那份」。上一版只有
-/// 两条基准 —— 目录条目的 sha256（且只有条目正好是回滚目标版本时才比得上）
-/// 与归档自带的签名。目录一升级（这个包只剩新版本，或者整个下架），第一条就
-/// 没了，未签名的包因此**再也回滚不了**，只能重装：这是功能收缩，不是安全
-/// 收益。这一列把基准挪到本机安装时算出的那份上：`install` / `update` 成功时
-/// 写入**回滚点归档**的 sha256，`rollback` 先用它比对缓存字节；为空（v48 及
-/// 更早写下的行）才退回目录条目摘要，两边都没有才要求签名。`ADD COLUMN` 没有
-/// `IF NOT EXISTS`，所以 v49 先查 `PRAGMA table_info(plugin_store_installs)`
-/// 再决定加不加（与 v45 / v46 同一写法）。
-///
-/// ── 版本 50：网关 Key 补显式角色（`role`）──────────────────────
-/// 目标：把「没设任何限制的 Key = 管理员」这条推导换成显式角色。新建 Key 默认
-/// `user`（最小权限），管理面写操作只认会话或 `role=admin` 的 Key。
-///
-/// **落点与题面不同，这里必须说清**：本仓库的 Key 注册表不是 SQL 表，而是
-/// `kv` 表里 `apiKeys` 这个键的 JSON 数组（`core::api_keys` 模块头；`schema_api_key_usage.sql`
-/// 只是按 key id 记的用量台账，不是注册表）。因此 v50 不是 `ALTER TABLE api_keys`，
-/// 而是**对 `kv.apiKeys` 做一次 JSON 数据迁移**：逐条补 `"role":"admin"`。
-/// 不另建一张与配置重复的 `api_keys` 表 —— 那会引入双写与不一致，而角色必须
-/// 跟 Key 记录一起被备份 / 导出 / 恢复。
-///
-/// 默认 `admin` 是**兼容性取舍**：v50 的判断是「存量 Key 升级前都能管管理面」，
-/// 迁移不能把它们静默降权（终端用户的模型调用会 401、脚本会 403）。这条判断
-/// 对**受限 Key 不成立** —— 它们升级前访问管理面本来就会被判 403，v50 却同样
-/// 写成 `admin`，等于升级即提权；v51 专门纠正这一批（见下一段）。新建走显式
-/// 值，缺省 `user` 在 `api::keys_api` 落地；读侧对缺失 `role` 的条目仍兜底成
-/// `admin`（配置文件形态 / 旧备份恢复都可能没有这一列）。
-///
-/// ── 版本 51：把 v50 误升成 admin 的受限老 Key 降回 user ──────────
-/// 现象（升级兼容复核 R1，高危）：v50 一次性地把**所有**缺 `role` 的老 Key 写成
-/// `admin`，等于把「没设限制 = 管理员」那条旧推导原样搬进了新字段。但旧 Key 里
-/// 有大量**受限 Key**（带 `allowedProviders` / `allowedAccounts` /
-/// `allowedRoutingGroups` / `allowedModels` / 用量限额 / 并发上限）—— 它们在升级前
-/// 访问管理面是 403（旧判据 `is_restricted()` 把它们
-/// 挡在门外），升级后却能读写 `/api/config`、`/api/keys`、`/api/accounts`、
-/// `/api/profiles`。这是**升级引入的权限提升**，不是既有缺陷。
-///
-/// 纠正方式：对 `kv.apiKeys` 里 `role=admin` 且**实际带模型侧限制**的条目
-/// 改写 `role=user`；**真正无限制的老 Key 保持 `admin`**。判据与运行时逐维同源：
-/// `core::api_keys::key_object_is_restricted` 与 `KeyScope::is_restricted()`
-/// **逐维一致**，两边都认六维 —— 提供商 / 指定账号 / 路由组 / 模型四个白名单任一
-/// 非空、用量限额生效（四项上限至少一个正数）、`maxConcurrent` 为正整数。解析复用
-/// 读侧容错（`string_list` / `exact_string_list` / `KeyUsageLimit::from_value` /
-/// `parse_max_concurrent_tolerant`）：读不出来的字段一律按「不限制」，所以
-/// `allowedProviders: []`、`allowedAccounts: []`、`allowedRoutingGroups: []`、
-/// `allowedModels: []`、`usageLimit: null`、四项全空/全零、`maxConcurrent: 0`
-/// 都**不算受限**，条目保持 `admin`（错误降权会伤到本来该有管理面的部署）。
-///
-/// ── S-41（v51 判据漏了账号 / 路由组两维）──────────────────────
-/// 上游 v3.6.6 把 `allowedAccounts` / `allowedRoutingGroups` 纳入了
-/// `KeyScope::is_restricted()`，本判据起初没跟上（只查另外四维）。后果：**只**
-/// 被这两维限制的老 Key 在 v51 里判定为「不受限」，保持 `admin` —— 升级即提权
-/// （可读写 `/api/keys`、`/api/config`、`/api/accounts`）。已在同一版 v51 内修正，
-/// **不新增 v52**：仓库没有任何 release / tag 载过 v51（`v3.6.4` 是最高 tag，v51
-/// 只存在于未发布的主线），所以「库已经停在 51」的部署只可能是跑了未发布构建的
-/// 开发机；而 v51 的口径是**只跑一次**（见下段「重授权不会被改回去」），再加一版
-/// 重跑会把管理员事后重新授成 `admin` 的受限 Key 又降回去，代价大于收益。
-/// 已经停在 51 的库若怀疑命中了这条，按 `docs/SECURITY-BACKLOG.md` S-41 的
-/// 只读检测 SQL 自查，再在管理页把该 Key 的角色改回 `user`。
-///
-/// 为什么判据是「admin 且受限」而不是「v50 写过」：v50 是纯批量写入，落盘后
-/// 无法区分它写的 `admin` 与用户在 v50 上手工授的 `admin`，而两者在受限 Key
-/// 上恰好是同一种越权形态（受限 Key 本不该有管理面）。代价是：**在 v50 上
-/// 手工给受限 Key 授过 `admin` 的部署会被降权**，升级后由管理员重新授权即可
-/// （v51 只跑一次，重新授权不会被改回去）。这是「老 Key 默认 admin 是有意的
-/// 兼容取舍，但受限 Key 必须降级」这条口径的直接推论，取舍本身写进
-/// `docs/SECURITY-BACKLOG.md` 的 S-40。
-///
-/// 幂等与容错沿用 v50：`role=user` 或没有 `role` 的条目不碰（写出侧只有
-/// `user` 一个方向，手工设成 `user` 的 Key 不会被改回 `admin`）；`kv` 里没有
-/// `apiKeys` 键直接返回；JSON 解析失败**不阻断启动**（读侧本来就会退回空表，
-/// 下一次保存会以合法形态覆盖）。重跑时已降权的条目不再命中，落盘字节不变。
-///
-/// 未覆盖（v51 的已知残留，由下一版收口）：
-///   - 读侧对**缺失** `role` 仍兜底 `admin`（配置文件形态 / 旧备份恢复）；v51 期间
-///     只处理库内已经写成 `admin` 的条目 —— 这一条由 v52 一并收口（见下一段）；
-///   - 已经被**修正前**的 v51 跑过一遍（`user_version` 已到 51）的库不会重跑 v51
-///     —— 见上段 S-41 的「不新增 v52」论证（只针对**重跑降权**）；v52 不重跑
-///     降权，只归一化读不出来的值，两者不是一回事。
-///
-/// ── 版本 52：`role` 的 null / 空串 / 未知值归一化（fail-closed）──────────
-/// 现象（升级兼容复核 D-04，中危）：v50 只补「**键**不存在」的条目（判据是
-/// `!contains_key("role")`），v51 只认显式 `"admin"`。于是三种读不出来的值
-/// 一路 fail-open 到管理面：
-///   · `"role": null` —— 键在，v50 不命中，一条都不补；
-///   · `"role": ""` / 非字符串 —— 既不是 `admin` 也不像 `user`，两版都不碰；
-///   · 手工改坏 / 老备份恢复带回来的任意值（`"banana"`）。
-/// 它们运行时都经 `KeyRole::from_stored` **fail-closed 判成 `User`**（管理面 403）
-/// —— 这不是放宽而是收紧，但反过来把「没设限制的老 Key」也一起锁死了，所以必须
-/// 由迁移按实际限制补显式值，而不是让读侧一直兜底。
-///
-/// 纠正方式：对 `kv.apiKeys` 里 **`role` 不是合法值**（`"user"` / `"admin"`，
-/// 大小写不敏感、两端空白不计，与 `KeyRole::parse` 同口径）的条目做一次归一化 ——
-/// **带任一模型侧限制 → `"user"`，否则 → `"admin"`**。判据与运行时同源：
-/// `core::api_keys::key_object_is_restricted`（六维：提供商 / 指定账号 / 路由组 /
-/// 模型白名单、用量限额、并发上限）。受限即最小权限；无限制保持 `admin` 是为了
-/// 不伤既有部署 —— 那批 Key 在升级前本来就能管管理面（旧判据 `is_restricted()`
-/// 为假 = 不受限）。
-///
-/// 与上面 S-41 那段「不新增 v52」不冲突：那里的意思是**不再重跑 v51 的降权**
-/// （重跑会把管理员事后授回的 `admin` 又降回去）。本版只碰**读不出来**的值，
-/// 显式 `"admin"` 的条目一个字节都不改 —— 重新授权不会被覆盖，这是它能作为
-/// 独立一版的前提。
-///
-/// 幂等：归一化后条目就是两个合法值之一，再跑不再命中（一条 UPDATE 都不发）；
-/// 没有 `apiKeys` 键直接返回；JSON 解析失败不阻断启动（与 v50 / v51 同取向）。
-///
-/// 读侧同步收紧：`KeyRole::from_stored` 对缺失 / 未知值改为 `User`。两者是一对 ——
-/// 迁移负责把库内归一化，读侧负责「万一还有脏值，别给管理面」。只改读侧会让所有
-/// 缺 `role` 的老 Key 掉成 `user`（管理面锁死）；只改迁移会让配置文件形态与旧备份
-/// 恢复绕开它。所以两处必须一起改。
-///
-/// ── 迁移之外的三条来源（同一份规则，收口点补做）──────────────
-/// 本版只看 `kv.apiKeys`，而 `role` 缺失的条目还能从三条路进库/进内存：
-///   1. `config.json` 形态：配置在**迁移之后**才导入 `kv`
-///      （`POST /api/upgrade/run` → `db::migrate::config`），导入的条目永远轮不到
-///      本版；
-///   2. 云同步快照恢复：`core::cloud_sync::snapshot::apply_conn` 直接
-///      `INSERT INTO kv`，不经过迁移；
-///   3. 手改库 / 旧备份恢复成 `config.json` 形态。
-/// 三条路各自在读入后调用 `core::api_keys::normalize_missing_roles`（规则与本版
-/// **同一个实现**，见 `v52_normalize_api_key_roles` 的说明）：配置发布点
-/// （`config::normalize_api_key_roles`，`config::init` 调用）、升级导入成功后
-/// （`api::upgrade_api::run_upgrade`）、云同步提交前。少了这一层，缺 `role` 的
-/// 受限 Key 读侧是 `User` → 管理面 403，而一旦被任何写路径回写
-/// （`ApiKeyEntry::to_value` 会写 `"role":"user"`）就**固化**了。
-///
-/// ── 版本 53：`task_plugins` 补人机验证声明与用户开关两列（上游 v3.6.7 的「版本 47」）──
-/// 任务插件新增人机验证（captcha）能力位：`declares_captcha`（插件是否声明自己
-/// 会要求人机验证，默认 `0`）与 `captcha_allowed`（用户是否允许该插件触发验证，
-/// 默认 `1`）。列由 `v53_upgrade_task_plugins_captcha` 按「先查
-/// `pragma_table_info` 再补列」的写法维护（`ADD COLUMN` 没有 `IF NOT EXISTS`）。
-///
-/// **版本号顺延说明**：本仓库的 47–52 已被插件商店安装记录 / Key 角色各版占用，
-/// 且已发布（既有安装的 `user_version` 落在 52 或更低），不能挪动。上游 v3.6.7
-/// 新增的「版本 47」「版本 48」因此按「上游新版本号顺延、我们保持在其之前」
-/// 排到本仓库的 53、54 —— 迁移顺序对本仓库用户仍然连续，也不会与已发布版本撞号。
-///
-/// ── 版本 54：报表 24 小时趋势覆盖索引补齐测速列（上游 v3.6.7 的「版本 48」）──
+/// ── 版本 48：报表 24 小时趋势覆盖索引补齐测速列 ──────────────
 /// 近 24 小时趋势新增「输出速度（tok/s）」折线，重建 `idx_requests_summary` 覆盖
 /// `is_stream` / `decode_tokens` / `decode_ms` / `decode_status` / `duration_ms` /
 /// `first_response_ms`，保持纯索引扫描、避免在共享连接锁内逐行回表。
-
-/// 语句放在 `schema_summary_speed_index.sql`，`include_str!` 进来整段执行（幂等）。
-/// ── 版本 55：请求日志与报表清理分离标记（上游 v3.6.9 的「版本 49」按序延后）──
-/// `requests` 增加 `log_cleared` 与 `stats_cleared` 两列（默认 0）。
-/// ── 版本 56：报表覆盖索引补齐与按天客户端 IP 汇总列（上游 v3.6.9 的「版本 50」）──
-/// `request_daily` 增加 `client_ip_stats` 列（默认 `'[]'`）。
-/// ── 版本 57：`request_daily` 补齐 `client_ip_stats` 并升级 `idx_requests_summary`
-/// 覆盖索引（上游 v3.6.9 的「版本 51」，语句见 `schema_v57_report_perf.sql`）──
-/// ── 版本 58：请求日志索引纳入 `log_cleared`（上游 v3.6.10 的「版本 52」，按序延后）──
-/// 把 `log_cleared` 作为尾列补入 13 个请求日志索引（语句见 `schema_v58_log_cleared_indexes.sql`，
-/// 与上游 `schema_v52_log_cleared_indexes.sql` 逐字一致），请求日志的总数、分页、分项计数与
-/// 筛选 GROUP BY 恢复纯覆盖索引扫描，不带 `log_cleared` 的查询保持兼容。
-pub const SCHEMA_VERSION: i64 = 58;
-
+/// ── 版本 49：请求日志与报表清理分离标记列 ────────────────────
+/// `requests` 增加 `log_cleared` 与 `stats_cleared` 两列（默认 0）：支持在清理
+/// 请求日志时独立保留报表模块的完整数据（含按天汇总、热力图、缓存命中率与近 24
+/// 小时趋势），或独立重置报表而保留请求明细。
+/// ── 版本 51：报表覆盖索引补齐与按天客户端 IP 汇总列 ──────────
+/// `request_daily` 增加 `client_ip_stats` 列（默认 `'[]'`），将客户端 IP 统计收进
+/// 按天聚合表，避免每次打开报表都扫描全量 `requests` 明细；同时重建
+/// `idx_requests_summary` 纳入 `stats_cleared` 与 `cost_usd`，保持缓存窗口、24 小时
+/// 趋势与热力图纯索引扫描（零回表）。
+/// ── 版本 52：请求日志索引纳入 log_cleared ──────────────────────
+/// v49 引入 `log_cleared` 列后，请求日志的总数、分页、分项计数与 5 组下拉筛选
+/// `GROUP BY` 均附带 `WHERE log_cleared = 0`，将 `log_cleared` 作为尾列补入 13 个
+/// 请求日志索引，恢复纯覆盖索引扫描（零回表）并保持非 `log_cleared` 查询完全兼容。
+pub const SCHEMA_VERSION: i64 = 52;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1141,88 +996,6 @@ ALTER TABLE requests ADD COLUMN credit REAL;
 /// 区分「读版本号失败 / 跑 DDL 失败 / 写版本号失败」三种，保留 rusqlite 的
 /// 错误类型（含 SQLite 的错误码与消息）才说得清是哪一步坏的。那句「库比程序新」
 /// 的拒绝理由用 `ToSqlConversionFailure` 承载（它的 `Display` 就是原话）。
-/// ── 版本 47：双形态档案（本机 / 网关）────────────────────────────
-///
-/// 一台设备可以保存多条接入方式，但同一时刻只有一条生效：`active` 列 +
-/// 部分唯一索引 `WHERE active = 1` 由数据库保证「不会同时有两条生效」。
-/// 切换时 `generation` 自增，用于让按代缓存（模型目录 / 头像 / 会话）失效。
-/// `key_sealed` 存 `crypto::seal` 的信封，空串表示该档案不需要密钥（本机形态）。
-const V47_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS profiles (
-  id          TEXT PRIMARY KEY,
-  kind        TEXT NOT NULL,
-  label       TEXT NOT NULL DEFAULT '',
-  gateway_url TEXT NOT NULL DEFAULT '',
-  key_sealed  TEXT NOT NULL DEFAULT '',
-  generation  INTEGER NOT NULL DEFAULT 1,
-  active      INTEGER NOT NULL DEFAULT 0,
-  created_at  INTEGER NOT NULL DEFAULT 0,
-  updated_at  INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_profiles_created ON profiles(created_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_active ON profiles(active) WHERE active = 1;
-";
-
-/// ── 版本 48：插件商店的安装记录（回滚点）────────────────────────
-///
-/// 一行一个包，六个字段就是「回滚需要知道的全部」：
-///   · `version`：**由插件商店装上的**当前版本（磁盘上的真相仍是
-///     `plugins/<id>/<version>/`，见 `plugin_host::list_packs`）；
-///   · `previous_version`：上一版，回滚时被装回来的就是它；空串 = 没有回滚点
-///     （首装，或已经回滚过一次用掉了）；
-///   · `installed_at`：毫秒时间戳，与 `InstalledPack.installed_at` 同一时钟；
-///   · `verified`：这次安装是否过了签名校验（`0/1`，界面显示可信度用）；
-///   · `source`：安装来源标识；本切片只有 `local`（本地目录源），将来加远端
-///     源时在这里区分，不改表结构。
-///
-/// ── 为什么不在表里存「已装清单」──────────────────────────────
-/// 已装清单的唯一真相是磁盘：`plugins/<id>/<version>/` 存不存在、入口文件在不在
-/// （`PackSummary.entry_present`）。把清单也落一张表就会有两份真相 —— 用户手动
-/// 删掉包目录后，按表渲染的界面会显示一个装不了的「已安装」。所以这张表只在
-/// 「装完 / 回滚完」写、「卸载」删，读取只发生在回滚那一条路径上。
-///
-/// ── 为什么单独一个索引都没有 ────────────────────────────────
-/// 访问模式只有两种：按主键 `id` 取一行（回滚）、按 `id` 删一行（卸载）。
-/// 两者都走主键索引；`installed_at` 目前没有列表查询会用到，多建一个索引只是
-/// 让每次安装多写一次 B 树。
-///
-/// （v49 起这张表多一列 `archive_sha256`：回滚时比对缓存归档字节用的摘要
-/// 基准，见 [`V49_SCHEMA`]。）
-const V48_SCHEMA: &str = "
--- ── plugin_store_installs：插件商店的安装记录（只记版本与回滚点）──────
-CREATE TABLE IF NOT EXISTS plugin_store_installs (
-  id               TEXT PRIMARY KEY,
-  version          TEXT NOT NULL DEFAULT '',
-  previous_version TEXT NOT NULL DEFAULT '',
-  installed_at     INTEGER NOT NULL DEFAULT 0,
-  verified         INTEGER NOT NULL DEFAULT 0,
-  source           TEXT NOT NULL DEFAULT ''
-);
-";
-
-/// ── 版本 49：安装记录补「回滚归档摘要」`archive_sha256`─────────────
-///
-/// 回滚只做一件事：把 `previous_version` 的归档再装一遍。那份归档来自
-/// `plugin-store/archives/{id}/{previous}.zip` 缓存，而缓存是本机可写文件 ——
-/// 没有可信基准就只能退回「目录条目摘要 / 归档签名」，目录一升级（这个包只剩
-/// 新版本、或者整个下架）两条兜底同时失效，未签名的包再也回滚不了。
-///
-/// 这一列就是补上的那个基准：`install` / `update` 成功写记录时，把**回滚点
-/// 归档**的 sha256 一起写进来（首装 / 回滚后没有回滚点，则写本次装上的归档
-/// 摘要，供下一次更新接续成新的回滚点）；`rollback` 拿它比对缓存字节。空串
-/// 表示「这行是 v48 及更早写的，没有摘要」，回滚退回目录条目摘要，再没有才
-/// 要求签名。
-///
-/// 为什么不像别的版本那样直接 `execute_batch`：SQLite 的
-/// `ALTER TABLE ... ADD COLUMN` **不支持** `IF NOT EXISTS`（见 V2_SCHEMA 的
-/// 说明）。版本号本来能保证只跑一次，但 v45 / v46 已经立下了「先查
-/// `pragma_table_info` 再补列」的写法 —— 它对「版本号已经是 49、列却因为中途
-/// 失败没加上」的库也能自愈，代价只是一次 PRAGMA 查询，所以这里跟随那两版。
-const V49_SCHEMA: &str = "
--- ── plugin_store_installs 补回滚归档摘要（schema v49）─────────────
-ALTER TABLE plugin_store_installs ADD COLUMN archive_sha256 TEXT NOT NULL DEFAULT '';
-";
-
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if current == SCHEMA_VERSION {
@@ -1317,26 +1090,10 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 /// 没有数据要上报，若改成 `Result<usize>` 则每个分支都得包一层 `Ok(0)`
 /// （形式噪音），出参让「只有关心它的那一版」写它。
 ///
-/// `_` 分支**报错**，不再静默通过（2026-12 收紧，P2）。
-///
-/// 旧写法是 `_ => Ok(())`，理由是「版本号是外部输入，越过 [`SCHEMA_VERSION`]
-/// 的版本不该 panic」。那个理由只对了一半：**不该 panic** 是对的，但**悄悄
-/// 成功**是错的。`migrate` 的主循环上界是 `SCHEMA_VERSION`，所以走到 `_` 的
-/// 只有一种真实情形 —— **有人把 `SCHEMA_VERSION` 抬高、却漏写这一版的迁移
-/// 臂**。旧写法下那一步照样 `Ok`，`user_version` 被推到新版本号、DDL 一条
-/// 没跑，库从此「版本号新、表结构旧」；而 `migrate` 开头的
-/// `current == SCHEMA_VERSION` 早退会让它此后每次启动都空操作 —— 错位的库
-/// 再也修不回来，且**不会有任何测试变红**（这正是本次要修的那个静默漏臂）。
-///
-/// 现在改成 `Err`：漏写迁移臂 ⇒ 该版本的事务回滚、`user_version` **不推进**、
-/// 启动日志里出现一句人读得懂的错（`Db::open` 的
-/// `format!("建表/升级 schema 失败: {error}")` 会把这段原话带出来），下次
-/// 启动干净重试。仍然不 panic —— release 是 `panic = abort`，一次越界索引
-/// 就会带走整个应用，而这里要的只是「失败得响亮且可重试」。
-///
-/// ⚠️ 新增版本时**必须**在这里加一个分支（哪怕是 v14 那种「有据的空操作」也
-/// 要显式写出来，见那个分支的注释）。`db/schema_tests.rs` 的
-/// `every_schema_version_up_to_schema_version_has_its_own_arm` 会盯着这件事。
+/// `_` 分支返回 Ok 而不是 unreachable!：版本号是外部输入（库文件可能来自
+/// 更新的二进制，被旧版读到），越过 [`SCHEMA_VERSION`] 的版本不该 panic。
+/// `migrate` 的主循环也不可能走到这里（循环上界就是 SCHEMA_VERSION），
+/// 所以这个分支实际是「调用方传了越界的 version」的防御。
 fn apply_version(
     conn: &Connection,
     version: i64,
@@ -1425,220 +1182,18 @@ fn apply_version(
         44 => v44_upgrade_request_speed_status(conn),
         45 => v45_upgrade_local_direct_device_cols(conn),
         46 => v46_upgrade_request_ids(conn),
-
-        47 => conn.execute_batch(V47_SCHEMA),
-        // v48：plugin_store_installs 插件商店安装记录（回滚点，见 V48_SCHEMA）。
-        // 新表用 CREATE IF NOT EXISTS，幂等。
-        48 => conn.execute_batch(V48_SCHEMA),
-        // v49：安装记录补回滚归档摘要（见 V49_SCHEMA 与 v49 的 helper）。
-        // ALTER 没有 IF NOT EXISTS，helper 里先查 PRAGMA 再加。
-        49 => v49_upgrade_install_archive_digest(conn),
-        // v50：网关 Key 补显式角色（对 kv.apiKeys 的 JSON 数据迁移，见
-        // SCHEMA_VERSION 的 v50 段；不是 ALTER TABLE）。
-        50 => v50_upgrade_api_key_roles(conn),
-        // v51：把 v50 误升成 admin 的受限老 Key 降回 user（对 kv.apiKeys 的
-        // JSON 数据迁移，见 SCHEMA_VERSION 的 v51 段；不是 ALTER TABLE）。
-        51 => v51_demote_restricted_admin_api_keys(conn),
-        // v52：把 role 的 null / 空串 / 未知值归一化（受限 → user，否则 → admin；
-        // 对 kv.apiKeys 的 JSON 数据迁移，见 SCHEMA_VERSION 的 v52 段；不是 ALTER）。
-        52 => v52_normalize_api_key_roles(conn),
-        // v53：task_plugins 补人机验证声明与用户开关两列（上游 v3.6.7 的「版本 47」，
-        // 按「上游版本号顺延」排到这里；见 SCHEMA_VERSION 的 v53 段）。
-        53 => v53_upgrade_task_plugins_captcha(conn),
-        // v54：重建报表 24 小时趋势覆盖索引（上游 v3.6.7 的「版本 48」，
-        // 语句见 schema_summary_speed_index.sql）。
-        54 => conn.execute_batch(include_str!("schema_summary_speed_index.sql")),
-        // 未知版本：**报错**（理由见上面的函数注释）。正常路径走不到这里 ——
-        // `migrate` 的循环上界就是 SCHEMA_VERSION；能走到说明「SCHEMA_VERSION
-        // 抬了、这一版的迁移臂没写」。那时必须让整个版本事务回滚、`user_version`
-        // 不推进，否则库会停在「版本号新、表结构旧」的错位状态，且没有任何
-        // 测试会变红。
-        //
-        // 错误用 `ToSqlConversionFailure` 承载而不是自造类型：与上面「库比程序新」
-        // 那处同一手法 —— 它的 `Display` 就是这句话的原文，`Db::open` 的
-        // `format!("建表/升级 schema 失败: {error}")` 会把原话带到启动日志里。
-        // v55：请求日志与报表清理分离标记（上游 v3.6.9 的「版本 49」，按上游版本号顺延
-        // 排到本仓库 55——47–54 已被本仓库占用，见 SCHEMA_VERSION 注释）。helper 先查
-        // PRAGMA 再加列。
-        55 => v55_upgrade_request_clear_flags(conn),
-        // v56：request_daily 补 client_ip_stats 列（上游 v3.6.9 的「版本 50」）。
-        56 => v56_upgrade_request_client_ip(conn),
-        // v57：补齐 client_ip_stats 并升级 idx_requests_summary 覆盖索引（上游 v3.6.9 的
-        // 「版本 51」，语句见 schema_v57_report_perf.sql）。
-        57 => v57_upgrade_report_perf(conn),
-        // v58：请求日志索引纳入 log_cleared（上游 v3.6.10 的「版本 52」，按上游版本号顺延
-        // 排到本仓库 58；语句见 schema_v58_log_cleared_indexes.sql，与上游逐字一致）。
-        58 => conn.execute_batch(include_str!("schema_v58_log_cleared_indexes.sql")),
-        _ => Err(rusqlite::Error::ToSqlConversionFailure(
-            format!(
-                "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。
- 新增版本时必须在 apply_version 里补一个分支——哪怕是空操作也要显式写出。"
-            )
-            .into(),
-        )),
-
+        47 => v47_upgrade_task_plugins_captcha(conn),
+        48 => conn.execute_batch(include_str!("schema_summary_speed_index.sql")),
+        49 => v49_upgrade_request_clear_flags(conn),
+        50 => v50_upgrade_request_client_ip(conn),
+        51 => v51_upgrade_report_perf(conn),
+        52 => conn.execute_batch(include_str!("schema_v52_log_cleared_indexes.sql")),
+        _ => Ok(()),
     }
 }
 
-/// 版本 50：给 `kv.apiKeys` 里每条老 Key 补 `"role":"admin"`。
-///
-/// 幂等：已经有 `role` 的条目一个字节都不改；没有 `apiKeys` 键（全新库 / 从没
-/// 配过 Key）直接返回。解析失败**不阻断迁移**：配置 JSON 坏掉时让启动继续
-/// （读侧本来就会退回「没有 Key」的空表），而不是把用户挡在门外；下一次保存
-/// 会以合法形态覆盖它。
-fn v50_upgrade_api_key_roles(conn: &Connection) -> rusqlite::Result<()> {
-    let stored: Option<String> = conn
-        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
-        .optional()?;
-    let Some(stored) = stored else {
-        return Ok(());
-    };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&stored) else {
-        return Ok(());
-    };
-    let Some(items) = value.as_array_mut() else {
-        return Ok(());
-    };
-    let mut changed = false;
-    for item in items {
-        let Some(object) = item.as_object_mut() else {
-            continue;
-        };
-        if !object.contains_key("role") {
-            object.insert("role".to_string(), serde_json::json!("admin"));
-            changed = true;
-        }
-    }
-    if changed {
-        conn.execute(
-            "UPDATE kv SET value = ?1 WHERE key = 'apiKeys'",
-            [value.to_string()],
-        )?;
-    }
-    Ok(())
-}
-
-/// 版本 51：把 v50 一次性写成 `admin` 的**受限**老 Key 降回 `user`。
-///
-/// 判据：`role` 显式为 `admin`（大小写不敏感，与读侧解析同口径）且
-/// `core::api_keys::key_object_is_restricted` 为真。真正无限制的条目保持
-/// `admin`；`role=user` 或没有 `role` 的条目一律不碰 —— 本函数只往 `user`
-/// 一个方向写，手工设成 `user` 的 Key 不会被改回 `admin`。
-///
-/// 判据的**六维**（提供商 / 指定账号 / 路由组 / 模型白名单、用量限额、并发上限）
-/// 与 `KeyScope::is_restricted()` 逐维一致，其中账号 / 路由组两维是 S-41 补上的
-/// —— 改动任一侧的维度集合都必须同时改另一侧（`key_object_is_restricted` 的
-/// 文档里有对照表）。
-///
-/// 幂等：降权后条目变成 `user`，再跑一次不再命中，落盘字节不变；没有
-/// `apiKeys` 键直接返回；JSON 解析失败不阻断启动（与 v50 同一取向，完整
-/// 理由见 [`v50_upgrade_api_key_roles`]）。
-fn v51_demote_restricted_admin_api_keys(conn: &Connection) -> rusqlite::Result<()> {
-    let stored: Option<String> = conn
-        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
-        .optional()?;
-    let Some(stored) = stored else {
-        return Ok(());
-    };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&stored) else {
-        return Ok(());
-    };
-    let Some(items) = value.as_array_mut() else {
-        return Ok(());
-    };
-    let mut changed = false;
-    for item in items.iter_mut() {
-        // 先做两次不可变判定，再拿可变借用：`key_object_is_restricted` 与
-        // `is_admin_role` 都只看字段，不需要中途改。
-        if !is_admin_role(item) {
-            continue;
-        }
-        if !crate::server::core::api_keys::key_object_is_restricted(item) {
-            continue;
-        }
-        if let Some(object) = item.as_object_mut() {
-            object.insert("role".to_string(), serde_json::json!("user"));
-            changed = true;
-        }
-    }
-    if changed {
-        conn.execute(
-            "UPDATE kv SET value = ?1 WHERE key = 'apiKeys'",
-            [value.to_string()],
-        )?;
-    }
-    Ok(())
-}
-
-/// v51 用：条目是否**显式**写了 `role=admin`（`user` / 缺 `role` / 未知值 → false）。
-///
-/// 不把缺失当 admin：v50 已经把缺 `role` 的老条目补成 `admin`，走到 v51 还缺的
-/// 只可能是脏数据；迁移不替脏数据发明角色 —— 读侧对这类值已改为 fail-closed
-/// （`User`，见 `core::key_scope::KeyRole::from_stored`），v52 会把它们归一化。
-fn is_admin_role(item: &serde_json::Value) -> bool {
-    item.get("role")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|role| role.trim().eq_ignore_ascii_case("admin"))
-}
-
-/// 版本 52：把 `role` 读不出来的条目（`null` / 空串 / 未知值）归一化。
-///
-/// 判据：`role` **不是**合法值（`"user"` / `"admin"`，与 `KeyRole::parse` 同口径）
-/// 才处理 —— 显式写了合法角色的条目一个字节都不改（v51 的降权结果与管理员事后
-/// 授回的 `admin` 都在这一侧）。归一化方向看**实际限制**：
-/// `core::api_keys::key_object_is_restricted` 为真 → `"user"`，否则 → `"admin"`。
-///
-/// ── 实现只有一份 ────────────────────────────────────────────
-/// 本函数只做「读库 → 交给 `core::api_keys::normalize_api_keys_value` → 有改动才发
-/// 一次 UPDATE」；判据与方向住在 `normalize_missing_roles`（见
-/// [`crate::server::core::api_keys::normalize_missing_roles`]）。同一份规则还要服务
-/// `config.json` 导入、云同步快照恢复与旧备份这三条绕开迁移的来源，**抄两份必然
-/// 漂移**（S-41 就是判据漂移的实例）。`is_readable_role` 因此不再需要，已随之删除。
-///
-/// 幂等：写完就是两个合法值之一，再跑不再命中；没有 `apiKeys` 键直接返回；JSON
-/// 解析失败不阻断启动（与 `v50_upgrade_api_key_roles` 同取向）。
-fn v52_normalize_api_key_roles(conn: &Connection) -> rusqlite::Result<()> {
-    let stored: Option<String> = conn
-        .query_row("SELECT value FROM kv WHERE key = 'apiKeys'", [], |row| row.get(0))
-        .optional()?;
-    let Some(stored) = stored else {
-        return Ok(());
-    };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&stored) else {
-        return Ok(());
-    };
-    // 非数组在这里返回 false（读侧本来就把非数组当成「没有 Key」），
-    // 于是「有没有改动」与「要不要发 UPDATE」是同一个判断。
-    if !crate::server::core::api_keys::normalize_api_keys_value(&mut value) {
-        return Ok(());
-    }
-    conn.execute(
-        "UPDATE kv SET value = ?1 WHERE key = 'apiKeys'",
-        [value.to_string()],
-    )?;
-    Ok(())
-}
-
-/// 版本 49：为 `plugin_store_installs` 补 `archive_sha256`（回滚归档摘要）。
-///
-/// 查 `pragma_table_info` 而不是直接 `ALTER`：`ADD COLUMN` 不支持
-/// `IF NOT EXISTS`，而「版本号已经推上去、列却没加上」的库（迁移事务提交前
-/// 进程被杀、或用户手工拷过库文件）在下次启动时不该被一句
-/// `duplicate column name` 挡在门外。加过就返回 `Ok(())`，迁移照常推进版本号。
-fn v49_upgrade_install_archive_digest(conn: &Connection) -> rusqlite::Result<()> {
-    let has_column: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('plugin_store_installs') WHERE name = 'archive_sha256'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column > 0 {
-        return Ok(());
-    }
-    conn.execute_batch(V49_SCHEMA)
-}
-
-/// 版本 57：为 `request_daily` 补齐 `client_ip_stats` 列并升级 `idx_requests_summary` 覆盖索引。
-fn v57_upgrade_report_perf(conn: &Connection) -> rusqlite::Result<()> {
+/// 版本 51：为 `request_daily` 补齐 `client_ip_stats` 列并升级 `idx_requests_summary` 覆盖索引。
+fn v51_upgrade_report_perf(conn: &Connection) -> rusqlite::Result<()> {
     let has_col: i64 = conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('request_daily') WHERE name = 'client_ip_stats'",
         [],
@@ -1649,11 +1204,11 @@ fn v57_upgrade_report_perf(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE request_daily ADD COLUMN client_ip_stats TEXT NOT NULL DEFAULT '[]';",
         )?;
     }
-    conn.execute_batch(include_str!("schema_v57_report_perf.sql"))
+    conn.execute_batch(include_str!("schema_v51_report_perf.sql"))
 }
 
 /// 版本 50：为 `requests` 补齐 `client_ip` 列，记录直连客户端 IP（用于日志与报表排查）。
-fn v56_upgrade_request_client_ip(conn: &Connection) -> rusqlite::Result<()> {
+fn v50_upgrade_request_client_ip(conn: &Connection) -> rusqlite::Result<()> {
     let has_col: i64 = conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'client_ip'",
         [],
@@ -1668,7 +1223,7 @@ fn v56_upgrade_request_client_ip(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// 版本 49：为 `requests` 增加 `log_cleared` 与 `stats_cleared` 列，支持请求日志与报表独立清理。
-fn v55_upgrade_request_clear_flags(conn: &Connection) -> rusqlite::Result<()> {
+fn v49_upgrade_request_clear_flags(conn: &Connection) -> rusqlite::Result<()> {
     let has_log_cleared: i64 = conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'log_cleared'",
         [],
@@ -1723,8 +1278,8 @@ fn v46_upgrade_request_ids(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 版本 53（上游 v3.6.7 的「版本 47」）：为 `task_plugins` 补充人机验证权限声明与用户开关列。
-fn v53_upgrade_task_plugins_captcha(conn: &Connection) -> rusqlite::Result<()> {
+/// 版本 47：为 `task_plugins` 补充人机验证权限声明与用户开关列。
+fn v47_upgrade_task_plugins_captcha(conn: &Connection) -> rusqlite::Result<()> {
     let has_declares: i64 = conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'declares_captcha'",
         [],

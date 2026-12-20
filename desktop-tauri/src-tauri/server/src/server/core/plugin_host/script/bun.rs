@@ -162,7 +162,7 @@ pub fn snapshot() -> Value {
         _ => last_error().lock().ok().and_then(|saved| saved.clone()),
     };
 
-    let snapshot = json!({
+    json!({
         "version": if version.is_empty() { VERSION } else { version.as_str() },
         "detectedVersion": version,
         "minVersion": MIN_EXTERNAL_VERSION_TEXT,
@@ -181,32 +181,10 @@ pub fn snapshot() -> Value {
         "activePath": active_path,
         "activeRunning": active_running,
         "error": error,
-    });
-    // A2A-BUN-IOS-FIX：iOS 本机内嵌网关没有 Bun，由内置 QuickJS 跑脚本宿主（见 bun_config::Engine）。
-    bun_config::apply_engine_snapshot(snapshot, bun_config::Engine::current())
-}
-
-/// iOS 内置引擎的「可执行路径」占位：`HostOptions::exe` 只用于记录 / 报错文案，
-/// 真正跑脚本的是进程内 QuickJS（`host_qjs.rs`）。前缀 `<embedded>` 是
-/// `host_qjs` 判断「这个 Host 走内置引擎」的依据。
-pub fn embedded_engine_id() -> PathBuf {
-    PathBuf::from("<embedded>/script-engine/quickjs")
+    })
 }
 
 pub async fn ensure() -> Result<PathBuf, String> {
-    // A2A-BUN-IOS-FIX：引擎不是 Bun 时不下载、不探测、不报「Bun 暂无适用运行时」，
-    // 直接给出内置引擎标识让 host 用 QuickJS 起。放在取锁之前：内置引擎没有互斥可言。
-    match bun_config::Engine::current() {
-        bun_config::Engine::Bun => {}
-        bun_config::Engine::Qjs => return Ok(embedded_engine_id()),
-        bun_config::Engine::Unavailable => {
-            let message = "脚本插件运行环境不可用（当前平台既没有 Bun，也没有内置脚本引擎）".to_string();
-            if let Ok(mut saved) = last_error().lock() {
-                *saved = Some(message.clone());
-            }
-            return Err(message);
-        }
-    }
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     let _guard = LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
@@ -769,34 +747,4 @@ fn extract(bytes: &[u8], target: &str, destination: &Path) -> Result<(), String>
         .persist_noclobber(destination)
         .map_err(|error| error.to_string())?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// iOS 内置 QuickJS 引擎：`ensure()` 不下载、不探测 Bun，直接回内置引擎标识。
-    /// 桌面 / Android（非 iOS）上 `Engine::current()` 是 Bun，走原来的 Bun 分支 ——
-    /// 这里不调 `ensure()`（可能联网下载），只断言两种目标的引擎取值与内置标识。
-    #[test]
-    fn engine_selection_matches_target_and_embedded_id_exists() {
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        assert_eq!(bun_config::Engine::current(), bun_config::Engine::Qjs);
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        assert_eq!(bun_config::Engine::current(), bun_config::Engine::Bun);
-        assert_eq!(embedded_engine_id().to_string_lossy(), "<embedded>/script-engine/quickjs");
-    }
-
-    /// `ensure()` 在 iOS 上不碰网络、不报「Bun 暂无适用运行时」：直接返回内置引擎标识。
-    /// 只在 iOS 编译时存在（非 iOS 会走真 Bun 分支，不能进单测）。
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    #[tokio::test]
-    async fn ensure_returns_embedded_engine_on_ios() {
-        assert_eq!(ensure().await.expect("iOS 不应因缺 Bun 而失败"), embedded_engine_id());
-    }
-
-    #[test]
-    fn embedded_engine_id_is_stable() {
-        assert_eq!(embedded_engine_id().to_string_lossy(), "<embedded>/script-engine/quickjs");
-    }
 }

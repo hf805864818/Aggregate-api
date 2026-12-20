@@ -259,7 +259,7 @@ pub async fn chat(State(state): State<ServerState>, headers: HeaderMap, body: By
 
     // 系统提示词：开关 × 工具是否为空的四态口径全在 config 侧（含「一只工具都
     // 没勾就不注入」这条产品约定）；这里只负责把它摆到 messages 最前面
-    let system = config.system_prompt();
+    let system = config.system_prompt(!tools.is_empty());
     let mut outbound_messages = Vec::with_capacity(messages.len() + 1);
     if let Some(text) = system {
         outbound_messages.push(json!({ "role": "system", "content": text }));

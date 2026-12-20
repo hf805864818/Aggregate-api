@@ -8,7 +8,7 @@ use crate::server::core::providers::readiness;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use crate::server::core::upstream as upstream;
+use super::super as upstream;
 use super::budget::{defer_to_next_account, take_switch, RetryBudget};
 use super::helpers::model_of;
 use upstream::payload::{send_body, ProviderContext, SendBody};
@@ -504,6 +504,7 @@ pub(super) async fn send_for_account<'a, 'b>(
                 ) {
                     service.route.sticky_bind(
                         &conv_key, &model, &attempt_key, sticky_source,
+                        ctx.routing.api_key_id.as_deref(), ctx.routing.api_key_name.as_deref(),
                         logging::now_ms(), route_settings.sticky.ttl_ms().unwrap_or(0),
                         sticky_generation,
                     );

@@ -30,12 +30,6 @@ use super::install::{self, PackRegistry};
 use super::rpc::{HostOptions, RpcAdapter};
 use super::{registry, GatewayCallbacks, Host};
 
-/// 插件通知 payload 落日志前的截断上限（字节）。
-///
-/// 插件可以往 `notify` 里塞任意大的 JSON：整段落日志既撑爆日志表，也让脱敏
-/// 在一条超大字符串上白跑。2 KiB 足够看出「发了什么通知」，再多也没有诊断价值。
-const PAYLOAD_LOG_LIMIT: usize = 2048;
-
 /// 网关侧回调的真实实现：把插件的 `store.*` 接到账号库上。
 ///
 /// ── 形状上的两条约定（改之前先读）────────────────────────────
@@ -389,21 +383,7 @@ impl GatewayCallbacks for StoreCallbacks {
             super::model_sync::notify(&payload);
             return;
         }
-        // 插件自报的 payload 里可能带着凭据：序列化 → 截断 → 脱敏之后才落日志。
-        // 截断放在脱敏之前：先截断能挡住一条超大 payload 把脱敏正则拖住；代价是
-        // 末段 JSON 可能被切断，`redact_text` 的自由文本分支仍会按 `"key":"value"`
-        // 逐对打码，不会因此整段放过去。
-        let mut text = serde_json::to_string(&payload)
-            .unwrap_or_else(|error| format!("<payload 无法序列化：{error}>"));
-        if text.len() > PAYLOAD_LOG_LIMIT {
-            let mut end = PAYLOAD_LOG_LIMIT;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-            text.push_str("…（已截断）");
-        }
-        logging::log("Plugin", &format!("通知 {kind}: {}", logging::redact_text(&text)));
+        logging::log("Plugin", &format!("通知 {kind}: {payload}"));
     }
 }
 
@@ -443,10 +423,6 @@ pub async fn start(store: AccountStore) -> Option<Arc<Host>> {
         first.map(|(_, host)| host)
     };
     let (first, scripts) = tokio::join!(packs, super::script::start(store.clone()));
-    // 脚本生态目录与已装包无关（见 `script::warm_catalog_on_boot`）：全新安装时
-    // `script::start` 提前返回，目录只能等第一次商店读取或 6h 定时任务。这里与
-    // provider `catalog::spawn` 同待遇，启动即后台拉一轮（尊重 TTL / 失败冷却）。
-    super::script::warm_catalog_on_boot();
     if first.is_some() {
         crate::server::core::providers::adapter::restore_cached_catalogs();
         if crate::server::core::checkin_schedules::extend_plugin_providers_once() {
@@ -714,21 +690,11 @@ fn plugin_kind(id: &str) -> ProviderKind {
 /// 组件是没道理的。
 pub fn spawn(store: AccountStore) {
     super::startup::initialize();
-    // ── 目录刷新排在宿主握手之前（C1）──────────────────────────────
-    // 官网目录与社区目录都不是编进安装包的：它们是运行时拉取后落进
-    // `task_state` 的缓存，`GET /api/plugins?scope=store` 读的就是那份缓存。
-    // 手机端「刚装好、从未刷过」时打开商店，等的正是这一段。
-    //
-    // 上一版把 `catalog::spawn()` 放在 `start(store).await` **之后**：宿主要起
-    // 子进程、要等一次握手，慢的时候好几秒，失败还会直接把整个任务带出去 ——
-    // 目录刷新于是被一个「可选组件」挡住了。这两条排期与宿主无关（只碰
-    // `task_state` 与出站 HTTP），先调度它们没有任何代价。
-    super::catalog::spawn();
-    super::third_party::catalog::spawn();
     crate::spawn_task(async move {
         let _guard = super::operations::mutation_guard().await;
         let _ = start(store.clone()).await;
         super::startup::finish_boot();
         super::wasm::tasks::spawn(store);
+        super::catalog::spawn();
     });
 }

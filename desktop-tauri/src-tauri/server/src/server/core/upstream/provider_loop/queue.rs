@@ -8,7 +8,7 @@ use crate::server::core::providers::adapter::UpstreamErrorClass;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use crate::server::core::upstream as upstream;
+use super::super as upstream;
 use super::account_send::{send_for_account, AccountSendArgs};
 use super::budget::RetryBudget;
 use super::custom_stateful::{attempt_custom, attempt_stateful};
@@ -202,8 +202,9 @@ pub(super) async fn attempt_queue(
                             .map(|account| cooldown_keys.for_account(account))
                             .unwrap_or_else(|| cooldown_keys.for_provider(&failed_target.provider));
                         service.route.sticky_bind(
-                            &conv_key, &model, &attempt_key, sticky_source, logging::now_ms(),
-                            ctx.routing.settings.sticky.ttl_ms().unwrap_or(0), sticky_generation,
+                            &conv_key, &model, &attempt_key, sticky_source,
+                            ctx.routing.api_key_id.as_deref(), ctx.routing.api_key_name.as_deref(),
+                            logging::now_ms(), ctx.routing.settings.sticky.ttl_ms().unwrap_or(0), sticky_generation,
                         );
                         service.route.backoff_clear(account_id);
                         service.route.sink_clear_scoped(account_id, &failed_target.provider, &clear_model);
@@ -307,8 +308,9 @@ pub(super) async fn attempt_queue(
                             .map(|account| cooldown_keys.for_account(account))
                             .unwrap_or_else(|| cooldown_keys.for_provider(provider_id));
                         service.route.sticky_bind(
-                            &conv_key, &model, &attempt_key, sticky_source, logging::now_ms(),
-                            ctx.routing.settings.sticky.ttl_ms().unwrap_or(0), sticky_generation,
+                            &conv_key, &model, &attempt_key, sticky_source,
+                            ctx.routing.api_key_id.as_deref(), ctx.routing.api_key_name.as_deref(),
+                            logging::now_ms(), ctx.routing.settings.sticky.ttl_ms().unwrap_or(0), sticky_generation,
                         );
                         service.route.backoff_clear(account_id);
                         service.route.sink_clear_scoped(account_id, provider_id, &clear_model);

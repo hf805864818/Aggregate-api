@@ -176,7 +176,7 @@ impl Host {
         if !self.is_current_run(&run) || run.failed.load(Ordering::Acquire) { return; }
         let lease = self.activity.acquire();
         if lease.is_none() && !run.is_expected_exit() {
-            self.reply_to_plugin(proto::Frame {
+            let _ = self.write_for_run(proto::Frame {
                 id: frame.id,
                 error: Some(proto::WireError::with_code("插件正在切换", "plugin_updating")),
                 ..Default::default()
@@ -241,7 +241,7 @@ impl Host {
             _ => Ok(()),
         };
         if let Err(error) = authorization {
-            self.reply_to_plugin(proto::Frame { id, error: Some(error), ..Default::default() }, run).await;
+            let _ = self.write_for_run(proto::Frame { id, error: Some(error), ..Default::default() }, run).await;
             return;
         }
         let outcome: Result<serde_json::Value, proto::WireError> = match method.as_str() {
@@ -333,6 +333,6 @@ impl Host {
             Ok(result) => proto::Frame { id, result: Some(result), ..Default::default() },
             Err(error) => proto::Frame { id, error: Some(error), ..Default::default() },
         };
-        self.reply_to_plugin(frame, run).await;
+        let _ = self.write_for_run(frame, run).await;
     }
 }

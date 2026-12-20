@@ -464,7 +464,7 @@ pub async fn release_assets_in(repo: &str, id: &str) -> Result<Option<ReleaseAss
 /// 元数据、响应声明与逐块累计均受 MAX_PACK_BYTES 限制。
 pub async fn download(
     asset: &PackAsset,
-    mut progress: impl FnMut(u64, u64) + Send,
+    mut progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
     if !website::plugin_download_url(&asset.url) {
         return Err("官方插件只能从官网下载，请重新刷新插件列表".to_string());
@@ -482,22 +482,11 @@ pub async fn download(
         name.split_once(version_marker.as_str())
             .map(|(id, _)| id.to_string())
     });
-    // ① 直连官网：与原来完全同一条路径（同一份受控域名校验、同一份大小 / 超时限制）。
-    let direct = match website::request(&asset.url, &headers, None).await {
-        Ok(response) if response.status().as_u16() == 200 => {
-            read_download(response, asset, &mut progress).await
-        }
-        Ok(response) => Err(format!(
-            "下载插件包失败：官网返回 HTTP {}",
-            response.status().as_u16()
-        )),
-        Err(error) => Err(error.message),
-    };
-    // ② 直连失败才换通道。镜像只改传输路径，SHA-256 与签名校验在下面照旧跑。
-    let buffer = match direct {
-        Ok(buffer) => buffer,
-        Err(direct_error) => download_via_mirrors(asset, &mut progress, direct_error).await?,
-    };
+    let response = website::request(&asset.url, &headers, None).await.map_err(|error| error.message)?;
+    if response.status().as_u16() != 200 {
+        return Err(format!("下载插件包失败：官网返回 HTTP {}", response.status().as_u16()));
+    }
+    let buffer = read_download(response, asset, &mut progress).await?;
     if let Some(expected) = asset.sha256.as_ref() {
         if super::install::sha256_hex(&buffer) != *expected {
             return Err("官网下载的插件包 SHA-256 不一致，已拒绝使用".to_string());
@@ -523,65 +512,6 @@ fn format_download_prepare_error(error: super::packages::PrepareFailure) -> Stri
             format!("官网下载的插件未通过安全或兼容性校验：{detail}")
         }
     }
-}
-
-/// 直连失败后的镜像兜底：**只换传输通道，校验一条都不减**。
-///
-/// 三条约束与 `third_party::net` 的镜像层同源：
-///   · 每个候选地址都重新过 `validate_public_https_url`（私网 / 本机 / 非 HTTPS 一律拒绝）；
-///   · 大小上限与超时用同一份 `MAX_PACK_BYTES` / 90s，镜像不享有例外；
-///   · 拿到的字节回到调用方继续跑 SHA-256 与包签名校验（`download` 里那两步）。
-///
-/// 没配镜像（列表为空）时原样返回直连错误 —— 只配直连的部署不该看到「镜像也失败」。
-async fn download_via_mirrors<F>(
-    asset: &PackAsset,
-    progress: &mut F,
-    direct_error: String,
-) -> Result<Vec<u8>, String>
-where
-    F: FnMut(u64, u64) + Send,
-{
-    let prefixes = super::third_party::net::mirror_prefixes();
-    if prefixes.is_empty() {
-        return Err(direct_error);
-    }
-    let (attempts, rejected) = super::third_party::net::download_attempts(&asset.url, &prefixes);
-    let mirror_count = attempts.iter().filter(|item| item.mirror.is_some()).count();
-    let mut last_error = direct_error;
-    for attempt in attempts.iter().filter(|item| item.mirror.is_some()) {
-        // 显式 reborrow：`&mut dyn FnMut` 按值传会 move，循环第二轮就用不了了。
-        match super::third_party::net::fetch_public_single_progress(
-            &attempt.url,
-            "application/octet-stream",
-            MAX_PACK_BYTES,
-            90_000,
-            &mut *progress,
-        )
-        .await
-        {
-            Ok(download) => {
-                if asset.size > 0 && download.bytes.len() as u64 != asset.size {
-                    last_error = format!(
-                        "镜像 {} 返回的包大小不符（{} ≠ {} 字节）",
-                        attempt.url,
-                        download.bytes.len(),
-                        asset.size
-                    );
-                    continue;
-                }
-                if asset.size > 0 {
-                    progress(asset.size, asset.size);
-                }
-                return Ok(download.bytes);
-            }
-            Err(error) => last_error = format!("镜像 {} 失败：{error}", attempt.url),
-        }
-    }
-    Err(super::third_party::net::mirror_failure_message(
-        last_error,
-        mirror_count,
-        &rejected,
-    ))
 }
 
 async fn read_download(

@@ -70,9 +70,6 @@ pub(crate) mod legacy;
 // 数据库压缩）：各自的拆分理由见两个子模块的模块头。
 mod aggregate;
 mod daily;
-// 「用量统计」两个端点（GET /api/usage/summary、/api/usage/timeseries）的取数与
-// 响应装配：与 report.rs 的分界是「取数 SQL 只在存储层」。
-mod usage_report;
 mod maintenance;
 pub use maintenance::ClearOptions;
 mod record;
@@ -111,8 +108,6 @@ pub use local_direct::{
 mod tests;
 
 pub use source::{normalize_client_ip, ApiKeyIdentity, RequestClientIp, RequestSource};
-// `days` 的上限由数据层定义、路由层引用同一份常量（越界给 400）
-pub(crate) use usage_report::MAX_USAGE_DAYS;
 pub fn request_date_bounds(start: NaiveDate, end: NaiveDate) -> Option<(i64, i64)> {
     let next = end.succ_opt()?;
     Some((clock::local_midnight_ms(start), clock::local_midnight_ms(next)))
@@ -850,41 +845,6 @@ impl RequestStats {
         custom: Option<(NaiveDate, NaiveDate)>,
     ) -> Option<Value> {
         self.credit_report_with_hints(range, custom, None)
-    }
-
-    /// `GET /api/usage/summary` 的数据源：最近 `days` 天（含今天）的用量聚合。
-    pub fn usage_report(&self, days: u32) -> Option<Value> {
-        let (from, to) = usage_report::window(days)?;
-        let (mut loaded, identities) = {
-            let guard = self.guard();
-            self.with_conn(&guard, |conn| {
-                let loaded = usage_report::load(conn, from, to)?;
-                let identities = credit_names::resolve(conn, &date_key(from), &date_key(to), None)?;
-                Ok((loaded, identities))
-            })?
-        };
-        match crate::server::core::credit_snapshots::load_report_with_identities(&identities, "custom", from, to) {
-            Some(report) => usage_report::merge_credits(&mut loaded, &report),
-            None => loaded.warnings.push(usage_report::CREDIT_UNAVAILABLE.to_string()),
-        }
-        Some(usage_report::summary_json(from, to, &loaded))
-    }
-
-    /// `GET /api/usage/timeseries` 的数据源：单指标按天序列。
-    pub fn usage_timeseries(&self, days: u32, metric: &str) -> Option<Value> {
-        let (from, to) = usage_report::window(days)?;
-        let mut loaded = {
-            let guard = self.guard();
-            self.with_conn(&guard, |conn| usage_report::load(conn, from, to))?
-        };
-        if metric == "credits" {
-            let identities = std::collections::BTreeMap::new();
-            match crate::server::core::credit_snapshots::load_report_with_identities(&identities, "custom", from, to) {
-                Some(report) => usage_report::merge_credits(&mut loaded, &report),
-                None => loaded.warnings.push(usage_report::CREDIT_UNAVAILABLE.to_string()),
-            }
-        }
-        Some(usage_report::timeseries_json(metric, from, to, &loaded))
     }
 
     pub fn today_request_count(&self) -> Value {

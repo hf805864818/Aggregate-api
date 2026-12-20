@@ -93,33 +93,6 @@ impl Host {
             self.running.store(false, Ordering::Release);
             return;
         };
-        if self.options.is_embedded_engine() {
-            // A2A-BUN-IOS-FIX (v2-r2)：进程内 QuickJS 引擎没有子进程可等 —— 发 gateway.shutdown
-            // 让 JS 侧收尾（尽力而为，最多等 2 秒），随后直接拆帧通道、置 retired / 清 active，
-            // 让引擎线程随帧通道关闭退出。不能走下面的子进程确认分支：embedded 的 reap 报告
-            // `status = None`，会被当成「插件未确认退出」而让切换 / 卸载 / 重装一直失败。
-            let clean = tokio::time::timeout(Duration::from_secs(2),
-                self.call_coded(proto::methods::gateway::SHUTDOWN, json!({}), Duration::from_secs(2))).await
-                .map(|result| matches!(result, Ok(value) if value.is_null()))
-                .unwrap_or(false);
-            let report = run.reap(Duration::from_secs(2)).await;
-            {
-                let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
-                self.running.store(false, Ordering::Release);
-                self.ready.store(false, Ordering::Release);
-                self.fail_pending("插件宿主已关闭");
-                run.retired.store(true, Ordering::Release);
-                *self.active.lock().unwrap_or_else(|error| error.into_inner()) = None;
-            }
-            // 丢掉 inner → 关闭 inbox_tx / 转发任务收尾 → frame_tx 关闭 → 引擎 loop 退出。
-            *self.inner.lock().await = None;
-            if !clean {
-                let message = "进程内脚本引擎未在关闭宽限内应答；已直接回收帧通道";
-                if let Ok(mut last) = self.last_error.lock() { *last = Some(message.to_string()); }
-                process::event("warn", message, run.event_data("plugin.shutdown", self.executable(), Some(&report)));
-            }
-            return;
-        }
         let clean = if self.running.load(Ordering::Acquire) {
             let timeout = if scoped { Duration::from_secs(15) } else { Duration::from_secs(2) };
             let result = tokio::time::timeout(timeout,
@@ -161,25 +134,6 @@ impl Host {
         if let Some(reason) = crate::server::core::runtime_capacity::low_memory_block_reason() {
             return Err(self.pause_start_for_low_memory(&reason));
         }
-        // A2A-BUN-IOS-FIX：iOS 本机内嵌网关的脚本宿主由进程内 QuickJS 引擎执行，
-        // 不 spawn 外部可执行文件（沙盒禁止 fork/exec，且没有 aarch64-apple-ios 的 Bun）。
-        // 只有脚本宿主（`HOST_ID`）走这条；其它脚本包在 iOS 上本就不可用。
-        if self.options.embedded_engine {
-            // A2A-BUN-IOS-FIX (v2-r2)：进程内 QuickJS 引擎（`script::host_qjs`）负责建引擎线程、
-            // 帧泵与 INIT 请求，返回 INIT 的原始结果；providers / settings / ready 的落库与子进程
-            // 路径共用 `apply_init_handshake`（此前直接 return，绕过了 ready/providers 的设置）。
-            let handshake = super::script::host_qjs::start(self).await
-                .map_err(|error| format!("插件握手失败：{}", error));
-            let run = match self.current_run() {
-                Some(run) => run,
-                None => {
-                    let message = handshake.err().unwrap_or_else(|| "插件进程不可用".to_string());
-                    self.note_failure(&message);
-                    return Err(message);
-                }
-            };
-            return self.apply_init_handshake(&run, handshake, false).await;
-        }
         if let Some(old) = self.current_run() {
             {
                 let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
@@ -210,22 +164,14 @@ impl Host {
         #[cfg(unix)]
         if self.options.script { command.process_group(0); }
         if let Some(dir) = &self.options.cwd { command.current_dir(dir); }
-        // A2A-PLATFORM S-10：环境清洗对**所有**插件子进程生效。
-        //
-        // 原实现只在 `options.script`（脚本插件）时清环境；原生 pack 子进程会完整
-        // 继承父进程环境，包括 `AGENT2API_ACCOUNT_KEY`、管理员口令、代理凭据 ——
-        // 三轮审计把它列为 P0（恶意/未签名原生插件可直接读账号密钥）。
-        for (key, _) in std::env::vars_os() {
-            let name = key.to_string_lossy().to_ascii_uppercase();
-            if name.contains("PROXY") || name.contains("TOKEN") || name.contains("SECRET")
-                || name.contains("PASSWORD") || name.contains("API_KEY")
-                || name == "NODE_OPTIONS" || name == "BUN_OPTIONS"
-                || name == "AGENT2API_ACCOUNT_KEY"
-            {
-                command.env_remove(key);
-            }
-        }
         if self.options.script {
+            for (key, _) in std::env::vars_os() {
+                let name = key.to_string_lossy().to_ascii_uppercase();
+                if name.contains("PROXY") || name.contains("TOKEN") || name.contains("SECRET") || name.contains("PASSWORD")
+                    || name.contains("API_KEY") || name == "NODE_OPTIONS" || name == "BUN_OPTIONS" || name == "AGENT2API_ACCOUNT_KEY" {
+                    command.env_remove(key);
+                }
+            }
             command.env("BUN_CONFIG_NO_CLEAR_TERMINAL", "1").env("DO_NOT_TRACK", "1")
                 .env("AGY_BRIDGE_STATE_FILE", std::path::Path::new(&self.options.data_dir)
                     .join("local-agents").join("agy-cli").join("sessions.json"));
@@ -266,7 +212,7 @@ impl Host {
         let run = Arc::new(ProcessRun::new(generation, child));
         run.protect(guard);
         *self.inner.lock().await = Some(Inner {
-            stdin: Some(Arc::new(Mutex::new(stdin))), run: run.clone(), inbox: None, inbox_tx: None,
+            stdin: Arc::new(Mutex::new(stdin)), run: run.clone(),
         });
         {
             let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
@@ -296,32 +242,21 @@ impl Host {
             self.call_coded(proto::methods::gateway::INIT, init, self.options.init_timeout)).await;
         let timed_out = handshake.as_ref().map_or(true, |result| result.as_ref().err()
             .is_some_and(|error| error.code.as_deref() == Some("plugin_init_timeout")));
-        let handshake = handshake
+        let result = handshake
             .map_err(|_| "插件握手超时".to_string())
-            .and_then(|result| result.map_err(|error| format!("插件握手失败：{}", error.message)));
-        self.apply_init_handshake(&run, handshake, timed_out).await
-    }
-
-    /// 把 INIT 握手的结果落到 Host：解析 providers / settings / error_rules / usage_policies，
-    /// 置 `ready` 并广播启动状态。子进程宿主与进程内 QuickJS 引擎（iOS）共用同一段收尾。
-    async fn apply_init_handshake(
-        self: &Arc<Self>,
-        run: &Arc<process::ProcessRun>,
-        handshake: Result<serde_json::Value, String>,
-        timed_out: bool,
-    ) -> Result<Vec<proto::ProviderInfo>, String> {
-        let result = handshake.and_then(|value| {
-            let settings = super::provider_settings::parse(self, &value)?;
-            let error_rules = super::error_rules::parse(&value);
-            let usage_policies = super::usage_policy::parse(&value);
-            let providers = serde_json::from_value::<Vec<proto::ProviderInfo>>(value)
-                .map_err(|error| format!("插件返回的 provider 列表无法解析：{error}"))?;
-            Ok((providers, settings, error_rules, usage_policies))
-        });
+            .and_then(|result| result.map_err(|error| format!("插件握手失败：{}", error.message)))
+            .and_then(|value| {
+                let settings = super::provider_settings::parse(self, &value)?;
+                let error_rules = super::error_rules::parse(&value);
+                let usage_policies = super::usage_policy::parse(&value);
+                let providers = serde_json::from_value::<Vec<proto::ProviderInfo>>(value)
+                    .map_err(|error| format!("插件返回的 provider 列表无法解析：{error}"))?;
+                Ok((providers, settings, error_rules, usage_policies))
+            });
         match result {
             Ok((providers, settings, error_rules, usage_policies)) => {
                 let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
-                if !self.is_current_run(run) || run.failed.load(Ordering::Acquire)
+                if !self.is_current_run(&run) || run.failed.load(Ordering::Acquire)
                     || !self.running.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire)
                     || super::runtime::admission_closed() {
                     return Err(self.failure_message());
@@ -347,7 +282,7 @@ impl Host {
                 if timed_out {
                     if let Some(attempt) = &self.options.startup { attempt.fail(&message, true); }
                 }
-                self.mark_run_failure(run, &message);
+                self.mark_run_failure(&run, &message);
                 let _ = run.reap(Duration::ZERO).await;
                 Err(run.failure().unwrap_or_else(|| self.failure_message()))
             }
@@ -385,20 +320,6 @@ impl Host {
         self.mark_run_failure(&run, &reason);
         let report = run.reap(run.expected_exit_grace()).await;
         process::finish_stderr(&run, &mut stderr_task).await;
-        self.record_exit(&run, &reason, &report);
-    }
-
-    /// A2A-BUN-IOS-FIX (v2-r2)：进程内引擎（iOS QuickJS）线程退出 / 报 Fatal 时的收尾。
-    ///
-    /// 注意：**不要**在 `lifecycle` 里再起一个 `recv_embedded_frame` 的读循环 —— inbox 是
-    /// 「网关 → 引擎」方向（`send_embedded_frame` 投帧、`host_qjs` 的转发任务取帧喂
-    /// `__a2a_deliver`）。两个读者会互相抢帧（INIT 请求或回调应答被读循环吞掉 → 宿主永远
-    /// 等不到响应）。JS → 网关方向的帧由 `host_qjs` 的泵任务经 `dispatch_frame` 分发；
-    /// 这里只做与子进程 `read_loop` 同职责的失联收尾。
-    pub(super) async fn embedded_engine_exited(self: Arc<Self>, run: Arc<ProcessRun>, reason: String) {
-        run.note_channel_closed();
-        self.mark_run_failure(&run, &reason);
-        let report = run.reap(run.expected_exit_grace()).await;
         self.record_exit(&run, &reason, &report);
     }
 

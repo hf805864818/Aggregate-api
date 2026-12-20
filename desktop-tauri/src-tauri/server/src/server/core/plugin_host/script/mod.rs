@@ -2,8 +2,6 @@
 
 mod bun;
 mod bun_config;
-/// A2A-BUN-IOS-FIX：iOS 本机内嵌网关的进程内 QuickJS 引擎宿主（无 Bun 可执行文件时替代）。
-pub(super) mod host_qjs;
 mod catalog;
 mod distribution;
 mod dependencies;
@@ -49,20 +47,6 @@ pub fn refresh_catalog() -> serde_json::Value {
     catalog::wake(true);
     catalog::status()
 }
-/// 启动时后台预热脚本生态目录（与 provider 侧 `catalog::spawn` 同一待遇）。
-///
-/// 为什么需要：全新安装（零脚本包）时 `script::start` 在注册表空清单处提前返回，
-/// 目录的拉取只剩两个触发点 —— 第一次商店读取（`ensure_loaded`）与 6 小时一次的
-/// 定时任务。内嵌网关（iOS / Android staticlib）上若第一次拉取失败，退避期内
-/// 界面只能看到空的 Magpie 桶且没有「我们试过」的痕迹。启动时先拉一轮：
-/// `wake(false)` 尊重缓存 TTL 与失败冷却，已在途 / 已新鲜时是空操作。
-pub fn warm_catalog_on_boot() {
-    if !crate::server::config::scheduled_settings().magpie_plugin_check.enabled {
-        return;
-    }
-    catalog::wake(false);
-}
-
 pub(crate) fn refresh_catalog_on_page_open() {
     catalog::wake_for_page_open();
 }
@@ -81,30 +65,6 @@ pub const MINIMAX_VERSION: &str = "0.2.1";
 
 pub fn is_package(id: &str) -> bool {
     id.starts_with("script-")
-}
-
-/// 已安装脚本插件包（含停用）当前声明的 `(provider, packageId)` 列表。
-///
-/// 供 `POST /api/plugins/provider-alias` 校验「目标 provider 确实属于某个已安装
-/// 脚本插件」——与 wasm 包一侧的 `plugin_host::list_packs()` 对称。
-pub(crate) fn installed_provider_packages() -> Vec<(String, String)> {
-    let Ok(registry) = storage::read() else {
-        return Vec::new();
-    };
-    let mut result = Vec::new();
-    for package in &registry.packages {
-        let aliases = identities::package_aliases(package);
-        let mut providers: Vec<String> = aliases.values().cloned().collect();
-        for id in &package.providers {
-            if !providers.contains(id) {
-                providers.push(id.clone());
-            }
-        }
-        for provider in providers {
-            result.push((provider, package.id.clone()));
-        }
-    }
-    result
 }
 
 fn root() -> std::path::PathBuf {

@@ -151,8 +151,6 @@ pub async fn get_system_info(
             "port": state.port,
             "panelPort": state.panel_port,
             "uiHosted": state.ui_hosted(),
-            "lanPanel": config::lan_panel_enabled(),
-            "lanAccess": state.host.to_string() == "0.0.0.0" || config::lan_access_enabled(),
             "localPanel": state.local_panel,
             "configDir": show(&config_dir),
             "dbFile": show(&db_file),
@@ -231,19 +229,20 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A2A-LAN-PANEL-FIX：`POST /api/gateway/lan-panel` 请求体 `{ "panel": bool }`。
+/// A2A-LAN-PANEL-FIX：POST /api/gateway/lan-panel 请求体 { "panel": bool }。
 ///
 /// 手机端本机网关的「同时开放网页管理面板」开关：写入 config.json 顶层
-/// `lanPanel`（持久化，重启后仍生效），随后把最新部署快照回给界面。与桌面壳
-/// `change_lan_access(panel)` 的区别是只切面板托管、不动监听地址 —— 手机端
+/// lanPanel（持久化，重启后仍生效），随后把最新部署快照回给界面。与桌面壳
+/// change_lan_access(panel) 的区别是只切面板托管、不动监听地址 —— 手机端
 /// 监听地址（127.0.0.1）本来就不需要改。
 pub async fn set_lan_panel(
     State(state): State<ServerState>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Some(response) = crate::server::api::plugins::write_denied_for_headers(&headers) {
-        return response;
+    // Write permission check: requires admin panel session
+    if !crate::server::access::session_valid(&headers) {
+        return crate::server::errors::management_error(403, "需要管理员权限");
     }
     let payload = match crate::server::http::parse_body(&body) {
         Ok(payload) => payload,

@@ -4,7 +4,7 @@ use crate::server::config;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use crate::server::core::upstream as upstream;
+use super::super as upstream;
 use super::helpers::model_of;
 use super::queue::attempt_queue;
 use upstream::connections::ConnectionGuard;

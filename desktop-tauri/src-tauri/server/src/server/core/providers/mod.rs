@@ -517,71 +517,6 @@ where
     is_executable_provider(id)
 }
 
-/// 一家**此刻装着的插件提供商**在「添加账号 → 选择提供商」里的展示要素。
-///
-/// ── 为什么要这层中间结构 ────────────────────────────────────
-/// 下拉里能选到哪些家有两个来源（已登记的适配器表 / 启停快照），而单测拿不到
-/// 真宿主，只能注入一份假数据。把「谁算可用」留在 [`plugin_providers`]、装配
-/// 留在 [`summary_json_with`]，两边才各自可测 —— 见文件末尾的两个单测。
-///
-/// **只有 `available == true` 的家会进下拉**：装上了但宿主还没 ready（或已被
-/// 用户停用）的包不出现，否则用户选进去只会撞上「该提供商未实现登录方式」。
-pub(crate) struct PluginProvider {
-    pub id: String,
-    pub label: String,
-    /// 宿主申报的分类（`agent` / `web`）；缺省 `agent`。
-    pub category: String,
-    /// 已启用且宿主就绪。
-    pub available: bool,
-}
-
-/// 宿主申报的分类 → 与 `ProviderCategory` 序列化结果逐字相同的小写串。
-fn plugin_category(id: &str) -> String {
-    serde_json::to_value(crate::server::core::plugin_host::provider_category(id))
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "agent".to_string())
-}
-
-/// 此刻装着的插件提供商 = 已登记的适配器 ∪ 启动快照里 ready 的家。
-///
-/// ── 为什么两份都要 ──────────────────────────────────────────
-/// 只读登记表（`installed_ids`）会漏掉「包已启用、宿主 ready、适配器还没进表」
-/// 的那一刻；只读启动快照会漏掉 `runtime::install` 那条不经过启动条目的旧路径
-/// （`legacy` 宿主）。取并集后：登记成功的家即便没有启动条目也照旧可用（与改造
-/// 前一致），启动快照里 `available` 为真的家即便登记表还没刷新也会出现在下拉里。
-///
-/// **账号数不参与判定**：一家刚装好、还没建任何账号的插件必须能选到 —— 这正是
-/// 「装了插件的家在下拉里根本不出现」那个故障的判据（`count` 恒为 0 也照列）。
-pub(crate) fn plugin_providers() -> Vec<PluginProvider> {
-    let mut list: Vec<PluginProvider> = Vec::new();
-    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for id in crate::server::core::plugin_host::installed_ids() {
-        let label = crate::server::core::plugin_host::lookup(&id)
-            .map(|adapter| adapter.label().to_string())
-            .or_else(|| crate::server::core::plugin_host::provider_label(&id))
-            .unwrap_or_else(|| id.clone());
-        // 没有启动条目时按可用处理：登记表本身就是「宿主在跑」的证据。
-        let available = crate::server::core::plugin_host::startup::provider(&id)
-            .is_none_or(|state| state.available);
-        list.push(PluginProvider { id: id.clone(), label, category: plugin_category(&id), available });
-        seen.insert(id);
-    }
-    let snapshot = crate::server::core::plugin_host::startup::snapshot();
-    if let Some(entries) = snapshot.get("providers").and_then(Value::as_object) {
-        for (id, state) in entries {
-            if seen.contains(id.as_str()) { continue; }
-            if state.get("available").and_then(Value::as_bool) != Some(true) { continue; }
-            let label = state.get("label").and_then(Value::as_str)
-                .map(str::trim).filter(|text| !text.is_empty())
-                .map(str::to_string).unwrap_or_else(|| id.clone());
-            list.push(PluginProvider { id: id.clone(), label, category: plugin_category(id), available: true });
-            seen.insert(id.clone());
-        }
-    }
-    list
-}
-
 /// 注册表摘要：旧身份保持展示顺序，再追加插件 runtime ID。
 ///
 /// 每行包含 `{id, label, count, category, source, userAgentOverridable}`；
@@ -594,29 +529,6 @@ pub fn summary_json<F>(count: F, account_providers: &[String]) -> Vec<Value>
 where
     F: Fn(&str) -> usize,
 {
-    summary_json_with(count, account_providers, plugin_providers())
-}
-
-/// [`summary_json`] 的可注入版本：插件提供商清单由调用方给（生产路径传
-/// [`plugin_providers`]，单测传一份假的 ready 家）。
-pub(crate) fn summary_json_with<F>(
-    count: F,
-    account_providers: &[String],
-    plugins: Vec<PluginProvider>,
-) -> Vec<Value>
-where
-    F: Fn(&str) -> usize,
-{
-    // 同一家的可用性只有一个答案：插件清单优先，查不到再问启停快照。
-    let available_of = |id: &str| {
-        plugins
-            .iter()
-            .find(|item| item.id == id)
-            .map(|item| item.available)
-            .unwrap_or_else(|| {
-                crate::server::core::plugin_host::startup::provider(id).is_some_and(|state| state.available)
-            })
-    };
     let mut list: Vec<Value> = PROVIDERS
         .iter()
         .filter_map(|meta| kind_from_id(meta.id))
@@ -632,7 +544,8 @@ where
                     json!(crate::server::core::plugin_host::provider_category(detail.id))
                 } else { json!("agent") },
                 "source": if plugin { "plugin" } else { "builtin" },
-                "loginAvailable": !plugin || available_of(detail.id),
+                "loginAvailable": !plugin || crate::server::core::plugin_host::startup::provider(detail.id)
+                    .is_some_and(|state| state.available),
                 "userAgentOverridable": user_agent_overridable(detail.id),
                 "dynamicLogin": subscriptions::contains(detail.id)
                     || crate::server::core::plugin_host::dynamic_login(detail.id),
@@ -643,21 +556,24 @@ where
         list.iter()
             .any(|item| item.get("id").and_then(Value::as_str) == Some(id))
     };
-    // 第 2 类：当前装着的插件家（label 来自握手 / 启动快照）。
-    // 未 ready 的家不列：它们既不能登录，也不能转发。
-    for item in plugins.iter().filter(|item| item.available) {
-        if known(&list, item.id.as_str()) {
+    // 第 2 类：当前装着的插件家（label 来自握手）
+    for id in crate::server::core::plugin_host::installed_ids() {
+        if known(&list, &id) {
             continue;
         }
+        let Some(adapter) = crate::server::core::plugin_host::lookup(&id) else {
+            continue;
+        };
         list.push(json!({
-            "id": &item.id,
-            "label": &item.label,
-            "count": count(item.id.as_str()),
-            "category": &item.category,
+            "id": id,
+            "label": adapter.label(),
+            "count": count(&id),
+            "category": crate::server::core::plugin_host::provider_category(&id),
             "source": "plugin",
-            "loginAvailable": true,
-            "userAgentOverridable": user_agent_overridable(&item.id),
-            "dynamicLogin": crate::server::core::plugin_host::dynamic_login(&item.id),
+            "loginAvailable": crate::server::core::plugin_host::startup::provider(&id)
+                .is_some_and(|state| state.available),
+            "userAgentOverridable": user_agent_overridable(&id),
+            "dynamicLogin": crate::server::core::plugin_host::dynamic_login(&id),
         }));
     }
     // 缺插件的残留账号仍不列，记录留在账号库里等待执行体恢复。
@@ -668,73 +584,4 @@ where
 /// 提供商策略与请求能力共用同一判断，不能只按插件运行形式决定。
 fn user_agent_overridable(id: &str) -> bool {
     crate::server::core::user_agent::provider_overridable(id)
-}
-
-#[cfg(test)]
-mod plugin_provider_listing_tests {
-    use super::*;
-
-    /// 造一家「已启用 + 宿主就绪」的插件提供商。
-    ///
-    /// 真宿主在单测里起不来（要 wasm 运行时与插件包），所以这里只造
-    /// [`PluginProvider`] —— 被验的是「装配逻辑认不认它」，不是宿主本身。
-    fn ready(id: &str, label: &str) -> PluginProvider {
-        PluginProvider {
-            id: id.to_string(),
-            label: label.to_string(),
-            category: "agent".to_string(),
-            available: true,
-        }
-    }
-
-    /// 装了插件、还没建任何账号时，这家必须已经能选到。
-    ///
-    /// 这就是用户报的那个故障的回归测试：手机上装好「ModelScope 国内版」、
-    /// 插件已启用、宿主也 ready，但「添加账号 → 选择提供商」里只剩内置的
-    /// `Claude 订阅` —— 因为摘要只列「有执行体的内置家 + 已登记适配器」，
-    /// 一家**零账号**的插件家就这样被漏掉了。
-    #[test]
-    fn enabled_plugin_providers_are_listed_before_any_account_exists() {
-        let list = summary_json_with(|_| 0, &[], vec![ready("modelscope", "ModelScope 国内版")]);
-        let item = list
-            .iter()
-            .find(|item| item.get("id").and_then(Value::as_str) == Some("modelscope"))
-            .expect("已启用且就绪的插件提供商必须出现在提供商摘要里");
-        assert_eq!(item.get("label").and_then(Value::as_str), Some("ModelScope 国内版"));
-        // 零账号照样列，且计数就是 0（不是「缺字段」）。
-        assert_eq!(item.get("count").and_then(Value::as_u64), Some(0));
-        assert_eq!(item.get("source").and_then(Value::as_str), Some("plugin"));
-        // 下拉据 `loginAvailable` 过滤，它必须是 true，否则这家仍然选不到。
-        assert_eq!(item.get("loginAvailable"), Some(&Value::Bool(true)));
-    }
-
-    /// 装上了但宿主没 ready（或用户停用了这家）时不许列出来。
-    #[test]
-    fn not_ready_plugin_providers_stay_out_of_the_provider_list() {
-        let list = summary_json_with(
-            |_| 0,
-            &[],
-            vec![PluginProvider { available: false, ..ready("modelscope", "ModelScope 国内版") }],
-        );
-        assert!(
-            list.iter().all(|item| item.get("id").and_then(Value::as_str) != Some("modelscope")),
-            "未就绪的插件提供商不该出现在提供商摘要里（共 {} 条）",
-            list.len(),
-        );
-    }
-
-    /// 同一家既在内置注册表里、又由插件执行时只出现一次（不会重复进下拉）。
-    #[test]
-    fn plugin_provider_already_in_registry_is_not_listed_twice() {
-        let list = summary_json_with(
-            |_| 0,
-            &[],
-            vec![ready("claude-subscription", "Claude 订阅")],
-        );
-        let hits = list
-            .iter()
-            .filter(|item| item.get("id").and_then(Value::as_str) == Some("claude-subscription"))
-            .count();
-        assert_eq!(hits, 1, "内置订阅与插件清单同 id 时只能出现一次");
-    }
 }

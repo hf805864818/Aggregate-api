@@ -30,8 +30,6 @@
 //! `/api/accounts/{*rest}` 这种通配（它会与方法不匹配检查互相干扰）。
 //! 因此这里把每条子路径显式列出来。
 
-use std::sync::OnceLock;
-
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -70,140 +68,7 @@ const CORS_METHODS: &str = "GET, POST, PUT, PATCH, OPTIONS, DELETE";
 /// `require_api_key` 判；且 `Allow-Origin: *` 下浏览器不会替跨源请求带 cookie，
 /// 凭证只能显式放进请求头 —— 这正是手机端要的形态。
 const CORS_HEADERS: &str =
-    "Content-Type, Authorization, x-api-key, x-goog-api-key, x-panel-token, x-panel-refresh, x-panel-auth-mode, x-agent2api-client, x-title, x-client-type, x-cerebras-3rd-party-integration, x-a2a-capability";
-
-// ── 本机能力令牌（A2A-PLATFORM S-14）──────────────────────────────────
-//
-// 桌面形态里「请求来自回环」约等于「来自我们自己的壳」：能连上 127.0.0.1
-// 的只有本机进程。手机形态里这条不成立 —— **iOS 上的回环不是应用私有的**，
-// 同一个设备上任何 App 都能连 `127.0.0.1:3065`。于是「无 Key 时回环放行」
-// 在手机上等于把管理面整个敞开：另一个 App 可以直接读 `/api/*`，也可以抢在
-// 用户前面 POST `/api/panel/setup` 把管理员注册成自己的。
-//
-// 修法是一枚**进程级能力令牌**：只有把网关跑起来、并把 WebView 一起托管的
-// 那个宿主（本机壳）拿得到它，也只有它能注入自己的页面。
-//
-// ```text
-//   生成   bootstrap 阶段（ensure_local_capability）：32 字节 CSPRNG → 64 位十六进制
-//   传递   写进进程环境变量 AGENT2API_LOCAL_CAPABILITY；
-//          宿主另可经 C ABI `agent2api_capability()` 取值（iOS 侧走这条）
-//   校验   请求头 `x-a2a-capability`，常量时间比较；缺失或不符 →
-//          「无 Key + 回环」分支 401、`/api/panel/setup` 403
-// ```
-//
-// **开关**是 `AGENT2API_LOCAL_CAPABILITY_REQUIRED=1`，只有
-// `platform/native/ios/src/lib.rs` 会设。桌面 / headless / Android 都不设 →
-// [`local_capability`] 恒为 `None` → 下面那两处判定整块跳过，行为与本次
-// 修复前逐字一致（Android 的 `.so` 同样绑回环，但它要的修复另开任务）。
-//
-// **令牌一个字都不进日志**（含错误路径）：拒绝时只记方法与路径。
-
-/// 能力令牌的请求头名。与 `mobile/src/core/client.ts` 的 `buildHeaders()`
-/// 逐字一致，也与 iOS 侧 `LocalGatewayCapability.headerName` 一致。
-pub const CAPABILITY_HEADER: &str = "x-a2a-capability";
-
-/// 令牌的载体环境变量：宿主可以预置它来指定令牌，否则由网关生成后写回。
-pub const CAPABILITY_ENV: &str = "AGENT2API_LOCAL_CAPABILITY";
-
-/// 是否要求能力令牌。只有内嵌网关的本机壳（iOS）会打开它。
-pub const CAPABILITY_REQUIRED_ENV: &str = "AGENT2API_LOCAL_CAPABILITY_REQUIRED";
-
-/// 令牌熵：32 字节 = 256 位；十六进制后 64 个字符。
-const CAPABILITY_BYTES: usize = 32;
-
-static LOCAL_CAPABILITY: OnceLock<Option<String>> = OnceLock::new();
-
-/// 本进程的能力令牌；`None` = 未开启（桌面 / headless / Android）。
-///
-/// 首次调用时初始化：`AGENT2API_LOCAL_CAPABILITY` 已经有值就采用调用方预置的
-/// 那一枚（同一进程内重复 bootstrap 不会换令牌），否则现生成一枚。
-pub fn local_capability() -> Option<&'static str> {
-    LOCAL_CAPABILITY
-        .get_or_init(|| {
-            if std::env::var(CAPABILITY_REQUIRED_ENV).ok().as_deref() != Some("1") {
-                return None;
-            }
-            let token = match std::env::var(CAPABILITY_ENV) {
-                Ok(preset) if preset.len() >= 32 => preset,
-                _ => crate::server::access::random_hex(CAPABILITY_BYTES),
-            };
-            // `set_var` 的时间线与 `platform/native/ios` 里那几个
-            // `AGENT2API_PROXY_*` 相同：bootstrap 阶段、监听之前、由同一线程设。
-            // 写进环境变量是为了让宿主（本机壳）在进程内取得到它 —— 环境变量
-            // 不出进程，不构成新的泄漏面。
-            std::env::set_var(CAPABILITY_ENV, &token);
-            Some(token)
-        })
-        .as_deref()
-}
-
-/// 把令牌初始化提到「有人来连之前」：由 `ServerState::bootstrap` 调。
-///
-/// 提前生成的唯一目的，是让宿主在 `agent2api_start()` 返回后立刻取得到值 ——
-/// 否则要等第一条管理请求才生成，而第一条请求正是需要令牌的那条。
-pub fn ensure_local_capability() {
-    let _ = local_capability();
-}
-
-/// 常量时间比较：长度先并进 diff，再逐字节累积 XOR，最后只判一次。
-///
-/// 令牌是固定长度的十六进制串，长度本身不是秘密；要防的是「按首个不同字节
-/// 提前返回」把逐字节猜测变成可测量的时间差。
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = (left.len() ^ right.len()) as u32;
-    for index in 0..left.len().min(right.len()) {
-        diff |= (left[index] ^ right[index]) as u32;
-    }
-    diff == 0
-}
-
-/// 请求头里的令牌与期望值是否一致。没带、不是合法 header 值、或对不上 → false。
-fn capability_matches(headers: &axum::http::HeaderMap, expected: &str) -> bool {
-    let Some(value) = headers.get(CAPABILITY_HEADER) else {
-        return false;
-    };
-    let Ok(provided) = value.to_str() else {
-        return false;
-    };
-    constant_time_eq(provided.as_bytes(), expected.as_bytes())
-}
-
-/// 能力令牌缺失 / 不符时的响应。
-///
-/// 形状与 `errors::panel_login_required_response` 同档（OpenAI 风格
-/// `error.type`）：前端能显示人话，也把它与「Key 无效（invalid_api_key）」
-/// 区分开 —— 后者会被清凭证，这一条不该清。
-fn capability_denied_response(status: StatusCode) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": "缺少本机能力令牌：本机网关只接受 App 自身发起的请求，请在 App 内打开管理界面",
-                "type": "capability_required",
-            }
-        })),
-    )
-        .into_response()
-}
-
-/// `/api/panel/setup` 专用闸门（注册点见 `panel_router_inner` 里的说明）。
-///
-/// 只在开了能力令牌的部署上生效；桌面 / headless / Android 上它就是纯透传。
-async fn require_local_capability(request: Request, next: Next) -> Response {
-    if let Some(token) = local_capability() {
-        if !capability_matches(request.headers(), token) {
-            logging::log(
-                "[Security]",
-                &format!(
-                    "⛔ 拒绝缺少本机能力令牌的首次注册请求: POST {}",
-                    request.uri().path()
-                ),
-            );
-            return capability_denied_response(StatusCode::FORBIDDEN);
-        }
-    }
-    next.run(request).await
-}
+    "Content-Type, Authorization, x-api-key, x-goog-api-key, x-panel-token, x-panel-refresh, x-panel-auth-mode, x-agent2api-client, x-title, x-client-type, x-cerebras-3rd-party-integration";
 
 /// 组装完整路由（面板 + 网关**同端口**：默认形态与桌面壳）。
 ///
@@ -215,123 +80,6 @@ async fn retired_proxy_feature() -> Response {
 
 async fn retired_provider_login() -> Response {
     errors::management_error(410, "请从添加账号页面选择当前提供商声明的登录方式；旧版默认登录入口已停止支持。")
-}
-
-/// `/api/plugins*` 子路由 —— 提供商插件的**全部**入口都注册在这里。
-///
-/// ── 为什么单独一个 Router（D2 / D7）──────────────────────────
-/// 这条前缀下的写路由分散在九个模块里（`api::plugins` / `plugin_tasks` /
-/// `plugin_helpers` / `plugin_desktop_launch` / `plugin_desktop_import` /
-/// `plugin_permissions` / `runtime_capacity` / `plugin_provider_settings` /
-/// `plugin_third_party`），但过去只有 `api::plugins` 的 14 个处理器在入口判了
-/// 写身份，其余写路由仅靠「方法 ≠ GET」这一层中间件间接保护：任一条被改成
-/// GET，或有人再给前缀放宽只读豁免，`role=user` 的 Key 就能装插件、改插件源。
-///
-/// 把整棵前缀收进一个 Router 后，[`with_plugin_write_gate`] 一次罩住里面已
-/// 注册的每一条 —— 新增插件写路由不必再想起加闸门。注册表与原先
-/// `panel_router_inner` 里逐条登记的完全一致，只是搬了个位置。
-fn plugin_routes() -> Router<ServerState> {
-    Router::new()
-        .route("/api/plugins", get(api::plugins::list))
-        .route("/api/plugins/startup", get(api::plugins::startup))
-        .route("/api/plugins/tasks", get(api::plugin_tasks::list).patch(api::plugin_tasks::configure))
-        .route("/api/plugins/tasks/run", post(api::plugin_tasks::run))
-        .route("/api/plugins/helpers", get(api::plugin_helpers::list).patch(api::plugin_helpers::configure))
-        .route("/api/plugins/desktop-launch/pending", get(api::plugin_desktop_launch::pending))
-        .route("/api/plugins/desktop-launch/recovery-prepare", post(api::plugin_desktop_launch::recovery_prepare))
-        .route("/api/plugins/desktop-launch/prepare", post(api::plugin_desktop_launch::prepare))
-        .route("/api/plugins/desktop-launch/confirm", post(api::plugin_desktop_launch::confirm))
-        .route("/api/plugins/desktop-launch/status", get(api::plugin_desktop_launch::status))
-        .route("/api/plugins/desktop-launch/cancel", post(api::plugin_desktop_launch::cancel))
-        .route("/api/plugins/desktop-launch/retry-start", post(api::plugin_desktop_launch::retry_start))
-        .route("/api/plugins/desktop-launch/restore", post(api::plugin_desktop_launch::restore))
-        .route("/api/plugins/desktop-launch/settings", post(api::plugin_desktop_launch::settings).patch(api::plugin_desktop_launch::configure))
-        .route("/api/plugins/desktop-launch/remote-spec", post(api::plugin_desktop_launch::remote_spec))
-        .route("/api/plugins/desktop-launch/remote-check", post(api::plugin_desktop_launch::remote_check))
-        .route("/api/plugins/desktop-launch/remote-prepare", post(api::plugin_desktop_launch::remote_prepare))
-        .route("/api/plugins/desktop-import/chatglm/prepare", post(api::plugin_desktop_import::prepare))
-        .route("/api/plugins/desktop-import/chatglm/confirm", post(api::plugin_desktop_import::confirm))
-        .route("/api/plugins/desktop-import/chatglm/cancel", post(api::plugin_desktop_import::cancel))
-        .route("/api/plugins/desktop-import/chatglm/status", get(api::plugin_desktop_import::status))
-        .route("/api/plugins/permissions", get(api::plugin_permissions::list).patch(api::plugin_permissions::configure))
-        .route("/api/plugins/settings", get(api::plugins::settings).patch(api::plugins::save_settings))
-        .route("/api/plugins/capacity", get(api::runtime_capacity::get).patch(api::runtime_capacity::save))
-        .route("/api/plugins/provider-settings", get(api::plugin_provider_settings::list).patch(api::plugin_provider_settings::configure))
-        .route("/api/plugins/provider-settings/upstream-sync", post(api::plugin_provider_settings::sync_upstream))
-        .route("/api/plugins/progress", get(api::plugins::progress))
-        .route("/api/plugins/scripts/install", post(api::plugins::install_script))
-        .route("/api/plugins/scripts/change", post(api::plugins::change_script))
-        .route("/api/plugins/provider-alias", post(api::plugins::bind_provider_alias))
-        .route("/api/plugins/scripts/settings", post(api::plugins::script_settings))
-        .route(
-            "/api/plugins/scripts/runtime",
-            get(api::plugins::script_runtime).post(api::plugins::save_script_runtime),
-        )
-        .route("/api/plugins/scripts/runtime/test", post(api::plugins::test_script_runtime))
-        .route("/api/plugins/scripts/prompts", post(api::plugins::script_prompts))
-        .route("/api/plugins/scripts/check", get(api::plugins::check_script_updates))
-        .route("/api/plugins/scripts/catalog/refresh", post(api::plugins::refresh_script_catalog))
-        .route(
-            "/api/plugins/install",
-            post(api::plugins::install).route_layer(axum::extract::DefaultBodyLimit::max(
-                api::plugins::MAX_PACK_UPLOAD_BYTES,
-            )),
-        )
-        .route("/api/plugins/uninstall", post(api::plugins::uninstall))
-        .route("/api/plugins/reload", post(api::plugins::reload))
-        .route("/api/plugins/enable", post(api::plugins::set_enabled))
-        .route("/api/plugins/provider", post(api::plugins::set_provider))
-        // 应用内更新：查插件仓库的最新版 / 一键升级。同样挂 protected ——
-        // 升级会下载并执行新二进制，敏感度与安装同级。
-        .route("/api/plugins/update", get(api::plugins::check_update).post(api::plugins::run_update))
-        // 商店页：查仓库里有什么可装 / 从仓库直接装（不要求已装过包）。
-        // 「安装」同样能 spawn 任意二进制，敏感度与 /api/plugins/install 同级。
-        .route("/api/plugins/release", get(api::plugins::release))
-        // 目录「立即刷新」：官网 / 社区 / 自定义源各拉一轮，回计数。
-        // 手机端空列表上那个按钮打的就是这条 —— 一次会让宿主发一串出站请求，
-        // 所以是写接口（由本 Router 的 `plugin_write_gate` 罩住）。
-        .route("/api/plugins/catalog/refresh", post(api::plugins::refresh_catalog))
-        .route("/api/plugins/install-from-release", post(api::plugins::install_from_release))
-        .route(
-            "/api/plugins/sources",
-            get(api::plugin_third_party::list_sources)
-                .post(api::plugin_third_party::add_source)
-                .patch(api::plugin_third_party::update_source)
-                .delete(api::plugin_third_party::delete_source),
-        )
-        .route("/api/plugins/sources/refresh", post(api::plugin_third_party::refresh_sources))
-        .route("/api/plugins/third-party/prepare", post(api::plugin_third_party::prepare_install))
-        .route("/api/plugins/third-party/confirm", post(api::plugin_third_party::confirm_install))
-}
-
-/// 给子 Router 罩上写闸门。
-///
-/// `route_layer` 只作用于**本 Router 里已注册的路由**（与 `panel_router_inner`
-/// 里 `setup_guard` 那段注释同一形态），所以合并进 `protected` 之后不会顺手
-/// 罩住 `/api/config`、`/api/keys` 这些前缀。
-fn with_plugin_write_gate<S>(router: Router<S>) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    router.route_layer(middleware::from_fn(plugin_write_gate))
-}
-
-/// `/api/plugins*` 的写闸门：非 GET / HEAD / OPTIONS 必须带写身份。
-///
-/// 判据与 403 文案都复用 `api::plugin_store::write_gate` —— 手机端把两类插件
-/// 画在同一页，口径不能一份能写一份不能写。这一层与 `api::plugins` 处理器里
-/// 的 `write_denied` **并存**（双保险）：那 14 处照旧在入口再判一次。
-async fn plugin_write_gate(request: Request, next: Next) -> Response {
-    let read = matches!(
-        request.method(),
-        &Method::GET | &Method::HEAD | &Method::OPTIONS
-    );
-    if !read {
-        if let Err(response) = api::plugin_store::write_gate(request.headers()) {
-            return response;
-        }
-    }
-    next.run(request).await
 }
 
 pub fn router(state: ServerState) -> Router {
@@ -369,9 +117,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/panel/status", get(api::panel::panel_status))
         .route("/api/panel/branding", get(api::branding::get))
         .route("/api/panel/branding/logo", get(api::branding::logo))
-        // `/api/panel/setup` **不在这里**：它仍然免会话（调用方还没有任何凭证），
-        // 但要额外挂一层本机能力令牌。见 `setup_guard`（`panel_router_inner` 末尾）
-        // 与文件头的 A2A-PLATFORM S-14 说明。
+        .route("/api/panel/setup", post(api::panel::panel_setup))
         .route("/api/panel/refresh", post(api::panel::panel_refresh))
         .route("/api/panel/logout", post(api::panel::panel_logout))
         // ALTCHA 领题：与 status / setup 同为「认证边界」端点 —— 领题时
@@ -615,6 +361,8 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/routing/profile", axum::routing::put(api::routing_workspace::put_profile))
         .route("/api/routing/sticky", get(api::routing_workspace::get_sticky))
         .route("/api/routing/sticky/clear", post(api::routing_workspace::clear_sticky))
+        .route("/api/routing/sticky/candidates", get(api::routing_workspace::get_sticky_candidates))
+        .route("/api/routing/sticky/rebind", post(api::routing_workspace::rebind_sticky))
         .route("/api/routing/replays", get(api::routing_workspace::get_replays))
         .route("/api/routing/flow", get(api::routing_flow::get_flow))
         .route("/api/routing/trace", get(api::routing_trace::get_trace))
@@ -640,7 +388,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // `?hideUsername=1` 是**纯展示**参数（主目录前缀换成 `~`），由后端做
         // 脱敏，这样界面「复制全部信息」拿到的也是脱敏后的文本。
         .route("/api/system-info", get(api::system_info::get_system_info))
-        // A2A-LAN-PANEL-FIX：手机端「设置 → 网关 → 同时开放网页管理面板」开关；
+        // A2A-LAN-PANEL-FIX：手机端「设置 -> 网关 -> 同时开放网页管理面板」开关；
         // 写身份走 plugin_store::write_gate（管理员会话 / 管理员 Key）。
         .route(
             "/api/gateway/lan-panel",
@@ -667,15 +415,8 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 挂 protected：导出把全部凭证写进指定路径，导入整体替换数据库，
         // 都是 /api/config 级别敏感；文件由后端按壳选的路径直读直写
         // （大文件不过 HTTP，见 api::backup_api 的模块头）。
-        // GET 是新加的**配置**备份（明文 JSON 骨架，不含密钥，见 api::backup）；
-        // POST 仍是整库加密备份。同路径不同方法，互不影响。
-        .route(
-            "/api/backup/export",
-            post(api::backup_api::export_backup).get(api::backup::export_document),
-        )
-        // POST 由 api::backup 分流：body 带 format 的是配置导入（本切片新增），
-        // 不带的是整库恢复（原样转交 backup_api::import_backup，老前端零改动）。
-        .route("/api/backup/import", post(api::backup::import_document))
+        .route("/api/backup/export", post(api::backup_api::export_backup))
+        .route("/api/backup/import", post(api::backup_api::import_backup))
         // 恢复进度（前端轮询）：恢复是一次同步长调用，接口在结束时才返回，
         // 没有这条端点界面就只能显示一个不知道要转多久的「恢复中…」。
         .route("/api/backup/progress", get(api::backup_api::restore_progress))
@@ -719,10 +460,6 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/accounts", any(api::accounts::accounts_entry))
         .route("/api/accounts/", any(api::accounts::accounts_entry))
         .route("/api/accounts/{*rest}", any(api::accounts::accounts_entry))
-        // A2A-PLATFORM S2：双形态档案（列表 / 新建 / 修改 / 删除 / 激活）
-        // S-32：读写分级（读=任意已认证，写=owner/admin）在子路由的
-        // `profiles::guard` 里统一判定，这里只负责挂载。
-        .merge(api::profiles::router())
         // ── Agent（本机 AI 客户端的配置接管）──
         // 全部固定路径：客户端的 id 走 body（与代理池同一约定，理由见
         // api::proxies 的模块头 —— 通配段会与 404 兜底互相干扰）。
@@ -848,19 +585,6 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 六条都挂在 protected（Node 版每条都调了 checkApiKey），
         // 失败时的 body 是 OpenAI 风格（那几条在 server.mjs 的大 try 里）
         .route("/api/usage", get(api::billing::get_usage))
-        // 用量统计（S4）：两条只读聚合，挂 protected —— 读的是全量请求口径，
-        // 与 /api/usage、/api/stats/* 同级。空库给 200 + 空数组（见 api::usage_stats）。
-        // 必须排在 `/api/usage/{*rest}` 通配之前：通配兜底是 404，顺序反了这两条
-        // 端点会永远拿到 404（形状还是管理信封，看起来就像路径拼错了）
-        .route("/api/usage/summary", get(api::usage_stats::usage_summary))
-        .route(
-            "/api/usage/timeseries",
-            get(api::usage_stats::usage_timeseries),
-        )
-        // 同一前缀下的未知子路径给管理信封 404（与 /api/stats 同一形状：
-        // 不该退成全局兜底的 OpenAI 形状，那会让人误以为是转发链路的问题）
-        .route("/api/usage/", any(api::stats_api::not_found))
-        .route("/api/usage/{*rest}", any(api::stats_api::not_found))
         .route("/api/checkin/status", get(api::billing::checkin_status))
         .route("/api/checkin", post(api::billing::claim_checkin))
         .route(
@@ -947,6 +671,8 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/models/fingerprint/refresh", post(api::model_fingerprint::refresh_bank))
         .route("/api/models/fingerprint/challenges", post(api::model_fingerprint::generate_challenges))
         .route("/api/models/fingerprint/analyze", post(api::model_fingerprint::analyze))
+        .route("/api/models/fingerprint/records", get(api::model_fingerprint::list_records).post(api::model_fingerprint::save_record))
+        .route("/api/models/fingerprint/records/delete", post(api::model_fingerprint::delete_record))
         // ── AI 助手（侧边栏「AI 助手」页：对话 + 会话 + 页面内设置抽屉）──
         // 对话那条会**真打上游、消耗额度**（与 /v1/chat/completions、
         // /api/models/test 同一量级），设置那条写配置，三条一起挂 protected。
@@ -1031,10 +757,10 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 各家 provider 的转发与账号实现都在用户安装的插件里。这些管理接口
         // **全部挂 protected**：装插件等于允许本机跑任意代码，与备份导入同级敏感。
         // 安装的 Bytes 提取器读取最终扩展：局部有限上限后写覆盖外层 32 MiB。
-        //
-        // 提供商插件本体（`/api/plugins*`）已收进下面 `plugin_routes()` 那个子
-        // Router，写方法由那层的 `plugin_write_gate` 统一罩住（D2）；留在这里的
-        // 是定时任务插件 / 采集插件 / 任务作业，前缀不同、处理器也不同。
+        .route("/api/plugins", get(api::plugins::list))
+        .route("/api/plugins/startup", get(api::plugins::startup))
+        .route("/api/plugins/tasks", get(api::plugin_tasks::list).patch(api::plugin_tasks::configure))
+        .route("/api/plugins/tasks/run", post(api::plugin_tasks::run))
         .route("/api/task-plugins", get(api::task_plugins::list).post(api::task_plugins::create))
         .route("/api/task-plugins/import", post(api::task_plugins::import_plugin))
         .route("/api/task-plugins/install-store", post(api::task_plugins::install_store))
@@ -1073,19 +799,67 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
             "/api/task-jobs/{id}/runs",
             get(api::task_jobs::list_runs).delete(api::task_jobs::clear_runs),
         )
-        // ── 插件商店（`/api/plugin-store/*`，本地目录源）──
-        // 六条全挂 protected：它们与上面 `/api/plugins/*` 是同一敏感度（安装会
-        // 落盘并起子进程），区别只在「来源是商店目录索引」而不是本地上传的 zip。
-        // 写入口在 handler 里另有一道角色校验（仅 owner / admin，受限 Key 403）——
-        // 中间件只判「有没有凭据」，判「能不能写」的那一层在 api::plugin_store。
-        //
-        // 排在前面的静态段 `catalog` 不会被 `{id}` 抢走：axum 0.8 的匹配按
-        // 段优先级，静态段先于捕获段。
-        .route("/api/plugin-store/catalog", get(api::plugin_store::catalog))
-        .route("/api/plugin-store/{id}", get(api::plugin_store::detail).delete(api::plugin_store::remove))
-        .route("/api/plugin-store/{id}/install", post(api::plugin_store::install))
-        .route("/api/plugin-store/{id}/update", post(api::plugin_store::update))
-        .route("/api/plugin-store/{id}/rollback", post(api::plugin_store::rollback))
+        .route("/api/plugins/helpers", get(api::plugin_helpers::list).patch(api::plugin_helpers::configure))
+        .route("/api/plugins/desktop-launch/pending", get(api::plugin_desktop_launch::pending))
+        .route("/api/plugins/desktop-launch/recovery-prepare", post(api::plugin_desktop_launch::recovery_prepare))
+        .route("/api/plugins/desktop-launch/prepare", post(api::plugin_desktop_launch::prepare))
+        .route("/api/plugins/desktop-launch/confirm", post(api::plugin_desktop_launch::confirm))
+        .route("/api/plugins/desktop-launch/status", get(api::plugin_desktop_launch::status))
+        .route("/api/plugins/desktop-launch/cancel", post(api::plugin_desktop_launch::cancel))
+        .route("/api/plugins/desktop-launch/retry-start", post(api::plugin_desktop_launch::retry_start))
+        .route("/api/plugins/desktop-launch/restore", post(api::plugin_desktop_launch::restore))
+        .route("/api/plugins/desktop-launch/settings", post(api::plugin_desktop_launch::settings).patch(api::plugin_desktop_launch::configure))
+        .route("/api/plugins/desktop-launch/remote-spec", post(api::plugin_desktop_launch::remote_spec))
+        .route("/api/plugins/desktop-launch/remote-check", post(api::plugin_desktop_launch::remote_check))
+        .route("/api/plugins/desktop-launch/remote-prepare", post(api::plugin_desktop_launch::remote_prepare))
+        .route("/api/plugins/desktop-import/chatglm/prepare", post(api::plugin_desktop_import::prepare))
+        .route("/api/plugins/desktop-import/chatglm/confirm", post(api::plugin_desktop_import::confirm))
+        .route("/api/plugins/desktop-import/chatglm/cancel", post(api::plugin_desktop_import::cancel))
+        .route("/api/plugins/desktop-import/chatglm/status", get(api::plugin_desktop_import::status))
+        .route("/api/plugins/permissions", get(api::plugin_permissions::list).patch(api::plugin_permissions::configure))
+        .route("/api/plugins/settings", get(api::plugins::settings).patch(api::plugins::save_settings))
+        .route("/api/plugins/capacity", get(api::runtime_capacity::get).patch(api::runtime_capacity::save))
+        .route("/api/plugins/provider-settings", get(api::plugin_provider_settings::list).patch(api::plugin_provider_settings::configure))
+        .route("/api/plugins/provider-settings/upstream-sync", post(api::plugin_provider_settings::sync_upstream))
+        .route("/api/plugins/progress", get(api::plugins::progress))
+        .route("/api/plugins/scripts/install", post(api::plugins::install_script))
+        .route("/api/plugins/scripts/change", post(api::plugins::change_script))
+        .route("/api/plugins/scripts/settings", post(api::plugins::script_settings))
+        .route(
+            "/api/plugins/scripts/runtime",
+            get(api::plugins::script_runtime).post(api::plugins::save_script_runtime),
+        )
+        .route("/api/plugins/scripts/runtime/test", post(api::plugins::test_script_runtime))
+        .route("/api/plugins/scripts/prompts", post(api::plugins::script_prompts))
+        .route("/api/plugins/scripts/check", get(api::plugins::check_script_updates))
+        .route("/api/plugins/scripts/catalog/refresh", post(api::plugins::refresh_script_catalog))
+        .route(
+            "/api/plugins/install",
+            post(api::plugins::install).route_layer(axum::extract::DefaultBodyLimit::max(
+                api::plugins::MAX_PACK_UPLOAD_BYTES,
+            )),
+        )
+        .route("/api/plugins/uninstall", post(api::plugins::uninstall))
+        .route("/api/plugins/reload", post(api::plugins::reload))
+        .route("/api/plugins/enable", post(api::plugins::set_enabled))
+        .route("/api/plugins/provider", post(api::plugins::set_provider))
+        // 应用内更新：查插件仓库的最新版 / 一键升级。同样挂 protected ——
+        // 升级会下载并执行新二进制，敏感度与安装同级。
+        .route("/api/plugins/update", get(api::plugins::check_update).post(api::plugins::run_update))
+        // 商店页：查仓库里有什么可装 / 从仓库直接装（不要求已装过包）。
+        // 「安装」同样能 spawn 任意二进制，敏感度与 /api/plugins/install 同级。
+        .route("/api/plugins/release", get(api::plugins::release))
+        .route("/api/plugins/install-from-release", post(api::plugins::install_from_release))
+        .route(
+            "/api/plugins/sources",
+            get(api::plugin_third_party::list_sources)
+                .post(api::plugin_third_party::add_source)
+                .patch(api::plugin_third_party::update_source)
+                .delete(api::plugin_third_party::delete_source),
+        )
+        .route("/api/plugins/sources/refresh", post(api::plugin_third_party::refresh_sources))
+        .route("/api/plugins/third-party/prepare", post(api::plugin_third_party::prepare_install))
+        .route("/api/plugins/third-party/confirm", post(api::plugin_third_party::confirm_install))
         // 出站词表与提供商范围修改请求正文，必须沿用管理面鉴权。
         .route(
             "/api/sanitize",
@@ -1154,6 +928,10 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route(
             "/api/auto-continue",
             get(api::auto_continue::get_auto_continue).put(api::auto_continue::put_auto_continue),
+        )
+        .route(
+            "/api/safeguards",
+            get(api::safeguards::get_safeguards).put(api::safeguards::put_safeguards),
         )
         // ── 会话图片压缩（默认开）──
         // 与 /api/auto-continue 同一族（GET 读 / PUT 写、改的是发给上游的
@@ -1349,29 +1127,11 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         //      按 warning 逐条处理遗留的未使用公共设施；
         //   ③ 版本号与 `.zcode/release-notes` 更新（安装包名与 asset 命名约定
         //      要与 update 的 pickInstaller 规则相符：带 setup 的 .exe 优先）。
-        // `/api/plugins*` 子路由：写方法统一走 `plugin_write_gate`（见该函数的注释）。
-        // 必须在 `.layer(require_api_key)` **之前**合并 —— `Router::layer` 只罩
-        // 调用它时已注册的路由，后并进来的路由拿不到鉴权那一层。
-        .merge(with_plugin_write_gate(plugin_routes()))
         .layer(middleware::from_fn(require_api_key));
 
     if include_health {
         public = public.route("/health", get(api::health::handle));
     }
-
-    // ── 首次注册的独立闸门（A2A-PLATFORM S-14）────────────────────────
-    // `/api/panel/setup` 仍然免会话（调用方还没有任何凭证），但**不再对
-    // 「同机」无条件放行**：手机上的回环不是应用私有的，另一个 App 抢注管理员
-    // 只需要发一条 POST。判定与 `require_api_key` 的「无 Key + 回环」分支
-    // 用同一枚令牌 —— 宿主把它注入自己的 WebView，别的 App 没有。
-    //
-    // 单独一个 Router + `route_layer`：`route_layer` 只作用于**本 Router 里
-    // 已注册的路由**，把它挂进 `public` 的链上会顺手罩住 login / status /
-    // branding —— 那几条必须保持完全免鉴权。合并写法与 `gateway_router` 里
-    // 那两条 REST 搜索端点同一形态。
-    let setup_guard = Router::new()
-        .route("/api/panel/setup", post(api::panel::panel_setup))
-        .route_layer(middleware::from_fn(require_local_capability));
 
     // 静态托管：headless 走磁盘 `ui_dir`，桌面形态发布版走随壳内嵌的 `ui_assets`
     // （避免安装包里额外带第二份 `ui/`）。两者都未设置时网关未知路径保持纯 404。
@@ -1379,7 +1139,6 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
     let ui_assets = state.ui_assets().cloned();
     Router::new()
         .merge(public)
-        .merge(setup_guard)
         .merge(protected)
         .fallback(move |request: Request| {
             let ui_dir = ui_dir.clone();
@@ -1388,31 +1147,34 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
                 if ui_dir.is_none() && ui_assets.is_none() {
                     return not_found(request).await;
                 }
-                // A2A-LAN-PANEL-FIX：显式关闭（config.json lanPanel=false）时退回「仅 API」。
-                if crate::server::config::lan_panel_setting() == Some(false) {
-                    return not_found(request).await;
+                // 未登录打开面板首页 → 先去登录页（见 `panel_boot_redirect`）。
+                // 必须排在出 index.html 之前：主界面一加载就会由 app.js 与各页面岛
+                // 并发打出十几条 `/api/*`，未登录时它们全部 401，等于空跑一轮。
+                if let Some(response) = panel_boot_redirect(&request) {
+                    return response;
                 }
-                // A2A-MOBILE-WEBUI-FIX：手机端 ui 目录是移动端 SPA（apk.html → index.html +
+
+                // A2A-MOBILE-WEBUI-FIX：手机端 ui 目录是移动端 SPA（apk.html -> index.html +
                 // mobile.js），**没有 login.html**（登录页由 SPA 内部 AuthGateView 承担）。
-                // 对这类目录不能再走 `panel_boot_redirect`（会把 / 302 到不存在的 /login），也
+                // 对这类目录不能再走 panel_boot_redirect（会把 / 302 到不存在的 /login），也
                 // 不能让 /login 404 —— /login 直接回退到 index.html，由 SPA 自己显示登录。
                 let mobile_ui = ui_dir.as_ref().is_some_and(|dir| !dir.join("login.html").is_file());
-                if !mobile_ui {
-                    // 未登录打开面板首页 → 先去登录页（见 `panel_boot_redirect`）。
-                    // 必须排在出 index.html 之前：主界面一加载就会由 app.js 与各页面岛
-                    // 并发打出十几条 `/api/*`，未登录时它们全部 401，等于空跑一轮。
-                    if let Some(response) = panel_boot_redirect(&request) {
-                        return response;
-                    }
-                }
-                // A2A-MOBILE-WEBUI-FIX：手机 SPA 没有 login.html，/login 当 SPA 首页处理。
                 let request = if mobile_ui && matches!(request.uri().path(), "/login" | "/login/") {
+                    // 手机 SPA 没有 login.html：/login 当 SPA 首页处理（SPA 自己会显示登录）。
                     let mut r = request;
                     *r.uri_mut() = "/".parse().unwrap_or_else(|_| r.uri().clone());
                     r
                 } else {
                     request
                 };
+                if !mobile_ui {
+                    // 未登录打开面板首页 -> 先去登录页（见 panel_boot_redirect）。
+                    // 必须排在出 index.html 之前：主界面一加载就会由 app.js 与各页面岛
+                    // 并发打出十几条 /api/*，未登录时它们全部 401，等于空跑一轮。
+                    if let Some(response) = panel_boot_redirect(&request) {
+                        return response;
+                    }
+                }
                 if let Some(dir) = ui_dir {
                     super::static_files::serve(request, dir).await
                 } else if let Some(assets) = ui_assets {
@@ -1688,41 +1450,22 @@ fn is_self_observability_path(path: &str) -> bool {
 /// 无条件下发这三个头（包括 404、错误、SSE），用中间件逐字复刻最稳，
 /// 也避免为了这一件事引入 tower-http。
 async fn cors(request: Request, next: Next) -> Response {
-    // A2A-PLATFORM S-02：先取出 origin/host，再走 next（request 之后会被消耗）
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
     // 预检直接 204，不进业务逻辑（对应 Node 版 `if (req.method === 'OPTIONS')`）
     if request.method() == Method::OPTIONS {
         let mut response = StatusCode::NO_CONTENT.into_response();
-        attach_panel_cors(
-            response.headers_mut(),
-            origin.as_deref(),
-            host.as_deref(),
-        );
+        attach_cors(response.headers_mut());
         return response;
     }
 
     let path = request.uri().path().to_string();
     let method = request.method().as_str().to_string();
     // 详细模式下记录每个入站请求（对应 Node 版 `if (opts.verbose && !path.startsWith('/v1/'))`）
-
-    if logging::is_verbose() && !path.starts_with("/v1/") && !path.starts_with("/v1beta/") {
-        // S-33：query 里可能出现 `?key=` / `?token=`（Gemini 与图片下载都用
-        // 过查询串传凭据），入日志前统一按参数名脱敏。
-        let query = request
-            .uri()
-            .query()
-            .map(|q| format!("?{}", logging::redact_query(q)))
-            .unwrap_or_default();
-
+    if logging::is_verbose()
+        && !path.starts_with("/v1/")
+        && !path.starts_with("/v1beta/")
+        && !path.starts_with("/claude-desktop/v1/")
+    {
+        let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
         let line = format!("← {method} {path}{query}");
         if is_self_observability_path(&path) {
             logging::console_line("[HTTP]", &line);
@@ -1732,11 +1475,7 @@ async fn cors(request: Request, next: Next) -> Response {
     }
 
     let mut response = next.run(request).await;
-    attach_panel_cors(
-        response.headers_mut(),
-        origin.as_deref(),
-        host.as_deref(),
-    );
+    attach_cors(response.headers_mut());
     response
 }
 
@@ -1834,63 +1573,6 @@ fn panel_boot_redirect(request: &Request) -> Option<Response> {
 
 /// 写入三个 CORS 头 + 一个 Private Network Access 许可（值固定，不会失败；
 /// 失败时静默跳过而不是 panic）
-/// A2A-PLATFORM S-02：面板面的 origin 白名单。
-///
-/// 原实现无条件回 `Access-Control-Allow-Origin: *`，叠加 `allow-private-network`
-/// 与「无 Key 全放行」，等于让任意公网页面读写本机管理面（三轮审计 P0-S1/S-2）。
-/// 现在只回三种 origin：
-///   · 与请求 `Host` 同源（面板自己、同端口反代）；
-///   · 回环（127.0.0.1 / localhost / [::1]）；
-///   · 桌面壳的自定义协议（`tauri://`、`http://tauri.localhost`）。
-/// 其余 origin 一律不下发 ACAO —— 跨源读响应被浏览器拒绝，同源请求不受影响。
-fn origin_allowed(origin: &str, host: Option<&str>) -> bool {
-    let Some((scheme, rest)) = origin.split_once("://") else { return false };
-    if let Some(host) = host {
-        if rest.eq_ignore_ascii_case(host) { return true; }
-    }
-    let hostname = rest.split_once(':').map(|(h, _)| h).unwrap_or(rest);
-    matches!(hostname, "127.0.0.1" | "localhost" | "[::1]")
-        || scheme == "tauri"
-        || rest.eq_ignore_ascii_case("tauri.localhost")
-}
-
-fn attach_panel_cors(
-    headers: &mut axum::http::HeaderMap,
-    origin: Option<&str>,
-    host: Option<&str>,
-) {
-    // 浏览器发起的跨源请求必然带 Origin；缺失时（curl、同源导航、单测）
-    // 保留旧的 `*` 行为 —— 对安全无影响，也避免打断既有工具链与单测。
-    match origin {
-        None => {
-            if let Ok(value) = HeaderValue::from_str("*") {
-                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-            }
-        }
-        Some(origin) => {
-            if origin_allowed(origin, host) {
-                if let Ok(value) = HeaderValue::from_str(origin) {
-                    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-                }
-                headers.insert(header::VARY, HeaderValue::from_static("Origin"));
-                if let Ok(value) = HeaderValue::from_str("true") {
-                    headers.insert(
-                        axum::http::HeaderName::from_static("access-control-allow-private-network"),
-                        value,
-                    );
-                }
-            }
-            // 未命中：不下发 ACAO（跨源读被浏览器拒绝）
-        }
-    }
-    if let Ok(value) = HeaderValue::from_str(CORS_METHODS) {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(CORS_HEADERS) {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
-    }
-}
-
 fn attach_cors(headers: &mut axum::http::HeaderMap) {
     if let Ok(value) = HeaderValue::from_str("*") {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
@@ -1916,57 +1598,9 @@ fn attach_cors(headers: &mut axum::http::HeaderMap) {
     }
 }
 
-/// `role=user` 的 Key 能读的**显式路径表**。
-///
-/// ── 为什么是表不是前缀（D1）────────────────────────────────────
-/// 上一版用 `path.starts_with("/api/plugins/")` 放行**整棵子树**，于是只读
-/// Key 也能读到 `provider-settings` / `permissions` / `helpers` / `tasks` /
-/// `capacity` / `settings` / `sources` / `scripts/runtime` / `scripts/check`。
-/// 反证就在隔壁：`GET /api/provider-settings`（`panel_router_inner` 里同一批
-/// handler 的另一个挂点）从来不在豁免里 —— 同一个处理器换个前缀就放宽，
-/// 说明当时放宽的是前缀，不是「只读」这个语义。
-///
-/// 现在只认表里的具体路径，其余 `/api/plugins/*` 一律 403。加一条要显式改表，
-/// 评审看得见；前缀匹配那种「顺手放宽」不再可能。
-const USER_READ_PATHS: &[&str] = &[
-    // 管理面的既有只读入口（原样保留）。
-    "/api/profiles",
-    "/api/profiles/",
-    // 手机端「插件商店 → 提供商插件」那一栏读的四条：
-    //   GET /api/plugins?scope=store|installed&icons=url → 目录 / 已装清单
-    //   GET /api/plugins/startup  → 启动快照
-    //   GET /api/plugins/progress → 安装进度轮询
-    //   GET /api/plugins/update   → 更新检查（只读身份只读缓存，不触发出网刷新，
-    //                              见 api::plugins::check_update）
-    "/api/plugins",
-    "/api/plugins/startup",
-    "/api/plugins/progress",
-    "/api/plugins/update",
-];
-
-fn user_key_may_access(method: &Method, path: &str) -> bool {
-    if api::model_access::is_model_endpoint(path) {
-        return true;
-    }
-    let read = matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS);
-    // `/api/plugin-store/*` 保留前缀判定：`{id}` 是整段捕获，无法枚举成静态表。
-    // 写入口是同前缀下的 POST / DELETE，被上面的 `read` 挡在外面。
-    read && (USER_READ_PATHS.contains(&path) || path.starts_with("/api/plugin-store/"))
-}
-
 /// 模型调用必须携带有效网关 Key，管理员会话不能代替模型鉴权。
-/// 管理接口另认可管理员会话或 `role=admin` 的网关 Key。
-///
-/// ── 角色闸门（schema v50）─────────────────────────────────────
-/// 一把 `role=user` 的 Key 只能调模型端点，外加几处只读管理面：
-/// `/api/profiles`（读）、`/api/plugin-store/*`（只读）与 `/api/plugins` 的四条
-/// 只读入口（`USER_READ_PATHS`，手机端插件商店的提供商插件栏）。其余 `/api/*`
-/// 一律 403 —— 尤其是 `/api/keys`、`/api/config`、`/api/accounts`，它们
-/// 没有各自的二次闸门，必须在这里拦住。判据是**显式角色**，不再是历史上
-/// 的「没设限制 = 管理员」（后者让默认 Key 直接拿到管理面，见 S-40）。
-///
-/// `role=admin` 与管理员会话读写全通；环境变量 Key 走 `scope = None`，
-/// `key_scope::effective_role` 把它判成 admin（兼容既有部署的显式取舍）。
+/// 管理接口另认可管理员会话；受限 Key 没有管理权限。
+/// `/v1/models` 是独立的只读探针：不带 Key 可读取，携带 Key 时必须有效。
 async fn require_api_key(mut request: Request, next: Next) -> Response {
     if let Some(axum::extract::ConnectInfo(addr)) = request
         .extensions()
@@ -1980,7 +1614,6 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
             .insert(crate::server::request_stats::RequestClientIp(ip));
     }
     let path = request.uri().path().to_string();
-    let method = request.method().clone();
     if path.starts_with("/v1/")
         || path.starts_with("/claude-desktop/v1/")
         || path == "/api/chat"
@@ -2044,13 +1677,10 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     let panel_session = crate::server::access::session_valid(request.headers());
     if !panel_session {
         if let Some(access) = &model_access {
-            let role = crate::server::core::key_scope::effective_role(access.scope.as_ref());
-            if !role.is_admin() && !user_key_may_access(&method, &path) {
-                return errors::GatewayError::with_status(
-                    403,
-                    "该 API Key 是只读角色（role=user），只能调用模型接口；管理面写操作请使用管理员会话或 role=admin 的 Key",
-                )
-                .with_code("management_access_denied").payload_response();
+            let restricted = access.scope.as_ref().is_some_and(crate::server::core::key_scope::KeyScope::is_restricted);
+            if restricted && !api::model_access::is_model_endpoint(&path) {
+                return errors::GatewayError::with_status(403, "受限 API Key 不能访问管理接口，请使用管理员会话登录")
+                    .with_code("management_access_denied").payload_response();
             }
         }
     }
@@ -2100,38 +1730,7 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     if crate::server::config::current().active_api_keys().is_empty() {
-        // A2A-PLATFORM S-01：没有创建任何网关 Key 时，管理面只放行**回环**来源。
-        // 原行为是"无 Key 就全放行"，叠加面板面 CORS 后任意网页可读写本机管理面。
-        // 扩展缺失（单测 / 未启用 ConnectInfo）时保持旧行为，避免误伤。
-        // A2A-PLATFORM S-06 注：登录锁定的来源解析仍走可信代理逻辑；本分支的
-        // 「来自本机」判定只看 TCP peer（见下），XFF 不参与。
-        let peer = request
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|info| info.0);
-        if let Some(addr) = peer {
-            // 对端回环判定：以 TCP peer 为准，XFF 不参与 —— X-Forwarded-For 是
-            // 客户端可写的声明头，经可信反代解析出的 IP 不是「来自本机」的物理
-            // 证据；本机事实只有 ConnectInfo 对端地址（伪造不了）。
-            if !addr.ip().is_loopback() {
-                return errors::management_error(
-                    401,
-                    "尚未创建网关 Key，且请求不来自本机；请先在网关上创建 Key 后重试",
-                );
-            }
-        }
-        // A2A-PLATFORM S-14：回环放行只在**桌面**等价于「我们自己的壳」。
-        // 手机上「同设备」不等于「同应用」—— 另一个 App 也是回环来源。
-        // 所以还要求一枚只有宿主拿得到的能力令牌（见文件头那一节）。
-        if let Some(token) = local_capability() {
-            if !capability_matches(request.headers(), token) {
-                logging::log(
-                    "[Security]",
-                    &format!("⛔ 拒绝缺少本机能力令牌的请求: {method} {path}"),
-                );
-                return capability_denied_response(StatusCode::UNAUTHORIZED);
-            }
-        }
+        // 无 Key 的本机管理面仍可操作；模型入口另行鉴权，不在此处放行模型调用。
         request.extensions_mut().insert(crate::server::request_stats::ApiKeyIdentity {
             source: "none".to_string(),
             ..Default::default()
@@ -2954,11 +2553,7 @@ mod body_limit_tests {
                     let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
                     assert_eq!(std::str::from_utf8(&body).unwrap(), "203.0.113.5");
 
-                    // 不可信对端（203.0.113.99）带 X-Forwarded-For。
-                    // ours 在上游之上加了 S-01 防护：无 Key 且非回环 peer 一律拒绝，
-                    // 故本段在 ours 下期望 401 而非上游的 200 —— S-01 优先于 IP 提取。
-                    // 「不可信 peer 的 XFF 被忽略、保留直连 IP」的提取断言由第一段
-                    // （回环 peer，剥离可信链后取 203.0.113.5）完整覆盖。
+                    // 不可信对端（203.0.113.99）带 X-Forwarded-For -> 忽略请求头，保留直连 IP
                     let mut untrusted = Request::builder()
                         .method(Method::GET)
                         .uri("/api/probe-ip")
@@ -2969,7 +2564,9 @@ mod body_limit_tests {
                         .extensions_mut()
                         .insert(ConnectInfo("203.0.113.99:54321".parse::<SocketAddr>().unwrap()));
                     let resp = app.oneshot(untrusted).await.unwrap();
-                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+                    assert_eq!(std::str::from_utf8(&body).unwrap(), "203.0.113.99");
                 });
             },
         );
@@ -3064,286 +2661,5 @@ mod body_limit_tests {
                 });
             },
         );
-    }
-}
-
-
-/// `role=user` 的 Key 在管理面上的例外 —— 只认 `USER_READ_PATHS` 里的具体路径（D1）。
-///
-/// 判据是纯函数 `user_key_may_access(method, path)`，不读环境、不碰全局状态，
-/// 所以这组用例不需要起网关。
-#[cfg(test)]
-mod user_key_read_tests {
-    use super::*;
-
-    /// 手机端「插件商店 → 提供商插件」拉目录的那几发，`role=user` 必须能读。
-    #[test]
-    fn user_key_can_read_the_catalog() {
-        for method in [Method::GET, Method::HEAD] {
-            for path in [
-                "/api/plugins",
-                "/api/plugins/startup",
-                "/api/plugins/progress",
-                "/api/plugins/update",
-                "/api/plugin-store/catalog",
-                "/api/plugin-store/agent2api-providers",
-                "/api/profiles",
-            ] {
-                assert!(
-                    user_key_may_access(&method, path),
-                    "role=user 的 Key 应能读 {path}（{method}）—— 否则手机端插件商店列不出目录"
-                );
-            }
-        }
-        // 只读豁免仍必须是「读」：OPTIONS 预检照旧放行（CORS 需要）。
-        assert!(user_key_may_access(&Method::OPTIONS, "/api/plugins"));
-        // 相邻但未纳入的管理面保持拒绝；前缀不再吞近邻路径。
-        assert!(!user_key_may_access(&Method::GET, "/api/pluginsfoo"));
-        assert!(!user_key_may_access(&Method::GET, "/api/plugin-store"));
-        assert!(!user_key_may_access(&Method::GET, "/api/keys"));
-    }
-
-    /// 同一个 handler 的另一个挂点 `/api/provider-settings` 从来不在豁免里，
-    /// `/api/plugins/provider-settings` 必须一样 —— 这是 D1 的反证。
-    #[test]
-    fn user_key_cannot_read_provider_settings() {
-        for path in ["/api/plugins/provider-settings", "/api/provider-settings"] {
-            for method in [Method::GET, Method::HEAD] {
-                assert!(
-                    !user_key_may_access(&method, path),
-                    "role=user 的 Key 不能读 {path}（{method}）"
-                );
-            }
-        }
-    }
-
-    /// 第三方插件源（自定义源地址、启用状态）不在豁免里。
-    #[test]
-    fn user_key_cannot_read_plugin_sources() {
-        for path in [
-            "/api/plugins/sources",
-            "/api/plugins/sources/refresh",
-            "/api/plugins/third-party/prepare",
-        ] {
-            for method in [Method::GET, Method::HEAD] {
-                assert!(
-                    !user_key_may_access(&method, path),
-                    "role=user 的 Key 不能读 {path}（{method}）"
-                );
-            }
-        }
-    }
-
-    /// 权限表（每个插件声明了哪些宿主能力）不在豁免里。
-    #[test]
-    fn user_key_cannot_read_plugin_permissions() {
-        for method in [Method::GET, Method::HEAD] {
-            assert!(
-                !user_key_may_access(&method, "/api/plugins/permissions"),
-                "role=user 的 Key 不能读插件权限表（{method}）"
-            );
-        }
-    }
-
-    /// 插件设置 / 运行时容量 / 定时任务 / 助手开关 / 脚本运行时与更新检查都不在豁免里。
-    #[test]
-    fn user_key_cannot_read_plugin_settings() {
-        for path in [
-            "/api/plugins/settings",
-            "/api/plugins/capacity",
-            "/api/plugins/tasks",
-            "/api/plugins/helpers",
-            "/api/plugins/scripts/runtime",
-            "/api/plugins/scripts/check",
-        ] {
-            for method in [Method::GET, Method::HEAD] {
-                assert!(
-                    !user_key_may_access(&method, path),
-                    "role=user 的 Key 不能读 {path}（{method}）"
-                );
-            }
-        }
-    }
-
-    /// 前缀里剩下的其它只读入口也必须拒绝。
-    ///
-    /// `GET /api/plugins/release` 会被移出豁免：它不是手机端插件商店的入口
-    /// （那一栏读的是 `GET /api/plugins?scope=store`），而一次调用会强制刷新
-    /// 官网目录、第三方目录与脚本目录三轮出站请求 —— 只读 Key 不该能触发它。
-    #[test]
-    fn user_key_cannot_read_plugin_internals() {
-        for path in [
-            "/api/plugins/release",
-            // 目录「立即刷新」是 POST；GET 也不该从豁免里漏进来。
-            "/api/plugins/catalog/refresh",
-            "/api/plugins/desktop-launch/pending",
-            "/api/plugins/desktop-import/chatglm/status",
-        ] {
-            for method in [Method::GET, Method::HEAD] {
-                assert!(
-                    !user_key_may_access(&method, path),
-                    "role=user 的 Key 不能读 {path}（{method}）"
-                );
-            }
-        }
-    }
-
-    /// 写一律不因这条豁免而放行：安装 / 更新 / 启停 / 卸载都是 POST，必须落到 403。
-    ///
-    /// 里层 `api::plugins` 的 `write_gate` 会再判一次，这里只钉住中间件这一层 ——
-    /// 两层任一处松掉都会让 `role=user` 的 Key 装上宿主代码执行的包。
-    #[test]
-    fn user_key_cannot_install_provider_plugins() {
-        for path in [
-            "/api/plugins/install-from-release",
-            "/api/plugins/install",
-            "/api/plugins/update",
-            // 目录「立即刷新」同样是写：只读 Key 不能借它让宿主持续出网（D4）。
-            "/api/plugins/catalog/refresh",
-            "/api/plugins/enable",
-            "/api/plugins/uninstall",
-            "/api/plugins/reload",
-            "/api/plugins/provider",
-            "/api/plugins/provider-alias",
-            "/api/plugins/scripts/install",
-            "/api/plugins/settings",
-        ] {
-            for method in [Method::POST, Method::PATCH, Method::DELETE] {
-                assert!(
-                    !user_key_may_access(&method, path),
-                    "role=user 的 Key 不能写 {path}（{method}）"
-                );
-            }
-        }
-    }
-}
-
-/// `/api/plugins*` 子路由的写闸门（D2 / D7）。
-///
-/// 这里用的是**生产代码里同一个** [`with_plugin_write_gate`]：桩路由只把处理器
-/// 换成回 200 的空壳，middleware 与判据都是真的。真 Router 需要 `ServerState`
-/// （要开库），不适合放进单测；「哪些路由被罩住」由 `plugin_routes` 是唯一
-/// 注册点来保证。
-#[cfg(test)]
-mod plugin_write_gate_tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::HeaderMap;
-    use tower::ServiceExt;
-
-    async fn stub() -> Response {
-        ok_json(json!({ "ok": true }))
-    }
-
-    /// 与 `plugin_routes()` 同形：同样的 middleware、同样的 `route_layer` 挂法。
-    fn probe_router() -> Router {
-        with_plugin_write_gate(
-            Router::new()
-                .route("/api/plugins/tasks", patch(stub))
-                .route("/api/plugins/helpers", patch(stub))
-                .route("/api/plugins/capacity", patch(stub))
-                .route("/api/plugins/provider-settings", patch(stub))
-                .route("/api/plugins/permissions", patch(stub))
-                .route("/api/plugins/sources", post(stub).patch(stub).delete(stub))
-                .route("/api/plugins/sources/refresh", post(stub))
-                .route("/api/plugins/catalog/refresh", post(stub))
-                .route("/api/plugins/progress", get(stub)),
-        )
-    }
-
-    async fn call(router: &Router, method: Method, path: &str, token: Option<&str>) -> Response {
-        let mut builder = Request::builder().method(method).uri(path);
-        if let Some(token) = token {
-            builder = builder.header("authorization", format!("Bearer {token}"));
-        }
-        router
-            .clone()
-            .oneshot(builder.body(Body::empty()).expect("请求构造不应失败"))
-            .await
-            .expect("Router 的错误类型是 Infallible")
-    }
-
-    async fn body_bytes(response: Response) -> Vec<u8> {
-        axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("读取响应体失败")
-            .to_vec()
-    }
-
-    /// 非 GET 的插件写路由必须带写身份：没有会话、没有 `role=admin` 的 Key → 403。
-    ///
-    /// 覆盖审计点名的四条（tasks PATCH / helpers PATCH / sources POST / capacity
-    /// PATCH），外加同批次里**没有任何 handler 级闸门**的另外几条。
-    #[test]
-    fn non_get_plugin_routes_require_a_write_identity() {
-        crate::test_support::runtime().block_on(async {
-            let app = probe_router();
-            let writes = [
-                (Method::PATCH, "/api/plugins/tasks"),
-                (Method::PATCH, "/api/plugins/helpers"),
-                (Method::POST, "/api/plugins/sources"),
-                (Method::PATCH, "/api/plugins/sources"),
-                (Method::DELETE, "/api/plugins/sources"),
-                (Method::POST, "/api/plugins/sources/refresh"),
-                (Method::POST, "/api/plugins/catalog/refresh"),
-                (Method::PATCH, "/api/plugins/capacity"),
-                (Method::PATCH, "/api/plugins/permissions"),
-                (Method::PATCH, "/api/plugins/provider-settings"),
-            ];
-
-            for (method, path) in writes.iter() {
-                let response = call(&app, method.clone(), path, None).await;
-                assert_eq!(
-                    response.status(),
-                    StatusCode::FORBIDDEN,
-                    "没有写身份的 {method} {path} 必须 403（处理器不能被执行）"
-                );
-            }
-
-            // 读不经写闸门：同一个子 router 上的 GET 照旧放行。
-            let read = call(&app, Method::GET, "/api/plugins/progress", None).await;
-            assert_eq!(
-                read.status(),
-                StatusCode::OK,
-                "GET 不应被写闸门拦下"
-            );
-
-            // 写身份（桌面壳进程内会话 = owner）照旧能写：闸门不是「一律 403」。
-            let session =
-                crate::server::access::local_session::issue().expect("应能签发本机会话");
-            for (method, path) in writes.iter() {
-                let response = call(&app, method.clone(), path, Some(&session.access_token)).await;
-                assert_eq!(
-                    response.status(),
-                    StatusCode::OK,
-                    "带写身份的 {method} {path} 应通过闸门"
-                );
-            }
-        });
-    }
-
-    /// D7：同一种身份在两条插件前缀上必须得到同一个结论。
-    ///
-    /// 「零 Key + 回环 + 能力令牌」在插件商店的写入口一律 403，`/api/plugins*` 的
-    /// 写不能例外 —— 两条前缀共用 `api::plugin_store::write_gate`，403 文案也逐字相同。
-    #[test]
-    fn zero_key_write_is_denied_on_both_plugin_prefixes() {
-        crate::test_support::runtime().block_on(async {
-            let app = probe_router();
-            let store_denied = api::plugin_store::write_gate(&HeaderMap::new())
-                .err()
-                .expect("零凭据在插件商店的写闸门上必须被拒");
-            let via_plugins = call(&app, Method::PATCH, "/api/plugins/tasks", None).await;
-            assert_eq!(
-                via_plugins.status(),
-                StatusCode::FORBIDDEN,
-                "/api/plugins 的写必须与插件商店同口径 403"
-            );
-            assert_eq!(
-                body_bytes(via_plugins).await,
-                body_bytes(store_denied).await,
-                "两条前缀的 403 文案必须逐字相同（同一份 write_gate）"
-            );
-        });
     }
 }

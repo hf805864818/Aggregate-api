@@ -201,13 +201,6 @@ fn select_target_account_sync(
             .with_code("account_cooling_down"));
     }
     if pinned.is_some_and(|id| !accounts.iter().any(|account| routing::account_id(account) == Some(id))) {
-        // 账号被 Key 的 allowedAccounts 过滤掉时，说清是权限边界而不是「账号不存在」；
-        // 这不改变「不顺延」的语义，只是把原因报准。
-        if request_routing.restricts_accounts() {
-            return Err(GatewayError::with_status(403,
-                "指定账号不在这把网关 Key 的可用账号范围内；未回退其他账号或默认登录态")
-                .with_code("account_scope_mismatch"));
-        }
         return Err(GatewayError::with_status(401,
             "指定账号不存在或不属于当前提供商；未回退到队首或默认登录态")
             .with_code("account_scope_mismatch"));
@@ -241,7 +234,7 @@ fn select_target_account_sync(
 
     // 限制器软跳过的候选先剔除（余额不足 / Token 限额，见 `filter_limiter_blocked`），
     // 三级选择共用
-    let (candidates, balance_blocked_ids) = filter_limiter_blocked(&accounts, keys, pinned);
+    let LimiterRouteFilter { candidates, blocked_ids: balance_blocked_ids, blocked_reasons: limiter_reasons, deprioritized: limiter_deprioritized } = filter_limiter_blocked(&accounts, keys, pinned);
 
     // 在途计数快照取一次（锁是纳秒级的内存操作，见 connections.rs）：
     // 第一级与第二级共用同一份，两级看到的「谁在忙」是同一时刻的事实。
@@ -312,6 +305,8 @@ fn select_target_account_sync(
             resting: &snap.resting,
             open: &snap.open,
             limiter_blocked: &balance_blocked_ids,
+        limiter_reasons: Some(&limiter_reasons),
+        limiter_deprioritized: Some(&limiter_deprioritized),
             cursor,
             provider_cursors: provider_cursors.as_ref(),
             sticky_account: snap.sticky_hit.as_deref(),
@@ -334,6 +329,8 @@ fn select_target_account_sync(
                 resting: &snap.resting,
                 open: &snap.open,
                 limiter_blocked: &balance_blocked_ids,
+        limiter_reasons: Some(&limiter_reasons),
+        limiter_deprioritized: Some(&limiter_deprioritized),
                 cursor,
                 provider_cursors: provider_cursors.as_ref(),
                 sticky_account: snap.sticky_hit.as_deref(),
@@ -581,7 +578,7 @@ fn plan_parallel_candidates_sync(
             decision: json!({}),
         };
     }
-    let (candidates_pool, balance_blocked_ids) = filter_limiter_blocked(&accounts, keys, None);
+    let LimiterRouteFilter { candidates: candidates_pool, blocked_ids: balance_blocked_ids, blocked_reasons: limiter_reasons, deprioritized: limiter_deprioritized } = filter_limiter_blocked(&accounts, keys, None);
     let counts = request_connection_counts(service, excluded_ids, request_routing.group.is_some());
     let rpm_used = service.rate_limiter().used_snapshot();
     let now = logging::now_ms();
@@ -619,6 +616,8 @@ fn plan_parallel_candidates_sync(
             resting: &snap.resting,
             open: &snap.open,
             limiter_blocked: &balance_blocked_ids,
+        limiter_reasons: Some(&limiter_reasons),
+        limiter_deprioritized: Some(&limiter_deprioritized),
             cursor,
             provider_cursors: provider_cursors.as_ref(),
             sticky_account: snap.sticky_hit.as_deref(),
@@ -645,6 +644,8 @@ fn plan_parallel_candidates_sync(
                 resting: &snap.resting,
                 open: &snap.open,
                 limiter_blocked: &balance_blocked_ids,
+        limiter_reasons: Some(&limiter_reasons),
+        limiter_deprioritized: Some(&limiter_deprioritized),
                 cursor,
                 provider_cursors: provider_cursors.as_ref(),
                 sticky_account: snap.sticky_hit.as_deref(),
@@ -750,20 +751,6 @@ pub(super) fn accounts_in_providers(
         .map(|account| account.as_ref().clone()).collect()
 }
 
-/// pinned 账号是否可以跳过 `RequestRouting::accounts` 的账号过滤。
-///
-/// 只有「钉了账号 + 非 strict_vision + Key 没有账号白名单」三个条件同时成立才跳过：
-/// pinned 的语义是「只测这一个账号」，不是「绕过 Key 的账号范围」。只要 Key 配了
-/// `allowedAccounts`（或指定了 account_id），pinned 也必须过同一道过滤，否则模型测试
-/// 能拿任意账号绕过白名单（见 `api::model_test` 的准入闸）。
-fn pinned_may_skip_account_filter(
-    pinned: Option<&str>,
-    restricts_accounts: bool,
-    strict_vision: bool,
-) -> bool {
-    pinned.is_some() && !strict_vision && !restricts_accounts
-}
-
 pub(super) fn scoped_accounts(
     service: &UpstreamService,
     providers: &[&str],
@@ -772,13 +759,7 @@ pub(super) fn scoped_accounts(
     request_routing: Option<&super::route_context::RequestRouting>,
 ) -> Vec<Value> {
     let accounts = accounts_in_providers(service, providers, pinned);
-    let accounts = if pinned_may_skip_account_filter(
-        pinned,
-        request_routing.is_some_and(|routing| routing.restricts_accounts()),
-        request_routing.is_some_and(|routing| routing.strict_vision),
-    ) {
-        accounts
-    } else if let Some(request_routing) = request_routing {
+    let accounts = if pinned.is_some() && !request_routing.is_some_and(|routing| routing.strict_vision) { accounts } else if let Some(request_routing) = request_routing {
         request_routing.accounts(accounts)
     } else {
         crate::server::core::routing_scope::apply_accounts(&accounts, model)
@@ -1016,7 +997,7 @@ pub(super) fn pick_next_account(
     let accounts = scoped_accounts(service, providers, keys.request_model(), pinned, Some(request_routing));
     // 换号顺延与第一级选路同一份候选剔除：被限制器拦下的账号不会在 429 之后
     // 被当作「下一个」重新塞进来
-    let (candidates, balance_blocked_ids) = filter_limiter_blocked(&accounts, keys, pinned);
+    let LimiterRouteFilter { candidates, blocked_ids: balance_blocked_ids, blocked_reasons: limiter_reasons, deprioritized: limiter_deprioritized } = filter_limiter_blocked(&accounts, keys, pinned);
     let counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
     let rpm_used = service.rate_limiter().used_snapshot();
     let now = logging::now_ms();
@@ -1032,6 +1013,8 @@ pub(super) fn pick_next_account(
         resting: &snap.resting,
         open: &snap.open,
         limiter_blocked: &balance_blocked_ids,
+        limiter_reasons: Some(&limiter_reasons),
+        limiter_deprioritized: Some(&limiter_deprioritized),
         cursor: None,
         provider_cursors: None,
         sticky_account: None,
@@ -1113,36 +1096,59 @@ fn summarize_blocked(plan: &routing::RoutePlan) -> Vec<String> {
 /// 把上游的拒绝原样带回来，与「限流中的账号仍会被钉住测试」同一取舍。
 /// 返回 `(剔除后的候选, 被剔除的账号 id 集合)`：调用方在「一个可试的都没有」时
 /// 用后者分辨 503 的原因（限制器拦截 vs 全禁用）。
+struct LimiterRouteFilter {
+    candidates: Vec<Value>,
+    blocked_ids: std::collections::HashSet<String>,
+    blocked_reasons: HashMap<String, (String, i64)>,
+    deprioritized: HashMap<String, (String, i64)>,
+}
+
 fn filter_limiter_blocked(
     accounts: &[Value],
     keys: &routing::CooldownKeys<'_>,
     pinned: Option<&str>,
-) -> (Vec<Value>, std::collections::HashSet<String>) {
+) -> LimiterRouteFilter {
     if pinned.is_some() {
-        return (accounts.to_vec(), Default::default());
+        return LimiterRouteFilter {
+            candidates: accounts.to_vec(),
+            blocked_ids: Default::default(),
+            blocked_reasons: Default::default(),
+            deprioritized: Default::default(),
+        };
     }
     let facts = crate::server::core::limiter::sources::facts();
     let counts = crate::server::core::limiter::counter::facts();
     let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
     let now = logging::now_ms();
-    let blocked_ids: std::collections::HashSet<String> = accounts
-        .iter()
-        .filter(|account| crate::server::core::limiter::evaluate::blocked_cached(
-            account, &keys.for_account(account), &facts, &counts, now, &mut free_cache,
-        ))
-        .map(crate::server::core::routing_groups::attempt_key)
-        .collect();
-    if blocked_ids.is_empty() {
-        return (accounts.to_vec(), blocked_ids);
+    let mut blocked_ids = std::collections::HashSet::new();
+    let mut blocked_reasons = HashMap::new();
+    let mut deprioritized = HashMap::new();
+    let mut candidates = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        let key = crate::server::core::routing_groups::attempt_key(account);
+        let model = keys.for_account(account);
+        if let Some(info) = crate::server::core::limiter::evaluate::block_info_cached(
+            account, &model, &facts, &counts, now, &mut free_cache,
+        ) {
+            blocked_ids.insert(key.clone());
+            if !info.0.is_empty() || info.1 > 0 {
+                blocked_reasons.insert(key, info);
+            }
+            continue;
+        }
+        if let Some(info) = crate::server::core::limiter::evaluate::deprioritized_info_cached(
+            account, &model, &facts, &counts, now, &mut free_cache,
+        ) {
+            deprioritized.insert(key, info);
+        }
+        candidates.push(account.clone());
     }
-    let candidates = accounts
-        .iter()
-        .filter(|account| {
-            !blocked_ids.contains(&crate::server::core::routing_groups::attempt_key(account))
-        })
-        .cloned()
-        .collect();
-    (candidates, blocked_ids)
+    LimiterRouteFilter {
+        candidates,
+        blocked_ids,
+        blocked_reasons,
+        deprioritized,
+    }
 }
 
 /// 429 限额事件上报到运行日志（对照 Node 的 reportLimitEvent）。
@@ -1187,7 +1193,7 @@ pub(super) fn report_limit_event(
 
 #[cfg(test)]
 mod tests {
-    use super::{earliest_limit_reset_at_in, pinned_may_skip_account_filter};
+    use super::earliest_limit_reset_at_in;
     use crate::server::core::routing::CooldownKeys;
     use serde_json::json;
 
@@ -1264,27 +1270,5 @@ mod tests {
             limited("d", "modelscope-intl", "m", now + 500_000),
         ];
         assert_eq!(earliest_limit_reset_at_in(&accounts, &keys, now), now + 120_000);
-    }
-
-    /// pinned（模型测试）只在 Key 没有账号白名单时才允许跳过账号过滤；
-    /// 一旦配了 allowedAccounts，pinned 也必须过 `RequestRouting::accounts`。
-    #[test]
-    fn pinned_account_obeys_key_account_scope() {
-        assert!(
-            !pinned_may_skip_account_filter(Some("B"), true, false),
-            "Key 配了账号白名单时，pinned 不得跳过过滤"
-        );
-        assert!(
-            !pinned_may_skip_account_filter(Some("B"), false, true),
-            "strict_vision 路径必须保留账号过滤"
-        );
-        assert!(
-            pinned_may_skip_account_filter(Some("B"), false, false),
-            "无账号白名单时维持旧的 pinned 直达语义"
-        );
-        assert!(
-            !pinned_may_skip_account_filter(None, false, false),
-            "没有 pinned 的普通请求永远要走账号过滤"
-        );
     }
 }

@@ -43,7 +43,7 @@ pub const KEY_ASSISTANT_CONFIG: &str = "assistantConfig";
 ///
 /// 8000 与「模型测试」的提示词上限同一量级：助手提示词是**行为约束**，不是知识库，
 /// 写不下的内容应该进工具说明；再往上也没有意义，只会每轮都白送一次 token。
-pub const MAX_SYSTEM_PROMPT_CHARS: usize = 32000;
+pub const MAX_SYSTEM_PROMPT_CHARS: usize = 8000;
 
 /// 全部工具 id（**与前端 `assistant-tools.ts` 的 `ASSISTANT_TOOLS` 对齐**：
 /// 那里是权威定义（名称 / 参数 / 执行），这里只需要 id 列表 —— 用途只有一个：
@@ -215,11 +215,8 @@ impl AssistantConfig {
     ///
     /// `tools_present` 由调用方给（它手里的工具表可能已经按本次请求过滤过），
     /// 本函数不自己去数 `self.tools`。
-    /// A2A-ASSISTANT-PROMPT-FIX：系统提示词现在独立于工具是否启用——只要开关开了就注入，
-    /// 不再要求「至少勾一只工具」。工具列表为空时，system prompt 照样生效（只是没有 tools
-    /// 字段下发给上游）。
-    pub fn system_prompt(&self) -> Option<String> {
-        if !self.system_prompt_enabled {
+    pub fn system_prompt(&self, tools_present: bool) -> Option<String> {
+        if !self.system_prompt_enabled || !tools_present {
             return None;
         }
         let text = self.system_prompt.trim();
