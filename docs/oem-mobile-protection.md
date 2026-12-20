@@ -2,7 +2,7 @@
 
 > 配套文档：`docs/oem-sync-protected.md`（同步保护登记表 #1–#11，本文件是其中 **#9–#11** 的完整展开）。
 > 用途：每次合并上游（`aimod-cc/Agent2API`）时对照本文件检查：**上游改了哪些同名文件、我们依赖哪些语义/OEM 新增文件、哪些产物必须重建**，避免手机端（iOS 本机网关 / Android 本机网关 / 手机 WebView 前端）功能冲突或失效。
-> 最近一次同步：上游 **v3.7.3**（`f1f77a08`）→ OEM **3.7.3-oem.1**（本文件已按该版本校正）。
+> 最近一次同步：上游 **v3.7.4**（`ba2afa31`）→ OEM **3.7.4-oem.3**（本文件已按该版本校正）。
 
 ---
 
@@ -10,7 +10,7 @@
 
 - 上游 v3.7.3 **没有改动 `desktop-tauri/mobile/src/**`、`mobile/test/**`、`mobile/android/**`、`mobile/ios/**`、`platform/**`、`.github/workflows/**`**，手机端 fork（204 个 `mobile/src` 文件）不会文本冲突，但**服务端/宿主**有 4 个重叠 Rust 文件 + 3 个 QJS 宿主源文件，必须按下文规则合并。
 - 上游一旦改了 `plugin_host/script/host/*.mjs`（任何文件）或 `warm_catalog_on_boot` 周边，**必须重跑 `host/build_qjs_bundle.py` 重生 `qjs_host_bundle.js`**（上游没有这个产物，CI 不会替你生成）。
-- 版本文件共 **10 处**（见 §5），全部写成 `3.7.3-oem.1` / 下一个 OEM 版本；`Cargo.lock` 的两条 workspace 版本也要同步，否则 `cargo check --locked` 失败。
+- 版本文件共 **10 处**（见 §5），全部写成 `3.7.4-oem.3` / 下一个 OEM 版本；`Cargo.lock` 的两条 workspace 版本也要同步，否则 `cargo check --locked` 失败。
 - iOS-only 代码（`host_qjs.rs` 的 `#[cfg(target_os = "ios")] pub mod bridges` 等）**只在 `ios-native` CI 编译**，Linux `cargo check` 查不到；发版前必须以 `ios-native` 成功为准。
 
 ---
@@ -108,3 +108,6 @@
 
 - **3.7.3-oem.1（2026-12，上游 v3.7.3 f1f77a08）**：全量同步 v3.7.2→v3.7.3（25 提交 / 155 文件）；4 个重叠 Rust 文件三方合并干净；`host/*.mjs` 上游更新后重建 QJS bundle（34 模块）；i18n-src 添加 83–119 条/语言新键并保留 OEM 键；`scan.mjs` 合并 + 登记 OEM 手机文件；`docs/install*.md` 合入 AGY 进程池环境变量；版本 10 处统一 `3.7.3-oem.1`；新增本文件。
 - **3.7.2-oem.3 → oem.5（2026-12）**：QuickJS 握手/关闭修复；ESM→CJS 改写器重写；Intl polyfill + 桥类型修复；账号导入未知 provider 放行 + `provider-alias`；手机端补全缺失插件 / 诊断信息 / 计数并集 / 登录降级 / 全部更新 / 信任确认 / 启动异常等（详见 `reports/mobile-*.md`、`reports/fix-*.md`）。
+
+- **3.7.4-oem.2（2026-12，上游 v3.7.4 `ba2afa31`）**：全量同步 v3.7.3→v3.7.4（46 提交 / 259 文件）；重做三方合并，恢复 55 个被覆盖的 OEM 文件与 12 个双改文件合并，http.rs 恢复全部 16 处 A2A 标记；恢复 iOS/Android 交叉编译修复（discovery.rs 显式 Vec 类型、monitor.rs iOS sysinfo 降级桩、account_origin/provider_loop 的 crate 绝对路径）；i18n-src 三方合并（上游 6208 键 + OEM 值，剔除 en 空值键）；恢复 preflight.rs HTTPDNS token 豁免标记。详见 `reports/fix-374-oem2.md`。
+- **3.7.4-oem.3（2026-12，上游 v3.7.4）**：手工合并 5 个移动端冲突文件（`store.ts`、`AccountsView.tsx`、`DashboardView.tsx`、`ForwardingSheets.tsx`、`KeysView.tsx`，OEM 与上游 v3.7.4 的折叠分组/Key 编辑器/加载重试等特性均保留）；`api.ts` `fetchSession` 支持 `quiet`。修复 iOS Take Photo 闪退（Info.plist 补相机/相册/麦克风用途说明）。解除文件上传限制（任意文件、二进制 base64、取消 0.5MB 文本上限、accept='*/*'）。解除助手系统提示词字数上限（`MAX_SYSTEM_PROMPT_CHARS = usize::MAX`）。新增 `forward_assistant_chat`（preserve_system_prompt=false）让「设置 → 系统提示词」对 App 内对话生效。详见 `reports/fix-374-oem3.md`。

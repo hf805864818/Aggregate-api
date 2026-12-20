@@ -47,7 +47,7 @@
 11. `grep -rn "A2A-LOCAL-GATEWAY-DB-FIX" platform/native/` —— 上表 #8：ios/android 两个 `lib.rs` 的 `ServerState::bootstrap` 之后都有 `attach_db(state.db().cloned())`；真机回归：iOS/Android 本机网关全新数据目录首次「创建并登录」管理员应成功，不再出现「数据库不可用，无法保存管理员账号」。
 12. `grep -rn "A2A-QJS-INTL-FIX\|A2A-QJS-CRYPTO-FIX" desktop-tauri/` —— 上表 #9 标记齐全；`script/host/qjs_host_bundle.js` 的 mtime 不早于 `host/*.mjs`（上游若改了 `host/*.mjs` 必须重跑 `build_qjs_bundle.py`）；`_qjs_sim/run_batch.sh opencode-` = `SUMMARY ok 64 fail 0`、`intl_smoke.mjs` = `pass 22 fail 0`；`host_qjs.rs` 里 `bridges` 引用为 `super::bridges::random_bytes(...)`（`imp` 子模块内不能写 `bridges::`，只会在 `ios-native` 暴露）。
 13. `grep -rn "A2A-IMPORT-UNKNOWN-PROVIDER\|A2A-PROVIDER-ALIAS" desktop-tauri/src-tauri/server/src/` —— 上表 #10；`script/mod.rs` 同时导出 `installed_provider`（上游）与 `installed_provider_packages`（OEM）；`http.rs` 含 `"/api/plugins/provider-alias"`。
-14. `grep -n "3.7.3-oem.1" package.json desktop-tauri/package.json desktop-tauri/package-lock.json desktop-tauri/mobile/package.json desktop-tauri/mobile/package-lock.json desktop-tauri/mobile/ios/App/App/Info.plist desktop-tauri/src-tauri/Cargo.toml desktop-tauri/src-tauri/server/Cargo.toml desktop-tauri/src-tauri/tauri.conf.json desktop-tauri/src-tauri/Cargo.lock` —— 10 处版本文件全部命中（下一轮替换为新 OEM 版本）。
+14. `grep -n "3.7.4-oem.3" package.json desktop-tauri/package.json desktop-tauri/package-lock.json desktop-tauri/mobile/package.json desktop-tauri/mobile/package-lock.json desktop-tauri/mobile/ios/App/App/Info.plist desktop-tauri/src-tauri/Cargo.toml desktop-tauri/src-tauri/server/Cargo.toml desktop-tauri/src-tauri/tauri.conf.json desktop-tauri/src-tauri/Cargo.lock` —— 10 处版本文件全部命中（下一轮替换为新 OEM 版本）。
 15. `_qjs_sim` + `desktop-tauri/mobile` 单测 + `i18n/build.mjs` + `vite build` 之后对比 `docs/oem-mobile-protection.md` §5 清单；发版门禁以 `ios-native` 两腿成功为准（Linux `cargo check` 不编译 iOS-only 代码）。
 
 
@@ -78,3 +78,31 @@
 - `docs/install*.md` ×6：保留 OEM 段 + 合入上游 2 行 `AGENT2API_AGY_MAX_POOLED_PROCS` / `AGENT2API_AGY_IDLE_TTL_SECS`。
 - 新增文档 `docs/oem-mobile-protection.md`（手机端功能/文件/依赖/验证清单完整版）；本文件新增登记 #9（QJS Intl/加密桥/bundle）、#10（导入未知 provider + provider-alias）、#11（手机端插件对齐与 fork）。
 - 上游新功能中仅桌面有 UI 的部分（模型批量连通性/指纹检测、Hermes 多 profile 完整表单）手机端不做同步期改动，列为后续 parity；Hermes 客户端条目会随 `/api/agents` 自动出现在手机端 Agent 配置页。
+
+## 2026-12 上游同步笔记（v3.7.4 · 3.7.4-oem.2 / 3.7.4-oem.3）
+
+- 同步基线：main `94c3f08c` 系列（3.7.3-oem.7）→ 上游 aimod-cc/Agent2API **v3.7.4**（`ba2afa31`，2026-12-19；46 提交 / 259 文件）。最终版本 **`3.7.4-oem.3`**（tag `oem-v3.7.4-oem.3`）。
+- 合并方法：以「v3.7.3 上游 = base、3.7.3-oem.7 = ours、v3.7.4 上游 = theirs」重做三方合并。第一轮 oem.1 直接覆盖 `server/` 导致 67 个 OEM 修改丢失、Android/iOS 交叉编译失败；oem.2 已全部恢复（OEM 修改文件 lost=0）。
+- **必须保留的 OEM 编译兼容修复（覆盖会被上游原文顶掉）**：
+  - `server/.../wasm/qoder_umid/discovery.rs`：`roots: Vec<PathBuf>` 显式类型（Android/iOS 上 cfg 分支不 push，原 E0282）。
+  - `server/.../runtime_capacity/monitor.rs`：`#[cfg(target_os = "ios")]` 降级桩 + `#[cfg(not(target_os = "ios"))]` 包住 sysinfo；`server/Cargo.toml` 的 `[target.'cfg(not(target_os = "ios"))'.dependencies] sysinfo` 与 `[target.'cfg(target_os = "ios")'.dependencies] rquickjs-sys{features=["bindgen"]}`。
+  - `server/.../plugin_host/wasm/account_origin.rs` 与 `upstream/provider_loop/{account_send,budget,custom_stateful,deliver,dispatch,helpers,queue}.rs`：用 `crate::server::...` 绝对路径替换 `super::super`（Rust 1.92 iOS 静态库构建会报 E0432 并连锁 E0282）。
+- **必须保留的 OEM 语义/修复**：
+  - `http.rs`：16 处 `A2A-` 标记（`A2A-PLATFORM S-01/S-02/S-14` 能力令牌、CORS origin 白名单、无 Key 时仅回环放行；`/api/profiles` 双形态档案；`/api/gateway/lan-panel` 路由与 `lanPanel=false` 退回仅 API；`A2A-MOBILE-WEBUI-FIX` 手机 SPA 目录无 login.html 时不 302 且 /login 回退 index）。上游覆盖后必须三方合并恢复。
+  - `api/model_access.rs`（`model_test_key_required`）、`api/system_info.rs`（`set_lan_panel`）、`config/accessors.rs`（`lan_panel_enabled/lan_panel_setting/set_lan_panel_enabled/lan_access_enabled`）、`server/mod.rs`（`ui_static_available` / `ui_hosted()` 的 lanPanel 判定）。
+  - `config/assistant_config.rs`：`MAX_SYSTEM_PROMPT_CHARS = usize::MAX`（解除助手系统提示词字数限制；原 32000）；`AssistantConfig::system_prompt()` 独立于 tools。
+  - `api/assistant.rs` + `core/upstream/mod.rs`：新增 `UpstreamService::forward_assistant_chat`（`preserve_system_prompt=false`），App 内对话走它让「设置 → 系统提示词」规则生效；`forward_assistant`（preserve=true）保留给 safeguards 分类器与标题总结。
+  - `plugin_host/wasm/conversation/workbuddy_http/preflight.rs`：腾讯 HTTPDNS 公开 token 行的 `A2A-SECRETS-ALLOW(S6-05)` 豁免标记（`scripts/audit-secrets.sh` 必过）。
+  - `i18n-src`：三方合并策略 = 以上游 v3.7.4 全量键为底 + OEM 改动值覆盖（OEM 键不得丢）；再把 en 基线为空值的键从各语言统一剔除，保持 `i18n-check --max-missing 0`。本轮合入上游新增 6208 条键。
+  - `docs/` 以外：`reports/fix-374-oem2.md`、`reports/fix-374-oem3.md` 记录了本轮全部修复。
+- **移动端 5 个冲突文件（oem.3 手工三方合并，两侧功能都保留）**：
+  - `mobile/src/core/store.ts`（OEM 本地网关自动启动/deferRefresh + 上游 keysMutationSeq/setKeysData/fetchSession 缓存/upsertServer targetChanged）
+  - `mobile/src/views/AccountsView.tsx`（OEM 预热/分组/筛选/分页 + 上游按提供商折叠/记忆/折叠全部/querySeqRef）
+  - `mobile/src/views/DashboardView.tsx`（OEM 报表 + 上游 KPI loading/重试/checkinStoppedNote）
+  - `mobile/src/views/ForwardingSheets.tsx`（OEM 映射别名/模型范围 + 上游 KeyEditorSheet 分组账号选择/搜索/全选/缓存失效/AbortController）
+  - `mobile/src/views/KeysView.tsx`（OEM 删除确认/CC Switch 导入 + 上游 keysData 缓存/loading/重试/防串/mutation/克隆确认）
+  - `mobile/src/core/api.ts`：`fetchSession` 支持 `quiet`（OEM 无凭据 401 不弹门禁）。
+- **OEM 手机端保护新增**：
+  - `mobile/ios/App/App/Info.plist`：必须保留 `NSCameraUsageDescription`、`NSPhotoLibraryUsageDescription`、`NSPhotoLibraryAddUsageDescription`、`NSMicrophoneUsageDescription`（缺相机用途说明会在 Take Photo 时被 iOS 终止）。
+  - `mobile/src/core/assistant-chat.ts` + `views/ChatView.tsx`：任意文件可上传（`accept='*/*'`，`classifyIncomingFile` 只区分 image / text）；文本 UTF-8，二进制 base64 存入 `AssistantTextFile.text` 并带 `binary/mime`；解除文本/JSON 0.5MB 体积上限（`MAX_TEXT_FILE_BYTES = Number.MAX_SAFE_INTEGER`，只保留数量上限）。上游若改动附件策略需合并后保留本能力。
+- 同步注意：`scripts/i18n-check.mjs` 可能提示 17 个仅非基线语言存在的键，不影响 `--max-missing 0` 门禁；`desktop-tauri/ui/m/mobile.js` 与 `sw.js` 必须在版本号 bump 后再重建一次（否则 frontend-artifacts 的产物同源校验会失败）。
