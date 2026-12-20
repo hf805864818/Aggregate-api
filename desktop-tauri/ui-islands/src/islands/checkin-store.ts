@@ -91,6 +91,8 @@ type CheckinBridge = {
   /** 起一轮后台的手动批量（有这个接口的网关用它，不受单请求超时约束）；立刻回这一轮的状态 */
   startCheckinAll?: (arg?: { provider?: string; providers?: string[]; ids?: string[] }) => Promise<CheckinJobStatus | null | undefined>
   getCheckinStatus?: () => Promise<CheckinJobStatus | null | undefined>
+  /** OEM：后台批量签到状态（/api/accounts/checkin/status）；与旧 getCheckinStatus(/api/checkin/status) 区分 */
+  getAccountsCheckinStatus?: () => Promise<CheckinJobStatus | null | undefined>
   updateAccount?: (id: string, patch: Record<string, unknown>) => Promise<unknown>
   runCheckinActivity?: (id: string, mode: string) => Promise<CheckinRunResult | null | undefined>
   getCheckinActivityStatus?: (id: string) => Promise<ActivityRunStatus | undefined>
