@@ -26,6 +26,7 @@
 // A2A-PLATFORM LOCAL-GATEWAY
 		A2A0C3E1000000000000AA02 /* LocalGateway.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C3E1000000000000AA01 /* LocalGateway.swift */; };
 		A2A0C3E2000000000000AA02 /* LocalGatewayPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C3E2000000000000AA01 /* LocalGatewayPlugin.swift */; };
+		A2A0C4E1000000000000AA02 /* MobileBrowserLoginPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2A0C4E1000000000000AA01 /* MobileBrowserLoginPlugin.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -50,6 +51,7 @@
 // A2A-PLATFORM LOCAL-GATEWAY
 		A2A0C3E1000000000000AA01 /* LocalGateway.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalGateway.swift; sourceTree = "<group>"; };
 		A2A0C3E2000000000000AA01 /* LocalGatewayPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalGatewayPlugin.swift; sourceTree = "<group>"; };
+		A2A0C4E1000000000000AA01 /* MobileBrowserLoginPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileBrowserLoginPlugin.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -98,6 +100,7 @@
 				A2A0C1E0000000000000AA01 /* KeepAlive */,
 				// A2A-PLATFORM LOCAL-GATEWAY
 				A2A0C3E0000000000000AA01 /* LocalGateway */,
+				A2A0C4E0000000000000AA01 /* BrowserLogin */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -123,6 +126,14 @@
 				A2A0C3E2000000000000AA01 /* LocalGatewayPlugin.swift */,
 			);
 			path = LocalGateway;
+			sourceTree = "<group>";
+		};
+		A2A0C4E0000000000000AA01 /* BrowserLogin */ = {
+			isa = PBXGroup;
+			children = (
+				A2A0C4E1000000000000AA01 /* MobileBrowserLoginPlugin.swift */,
+			);
+			path = BrowserLogin;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -237,6 +248,7 @@
 				// A2A-PLATFORM LOCAL-GATEWAY
 				A2A0C3E1000000000000AA02 /* LocalGateway.swift in Sources */,
 				A2A0C3E2000000000000AA02 /* LocalGatewayPlugin.swift in Sources */,
+				A2A0C4E1000000000000AA02 /* MobileBrowserLoginPlugin.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

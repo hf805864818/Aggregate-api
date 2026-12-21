@@ -25,6 +25,7 @@ import { formatRelativeTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { openExternalUrl } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
+import { browserLoginMapping, canUseMobileBrowserLogin, openMobileBrowserLogin } from '../core/mobile-browser-login'
 import {
   DEFAULT_CREDENTIAL_ACCEPT,
   inspectSoftwareExport,
@@ -580,6 +581,45 @@ export function AddAccountSheet({
     }
   }
 
+  /**
+   * 方案 2：用 App 内 WKWebView 登录（Cookie 型插件：browserMode=plugin 的手机替代入口）。
+   * 拿到 Cookie 后找「粘贴 Cookie」类方式（prompts 里含 cookie 键），把它作为输入提交并等账号保存。
+   */
+  const handleInAppBrowserLogin = async () => {
+    if (busy || !selectedProvider) return
+    setBusy(true)
+    setStatusMsg('')
+    try {
+      const cookie = await openMobileBrowserLogin(selectedProvider)
+      const cookieMethod = methods.find((m, i) =>
+        i !== methodIdx &&
+        !isDesktopBrowserLoginMethod(m) &&
+        (m.prompts || m.fields || m.inputs || []).some((f: DynamicLoginField) => {
+          const key = String(f.key || f.name || '').toLowerCase()
+          return key === 'cookie' || key.includes('cookie')
+        }),
+      )
+      if (!cookieMethod) {
+        store.toast(t('已拿到登录 Cookie，但该提供商没有「粘贴 Cookie」登录方式，无法自动提交'), 'danger')
+        return
+      }
+      const mi = cookieMethod.methodIndex ?? cookieMethod.index ?? methods.indexOf(cookieMethod)
+      const field = (cookieMethod.prompts || cookieMethod.fields || cookieMethod.inputs || []).find((f: DynamicLoginField) => {
+        const key = String(f.key || f.name || '').toLowerCase()
+        return key === 'cookie' || key.includes('cookie')
+      })
+      const fieldKey = String(field?.key || field?.name || 'cookie')
+      const flow = await startDynamicLogin({ provider: selectedProvider, methodIndex: mi, inputs: { [fieldKey]: cookie } })
+      setLoginFlow(flow)
+      setStatusMsg(t('已拿到登录 Cookie，正在完成账号登录…'))
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : t('内嵌浏览器登录失败')
+      store.toast(raw, 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleDirectSubmit = async () => {
     if (desktopBrowserBlocked) {
       store.toast(desktopBrowserLoginHint(t), 'danger')
@@ -852,6 +892,18 @@ export function AddAccountSheet({
             {desktopBrowserBlocked ? (
               <div className='fc-inner-block' style={{ fontSize: 12.5, color: 'var(--fc-danger)', lineHeight: 1.5 }}>
                 {desktopBrowserLoginHint(t)}
+                {embeddedEngine && canUseMobileBrowserLogin(selectedProvider) && browserLoginMapping(selectedProvider) ? (
+                  <div style={{ marginTop: 8 }}>
+                    <button
+                      type='button'
+                      className='fc-btn is-primary is-sm is-pill'
+                      disabled={busy}
+                      onClick={() => void handleInAppBrowserLogin()}
+                    >
+                      {t('用 App 内登录页登录')}
+                    </button>
+                  </div>
+                ) : null}
               </div>
             ) : methodUnavailableReason ? (
               <div className='fc-inner-block' style={{ fontSize: 12.5, color: 'var(--fc-danger)', lineHeight: 1.5 }}>

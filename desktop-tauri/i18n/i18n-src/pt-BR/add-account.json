@@ -1152,5 +1152,11 @@
   "your-company.vpc.qwenwork.cn 或 https://your-company.vpc.qwenwork.cn": "your-company.vpc.qwenwork.cn ou https://your-company.vpc.qwenwork.cn",
   "zcode-switch 加密导出包": "Pacote criptografado zcode-switch",
   "zcode-switch 里没有属于当前版本的账号（另有 {n} 个「{other}」账号）": "Nenhuma conta no zcode-switch corresponde a esta edição ({n} conta(s) \"{other}\" encontrada(s))",
-  "zcode-switch 账号包": "Pacote de contas zcode-switch"
+  "zcode-switch 账号包": "Pacote de contas zcode-switch",
+  "用 App 内登录页登录": "Entrar com página de login no app",
+  "已拿到登录 Cookie，但该提供商没有「粘贴 Cookie」登录方式，无法自动提交": "Cookie de login obtido, mas este provedor não tem login por colar Cookie para enviar automaticamente",
+  "已拿到登录 Cookie，正在完成账号登录…": "Cookie de login obtido; concluindo o login da conta…",
+  "内嵌浏览器登录失败": "Falha no login pelo navegador do app",
+  "该插件暂未配置手机端内嵌登录页": "Este plugin não tem página de login no app configurada para celular",
+  "没有拿到登录 Cookie，请重试或改用粘贴 Cookie": "Não foi possível capturar o cookie de login; tente novamente ou cole o cookie"
 }

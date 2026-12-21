@@ -25,6 +25,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ImageSaverPlugin.class);
         registerPlugin(ExternalUrlPlugin.class);
         registerPlugin(LocalGatewayPlugin.class);
+        registerPlugin(MobileBrowserLoginPlugin.class);
         super.onCreate(savedInstanceState);
 
         // 只申请权限，**不**在这里启动本机网关。

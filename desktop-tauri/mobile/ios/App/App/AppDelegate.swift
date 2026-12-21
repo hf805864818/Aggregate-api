@@ -188,6 +188,8 @@ class KeepAliveBridgeViewController: AppBridgeViewController, WKNavigationDelega
         // 本机网关插件。不注册的后果不是「功能降级」，而是首屏「用本机网关」
         // 永远不可用：JS 侧 `Capacitor.isPluginAvailable('LocalGateway')` 恒为 false。
         bridge?.registerPluginInstance(LocalGatewayPlugin())
+        // 方案 2：App 内嵌 WKWebView 登录（Cookie 型插件用）
+        bridge?.registerPluginInstance(MobileBrowserLoginPlugin())
         installWebViewResilience()
         // A2A-PLATFORM S-14：先装引导脚本（不依赖令牌的那一半），令牌本身等
         // `LocalGatewayPlugin.start` 成功后再补 —— 见 `applyLocalGatewayCapability`。
