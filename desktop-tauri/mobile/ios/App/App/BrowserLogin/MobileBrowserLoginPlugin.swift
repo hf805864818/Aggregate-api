@@ -60,14 +60,14 @@ public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
             self.controller = vc
             vc.modalPresentationStyle = .fullScreen
             presenter.present(vc, animated: true)
-        }
+        })
     }
 
     @objc func cancel(_ call: CAPPluginCall) {
         DispatchQueue.main.async(execute: {
             self.controller?.finish(.failure(.failed("已取消登录")))
             call.resolve()
-        }
+        })
     }
 }
 
