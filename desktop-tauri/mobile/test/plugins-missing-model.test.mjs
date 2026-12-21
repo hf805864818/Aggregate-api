@@ -13,6 +13,7 @@ const {
   isDesktopBrowserLoginMethod,
   pickDefaultLoginMethodIndex,
   desktopBrowserLoginHint,
+  desktopBrowserAutoSwitchHint,
 } = await import('../src/core/login-browser-hint.ts')
 const {
   aliasTargetOptions,
@@ -68,7 +69,19 @@ test('desktop browser login degradation: predicate, default pick, error suffix',
     pickDefaultLoginMethodIndex([{ type: 'oauth', browserMode: 'plugin' }], true),
     0,
   )
+  // OEM：内嵌引擎上优先选「带输入项（粘贴 Cookie / 令牌 / API Key）」的手机可用方式
+  const kuku = [
+    { label: '库库网页登录', type: 'oauth', browserMode: 'plugin' },
+    { label: '粘贴 Cookie', type: 'oauth', prompts: [{ key: 'cookie' }] },
+    { label: '导入凭据文件', type: 'oauth' },
+  ]
+  assert.equal(pickDefaultLoginMethodIndex(kuku, true), 1)
+  assert.equal(pickDefaultLoginMethodIndex(kuku, false), 0)
 
+  assert.equal(
+    desktopBrowserAutoSwitchHint(t, '粘贴 Cookie'),
+    '此方式需要电脑上的 Chrome / Edge，已自动切换到「粘贴 Cookie」',
+  )
   const hint = desktopBrowserLoginHint(t)
   assert.equal(hint, '此方式需要电脑上的 Chrome / Edge；手机请改用「粘贴令牌 / 网页令牌」或「API Key」登录')
 

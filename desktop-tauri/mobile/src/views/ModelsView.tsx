@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer
 import {
   fetchCustomProviders,
   fetchManageModels,
+  refreshModelsCatalog,
   saveCustomProviderModels,
   setModelEnabled,
   type CustomProviderRecord,
@@ -59,6 +60,26 @@ export function ModelsView() {
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
   const [batchOpen, setBatchOpen] = useState(false)
+  // OEM：右上角刷新图标一键拉取全部内置提供商的模型目录（等价于打开「获取模型」抽屉并点全部刷新）
+  const [catalogRefreshing, setCatalogRefreshing] = useState(false)
+  const handleOneClickRefresh = async () => {
+    if (catalogRefreshing) return
+    setCatalogRefreshing(true)
+    try {
+      const res = await refreshModelsCatalog({})
+      const results = Array.isArray(res?.results) ? res.results : []
+      const failed = results.filter(item => item.status === 'failed').length
+      const succeeded = results.filter(item => item.status === 'refreshed').length
+      if (failed > 0) store.toast(t('获取完成：成功 {ok}，失败 {fail}', { ok: succeeded, fail: failed }), failed === results.length ? 'danger' : 'info')
+      else store.toast(t('已获取 {n} 家模型目录', { n: succeeded || results.length || 1 }), 'success')
+      await loadModels()
+      void store.refresh(true)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('获取模型目录失败'), 'danger')
+    } finally {
+      setCatalogRefreshing(false)
+    }
+  }
   const longPressTimer = useRef<number | null>(null)
   const longPressStart = useRef<{ x: number; y: number } | null>(null)
   const longPressFired = useRef(false)
@@ -489,8 +510,9 @@ export function ModelsView() {
             <TonalIconButton
               icon='refresh'
               label={t('获取模型')}
-              onClick={() => store.openSheet({ kind: 'models-fetch' })}
-              title={t('获取模型')}
+              onClick={() => void handleOneClickRefresh()}
+              disabled={catalogRefreshing}
+              title={t('一键刷新全部模型目录')}
             />
           </>
         )

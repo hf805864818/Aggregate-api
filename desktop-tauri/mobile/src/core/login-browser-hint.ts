@@ -49,10 +49,14 @@ export function pickDefaultLoginMethodIndex(
   embedded: boolean,
 ): number {
   if (!embedded || methods.length === 0) return 0
-  const index = methods.findIndex(
-    method => !method.unavailableReason && !isDesktopBrowserLoginMethod(method),
+  // 优先选「手机可完成」的方式：排除 plugin/desktopOnly/不可用；优先带输入项（粘贴令牌/Cookie/API Key）的方式。
+  const usable = methods.map((method, index) => ({ method, index })).filter(
+    ({ method }) => !method.unavailableReason && !isDesktopBrowserLoginMethod(method),
   )
-  return index >= 0 ? index : 0
+  if (usable.length === 0) return 0
+  const withPrompts = usable.find(({ method }) => Array.isArray((method as { prompts?: unknown[] }).prompts) && ((method as { prompts?: unknown[] }).prompts?.length ?? 0) > 0)
+  // 若提供方还给了显式提示（如「粘贴 Cookie / API Key」），优先它；否则取第一个可用的。
+  return (withPrompts ?? usable[0]).index
 }
 
 /** 错误文本是否命中「手机端无法启动电脑浏览器」的特征。 */
@@ -78,4 +82,10 @@ export function formatLoginError(message: string, t: Translate): string {
   if (!text || !isDesktopBrowserLoginError(text)) return text
   if (text.includes('手机端无法启动电脑浏览器')) return text
   return `${text}${t('（手机端无法启动电脑浏览器：请改用该插件的「粘贴令牌 / 网页令牌」或「API Key」登录方式）')}`
+}
+
+/** 内嵌引擎上该登录方式被拦截时的替代指引（用于自动切换时给用户解释）。 */
+export function desktopBrowserAutoSwitchHint(t: Translate, fallbackName?: string): string {
+  if (!fallbackName) return t('此方式需要电脑上的 Chrome / Edge，已跳过；请改用下方其他登录方式')
+  return t('此方式需要电脑上的 Chrome / Edge，已自动切换到「{name}」', { name: fallbackName })
 }

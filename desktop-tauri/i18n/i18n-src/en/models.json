@@ -1112,5 +1112,7 @@
   "将设置所选模型行全部绑定（默认绑定与别名映射）的思考等级；选「清除」表示不覆盖。": "Sets the reasoning level on all bindings of the selected model rows (default binding and alias mappings); choosing “Clear” means do not override.",
   "确定删除模型「{id}」？别名映射也会一并移除，操作不可撤销。": "Delete model “{id}”? Alias mappings will also be removed. This cannot be undone.",
   "确定删除选中的 {count} 个模型登记？删除后 /v1/models 不再广告它、请求也会被拒。": "Delete the {count} selected model registrations? After deletion, /v1/models will no longer advertise them and requests will be rejected.",
-  "缺少模型 id": "Missing model id"
+  "缺少模型 id": "Missing model id",
+  "一键刷新全部模型目录": "Refresh all model catalogs in one click",
+  "获取模型目录失败": "Failed to fetch model catalogs"
 }

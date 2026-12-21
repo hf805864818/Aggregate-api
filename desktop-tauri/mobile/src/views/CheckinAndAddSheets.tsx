@@ -52,6 +52,7 @@ import { runSmsSuccessActions, smsSuccessActions } from '../core/sms-login-flow'
 import { fetchBunRuntime } from '../core/plugins-bun'
 import { isEmbeddedScriptEngine } from '../core/plugins-bun-model'
 import {
+  desktopBrowserAutoSwitchHint,
   desktopBrowserLoginHint,
   formatLoginError,
   isDesktopBrowserLoginError,
@@ -487,11 +488,15 @@ export function AddAccountSheet({
       : '')
   useEffect(() => {
     if (!embeddedEngine || methods.length === 0) return
-    setMethodIdx(previous =>
-      methods[previous] && isDesktopBrowserLoginMethod(methods[previous])
-        ? pickDefaultLoginMethodIndex(methods, true)
-        : previous,
-    )
+    setMethodIdx(previous => {
+      if (!(methods[previous] && isDesktopBrowserLoginMethod(methods[previous]))) return previous
+      const next = pickDefaultLoginMethodIndex(methods, true)
+      if (next !== previous) {
+        const fallbackName = methods[next]?.label || methods[next]?.title || t('方式 {n}', { n: next + 1 })
+        store.toast(desktopBrowserAutoSwitchHint(t, fallbackName), 'info')
+      }
+      return next
+    })
   }, [embeddedEngine, methods])
 
   const primaryCredential: MobileCredentialSpec | undefined = (() => {
