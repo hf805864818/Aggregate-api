@@ -3,21 +3,26 @@ package com.agent2api.mobile;
 
 import android.app.Dialog;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.TextView;
 
+import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -25,122 +30,433 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONArray;
 
+import java.net.URI;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
- * 手机端内嵌浏览器登录（方案 2，Android 侧）。
+ * 手机端通用登录 WebView（Android 侧）。
  *
- * 打开一个全屏 WebView 登录页，轮询 CookieManager 捕获登录 Cookie 后 resolve { ok, cookie }，
- * JS 侧把 cookie 作为「粘贴 Cookie」提交给网关插件。
+ * 一个原生容器同时支持两种宿主登录协议：
+ *   1. 回调型（captureCookies=false）：打开授权页，拦截回环 / 自定义协议回调，
+ *      把完整回调 URL 交回 JS，由 JS 提交 /api/session/login/callback 或托管 interaction；
+ *   2. Cookie 型（captureCookies=true）：打开官方登录页，用户完成后点「完成登录」，
+ *      只读取 allowedHosts 声明的域内 Cookie 并回传（不读取页面存储，不注入脚本）。
+ *
+ * 不按插件实现登录逻辑：登录页、允许域、回调目标全部来自宿主 login.start 的结果。
  */
 @CapacitorPlugin(name = "MobileBrowserLogin")
 public class MobileBrowserLoginPlugin extends Plugin {
+    private static final String[] AUTH_QUERY_KEYS = {"code", "authorization_code", "state", "error", "error_description"};
+
     private Dialog dialog;
     private WebView webView;
     private Handler handler;
+    private PluginCall activeCall;
     private boolean finished;
+    private boolean captureCookies;
+    private boolean captureCallback;
+    private String startUrl;
+    private List<String> allowedHosts = new ArrayList<>();
+    private List<String> callbackTargets = new ArrayList<>();
+    private String lastError = "";
 
     @PluginMethod
-    public void login(PluginCall call) {
-        String url = call.getString("url");
+    public void openAuth(PluginCall call) {
+        final String url = call.getString("url");
         if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) {
             call.reject("登录地址无效");
             return;
         }
-        List<String> hosts = new ArrayList<>();
-        JSONArray hostArr = call.getData().optJSONArray("cookieHosts");
-        if (hostArr != null) for (int i = 0; i < hostArr.length(); i++) hosts.add(String.valueOf(hostArr.optString(i)).toLowerCase());
-        List<String> required = new ArrayList<>();
-        JSONArray reqArr = call.getData().optJSONArray("requiredCookies");
-        if (reqArr != null) for (int i = 0; i < reqArr.length(); i++) required.add(reqArr.optString(i));
-        int timeoutMs = call.getInt("timeoutMs", 300000);
+        final List<String> hosts = new ArrayList<>();
+        JSONArray hostArr = call.getData().optJSONArray("allowedHosts");
+        if (hostArr != null) {
+            for (int i = 0; i < hostArr.length(); i++) {
+                String host = normalizeHost(hostArr.optString(i));
+                if (!host.isEmpty() && !hosts.contains(host)) hosts.add(host);
+            }
+        }
+        final List<String> targets = new ArrayList<>();
+        JSONArray targetArr = call.getData().optJSONArray("callbackTargets");
+        if (targetArr != null) {
+            for (int i = 0; i < targetArr.length(); i++) {
+                String target = targetArr.optString(i);
+                if (target != null && (target.startsWith("http://") || target.startsWith("https://"))) targets.add(target);
+            }
+        }
+        final boolean captureCookies = call.getBoolean("captureCookies", false);
+        final boolean captureCallback = !call.has("captureCallback") || call.getBoolean("captureCallback", true);
+        final int timeoutMs = Math.max(30_000, Math.min(call.getInt("timeoutMs", 300_000), 15 * 60_000));
 
         getActivity().runOnUiThread(() -> {
-            if (dialog != null) { call.reject("已有登录窗口在打开"); return; }
+            if (dialog != null) {
+                call.reject("已有登录窗口在打开");
+                return;
+            }
             try {
+                activeCall = call;
+                this.captureCookies = captureCookies;
+                this.captureCallback = captureCallback;
+                this.startUrl = url;
+                this.allowedHosts = hosts;
+                this.callbackTargets = targets;
+                this.lastError = "";
+                this.finished = false;
+
                 dialog = new Dialog(getActivity(), android.R.style.Theme_DeviceDefault_NoActionBar);
                 dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
                 LinearLayout root = new LinearLayout(getActivity());
                 root.setOrientation(LinearLayout.VERTICAL);
-                ProgressBar progress = new ProgressBar(getActivity());
+
+                LinearLayout bar = new LinearLayout(getActivity());
+                bar.setOrientation(LinearLayout.HORIZONTAL);
+                bar.setPadding(24, 16, 24, 8);
+                TextView title = new TextView(getActivity());
+                title.setText(captureCookies ? "登录完成后点右侧按钮" : "登录");
+                title.setTextColor(Color.DKGRAY);
+                title.setTextSize(14f);
+                bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                if (captureCookies) {
+                    Button done = new Button(getActivity());
+                    done.setText("完成登录");
+                    done.setOnClickListener(v -> submitCookies());
+                    bar.addView(done);
+                }
+                Button close = new Button(getActivity());
+                close.setText("关闭");
+                close.setOnClickListener(v -> finishWithError("已取消登录", true));
+                bar.addView(close);
+                root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                ProgressBar progress = new ProgressBar(getActivity(), null, android.R.attr.progressBarStyleHorizontal);
+                progress.setMax(100);
+                root.addView(progress, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 8));
+
                 webView = new WebView(getActivity());
                 WebSettings ws = webView.getSettings();
                 ws.setJavaScriptEnabled(true);
                 ws.setDomStorageEnabled(true);
-                ws.setUserAgentString(ws.getUserAgentString() + " Agent2API-MobileLogin");
+                ws.setSupportMultipleWindows(true);
+                ws.setJavaScriptCanOpenWindowsAutomatically(true);
+                ws.setAllowFileAccess(false);
+                ws.setAllowContentAccess(false);
                 CookieManager.getInstance().setAcceptCookie(true);
                 CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
-                webView.setWebViewClient(new WebViewClient());
-                webView.setWebChromeClient(new WebChromeClient());
-                Button close = new Button(getActivity());
-                close.setText("关闭");
-                close.setOnClickListener(v -> finish(call, null, "已取消登录"));
-                root.addView(progress, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 8));
+
+                webView.setWebChromeClient(new WebChromeClient() {
+                    @Override
+                    public void onProgressChanged(WebView view, int newProgress) {
+                        progress.setProgress(newProgress);
+                    }
+
+                    @Override
+                    public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
+                        // 第三方登录常以 window.open / target=_blank 打开：在同一窗口加载以保持登录态与回调拦截。
+                        final WebView popup = new WebView(getActivity());
+                        popup.setWebViewClient(new WebViewClient() {
+                            @Override
+                            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+                                String target = request == null || request.getUrl() == null ? "" : request.getUrl().toString();
+                                return openPopupTarget(target);
+                            }
+
+                            @Override
+                            @SuppressWarnings("deprecation")
+                            public boolean shouldOverrideUrlLoading(WebView v, String url) {
+                                return openPopupTarget(url);
+                            }
+                        });
+                        if (resultMsg != null && resultMsg.obj instanceof WebView.WebViewTransport) {
+                            WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                            transport.setWebView(popup);
+                            resultMsg.sendToTarget();
+                            return true;
+                        }
+                        // 极少数机型不提供 transport：退回读取链接地址。
+                        WebView.HitTestResult result = view.getHitTestResult();
+                        String data = result == null ? null : result.getExtra();
+                        if (data != null && (data.startsWith("http://") || data.startsWith("https://"))) {
+                            view.loadUrl(data);
+                        }
+                        popup.destroy();
+                        return true;
+                    }
+                });
+
+                webView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                        return handleNavigation(request.getUrl() == null ? "" : request.getUrl().toString());
+                    }
+
+                    @Override
+                    @SuppressWarnings("deprecation")
+                    public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                        return handleNavigation(url);
+                    }
+
+                    @Override
+                    public void onPageFinished(WebView view, String url) {
+                        progress.setProgress(100);
+                    }
+
+                    @Override
+                    public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                        if (request != null && request.isForMainFrame()) {
+                            lastError = error == null ? "" : String.valueOf(error.getDescription());
+                        }
+                    }
+                });
+
                 root.addView(webView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-                root.addView(close, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                 dialog.setContentView(root);
                 dialog.setCancelable(false);
-                webView.loadUrl(url);
                 dialog.show();
+                webView.loadUrl(url);
 
                 handler = new Handler(Looper.getMainLooper());
-                final long started = System.currentTimeMillis();
-                final Runnable poll = new Runnable() {
-                    @Override public void run() {
-                        if (finished) return;
-                        if (System.currentTimeMillis() - started > timeoutMs) { finish(call, null, "登录超时，请重试"); return; }
-                        String current = webView.getUrl();
-                        if (current != null) {
-                            String cookies = CookieManager.getInstance().getCookie(current);
-                            if (cookies != null && !cookies.isEmpty()) {
-                                String lower = cookies.toLowerCase();
-                                boolean ok = true;
-                                for (String name : required) if (!lower.contains(name.toLowerCase() + "=")) { ok = false; break; }
-                                if (ok && (hosts.isEmpty() || hostsMatch(current, hosts))) {
-                                    finish(call, cookies, null);
-                                    return;
-                                }
-                            }
-                        }
-                        handler.postDelayed(this, 800);
-                    }
-                };
-                handler.postDelayed(poll, 800);
+                handler.postDelayed(() -> {
+                    if (!finished) finishWithError("登录超时，请重试", true);
+                }, timeoutMs);
             } catch (Exception e) {
                 call.reject("打开登录窗口失败：" + e.getMessage());
+                resetState();
             }
         });
     }
 
-    private boolean hostsMatch(String url, List<String> hosts) {
-        try {
-            String host = new java.net.URL(url).getHost().toLowerCase();
-            for (String h : hosts) {
-                String bare = h.startsWith(".") ? h.substring(1) : h;
-                if (host.equals(bare) || host.endsWith("." + bare)) return true;
+    private static String normalizeHost(String raw) {
+        if (raw == null) return "";
+        String host = raw.trim().toLowerCase(Locale.ROOT);
+        while (host.startsWith("*.") || host.startsWith(".")) host = host.substring(host.indexOf('.') + 1);
+        while (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+        if (host.contains("/") || host.contains(" ")) return "";
+        return host;
+    }
+
+    /** 返回 true 表示拦截本次导航（回调已交给 JS，或非 http(s) 的自定义协议不支持的导航）。 */
+    private boolean handleNavigation(String rawUrl) {
+        if (finished || rawUrl == null || rawUrl.isEmpty()) return false;
+        if (rawUrl.equals(startUrl)) return false;
+        Uri uri = Uri.parse(rawUrl);
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (scheme.equals("http") || scheme.equals("https")) {
+            if (!captureCallback) return false;
+            if (matchesCallbackTarget(rawUrl) || (callbackTargets.isEmpty() && isLoopbackCallback(uri, rawUrl))) {
+                resolveCallback(rawUrl);
+                return true;
             }
-        } catch (Exception ignored) {}
+            return false;
+        }
+        // about / javascript / data / blob / file 等由 WebView 自行处理
+        if (scheme.equals("about") || scheme.equals("javascript") || scheme.equals("data") || scheme.equals("blob") || scheme.equals("file")) {
+            return false;
+        }
+        // 自定义协议（office-raccoon://、orcaterm:// 等）：只有回调型流程才交回 JS。
+        if (captureCallback) {
+            resolveCallback(rawUrl);
+        }
+        return true;
+    }
+
+    private boolean matchesCallbackTarget(String rawUrl) {
+        try {
+            URI url = URI.create(rawUrl);
+            String scheme = lower(url.getScheme());
+            String host = lower(url.getHost());
+            int port = effectivePort(url.getScheme(), url.getPort());
+            String path = url.getPath() == null || url.getPath().isEmpty() ? "/" : url.getPath();
+            for (String rawTarget : callbackTargets) {
+                URI target = URI.create(rawTarget);
+                if (!scheme.equals(lower(target.getScheme()))) continue;
+                String targetHost = lower(target.getHost());
+                boolean sameHost = host.equals(targetHost)
+                        || (isLoopback(host) && isLoopback(targetHost) && scheme.equals("http"));
+                if (!sameHost) continue;
+                if (port != effectivePort(target.getScheme(), target.getPort())) continue;
+                String targetPath = target.getPath() == null || target.getPath().isEmpty() ? "/" : target.getPath();
+                if (targetPath.equals("/") || targetPath.equals("/*") || path.equals(targetPath)) return true;
+            }
+        } catch (Exception ignored) {
+        }
         return false;
     }
 
-    private void finish(PluginCall call, String cookie, String error) {
+    private static String lower(String text) {
+        return text == null ? "" : text.toLowerCase(Locale.ROOT);
+    }
+
+    private boolean openPopupTarget(String target) {
+        if (target == null || target.isEmpty()) return false;
+        if (target.startsWith("http://") || target.startsWith("https://")) {
+            if (webView != null) webView.loadUrl(target);
+        } else if (captureCallback) {
+            resolveCallback(target);
+        }
+        return true;
+    }
+
+    private static int effectivePort(String scheme, int port) {
+        if (port > 0) return port;
+        if ("https".equalsIgnoreCase(scheme)) return 443;
+        if ("http".equalsIgnoreCase(scheme)) return 80;
+        return -1;
+    }
+
+    private static boolean isLoopback(String host) {
+        return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host) || "[::1]".equals(host);
+    }
+
+    private boolean isLoopbackCallback(Uri uri, String rawUrl) {
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+        if ("[::1]".equals(host)) host = "::1";
+        if (!isLoopback(host)) return false;
+        String query = uri.getEncodedQuery() == null ? "" : uri.getEncodedQuery();
+        String fragment = uri.getFragment() == null ? "" : uri.getFragment();
+        int queryStart = fragment.indexOf('?');
+        String fragmentQuery = queryStart >= 0 ? fragment.substring(queryStart + 1) : "";
+        if (hasAuthKey(query) || hasAuthKey(fragmentQuery)) return true;
+        String path = uri.getPath() == null ? "" : uri.getPath();
+        return path.matches("(?i).*(callback|auth/callback).*");
+    }
+
+    private static boolean hasAuthKey(String query) {
+        if (query == null || query.isEmpty()) return false;
+        for (String part : query.split("&")) {
+            int eq = part.indexOf('=');
+            String key = eq > 0 ? part.substring(0, eq) : part;
+            for (String auth : AUTH_QUERY_KEYS) {
+                if (auth.equals(key)) return true;
+            }
+        }
+        return false;
+    }
+
+    private void resolveCallback(String rawUrl) {
+        if (finished) return;
+        JSObject result = new JSObject();
+        result.put("ok", true);
+        result.put("kind", "callback");
+        result.put("url", rawUrl);
+        finish(result, null);
+    }
+
+    private void submitCookies() {
+        if (finished) return;
+        if (allowedHosts.isEmpty()) {
+            finishWithError("当前登录流程没有声明可读取的 Cookie 域", true);
+            return;
+        }
+        try {
+            CookieManager manager = CookieManager.getInstance();
+            Set<String> seen = new HashSet<>();
+            JSONArray cookies = new JSONArray();
+            List<String> headerParts = new ArrayList<>();
+            Set<String> headerNames = new HashSet<>();
+            List<String> urls = new ArrayList<>();
+            String current = webView == null ? null : webView.getUrl();
+            if (current != null && (current.startsWith("http://") || current.startsWith("https://"))) urls.add(current);
+            for (String host : allowedHosts) urls.add("https://" + host + "/");
+            for (String probe : urls) {
+                String header = manager.getCookie(probe);
+                if (header == null || header.isEmpty()) continue;
+                String probeHost = Uri.parse(probe).getHost() == null ? "" : Uri.parse(probe).getHost().toLowerCase(Locale.ROOT);
+                for (String part : header.split(";")) {
+                    String piece = part.trim();
+                    int eq = piece.indexOf('=');
+                    if (eq <= 0) continue;
+                    String name = piece.substring(0, eq).trim();
+                    String value = piece.substring(eq + 1).trim();
+                    if (name.isEmpty() || value.isEmpty()) continue;
+                    String key = name + "|" + value;
+                    if (!seen.add(key)) continue;
+                    JSObject row = new JSObject();
+                    row.put("name", name);
+                    row.put("value", value);
+                    row.put("domain", probeHost);
+                    row.put("path", "/");
+                    row.put("secure", probe.startsWith("https://"));
+                    row.put("httpOnly", false);
+                    cookies.put(row);
+                    if (headerNames.add(name)) headerParts.add(name + "=" + value);
+                }
+            }
+            if (cookies.length() == 0) {
+                finishWithError("还没有读取到登录 Cookie，请在页面内完成登录后再点「完成登录」", true);
+                return;
+            }
+            JSObject result = new JSObject();
+            result.put("ok", true);
+            result.put("kind", "cookie");
+            result.put("cookie", TextUtils.join("; ", headerParts));
+            result.put("cookies", cookies);
+            result.put("url", current == null ? "" : current);
+            finish(result, null);
+        } catch (Exception e) {
+            finishWithError("读取登录 Cookie 失败：" + e.getMessage(), true);
+        }
+    }
+
+    private void finishWithError(String message, boolean isReject) {
+        finish(null, message == null ? "登录失败" : message);
+    }
+
+    private void finish(JSObject result, String error) {
         if (finished) return;
         finished = true;
+        final JSObject finalResult = result;
+        final String finalError = error;
         getActivity().runOnUiThread(() -> {
+            PluginCall call = activeCall;
             if (handler != null) handler.removeCallbacksAndMessages(null);
-            try { if (webView != null) { webView.stopLoading(); webView.destroy(); } } catch (Exception ignored) {}
-            try { if (dialog != null) dialog.dismiss(); } catch (Exception ignored) {}
-            webView = null; dialog = null; finished = false;
-            if (cookie != null) call.resolve(new com.getcapacitor.JSObject().put("ok", true).put("cookie", cookie));
-            else call.reject(error == null ? "登录失败" : error);
+            try {
+                if (webView != null) {
+                    webView.stopLoading();
+                    webView.destroy();
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                if (dialog != null) dialog.dismiss();
+            } catch (Exception ignored) {
+            }
+            boolean clearCookies = captureCookies || !allowedHosts.isEmpty();
+            resetState();
+            if (clearCookies) {
+                try {
+                    CookieManager.getInstance().removeAllCookies(null);
+                    CookieManager.getInstance().flush();
+                } catch (Exception ignored) {
+                }
+            }
+            if (call != null) {
+                if (finalError != null) call.reject(finalError);
+                else call.resolve(finalResult);
+            }
         });
+    }
+
+    private void resetState() {
+        handler = null;
+        webView = null;
+        dialog = null;
+        activeCall = null;
+        finished = false;
+        allowedHosts = new ArrayList<>();
+        callbackTargets = new ArrayList<>();
+        lastError = "";
     }
 
     @PluginMethod
     public void cancel(PluginCall call) {
-        finish(call, null, "已取消登录");
-        // finish 内部会 resolve/reject 传入的 call；cancel 自己单独 resolve
-        try { call.resolve(); } catch (Exception ignored) {}
+        if (finished) {
+            call.resolve();
+            return;
+        }
+        finishWithError("已取消登录", true);
+        call.resolve();
     }
 }

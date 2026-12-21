@@ -7,12 +7,10 @@ type Translate = (key: string, params?: Record<string, string | number>) => stri
  * 字段来源（服务端 `api/session.rs::LoginMethodMetadata` + `script/host/login.mjs`）：
  *   · `browserMode === 'plugin'` —— 插件在网关机器上自行启动浏览器（wps-lingxi /
  *     intern-inkstone / mclaw 以及所有 `authorize` 返回 `opened: true` 的脚本插件，
- *     如 gogoqingxiang 的「浏览器登录」）；iOS 内嵌 QuickJS 引擎里没有 child_process，
- *     点了必然报「未找到 Chrome 或 Edge」。
- *   · `desktopOnly === true` —— 服务端只允许桌面端内嵌窗口发起（session.rs 校验）。
- * 说明：`browserMode === 'external'/'choice'/'none'` 只是「把授权链接交给系统浏览器打开」
- * 或不需要浏览器，手机端可以正常处理，直接 false；纯 `type/kind === 'browser'` 不是判据
- * （字段语义不明确，未来可能误伤），不再参与判定。
+ *     如 gogoqingxiang 的「浏览器登录」/ antmaas 的「一键浏览器登录」）；
+ *   · `desktopOnly === true` —— 服务端只允许内嵌窗口发起（session.rs 校验）。
+ * 说明：`browserMode === 'external'/'choice'/'none'` 只是「把授权链接交给浏览器打开」
+ * 或不需要浏览器，直接 false；纯 `type/kind === 'browser'` 不是判据。
  */
 export type LoginMethodLike = {
   type?: string
@@ -22,7 +20,9 @@ export type LoginMethodLike = {
   browserMode?: string
   desktopOnly?: boolean
   embeddedOnly?: boolean
+  localOnly?: boolean
   unavailableReason?: string
+  prompts?: unknown[]
 }
 
 export function isDesktopBrowserLoginMethod(method: LoginMethodLike | null | undefined): boolean {
@@ -36,6 +36,7 @@ export function isDesktopBrowserLoginMethod(method: LoginMethodLike | null | und
   }
   if (method.browserMode === 'plugin') return true
   if (method.desktopOnly === true) return true
+  if (method.type === 'desktop' || method.kind === 'desktop') return true
   return false
 }
 
@@ -54,7 +55,7 @@ export function pickDefaultLoginMethodIndex(
     ({ method }) => !method.unavailableReason && !isDesktopBrowserLoginMethod(method),
   )
   if (usable.length === 0) return 0
-  const withPrompts = usable.find(({ method }) => Array.isArray((method as { prompts?: unknown[] }).prompts) && ((method as { prompts?: unknown[] }).prompts?.length ?? 0) > 0)
+  const withPrompts = usable.find(({ method }) => Array.isArray(method.prompts) && method.prompts.length > 0)
   // 若提供方还给了显式提示（如「粘贴 Cookie / API Key」），优先它；否则取第一个可用的。
   return (withPrompts ?? usable[0]).index
 }
@@ -64,6 +65,7 @@ export function isDesktopBrowserLoginError(message: string): boolean {
   const text = message.trim()
   if (!text) return false
   const lower = text.toLowerCase()
+  if (/需要.{0,12}chromium\s*系浏览器/i.test(text) && /没找到|未找到|找不到/.test(text)) return true
   if (text.includes('未找到 Chrome') || lower.includes('未找到 chrome')) return true
   if (text.includes('Chrome 或 Edge') || lower.includes('chrome 或 edge')) return true
   if (text.includes('找不到 Chrome') || lower.includes('找不到 chrome')) return true
@@ -88,4 +90,20 @@ export function formatLoginError(message: string, t: Translate): string {
 export function desktopBrowserAutoSwitchHint(t: Translate, fallbackName?: string): string {
   if (!fallbackName) return t('此方式需要电脑上的 Chrome / Edge，已跳过；请改用下方其他登录方式')
   return t('此方式需要电脑上的 Chrome / Edge，已自动切换到「{name}」', { name: fallbackName })
+}
+
+/**
+ * 手机 App 内无法直接发起的登录方式的说明：
+ *   - 网关侧插件自启浏览器（脚本 opened:true）：没有可交给手机打开的授权地址；
+ *   - 网关本机桌面客户端/本地凭据读取：手机没有对应客户端；
+ *   - 需要内嵌窗口但当前客户端不提供（Web/PWA）。
+ */
+export function mobileLoginBlockedHint(t: Translate, reason: 'plugin-side' | 'local-client' | 'embedded-only'): string {
+  if (reason === 'local-client') {
+    return t('此方式需要读取网关电脑上的桌面客户端或本地凭据；手机端请改用该插件提供的粘贴令牌 / Cookie / API Key 登录方式')
+  }
+  if (reason === 'embedded-only') {
+    return t('此方式需要内嵌登录窗口；请使用手机 App 的「在 App 内登录」或该插件提供的粘贴令牌 / Cookie / API Key 登录方式')
+  }
+  return t('此方式由网关上运行的插件自行启动浏览器；手机端请改用该插件提供的粘贴令牌 / Cookie / API Key 登录方式')
 }

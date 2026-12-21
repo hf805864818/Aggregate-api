@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// MobileBrowserLoginPlugin.swift — 手机端内嵌浏览器登录（方案 2）
+// MobileBrowserLoginPlugin.swift — 手机端通用登录 WebView（iOS 侧）
 //
-// 给「插件自启电脑浏览器（browserMode: plugin）」的 Cookie 型插件在手机上完成登录：
-//   1. 用 App 内 WKWebView 打开插件登录页（MaaS / KukuAI 等）；
-//   2. 用户在窗口内完成账密/短信/扫码登录；
-//   3. 原生侧用 WKHTTPCookieStore 轮询捕获登录 Cookie，命中判定后 resolve { ok, cookie }；
-//   4. JS 把 cookie 作为「粘贴 Cookie」提交给网关，插件照常走自己的 Cookie 登录路径。
+// 一个原生容器同时支持两种宿主登录协议：
+//   1. 回调型（captureCookies=false）：打开宿主 login.start 返回的授权页，拦截
+//      http://127.0.0.1:端口 回环回调与自定义协议回调，把完整 URL 交回 JS；
+//   2. Cookie 型（captureCookies=true）：打开官方登录页，用户完成后点「完成登录」，
+//      只读取 allowedHosts 声明的域内 Cookie 并回传。
 //
-// 只读 Cookie，不改写页面、不注入脚本。WKWebView 使用默认共享数据存储（与 Safari 隔离）。
+// 使用 nonPersistent 数据存储隔离每次登录；不向页面注入脚本，不把 Cookie 暴露给页面 JS。
 
 import Foundation
 import UIKit
@@ -24,33 +24,42 @@ public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "MobileBrowserLoginPlugin"
     public let jsName = "MobileBrowserLogin"
     public let pluginMethods: [CAPPluginMethod] = [
-        CAPPluginMethod(name: "login", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "openAuth", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "cancel", returnType: CAPPluginReturnPromise)
     ]
 
     private var controller: BrowserLoginViewController?
 
-    @objc func login(_ call: CAPPluginCall) {
+    @objc func openAuth(_ call: CAPPluginCall) {
         guard let rawURL = call.getString("url")?.trimmingCharacters(in: .whitespacesAndNewlines),
               let url = URL(string: rawURL), let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             call.reject("登录地址无效")
             return
         }
-        let hosts = (call.getArray("cookieHosts") as? [String] ?? []).map { $0.lowercased() }
-        let required = call.getArray("requiredCookies") as? [String] ?? []
-        let timeoutMs = call.getInt("timeoutMs") ?? 300000
+        let hosts = (call.getArray("allowedHosts") as? [String] ?? []).map { normalizeHost($0) }.filter { !$0.isEmpty }
+        let targets = (call.getArray("callbackTargets") as? [String] ?? []).compactMap { URL(string: $0) }
+        let captureCookies = call.getBool("captureCookies") ?? false
+        let captureCallback = call.getBool("captureCallback") ?? true
+        let timeoutMs = max(30_000, min(call.getInt("timeoutMs") ?? 300_000, 15 * 60_000))
         DispatchQueue.main.async(execute: {
             if self.controller != nil { call.reject("已有登录窗口在打开"); return }
             guard let presenter = self.bridge?.viewController, presenter.presentedViewController == nil else {
                 call.reject("当前无法打开登录窗口，请关闭其它窗口后重试")
                 return
             }
-            let vc = BrowserLoginViewController(url: url, cookieHosts: hosts, requiredCookies: required, timeoutMs: timeoutMs) { result in
+            let vc = BrowserLoginViewController(
+                url: url,
+                allowedHosts: hosts,
+                callbackTargets: targets,
+                captureCookies: captureCookies,
+                captureCallback: captureCallback,
+                timeoutMs: timeoutMs
+            ) { result in
                 self.controller = nil
                 switch result {
-                case .success(let cookie):
-                    call.resolve(["ok": true, "cookie": cookie])
+                case .success(let payload):
+                    call.resolve(payload)
                 case .failure(let err):
                     let message: String
                     if case .failed(let m) = err { message = m } else { message = "登录失败" }
@@ -71,102 +80,314 @@ public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 }
 
-final class BrowserLoginViewController: UIViewController, WKNavigationDelegate {
+private func normalizeHost(_ raw: String) -> String {
+    var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    while host.hasPrefix("*.") || host.hasPrefix(".") {
+        guard let dot = host.firstIndex(of: ".") else { return "" }
+        host = String(host[host.index(after: dot)...])
+    }
+    while host.hasSuffix(".") { host.removeLast() }
+    if host.contains("/") || host.contains(" ") { return "" }
+    return host
+}
+
+final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
     private let startURL: URL
-    private let cookieHosts: [String]
-    private let requiredCookies: [String]
+    private let allowedHosts: [String]
+    private let callbackTargets: [URL]
+    private let captureCookies: Bool
+    private let captureCallback: Bool
     private let timeoutMs: Int
-    private let completion: (Result<String, MobileBrowserLoginError>) -> Void
+    private let completion: (Result<[String: Any], MobileBrowserLoginError>) -> Void
     private var webView: WKWebView!
     private var timer: Timer?
     private var startedAt = Date()
     private var finished = false
-    private var lastError = ""
+    private let titleLabel = UILabel()
+    private let doneButton = UIButton(type: .system)
+    private let closeButton = UIButton(type: .system)
 
-    init(url: URL, cookieHosts: [String], requiredCookies: [String], timeoutMs: Int, completion: @escaping (Result<String, MobileBrowserLoginError>) -> Void) {
+    private static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1", "[::1]"]
+    private static let authQueryKeys: Set<String> = ["code", "authorization_code", "state", "error", "error_description"]
+
+    init(
+        url: URL,
+        allowedHosts: [String],
+        callbackTargets: [URL],
+        captureCookies: Bool,
+        captureCallback: Bool,
+        timeoutMs: Int,
+        completion: @escaping (Result<[String: Any], MobileBrowserLoginError>) -> Void
+    ) {
         self.startURL = url
-        self.cookieHosts = cookieHosts
-        self.requiredCookies = requiredCookies
+        self.allowedHosts = allowedHosts
+        self.callbackTargets = callbackTargets
+        self.captureCookies = captureCookies
+        self.captureCallback = captureCallback
         self.timeoutMs = timeoutMs
         self.completion = completion
         super.init(nibName: nil, bundle: nil)
     }
+
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+
+        let bar = UIStackView()
+        bar.axis = .horizontal
+        bar.alignment = .center
+        bar.spacing = 8
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.text = captureCookies ? "登录完成后点右侧「完成登录」" : "登录"
+        titleLabel.font = .systemFont(ofSize: 14)
+        titleLabel.textColor = .secondaryLabel
+        titleLabel.numberOfLines = 2
+        bar.addArrangedSubview(titleLabel)
+        bar.addArrangedSubview(doneButton)
+        bar.addArrangedSubview(closeButton)
+        doneButton.setTitle("完成登录", for: .normal)
+        doneButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        doneButton.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
+        doneButton.isHidden = !captureCookies
+        closeButton.setTitle("关闭", for: .normal)
+        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+        view.addSubview(bar)
+
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        // 每次登录使用独立内存 Cookie/存储，结束即丢弃，避免多账号串号。
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webView)
-        let close = UIButton(type: .system)
-        close.setTitle("关闭", for: .normal)
-        close.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        close.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(close)
+
         NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            bar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            bar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            webView.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 6),
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            close.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
         ])
-        // 右上角关闭按钮置于 webView 之上：重新加一次确保层级
-        view.bringSubviewToFront(close)
         webView.load(URLRequest(url: startURL))
         startedAt = Date()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in self?.checkCookies() }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self = self, !self.finished else { return }
+            if Date().timeIntervalSince(self.startedAt) * 1000 > Double(self.timeoutMs) {
+                self.finish(.failure(.failed("登录超时，请重试")))
+            }
+        }
     }
+
+    @objc private func doneTapped() { submitCookies() }
 
     @objc private func closeTapped() { finish(.failure(.failed("已取消登录"))) }
 
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        lastError = error.localizedDescription
+    // MARK: - Navigation policy
+
+    private func isLoopbackHost(_ host: String) -> Bool {
+        return BrowserLoginViewController.loopbackHosts.contains(host.lowercased())
     }
 
-    private func checkCookies() {
-        guard !finished else { return }
-        if Date().timeIntervalSince(startedAt) * 1000 > Double(timeoutMs) {
-            finish(.failure(.failed("登录超时，请重试")))
+    private func effectivePort(_ url: URL) -> Int {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return -1
+        }
+    }
+
+    private func queryKeys(_ url: URL) -> Set<String> {
+        var keys = Set<String>()
+        if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
+            for item in items { keys.insert(item.name.lowercased()) }
+        }
+        if let fragment = url.fragment, let range = fragment.range(of: "?") {
+            let query = String(fragment[range.upperBound...])
+            if let items = URLComponents(string: "https://placeholder.local/?" + query)?.queryItems {
+                for item in items { keys.insert(item.name.lowercased()) }
+            }
+        }
+        return keys
+    }
+
+    private func matchesTarget(_ url: URL, _ target: URL) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == target.scheme?.lowercased() else { return false }
+        let host = url.host?.lowercased() ?? ""
+        let targetHost = target.host?.lowercased() ?? ""
+        let sameHost = host == targetHost || (scheme == "http" && isLoopbackHost(host) && isLoopbackHost(targetHost))
+        guard sameHost else { return false }
+        guard effectivePort(url) == effectivePort(target) else { return false }
+        let targetPath = target.path.isEmpty ? "/" : target.path
+        if targetPath == "/" || targetPath == "/*" { return true }
+        return (url.path.isEmpty ? "/" : url.path) == targetPath
+    }
+
+    private func isCallback(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if ["about", "javascript", "data", "blob", "file"].contains(scheme) { return false }
+        if scheme != "http" && scheme != "https" { return true }
+        for target in callbackTargets where matchesTarget(url, target) { return true }
+        // 没有登记回调目标时才用回环特征兜底；登记了目标就只认目标端口/路径。
+        if !callbackTargets.isEmpty { return false }
+        let host = url.host?.lowercased() ?? ""
+        if isLoopbackHost(host) {
+            let keys = queryKeys(url)
+            if !keys.isDisjoint(with: BrowserLoginViewController.authQueryKeys) { return true }
+            let path = url.path.lowercased()
+            if path.contains("callback") || path.contains("auth/callback") { return true }
+        }
+        return false
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        if url == startURL {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "about" || scheme == "javascript" || scheme == "data" || scheme == "blob" || scheme == "file" {
+            decisionHandler(.allow)
+            return
+        }
+        if scheme != "http" && scheme != "https" {
+            // 自定义协议（office-raccoon://、orcaterm:// 等）：回调型流程交回 JS，其它忽略。
+            decisionHandler(.cancel)
+            if captureCallback { resolveCallback(url) }
+            return
+        }
+        if captureCallback && isCallback(url) {
+            decisionHandler(.cancel)
+            resolveCallback(url)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    // window.open / target=_blank：在当前窗口加载以保留登录态与回调拦截。
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+
+    // MARK: - Results
+
+    private func resolveCallback(_ url: URL) {
+        finish(.success(["ok": true, "kind": "callback", "url": url.absoluteString]))
+    }
+
+    private func hostMatchesAllowed(_ domain: String, allowed: [String]) -> Bool {
+        var host = domain.lowercased()
+        while host.hasPrefix(".") { host.removeFirst() }
+        while host.hasSuffix(".") { host.removeLast() }
+        if host.isEmpty { return false }
+        return allowed.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    private func submitCookies() {
+        if finished { return }
+        if allowedHosts.isEmpty {
+            finish(.failure(.failed("当前登录流程没有声明可读取的 Cookie 域")))
             return
         }
         let store = webView.configuration.websiteDataStore.httpCookieStore
         store.getAllCookies { [weak self] cookies in
             guard let self = self, !self.finished else { return }
-            let matched = cookies.filter { cookie in
-                let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                if self.cookieHosts.isEmpty { return true }
-                return self.cookieHosts.contains { host in
-                    let h = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                    return domain == h || domain.hasSuffix("." + h)
+            let now = Int(Date().timeIntervalSince1970)
+            var filtered: [(HTTPCookie, String)] = []
+            for cookie in cookies {
+                let domain = cookie.domain.lowercased()
+                guard self.hostMatchesAllowed(domain, allowed: self.allowedHosts) else { continue }
+                if cookie.isExpired(at: now) { continue }
+                if cookie.value.count > 8192 { continue }
+                filtered.append((cookie, domain))
+            }
+            // 同名 Cookie 按域名更具体者优先（先长后短）。
+            filtered.sort { $0.1.count > $1.1.count }
+            var seen = Set<String>()
+            var headerParts: [String] = []
+            var rows: [[String: Any]] = []
+            var total = 0
+            for (cookie, domain) in filtered {
+                var row: [String: Any] = [
+                    "name": cookie.name,
+                    "value": cookie.value,
+                    "domain": domain,
+                    "path": cookie.path.isEmpty ? "/" : cookie.path,
+                    "secure": cookie.isSecure,
+                    "httpOnly": cookie.isHTTPOnly,
+                ]
+                if let expires = cookie.expiresDate {
+                    row["expiresAt"] = Int(expires.timeIntervalSince1970)
                 }
+                rows.append(row)
+                if seen.contains(cookie.name) { continue }
+                if cookie.value.contains(";") || cookie.value.contains("\r") || cookie.value.contains("\n") { continue }
+                let part = "\(cookie.name)=\(cookie.value)"
+                total += part.count + 2
+                if total > 48 * 1024 { break }
+                seen.insert(cookie.name)
+                headerParts.append(part)
             }
-            guard !matched.isEmpty else { return }
-            let names = Set(matched.map { $0.name })
-            if !self.requiredCookies.isEmpty {
-                let ok = self.requiredCookies.allSatisfy { names.contains($0) }
-                if !ok { return }
+            if rows.isEmpty {
+                DispatchQueue.main.async {
+                    self.finish(.failure(.failed("还没有读取到登录 Cookie，请在页面内完成登录后再点「完成登录」")))
+                }
+                return
             }
-            // 按 Cookie 头格式拼接（name=value; ...），优先级：与登录页同域的排在前面
-            let sorted = matched.sorted { $0.domain.count > $1.domain.count }
-            let header = sorted.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-            // 等一小会儿让站点可能再写一两个 cookie
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                self?.finish(.success(header))
+            let header = headerParts.joined(separator: "; ")
+            let current = self.webView.url?.absoluteString ?? ""
+            DispatchQueue.main.async {
+                self.finish(.success([
+                    "ok": true,
+                    "kind": "cookie",
+                    "cookie": header,
+                    "cookies": rows,
+                    "url": current,
+                ]))
             }
         }
     }
 
-    func finish(_ result: Result<String, MobileBrowserLoginError>) {
+    func finish(_ result: Result<[String: Any], MobileBrowserLoginError>) {
         if finished { return }
         finished = true
         timer?.invalidate()
         timer = nil
-        let done = { self.dismiss(animated: true) { self.completion(result) } }
+        let store = webView?.configuration.websiteDataStore
+        store?.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
+        let done = {
+            self.dismiss(animated: true) { self.completion(result) }
+        }
         if Thread.isMainThread { done() } else { DispatchQueue.main.async(execute: done) }
+    }
+}
+
+private extension HTTPCookie {
+    func isExpired(at timestamp: Int) -> Bool {
+        guard let expires = expiresDate else { return false }
+        return Int(expires.timeIntervalSince1970) <= timestamp
     }
 }

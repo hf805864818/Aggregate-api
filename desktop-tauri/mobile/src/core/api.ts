@@ -556,6 +556,8 @@ export type DynamicLoginMethod = {
    * `plugin` = 插件在网关机器上自行启动浏览器（手机内嵌引擎无法提供）。
    */
   browserMode?: 'none' | 'external' | 'embedded' | 'choice' | 'plugin'
+  cookieCapture?: string | null
+  validatesCallback?: boolean
   prompts?: DynamicLoginField[]
   fields?: DynamicLoginField[]
   inputs?: DynamicLoginField[]
@@ -583,6 +585,10 @@ export type DynamicLoginStart = {
   callbackInput?: 'url' | 'code'
   pollIntervalMs?: number
   interactionType?: string
+  allowedHosts?: string[]
+  cookieCapture?: string | null
+  captureCallback?: boolean
+  loopbackTargets?: string[]
 }
 
 export type SmsInteractionStep = {
@@ -678,10 +684,12 @@ export function startDynamicLogin(input: {
   provider: string
   methodIndex: number
   inputs: Record<string, string>
+  /** external：系统浏览器；embedded：客户端 App 内嵌窗口（手机 App 的 WebView 登录）。 */
+  mode?: 'external' | 'embedded'
 }): Promise<DynamicLoginStart> {
   return apiCall('/api/session/login/start', {
     method: 'POST',
-    body: { ...input, mode: 'external' },
+    body: { ...input, mode: input.mode || 'external' },
     quiet: true,
   })
 }

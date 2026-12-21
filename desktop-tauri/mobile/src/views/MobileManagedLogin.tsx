@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { loadAliyunCaptchaApi, safeHttpsUrl } from '../../../ui-shared/plugin-captcha-frames'
 import { submitLoginInteraction, type ManagedInteractionStep } from '../core/api'
+import { isInAppAuthAvailable, openInAppAuth } from '../core/mobile-browser-login'
+import { extractCallbackTargets } from '../core/mobile-login-model'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
 import { formatLoginError } from '../core/login-browser-hint'
@@ -20,8 +22,10 @@ export function MobileManagedStep({
 }) {
   const [callbackUrl, setCallbackUrl] = useState('')
   const [busy, setBusy] = useState(false)
+  const [inAppBusy, setInAppBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const inAppAvailable = isInAppAuthAvailable()
   const controller = useRef<AbortController | null>(null)
   const alive = useRef(true)
 
@@ -114,6 +118,49 @@ export function MobileManagedStep({
     }
   }
 
+  /**
+   * 托管登录（Kiro / Trae 等）的 App 内授权：打开步骤提供的授权页，
+   * 原生 WebView 拦下回环 / 自定义协议回调后，按当前步骤提交完整回调地址。
+   */
+  const handleInAppLogin = async () => {
+    if (!browserUrl || busy || inAppBusy || step.status !== 'ready') return
+    setInAppBusy(true)
+    onBusyChange(true)
+    setError('')
+    setNotice('')
+    try {
+      const res = await openInAppAuth({
+        url: browserUrl,
+        allowedHosts: [],
+        callbackTargets: extractCallbackTargets(browserUrl, []),
+        captureCookies: false,
+        captureCallback: true,
+      })
+      const callback = String(res.url || '').trim()
+      if (!callback) throw new Error(t('登录窗口未返回回调地址'))
+      await submitLoginInteraction({
+        state: stateToken,
+        interaction: step.id,
+        inputs: { callbackUrl: callback },
+        captcha: null,
+      })
+      if (alive.current) {
+        setNotice(t('回调已提交，仍需等待网关确认账号登录完成。'))
+        await onRefresh()
+      }
+    } catch (cause) {
+      if (alive.current) {
+        const message = cause instanceof Error ? cause.message : ''
+        if (message && message !== '已取消登录') {
+          setError(message ? formatLoginError(t(message), t) : t('回调提交失败'))
+        }
+      }
+    } finally {
+      if (alive.current) setInAppBusy(false)
+      onBusyChange(false)
+    }
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {step.message ? (
@@ -143,11 +190,22 @@ export function MobileManagedStep({
       {step.browser && browserUrl ? (
         <>
           <div style={{ display: 'flex', gap: 8 }}>
+            {inAppAvailable ? (
+              <button
+                type='button'
+                className='fc-btn is-primary'
+                style={{ flex: 1 }}
+                disabled={busy || inAppBusy || step.status !== 'ready'}
+                onClick={() => void handleInAppLogin()}
+              >
+                {inAppBusy ? t('正在等待登录页…') : t('在 App 内登录')}
+              </button>
+            ) : null}
             <button
               type='button'
-              className='fc-btn is-primary'
+              className={inAppAvailable ? 'fc-btn is-tonal' : 'fc-btn is-primary'}
               style={{ flex: 1 }}
-              disabled={busy || step.status !== 'ready'}
+              disabled={busy || inAppBusy || step.status !== 'ready'}
               onClick={() => void openExternalUrl(browserUrl)}
             >
               {t('打开授权页面')}
@@ -155,7 +213,7 @@ export function MobileManagedStep({
             <button
               type='button'
               className='fc-btn is-tonal'
-              disabled={busy}
+              disabled={busy || inAppBusy}
               onClick={() => {
                 void copyText(browserUrl).then(ok => {
                   store.toast(ok ? t('已复制授权链接') : t('复制失败'), ok ? 'success' : 'danger')

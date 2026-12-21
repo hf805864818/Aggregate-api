@@ -25,7 +25,15 @@ import { formatRelativeTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { openExternalUrl } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
-import { browserLoginMapping, canUseMobileBrowserLogin, openMobileBrowserLogin } from '../core/mobile-browser-login'
+import { hasLegacyInAppLogin, isInAppAuthAvailable, openLegacyCookieLogin } from '../core/mobile-browser-login'
+import {
+  flowAuthUrl,
+  isLocalClientOnlyMethod,
+  isPluginSideLauncher,
+  loginMethodKind,
+  pickMobileLoginMethodIndex,
+  requiresEmbeddedWindow,
+} from '../core/mobile-login-model'
 import {
   DEFAULT_CREDENTIAL_ACCEPT,
   inspectSoftwareExport,
@@ -54,10 +62,9 @@ import { fetchBunRuntime } from '../core/plugins-bun'
 import { isEmbeddedScriptEngine } from '../core/plugins-bun-model'
 import {
   desktopBrowserAutoSwitchHint,
-  desktopBrowserLoginHint,
   formatLoginError,
   isDesktopBrowserLoginError,
-  isDesktopBrowserLoginMethod,
+  mobileLoginBlockedHint,
   pickDefaultLoginMethodIndex,
 } from '../core/login-browser-hint'
 import { store, useStore } from '../core/store'
@@ -283,6 +290,8 @@ export function AddAccountSheet({
   const [embeddedEngine, setEmbeddedEngine] = useState(false)
   const embeddedRef = useRef(false)
   embeddedRef.current = embeddedEngine
+  /** 打包后的手机 App 是否具备通用登录 WebView（iOS WKWebView / Android WebView）。 */
+  const inAppAvailable = useMemo(() => isInAppAuthAvailable(), [])
   const providerSummaries = useMemo(
     () => mergeProviderSummaries(session?.accounts?.providers, liveProviders),
     [session?.accounts?.providers, liveProviders],
@@ -420,7 +429,11 @@ export function AddAccountSheet({
       .then(res => {
         const list = res.methods || []
         setMethods(list)
-        setMethodIdx(pickDefaultLoginMethodIndex(list, embeddedRef.current))
+        setMethodIdx(
+          inAppAvailable || embeddedRef.current
+            ? pickMobileLoginMethodIndex(list, inAppAvailable)
+            : pickDefaultLoginMethodIndex(list, embeddedRef.current),
+        )
         setInputs({})
         setUploads([])
         setBundlePassword('')
@@ -479,10 +492,25 @@ export function AddAccountSheet({
     return field.when.op === 'neq' ? !eq : eq
   })
   const isSmsMethod = methodKind === 'sms' && Boolean(currentMethod?.sms)
-  const isDesktopMethod = methodKind === 'desktop' || Boolean(currentMethod?.desktopOnly)
+  // 只有插件声明的「本机客户端导入」才是 desktop；desktopOnly 的 OAuth 只是要求内嵌窗口，
+  // 手机 App 的通用登录 WebView 可以承载，不能再一律当成「手机端暂不支持」。
+  const isDesktopMethod = methodKind === 'desktop'
   const isOAuthMethod = !isSmsMethod && !isDesktopMethod && methodKind !== 'api'
-  /** 内嵌引擎 + 需要电脑本机浏览器（插件自启 Chrome/Edge）：阻止发起并给出替代指引。 */
-  const desktopBrowserBlocked = embeddedEngine && isDesktopBrowserLoginMethod(currentMethod)
+  /**
+   * 手机端无法直接发起的原因：
+   *   - local-client：读取网关本机桌面客户端/网页凭据，手机没有对应客户端；
+   *   - plugin-side：网关上运行的插件自己启动浏览器（opened:true），没有可交给手机打开的授权地址；
+   *   - embedded-only：需要内嵌窗口，但当前客户端没有 App 内登录 WebView（Web/PWA）。
+   */
+  const mobileBlockedReason: '' | 'local-client' | 'plugin-side' | 'embedded-only' =
+    methodKind === 'oauth' && isLocalClientOnlyMethod(currentMethod)
+      ? 'local-client'
+      : (inAppAvailable || embeddedEngine) && isPluginSideLauncher(currentMethod)
+        ? 'plugin-side'
+        : methodKind === 'oauth' && requiresEmbeddedWindow(currentMethod) && !inAppAvailable
+          ? 'embedded-only'
+          : ''
+  const desktopBrowserBlocked = Boolean(mobileBlockedReason)
   const methodUnavailableReason = currentMethod?.unavailableReason
     || (isDesktopMethod && !desktopBrowserBlocked
       ? t('此登录方式需在电脑桌面端本机读取，手机端暂不支持')
@@ -490,15 +518,16 @@ export function AddAccountSheet({
   useEffect(() => {
     if (!embeddedEngine || methods.length === 0) return
     setMethodIdx(previous => {
-      if (!(methods[previous] && isDesktopBrowserLoginMethod(methods[previous]))) return previous
-      const next = pickDefaultLoginMethodIndex(methods, true)
+      const method = methods[previous]
+      if (!(method && (isPluginSideLauncher(method) || requiresEmbeddedWindow(method)))) return previous
+      const next = pickMobileLoginMethodIndex(methods, inAppAvailable)
       if (next !== previous) {
         const fallbackName = methods[next]?.label || methods[next]?.title || t('方式 {n}', { n: next + 1 })
         store.toast(desktopBrowserAutoSwitchHint(t, fallbackName), 'info')
       }
       return next
     })
-  }, [embeddedEngine, methods])
+  }, [embeddedEngine, methods, inAppAvailable])
 
   const primaryCredential: MobileCredentialSpec | undefined = (() => {
     if (currentMethod?.file) {
@@ -531,13 +560,16 @@ export function AddAccountSheet({
 
   const handleStartOAuth = async () => {
     if (desktopBrowserBlocked) {
-      store.toast(desktopBrowserLoginHint(t), 'danger')
+      store.toast(mobileLoginBlockedHint(t, mobileBlockedReason || 'plugin-side'), 'danger')
       return
     }
     if (busy || methodUnavailableReason) return
     setBusy(true)
     setStatusMsg('')
     try {
+      // 手机 App 自带 WebView：要求内嵌窗口的 desktopOnly / embeddedOnly 与普通 OAuth
+      // 都用 mode=embedded 发起；授权地址由宿主返回，回调由 App 内 WebView 拦截后回传。
+      const inAppMode = inAppAvailable && isOAuthMethod
       const payloadInputs: Record<string, string> = {}
       for (const field of visiblePrompts) {
         const key = field.key || field.name || ''
@@ -549,10 +581,11 @@ export function AddAccountSheet({
         provider: selectedProvider,
         methodIndex,
         inputs: payloadInputs,
+        mode: inAppMode ? 'embedded' : 'external',
       })
       setLoginFlow(flow)
-      const authUrl = flow.authUrl || flow.url
-      if (authUrl && !noAutoOpen) {
+      const authUrl = flowAuthUrl(flow)
+      if (authUrl && !inAppMode && !noAutoOpen) {
         void openExternalUrl(authUrl)
       }
     } catch (err) {
@@ -560,12 +593,13 @@ export function AddAccountSheet({
       store.toast(formatLoginError(raw, t), 'danger')
       // 手机端检测：登录方式依赖电脑上的 Chrome/Edge（插件自启本机浏览器 + CDP）→
       // 自动切到下一个可在手机上完成的登录方式（粘贴令牌 / 网页令牌 / API Key）。
-      if (embeddedEngine && isDesktopBrowserLoginError(raw)) {
+      if ((inAppAvailable || embeddedEngine) && isDesktopBrowserLoginError(raw)) {
         const fallbackIdx = methods.findIndex((m, i) =>
           i !== methodIdx &&
           !m.unavailableReason &&
-          !isDesktopBrowserLoginMethod(m) &&
-          (m.type || m.kind) !== 'desktop')
+          !isPluginSideLauncher(m) &&
+          loginMethodKind(m) !== 'desktop' &&
+          !isLocalClientOnlyMethod(m))
         if (fallbackIdx >= 0) {
           cancelActiveFlow()
           setMethodIdx(fallbackIdx)
@@ -582,18 +616,20 @@ export function AddAccountSheet({
   }
 
   /**
-   * 方案 2：用 App 内 WKWebView 登录（Cookie 型插件：browserMode=plugin 的手机替代入口）。
-   * 拿到 Cookie 后找「粘贴 Cookie」类方式（prompts 里含 cookie 键），把它作为输入提交并等账号保存。
+   * 兜底：网关侧插件自启浏览器（opened:true、没有可打开的授权地址）时，使用已知的
+   * 官方登录页映射在 App 内 WebView 完成登录，得到 Cookie 后提交给该插件的「粘贴 Cookie」方式。
+   * 只服务有映射的插件（当前为 antmaas）；其余 Cookie 型插件走宿主统一的 login.start 流程。
    */
   const handleInAppBrowserLogin = async () => {
     if (busy || !selectedProvider) return
     setBusy(true)
     setStatusMsg('')
     try {
-      const cookie = await openMobileBrowserLogin(selectedProvider)
+      const { cookie } = await openLegacyCookieLogin(selectedProvider)
       const cookieMethod = methods.find((m, i) =>
         i !== methodIdx &&
-        !isDesktopBrowserLoginMethod(m) &&
+        !isPluginSideLauncher(m) &&
+        !isLocalClientOnlyMethod(m) &&
         (m.prompts || m.fields || m.inputs || []).some((f: DynamicLoginField) => {
           const key = String(f.key || f.name || '').toLowerCase()
           return key === 'cookie' || key.includes('cookie')
@@ -622,7 +658,7 @@ export function AddAccountSheet({
 
   const handleDirectSubmit = async () => {
     if (desktopBrowserBlocked) {
-      store.toast(desktopBrowserLoginHint(t), 'danger')
+      store.toast(mobileLoginBlockedHint(t, mobileBlockedReason || 'plugin-side'), 'danger')
       return
     }
     if (busy || methodUnavailableReason) return
@@ -861,17 +897,9 @@ export function AddAccountSheet({
                 }}
               >
                 {m.label || m.title || t('方式 {n}', { n: idx + 1 })}
-                {embeddedEngine && isDesktopBrowserLoginMethod(m) ? ' ⚠' : ''}
+                {(inAppAvailable || embeddedEngine) && (isPluginSideLauncher(m) || (loginMethodKind(m) === 'oauth' && isLocalClientOnlyMethod(m))) ? ' ⚠' : ''}
               </button>
             ))}
-          </div>
-        ) : null}
-        {embeddedEngine && isDesktopBrowserLoginMethod(currentMethod) ? (
-          <div
-            role='status'
-            style={{ fontSize: 12.5, color: 'var(--fc-danger)', lineHeight: 1.5, marginTop: 4 }}
-          >
-            {desktopBrowserLoginHint(t)}
           </div>
         ) : null}
       </CommonCard>
@@ -891,8 +919,8 @@ export function AddAccountSheet({
 
             {desktopBrowserBlocked ? (
               <div className='fc-inner-block' style={{ fontSize: 12.5, color: 'var(--fc-danger)', lineHeight: 1.5 }}>
-                {desktopBrowserLoginHint(t)}
-                {embeddedEngine && canUseMobileBrowserLogin(selectedProvider) && browserLoginMapping(selectedProvider) ? (
+                {mobileLoginBlockedHint(t, mobileBlockedReason || 'plugin-side')}
+                {mobileBlockedReason === 'plugin-side' && hasLegacyInAppLogin(selectedProvider) ? (
                   <div style={{ marginTop: 8 }}>
                     <button
                       type='button'
@@ -900,7 +928,7 @@ export function AddAccountSheet({
                       disabled={busy}
                       onClick={() => void handleInAppBrowserLogin()}
                     >
-                      {t('用 App 内登录页登录')}
+                      {t('用 App 内登录页登录（替代插件自启浏览器）')}
                     </button>
                   </div>
                 ) : null}
@@ -1122,6 +1150,7 @@ export function AddAccountSheet({
           {loginFlow && !isSmsMethod ? (
             <MobileInteractionPanel
               flow={loginFlow}
+              method={currentMethod}
               statusMsg={statusMsg}
               onBusyChange={setBusy}
               onCancel={cancelActiveFlow}

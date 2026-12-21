@@ -4,10 +4,17 @@ import {
   fetchLoginInteraction,
   submitDynamicCallback,
   submitLoginInteraction,
+  type DynamicLoginMethod,
   type DynamicLoginStart,
   type GenericInteractionStep,
   type ManagedInteractionStep,
 } from '../core/api'
+import { isInAppAuthAvailable, openInAppAuth } from '../core/mobile-browser-login'
+import {
+  buildCookieHeader,
+  extractCallbackTargets,
+  isCookieCaptureFlow,
+} from '../core/mobile-login-model'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
 import { formatLoginError } from '../core/login-browser-hint'
@@ -20,12 +27,13 @@ import { MobileManagedStep } from './MobileManagedLogin'
 
 type Props = {
   flow: DynamicLoginStart
+  method?: DynamicLoginMethod
   statusMsg: string
   onBusyChange: (busy: boolean) => void
   onCancel: () => void
 }
 
-export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel }: Props) {
+export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, onCancel }: Props) {
   const stateToken = flow.state || flow.flow || ''
   const [interaction, setInteraction] = useState<GenericInteractionStep | ManagedInteractionStep | null>(null)
   const [values, setValues] = useState<Record<string, string>>({})
@@ -35,7 +43,10 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
   const [callbackText, setCallbackText] = useState('')
   const [nextAuthUrl, setNextAuthUrl] = useState('')
   const [busy, setBusy] = useState(false)
+  const [inAppBusy, setInAppBusy] = useState(false)
   const [error, setError] = useState('')
+  const inAppAvailable = useRef(isInAppAuthAvailable()).current
+  const captureCookies = isCookieCaptureFlow(flow, method)
 
   const alive = useRef(true)
   const submitting = useRef(false)
@@ -150,10 +161,77 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
     }
   }
 
+  /**
+   * 通用 App 内登录：打开宿主返回的授权页，交给原生 WebView 容器拦截回调 / 抓取
+   * 声明域内 Cookie，然后回到同一条 /api/session/login/callback。
+   * 不按插件写协议：回调目标来自 loopbackTargets + authUrl 的 redirect_uri，
+   * Cookie 型流程只回传 allowedHosts 范围内的 Cookie。
+   */
+  const handleInAppLogin = async (initialUrl: string) => {
+    if (!stateToken || !initialUrl || inAppBusy) return
+    setInAppBusy(true)
+    onBusyChange(true)
+    setError('')
+    try {
+      let currentUrl = initialUrl
+      for (let round = 0; round < 5; round++) {
+        const cookieMode = round === 0 && captureCookies
+        const targets = extractCallbackTargets(currentUrl, flow.loopbackTargets || [])
+        const res = await openInAppAuth({
+          url: currentUrl,
+          allowedHosts: flow.allowedHosts || [],
+          callbackTargets: targets,
+          captureCookies: cookieMode,
+          captureCallback: !cookieMode,
+        })
+        let callbackPayload = ''
+        if (cookieMode || res.kind === 'cookie') {
+          callbackPayload =
+            buildCookieHeader(res.cookies || [], flow.allowedHosts || []) || String(res.cookie || '').trim()
+          if (!callbackPayload) {
+            throw new Error('没有读取到登录凭据，请在页面内完成登录后再点「完成登录」')
+          }
+        } else {
+          callbackPayload = String(res.url || '').trim()
+          if (!callbackPayload) throw new Error('登录窗口未返回回调地址')
+        }
+        const submitted = await submitDynamicCallback(stateToken, callbackPayload)
+        if (submitted.retryable === true) {
+          store.toast(
+            submitted.hint
+              ? formatLoginError(t(submitted.hint), t)
+              : t('回调未被接受，请重新在 App 内完成登录'),
+            'danger',
+          )
+          return
+        }
+        if (typeof submitted.nextUrl === 'string' && /^https?:\/\//i.test(submitted.nextUrl)) {
+          store.toast(t('还需继续授权，请在 App 内继续完成下一步登录。'), 'info')
+          currentUrl = submitted.nextUrl
+          continue
+        }
+        if (submitted.accountId || submitted.accepted) {
+          store.toast(t('授权已提交，正在完成账号验证…'), 'success')
+        }
+        return
+      }
+      store.toast(t('授权步骤过多，请重新发起登录'), 'danger')
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : t('App 内登录失败')
+      if (raw && raw !== '已取消登录') {
+        setError(formatLoginError(t(raw), t))
+      }
+    } finally {
+      setInAppBusy(false)
+      onBusyChange(false)
+      void refresh()
+    }
+  }
+
   const isManaged = interaction?.type === 'managed'
   const genericInteraction = interaction && interaction.type !== 'managed' ? interaction : null
   const authLink = nextAuthUrl || flow.authUrl || flow.url || ''
-  const showManualCallback = Boolean(!isManaged && (authLink || flow.manualCallback))
+  const showManualCallback = Boolean(!isManaged && !captureCookies && (authLink || flow.manualCallback))
   const codeInput = flow.callbackInput === 'code'
   const qrSrc = genericInteraction?.qr ? resolveLoginQrSrc(genericInteraction.qr) : ''
   const needsSubmit = Boolean(genericInteraction && (!genericInteraction.qr || genericInteraction.fields.length > 0 || genericInteraction.captcha))
@@ -286,6 +364,12 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
             </div>
           ) : null}
 
+          {inAppAvailable && authLink && captureCookies ? (
+            <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
+              {t('请在 App 内登录页完成登录，然后点下方「我已完成登录」提交本次登录凭据。')}
+            </div>
+          ) : null}
+
           {authLink ? (
             <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <input
@@ -298,23 +382,39 @@ export function MobileInteractionPanel({ flow, statusMsg, onBusyChange, onCancel
                 onFocus={event => event.currentTarget.select()}
               />
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
-                <button
-                  type='button'
-                  className='fc-btn is-tonal is-sm is-pill'
-                  onClick={() => void openExternalUrl(authLink)}
-                >
-                  {t('打开浏览器')}
-                </button>
-                <button
-                  type='button'
-                  className='fc-btn is-primary is-sm is-pill'
-                  onClick={async () => {
-                    await copyText(authLink)
-                    store.toast(t('已复制授权链接'), 'success')
-                  }}
-                >
-                  {t('复制链接')}
-                </button>
+                {inAppAvailable ? (
+                  <button
+                    type='button'
+                    className='fc-btn is-primary is-sm is-pill'
+                    disabled={inAppBusy || busy}
+                    onClick={() => void handleInAppLogin(authLink)}
+                  >
+                    {inAppBusy ? t('正在等待登录页…') : t('在 App 内登录')}
+                  </button>
+                ) : null}
+                {!captureCookies ? (
+                  <>
+                    <button
+                      type='button'
+                      className='fc-btn is-tonal is-sm is-pill'
+                      disabled={inAppBusy || busy}
+                      onClick={() => void openExternalUrl(authLink)}
+                    >
+                      {t('打开浏览器')}
+                    </button>
+                    <button
+                      type='button'
+                      className='fc-btn is-primary is-sm is-pill'
+                      disabled={inAppBusy || busy}
+                      onClick={async () => {
+                        await copyText(authLink)
+                        store.toast(t('已复制授权链接'), 'success')
+                      }}
+                    >
+                      {t('复制链接')}
+                    </button>
+                  </>
+                ) : null}
               </div>
             </div>
           ) : null}
