@@ -88,7 +88,7 @@ public class MobileBrowserLoginPlugin extends Plugin {
             }
         }
         final boolean captureCookies = call.getBoolean("captureCookies", false);
-        final boolean captureCallback = !call.has("captureCallback") || call.getBoolean("captureCallback", true);
+        final boolean captureCallback = call.getBoolean("captureCallback", true);
         final int timeoutMs = Math.max(30_000, Math.min(call.getInt("timeoutMs", 300_000), 15 * 60_000));
 
         getActivity().runOnUiThread(() -> {
