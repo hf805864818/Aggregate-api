@@ -15,6 +15,10 @@ import UIKit
 import WebKit
 import Capacitor
 
+enum MobileBrowserLoginError: Error {
+    case failed(String)
+}
+
 @objc(MobileBrowserLoginPlugin)
 public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "MobileBrowserLoginPlugin"
@@ -36,7 +40,7 @@ public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
         let hosts = (call.getArray("cookieHosts") as? [String] ?? []).map { $0.lowercased() }
         let required = call.getArray("requiredCookies") as? [String] ?? []
         let timeoutMs = call.getInt("timeoutMs") ?? 300000
-        DispatchQueue.main.async {
+        DispatchQueue.main.async(execute: {
             if self.controller != nil { call.reject("已有登录窗口在打开"); return }
             guard let presenter = self.bridge?.viewController, presenter.presentedViewController == nil else {
                 call.reject("当前无法打开登录窗口，请关闭其它窗口后重试")
@@ -47,7 +51,9 @@ public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
                 switch result {
                 case .success(let cookie):
                     call.resolve(["ok": true, "cookie": cookie])
-                case .failure(let message):
+                case .failure(let err):
+                    let message: String
+                    if case .failed(let m) = err { message = m } else { message = "登录失败" }
                     call.reject(message)
                 }
             }
@@ -58,8 +64,8 @@ public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func cancel(_ call: CAPPluginCall) {
-        DispatchQueue.main.async {
-            self.controller?.finish(.failure("已取消登录"))
+        DispatchQueue.main.async(execute: {
+            self.controller?.finish(.failure(.failed("已取消登录")))
             call.resolve()
         }
     }
@@ -70,14 +76,14 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate {
     private let cookieHosts: [String]
     private let requiredCookies: [String]
     private let timeoutMs: Int
-    private let completion: (Result<String, String>) -> Void
+    private let completion: (Result<String, MobileBrowserLoginError>) -> Void
     private var webView: WKWebView!
     private var timer: Timer?
     private var startedAt = Date()
     private var finished = false
     private var lastError = ""
 
-    init(url: URL, cookieHosts: [String], requiredCookies: [String], timeoutMs: Int, completion: @escaping (Result<String, String>) -> Void) {
+    init(url: URL, cookieHosts: [String], requiredCookies: [String], timeoutMs: Int, completion: @escaping (Result<String, MobileBrowserLoginError>) -> Void) {
         self.startURL = url
         self.cookieHosts = cookieHosts
         self.requiredCookies = requiredCookies
@@ -116,7 +122,7 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in self?.checkCookies() }
     }
 
-    @objc private func closeTapped() { finish(.failure("已取消登录")) }
+    @objc private func closeTapped() { finish(.failure(.failed("已取消登录"))) }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         lastError = error.localizedDescription
@@ -125,7 +131,7 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate {
     private func checkCookies() {
         guard !finished else { return }
         if Date().timeIntervalSince(startedAt) * 1000 > Double(timeoutMs) {
-            finish(.failure("登录超时，请重试"))
+            finish(.failure(.failed("登录超时，请重试")))
             return
         }
         let store = webView.configuration.websiteDataStore.httpCookieStore
@@ -155,7 +161,7 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
-    func finish(_ result: Result<String, String>) {
+    func finish(_ result: Result<String, MobileBrowserLoginError>) {
         if finished { return }
         finished = true
         timer?.invalidate()
