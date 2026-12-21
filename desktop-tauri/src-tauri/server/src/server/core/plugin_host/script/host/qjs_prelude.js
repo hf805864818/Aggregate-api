@@ -1904,6 +1904,20 @@
     if (g.__modules && hasOwn(g.__modules, key)) return g.__require(spec);
     return userImportSync(spec, "");
   };
+  // A2A-QJS-IMPORT-BASE-FIX：`await import("./x.mjs")` 被重写成 __a2a_import_sync(spec) 时是全局调用，
+  // 拿不到当前模块目录（__here），相对路径会落到插件根而不是模块所在目录（maas-browser 等插件报
+  // "script-plugins/lib/maas-browser.mjs" 不存在）。这里给每个用户模块生成一个绑定 __here 的局部实现。
+  g.__a2a_make_import_sync = function (hereDir) {
+    var here = String(hereDir || "");
+    return function (spec) {
+      if (typeof spec !== "string") return spec;
+      if (spec.indexOf("node:") === 0) return g.__a2a_require(spec);
+      if (g.__modules && hasOwn(g.__modules, spec)) return g.__require(spec);
+      var key = spec.indexOf("./") === 0 ? spec.slice(2) : spec;
+      if (g.__modules && hasOwn(g.__modules, key)) return g.__require(spec);
+      return userImportSync(spec, here);
+    };
+  };
   // bundle 里的 `__import(spec)` 只在宿主模块内用（host/*.mjs 之间），由 bundle 自己实现；用户包里的 `__import()`
   // 也走 quickjs loader：把 bundle 的 `globalThis.__import` 覆盖成“先查内置注册表，再走用户加载器”。
   var bundleImport = g.__import;

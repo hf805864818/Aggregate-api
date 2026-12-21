@@ -15,7 +15,8 @@
 (function (globalThis) {
   'use strict';
   var WRAPPER_HEAD = '(function(module, exports, __require, __import, __here, __file){\n' +
-    'var __import_meta = { url: "file://" + (__file || (__here + "/")), dirname: __here, filename: "file://" + (__file || ""), resolve: function (s) { return String(s); } };\n';
+    'var __import_meta = { url: "file://" + (__file || (__here + "/")), dirname: __here, filename: "file://" + (__file || ""), resolve: function (s) { return String(s); } };\n' +
+    'var __a2a_import_sync = globalThis.__a2a_make_import_sync ? globalThis.__a2a_make_import_sync(__here) : globalThis.__a2a_import_sync;\n';
   var WRAPPER_TAIL = '\n})';
   // hq_tests (host_qjs.rs::user_rewriter_exported) 依赖的字面量标记：exports.default = __default__;
   var DEFAULT_EXPORT_MARK = 'exports.default = __default__;';
