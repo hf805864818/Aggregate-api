@@ -1490,8 +1490,33 @@
   nodeEvents.EventEmitter.prototype.listenerCount = function (t) { return (this._events[t] || []).length; };
   nodeEvents.default = nodeEvents;
   function AsyncLocalStorage() { this._s = []; }
-  AsyncLocalStorage.prototype.getStore = function () { return this._s.length ? this._s[this._s.length - 1] : undefined; };
-  AsyncLocalStorage.prototype.run = function (store, fn) { this._s.push(store); var a = Array.prototype.slice.call(arguments, 2); try { return fn.apply(null, a); } finally { this._s.pop(); } };
+  AsyncLocalStorage.prototype.getStore = function () { return this._s.length ? this._s[this._s.length - 1].store : undefined; };
+  // A2A-QJS-ALS-FIX：嵌入式 QuickJS 没有 Node 的原生 async hooks——原来的 run 同步 finally 弹栈，
+  // await 之后的续体（异步函数体里的 fetch 等）就看不到 store，报
+  // 「Plugin network access requires a provider context」（Today 短信登录等）。
+  // 这里让 store 一直留在栈上，直到 fn 返回的 Promise 落定再按记录移除。
+  AsyncLocalStorage.prototype.run = function (store, fn) {
+    var token = { store: store };
+    this._s.push(token);
+    var a = Array.prototype.slice.call(arguments, 2);
+    var out;
+    try { out = fn.apply(null, a); }
+    catch (e) { this._remove(token); throw e; }
+    if (out && (typeof out === "object" || typeof out === "function") && typeof out.then === "function") {
+      var self = this;
+      return out.then(
+        function (v) { self._remove(token); return v; },
+        function (e) { self._remove(token); throw e; }
+      );
+    }
+    this._remove(token);
+    return out;
+  };
+  AsyncLocalStorage.prototype._remove = function (token) {
+    for (var i = this._s.length - 1; i >= 0; i--) {
+      if (this._s[i] === token) { this._s.splice(i, 1); return; }
+    }
+  };
   AsyncLocalStorage.prototype.enterWith = function (store) { this._s.push(store); };
   AsyncLocalStorage.prototype.exit = function (fn) { var a = Array.prototype.slice.call(arguments, 1); return fn.apply(null, a); };
   AsyncLocalStorage.prototype.disable = function () { this._s.length = 0; };

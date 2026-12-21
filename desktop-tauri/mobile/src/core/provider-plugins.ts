@@ -626,6 +626,10 @@ function mergeScriptPlugins(
       // 以已装包为权威：版本 / 启用 / 安装时间；目录条目补名字与介绍。
       put({
         ...item,
+        // OEM：已装匹配到的脚本包以包 id 为权威（与桌面端一致）——
+        // scripts/change（启停/卸载/单提供商）要的是 package.id，不是 `magpie:<来源>`；
+        // 更新列表 `scripts.updates[].id` 也是 package.id。
+        id: pack.item.id,
         name: item.name || pack.item.name,
         summary: item.summary || pack.item.summary,
         repository: item.repository || pack.item.repository,

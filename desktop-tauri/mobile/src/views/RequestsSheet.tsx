@@ -57,6 +57,8 @@ import {
   readSavedCustomDates,
   readSavedPageSize,
   readSavedRange,
+  measureRequestSpeed,
+  resolveStreamState,
   requestEventOptions,
   requestOriginOptions,
   requestRangeOptions,
@@ -2061,6 +2063,12 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
                     <span className='fc-mono reqm-sub'>
                       {row.costUsd !== null && row.costUsd !== undefined ? `${formatCost(row.costUsd, pricing.currency, pricing.exchangeRate)} · ` : ''}
                       {formatDuration(row.durationMs)} · {formatCompact(row.totalTokens)} T
+                      {(() => {
+                        const state = resolveStreamState(row)
+                        if (state === 'non_stream' || isRequestRunning(row) || !isRequestOk(row)) return null
+                        const speed = measureRequestSpeed(row).text
+                        return speed ? ` · ${speed}` : null
+                      })()}
                     </span>
                   </div>
                   <div className='reqm-wrap' style={{ fontSize: 11.5 }}>
