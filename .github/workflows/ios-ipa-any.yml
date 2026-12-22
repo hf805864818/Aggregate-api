@@ -482,9 +482,9 @@ jobs:
           # 3) /health 的 version 来自 server crate 的 CARGO_PKG_VERSION：
           #    链进去的 Rust 库必须是本提交编的，二进制里才会出现这个版本字符串。
           if grep -Fq "$PKG_VERSION" app-strings.txt; then
-            echo "✓ 二进制版本字符串与 package.json 一致：$PKG_VERSION"
+            echo "✓ 二进制版本字符串与 package.json 一致：${PKG_VERSION}"
           else
-            echo "::error::App 二进制里找不到版本字符串 $PKG_VERSION（/health 的 version 来自 CARGO_PKG_VERSION）—— 链进去的 Rust 库不是本提交编的"
+            echo "::error::App 二进制里找不到版本字符串 ${PKG_VERSION}（/health 的 version 来自 CARGO_PKG_VERSION）—— 链进去的 Rust 库不是本提交编的"
             FAIL=1
           fi
 
