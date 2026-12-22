@@ -217,6 +217,16 @@ async function astudioJson(path, { session, signal, fetchImpl = globalThis.fetch
   return envelope.data
 }
 
+function astudioUidFromModelToken(key) {
+  try {
+    const part = String(key || "").split(".")[1]
+    if (!part) return ""
+    const claims = JSON.parse(Buffer.from(part, "base64url").toString("utf8"))
+    const uid = claims?.uid ?? claims?.user_id ?? claims?.sub
+    return uid === undefined || uid === null ? "" : String(uid).trim()
+  } catch { return "" }
+}
+
 async function completeAStudio(_method, capture, { signal, fetchImpl = globalThis.fetch } = {}) {
   const cookies = capture?.cookies || []
   const account = astudioPickCookie(cookies, ["account_id", "accountId"])
@@ -228,13 +238,20 @@ async function completeAStudio(_method, capture, { signal, fetchImpl = globalThi
     accountId: account.value,
     ssoSessionId: sso.value,
   }
+  // A2A-MOBILE-AUTH-PLUGIN-FIX：membership/me 在新版/部分账号上可能不返回 uid，
+  // 但换发模型凭据仍成功。不能因为会员信息缺 uid 就拒绝已完成的登录：依次取
+  // membership.uid、modelBearerToken JWT 的 uid/user_id/sub、最后回退 Cookie 的
+  // account_id（与上游注释「实测 uid === account_id」一致）。
   const membership = await astudioJson("membership/me", { session, signal, fetchImpl })
-  const uid = str(membership?.uid)
-  if (!uid) throw new Error("AStudio 账号信息里没有 uid，无法确定账号")
-  if (uid !== session.accountId) throw new Error("AStudio 账号与登录会话不匹配")
+  const membershipUid = str(membership?.uid)
+  if (membershipUid && membershipUid !== session.accountId) throw new Error("AStudio 账号与登录会话不匹配")
   const data = await astudioJson("auth/bearer-token", { session, signal, fetchImpl, method: "POST" })
   const key = str(data?.modelBearerToken)
   if (!key) throw new Error("AStudio 换发模型凭据失败，返回里没有 modelBearerToken")
+  const tokenUid = astudioUidFromModelToken(key)
+  const uid = membershipUid || tokenUid || session.accountId
+  if (tokenUid && tokenUid !== session.accountId) throw new Error("AStudio 账号与登录会话不匹配")
+  if (!uid) throw new Error("AStudio 账号信息里没有 uid，无法确定账号")
   return {
     type: "success",
     key,

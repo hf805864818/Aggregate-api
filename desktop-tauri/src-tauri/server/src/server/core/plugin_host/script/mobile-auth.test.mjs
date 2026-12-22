@@ -105,3 +105,19 @@ test("AStudio uid 与 account_id 不一致时拒绝保存", async () => {
   ] }, { fetchImpl, signal: new AbortController().signal }), /不匹配/)
 })
 
+
+
+test("AStudio membership/me 缺 uid 时回退 account_id 并用 modelBearerToken 完成登录", async () => {
+  const payload = Buffer.from(JSON.stringify({ uid: "uid-9" })).toString("base64url")
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith("membership/me")) return new Response(JSON.stringify({ flag: true, code: 0, data: { level: "free" } }), { status: 200 })
+    if (String(url).endsWith("auth/bearer-token")) return new Response(JSON.stringify({ flag: true, code: 0, data: { modelBearerToken: "h." + payload + ".s" } }), { status: 200 })
+    throw new Error("unexpected " + url)
+  }
+  const result = await completeBuiltinMobileAuth("astudio", { label: "浏览器登录（推荐，可多账号）" }, { kind: "cookie", cookies: [
+    { name: "ssoSessionId", value: "sso-1", domain: "agent.xfyun.cn" }, { name: "account_id", value: "uid-9", domain: "agent.xfyun.cn" },
+  ] }, { fetchImpl, signal: new AbortController().signal })
+  assert.equal(result.type, "success")
+  assert.equal(result.key, "h." + payload + ".s")
+  assert.equal(result.accountId, "uid-9")
+})
