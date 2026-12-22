@@ -352,6 +352,7 @@ jobs:
           cat > "$WORK/stub.c" <<'STUB'
           #include <stdint.h>
           #include <stdbool.h>
+          #include <stddef.h>
           /* 占位桩：只为让 App 链接得过；真库由 platform/native/ios 产出。 */
           int32_t agent2api_start(const char *home, const char *ui, uint16_t port) {
               (void)home; (void)ui; (void)port; return -100;
