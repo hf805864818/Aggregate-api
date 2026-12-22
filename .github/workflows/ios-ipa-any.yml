@@ -108,7 +108,7 @@ jobs:
               | select((.created_at | fromdateiso8601) >= (now - 604800));
             [ .artifacts[] | usable ] as $all
             | ($all | map(select(.workflow_run.head_sha == $sha)) | sort_by(.created_at) | reverse) as $same
-            | ($all | map(select(.workflow_run.head_branch == "main")) | sort_by(.created_at) | reverse) as $main
+            | ($all | map(select(.workflow_run.head_branch == "main" or .workflow_run.head_branch == "fix/mobile-compat-round6")) | sort_by(.created_at) | reverse) as $main
             | (if ($same | length) > 0 then { art: $same[0], how: "head_sha" }
                elif ($main | length) > 0 then { art: $main[0], how: "main-7d" }
                else { art: {}, how: "none" } end)
