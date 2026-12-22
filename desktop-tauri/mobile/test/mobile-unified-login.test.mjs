@@ -16,6 +16,9 @@ const {
   flowAuthUrl,
   isCallbackUrl,
   isCookieCaptureFlow,
+  loginMethodChannel,
+  fallbackLoginMethodIndex,
+  isManualCallbackMethod,
   isLocalClientOnlyMethod,
   isPluginSideLauncher,
   pickMobileLoginMethodIndex,
@@ -184,4 +187,52 @@ test('flowAuthUrl 兼容 authUrl/url；原生容器接口与视图调用已接�
   const panel = read('../src/views/MobileInteractionPanel.tsx')
   assert.match(panel, /openInAppAuth\(/)
   assert.match(panel, /submitDynamicCallback\(stateToken, callbackPayload\)/)
+})
+
+test('callback: only persisted terminal results close', async () => {
+  const { callbackSaved } = await import('../src/core/mobile-login-model.ts')
+  assert.equal(callbackSaved({ accountId: 'saved' }), true)
+  for (const value of [{accepted:true}, {accountId:' '}, ...[{retryable:true},{nextUrl:'https://example.org'},{continue:true},{accepted:false}].map(v => ({accountId:'id', ...v}))]) assert.equal(callbackSaved(value), false)
+})
+test('legacy choice launcher and QQ callback alternative', () => {
+  const oauth = { type:'oauth', browserMode:'choice' }
+  assert.equal(isPluginSideLauncher({...oauth,label:'独立浏览器登录豆包工作'}),true)
+  assert.equal(pickMobileLoginMethodIndex([{...oauth,label:'QQ 登录'}, {...oauth,localOnly:true}, {...oauth,label:'QQ 登录（粘贴回调地址）'}],true),2)
+  assert.equal(isPluginSideLauncher({...oauth,label:'独立浏览器登录',embeddedOnly:true}),false)
+})
+
+test('channel routing: same-channel callback in either order, manual choice preserved', () => {
+  const base = { type:'oauth', browserMode:'choice' }
+  const qq = { ...base, label:'QQ 登录' }
+  const wechat = { ...base, label:'微信登录' }
+  const qqCb = { ...base, label:'QQ 登录（粘贴回调地址）', manualCallback:true }
+  const wxCb = { ...base, label:'微信登录（粘贴回调地址）', manualCallback:true }
+  for (const methods of [[qq,wechat,qqCb,wxCb],[qq,wxCb,wechat,qqCb]].map((m,i)=>i===0?m:[m[0],m[1],m[2],m[3]])) {
+    assert.equal(pickMobileLoginMethodIndex(methods,true),methods.indexOf(qqCb))
+  }
+  // 两个渠道的普通 OAuth 不因回调数组顺序而串线。
+  assert.equal(pickMobileLoginMethodIndex([qq,wechat,wxCb],true),0)
+  assert.equal(pickMobileLoginMethodIndex([wechat,qq,wxCb],true),2)
+  assert.equal(fallbackLoginMethodIndex([qq,wechat,wxCb],0,true),-1)
+  // 成功失败后的回退只找同渠道回调；不能拿微信回调给 QQ 失败。
+  assert.equal(fallbackLoginMethodIndex([qq,wechat,qqCb,wxCb],0,true),2)
+  assert.equal(fallbackLoginMethodIndex([qq,wechat,qqCb],1,true),-1)
+  assert.equal(loginMethodChannel(qq),'qq')
+  assert.equal(loginMethodChannel(wechat),'微信')
+  assert.equal(loginMethodChannel({...base,label:'独立浏览器登录'}),'')
+  assert.equal(loginMethodChannel({...base,label:'登录',channel:'QQ'}),'qq')
+  assert.equal(isManualCallbackMethod(qq),false)
+  assert.equal(isManualCallbackMethod(qqCb),true)
+})
+test('login lifecycle: async flow guarded, failure closes waiting panel once', () => {
+  const read = p => readFileSync(new URL(p, import.meta.url),'utf8')
+  const sheet = read('../src/views/CheckinAndAddSheets.tsx')
+  assert.doesNotMatch(sheet, /^  activeFlowRef\.current = oauthFlowToken \|\| smsFlow$/m)
+  assert.match(sheet, /oauthAttemptRef\.current !== request/)
+  assert.match(sheet, /const outcome = classifyDynamicLoginWait\(res\)/)
+  assert.match(sheet, /setLoginFlow\(null\)\s+setStatusMsg\(isDesktopBrowserLoginError\(outcome\.message\)/)
+  assert.match(sheet, /fallbackLoginMethodIndex\(methods, methodIdx, inAppAvailable\)/)
+  const panel = read('../src/views/MobileInteractionPanel.tsx')
+  assert.match(panel, /const stillCurrent = \(\) => alive\.current && generation\.current === run/)
+  assert.match(panel, /callbackSaved\(res\)/)
 })

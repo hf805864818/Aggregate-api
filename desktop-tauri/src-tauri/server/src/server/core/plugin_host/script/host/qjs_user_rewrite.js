@@ -145,6 +145,25 @@
     function id(sp) { var t = tok(sp); return t && t[0] === 'ident' ? t[1] : null; }
     function isP(sp, text) { var t = tok(sp); return !!t && t[0] === 'punct' && t[1] === text; }
     function isI(sp, text) { var t = tok(sp); return !!t && t[0] === 'ident' && (text === undefined || t[1] === text); }
+    // A2A-QJS-LOADER-COMPAT-FIX：插件自己声明了 require/__filename/__dirname 时（如 createRequire 写法）
+    // 不再注入同名别名，避免 const/let 重声明 SyntaxError；只在源码没有该绑定时补 CommonJS 兼容变量。
+    function declaresBinding(name) {
+      for (var q = 0; q < sig.length; q++) {
+        if (id(q) !== name) continue;
+        var pv = q > 0 ? tok(q - 1) : null;
+        if (pv && pv[0] === 'ident' && (pv[1] === 'var' || pv[1] === 'let' || pv[1] === 'const' || pv[1] === 'function' || pv[1] === 'class')) return true;
+        if (pv && pv[0] === 'punct' && pv[1] === '*' && q > 1 && isI(q - 2, 'function')) return true;
+        if (pv && pv[0] === 'punct' && (pv[1] === '{' || pv[1] === ',' || pv[1] === ':')) {
+          for (var b = q - 1; b >= 0 && b >= q - 40; b--) {
+            var bt = tok(b);
+            if (!bt) continue;
+            if (bt[0] === 'punct' && (bt[1] === ';' || bt[1] === '}')) break;
+            if (bt[0] === 'ident' && (bt[1] === 'const' || bt[1] === 'let' || bt[1] === 'var' || bt[1] === 'function' || bt[1] === 'class')) return true;
+          }
+        }
+      }
+      return false;
+    }
     var tokenOffsets = [];
     (function () { var acc = 0; for (var oi = 0; oi < tokens.length; oi++) { tokenOffsets.push(acc); acc += tokens[oi][1].length; } })();
     function textRange(a, b) {
@@ -162,6 +181,7 @@
     // replacement overrides: token index => text (replace single token)  OR  ranges in sig-space
     var tokenOverride = {};
     var rangeList = []; // {a, b, text} in sig-space inclusive
+    var insertAfter = {}; // actual token index => text appended after that token (after range replacement)
 
     // find last sig index of statement/expression starting at sig index `start`
     function scanExprEnd(start) {
@@ -317,21 +337,22 @@
           if ((isI(declAt, 'function') || isI(declAt, 'class')) && id(declAt + 1) && isI(declAt + 1) !== null) {
             var nmDefault = id(declAt + 1);
             if (nmDefault !== 'function' && nmDefault !== 'class') {
-              var endNamed = scanExprEnd(after);
-              var declText = textRange(after, endNamed);
-              rangeList.push({ a: sp, b: endNamed, text: declText });
+              // A2A-QJS-LOADER-COMPAT-FIX：只去掉 export/default 两个 token，声明体继续走正常扫描，
+              // 这样默认导出函数/类体内的 import()、import.meta、await import 也会被改写。
+              tokenOverride[sig[sp]] = '';
+              tokenOverride[sig[sp + 1]] = '';
               tail.push('exports.default = ' + nmDefault + ';');
-              sp = endNamed + 1;
-              if (isP(sp, ';')) sp++;
+              sp += 2;
               continue;
             }
           }
           var end = scanExprEnd(after);
-          var expr = textRange(after, end);
-          rangeList.push({ a: sp, b: end, text: 'const __default__ = (' + expr + ');' });
+          // A2A-QJS-LOADER-COMPAT-FIX：不再整段复制原始表达式，保留 token 流以继续改写 import.meta/import()。
+          tokenOverride[sig[sp]] = 'const __default__ = (';
+          tokenOverride[sig[sp + 1]] = '';
+          insertAfter[sig[end]] = ')';
           tail.push(DEFAULT_EXPORT_MARK);
-          sp = end + 1;
-          if (isP(sp, ';')) sp++;
+          sp += 2;
           continue;
         }
         if (nx[0] === 'ident' && nx[1] === 'async' && isI(sp + 2, 'function')) {
@@ -463,21 +484,32 @@
     var out = '';
     var skipUntilTok = -1;
     for (var t = 0; t < tokens.length; t++) {
-      if (t <= skipUntilTok) continue;
+      if (t <= skipUntilTok) {
+        if (Object.prototype.hasOwnProperty.call(insertAfter, t)) out += insertAfter[t];
+        continue;
+      }
       // does a range start at this token (which is a sig token)?
       var r = null;
       for (var rx = 0; rx < rangeList.length; rx++) { if (sig[rangeList[rx].a] === t) { r = rangeList[rx]; break; } }
       if (r) {
         out += r.text;
-        skipUntilTok = sig[r.b];
+        var rangeLastTok = sig[r.b];
+        for (var it = t; it <= rangeLastTok; it++) { if (Object.prototype.hasOwnProperty.call(insertAfter, it)) out += insertAfter[it]; }
+        skipUntilTok = rangeLastTok;
         continue;
       }
-      if (tokenOverride[t] !== undefined) { out += tokenOverride[t]; continue; }
+      if (tokenOverride[t] !== undefined) { out += tokenOverride[t]; if (Object.prototype.hasOwnProperty.call(insertAfter, t)) out += insertAfter[t]; continue; }
       out += tokens[t][1];
+      if (Object.prototype.hasOwnProperty.call(insertAfter, t)) out += insertAfter[t];
     }
+    // A2A-QJS-LOADER-COMPAT-FIX：补齐 CommonJS 常用全局；插件自己声明同名绑定时不注入。
+    var compatHead = '';
+    if (!declaresBinding('require')) compatHead += 'var require = __require;\n';
+    if (!declaresBinding('__filename')) compatHead += 'var __filename = __file || "";\n';
+    if (!declaresBinding('__dirname')) compatHead += 'var __dirname = __here;\n';
     var prologue = prelude.length ? prelude.join('\n') + '\n' : '';
     var epilogue = tail.length ? '\n' + tail.join('\n') : '';
-    return WRAPPER_HEAD + prologue + out + epilogue + WRAPPER_TAIL;
+    return WRAPPER_HEAD + compatHead + prologue + out + epilogue + WRAPPER_TAIL;
   }
 
   globalThis.__a2a_user_rewrite = function (src) { return rewrite(src); };

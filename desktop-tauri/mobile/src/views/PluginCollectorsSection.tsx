@@ -19,6 +19,7 @@ import {
   type LocalCollectorsPayload,
 } from '../core/plugins-collectors'
 import { describePluginStoreError, type PluginStoreFailure } from '../core/plugin-store'
+import { classifyCollectorRuntime, type StoreEnvironment } from '../core/store-environment'
 import { store } from '../core/store'
 import {
   CommonCard,
@@ -87,6 +88,7 @@ export function PluginCollectorsSection({
   locked,
   onGoLogin,
   onDetailName,
+  environment,
 }: {
   reloadToken: number
   resetToken: number
@@ -94,6 +96,7 @@ export function PluginCollectorsSection({
   locked: boolean
   onGoLogin: () => void
   onDetailName: (name: string | null) => void
+  environment?: StoreEnvironment
 }) {
   const [payload, setPayload] = useState<LocalCollectorsPayload | null>(null)
   const [loading, setLoading] = useState(true)
@@ -263,6 +266,7 @@ export function PluginCollectorsSection({
     const pending = busy && busy.key.endsWith(pack.packId) ? busy.kind : null
     const disabled = Boolean(busy)
     const roots = pack.detectedRoots
+    const runtime = classifyCollectorRuntime(pack, environment)
     const iconSrc = packIconSrc(pack)
     return (
       <>
@@ -275,6 +279,7 @@ export function PluginCollectorsSection({
           <div className='fc-plugin-hero-chips'>
             <TonalChip>{packSourceText(pack)}</TonalChip>
             {statusChip(pack)}
+            <TonalChip tone={runtime.tone === 'blocked' ? 'warning' : 'neutral'}>{t(runtime.label)}</TonalChip>
             {pack.signed ? <TonalChip tone='success'>{t('已验证')}</TonalChip> : null}
             {update ? (
               <TonalChip tone='warning'>
@@ -283,6 +288,7 @@ export function PluginCollectorsSection({
             ) : null}
           </div>
           {pack.description ? <div className='fc-plugin-hero-summary'>{pack.description}</div> : null}
+          <div className='fc-plugin-note'>{t('运行兼容：{detail}', { detail: t(runtime.detail) })}</div>
         </div>
 
         <div className='fc-plugin-actions'>
@@ -387,6 +393,9 @@ export function PluginCollectorsSection({
 
         <ListItem icon='cube' title={t('插件 ID')} subtitle={pack.packId} trailing={<span className='fc-mono'>{pack.id}</span>} />
         <ListItem icon='globe' title={t('来源')} subtitle={packSourceText(pack)} />
+        {environment ? (
+          <ListItem icon='activity' title={t('实际运行位置')} subtitle={`${t(environment.label)} · ${t(environment.hint)}`} />
+        ) : null}
       </>
     )
   }
@@ -474,6 +483,7 @@ export function PluginCollectorsSection({
             const disabled = Boolean(busy)
             const iconSrc = packIconSrc(pack)
             const rootCount = collectorExistingRootCount(pack)
+            const runtime = classifyCollectorRuntime(pack, environment)
             return (
               <CommonCard key={pack.packId}>
                 <div className='fc-plugin-row-head'>
@@ -487,6 +497,7 @@ export function PluginCollectorsSection({
                   <span className='fc-plugin-row-name'>{pack.name}</span>
                   {pack.version ? <span className='fc-plugin-row-version'>v{pack.version}</span> : null}
                   {statusChip(pack)}
+                  <TonalChip tone={runtime.tone === 'blocked' ? 'warning' : 'neutral'}>{t(runtime.label)}</TonalChip>
                   <span style={{ marginLeft: 'auto' }}>
                     <CommonSwitch
                       checked={pack.enabled}
@@ -501,6 +512,7 @@ export function PluginCollectorsSection({
                     {pack.description}
                   </div>
                 ) : null}
+                <div className='fc-plugin-note'>{t('运行兼容：{detail}', { detail: t(runtime.detail) })}</div>
                 <div className='fc-plugin-row-foot'>
                   <span className='fc-plugin-row-source'>{packSourceText(pack)}</span>
                   <span className='fc-plugin-row-source'>
@@ -549,6 +561,7 @@ export function PluginCollectorsSection({
           availableStore.map(item => {
             const pending = busy && busy.key === `install:${item.id}` ? busy.kind : null
             const disabled = Boolean(busy)
+            const runtime = classifyCollectorRuntime({ installed: false }, environment)
             return (
               <CommonCard key={item.id}>
                 <div className='fc-plugin-row-head'>
@@ -561,12 +574,14 @@ export function PluginCollectorsSection({
                   )}
                   <span className='fc-plugin-row-name'>{item.name}</span>
                   {item.version ? <span className='fc-plugin-row-version'>v{item.version}</span> : null}
+                  <TonalChip tone='neutral'>{t(runtime.label)}</TonalChip>
                 </div>
                 {item.description ? (
                   <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
                     {item.description}
                   </div>
                 ) : null}
+                <div className='fc-plugin-note'>{t('运行兼容：{detail}', { detail: t(runtime.detail) })}</div>
                 <div className='fc-plugin-row-foot'>
                   <span className='fc-plugin-row-source'>{storeSourceText(item)}</span>
                   <span className='fc-plugin-row-state'>

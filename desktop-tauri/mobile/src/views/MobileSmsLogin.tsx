@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { formatSmsNotice, safeHttpsUrl } from '../../../ui-shared/plugin-captcha-frames'
-import { fetchLoginInteraction, startDynamicLogin, submitLoginInteraction, waitDynamicLogin, type SmsConfig, type SmsInteractionStep } from '../core/api'
+import { cancelDynamicLogin, fetchLoginInteraction, startDynamicLogin, submitLoginInteraction, waitDynamicLogin, type SmsConfig, type SmsInteractionStep } from '../core/api'
 import { t } from '../core/i18n'
 import { formatLoginError } from '../core/login-browser-hint'
 import { openExternalUrl } from '../core/servers'
@@ -60,6 +60,8 @@ export function MobileSmsLogin({
   const flowDoneRef = useRef(false)
   const generation = useRef(0)
   const completed = useRef(false)
+  // A2A-MOBILE-LOGIN-WAIT-FIX: 关闭/切换短信面板后，尚未返回的 start 请求生成的 flow 必须取消。
+  const startAttempt = useRef(0)
   const verified = useRef(false)
   const ack = useRef<{ accepted?: boolean; accountId?: string } | null>(null)
   const callbacks = useRef({ onFlowChange, onSuccess })
@@ -147,6 +149,7 @@ export function MobileSmsLogin({
     generation.current += 1
     signature.current = ''
     flowDoneRef.current = false
+    startAttempt.current += 1
     verified.current = false
     ack.current = null
     setServerStep(null)
@@ -161,6 +164,7 @@ export function MobileSmsLogin({
     return () => {
       alive.current = false
       generation.current += 1
+      startAttempt.current += 1
       readController.current?.abort()
       readController.current = null
       window.clearInterval(timer)
@@ -195,18 +199,23 @@ export function MobileSmsLogin({
     if (starting || flow || disabled) return false
     setStarting(true)
     setError('')
+    const attempt = ++startAttempt.current
     try {
       const started = await startDynamicLogin({ provider, methodIndex, inputs: {} })
       const state = started.state || started.flow || ''
+      if (!alive.current || startAttempt.current !== attempt) {
+        if (state) void cancelDynamicLogin(state)
+        return false
+      }
       if (!state) throw new Error(t('启动登录失败'))
       callbacks.current.onFlowChange(state)
       setFlow(state)
       return true
     } catch (cause) {
-      setError(errorText(cause))
+      if (alive.current && startAttempt.current === attempt) setError(errorText(cause))
       return false
     } finally {
-      setStarting(false)
+      if (alive.current && startAttempt.current === attempt) setStarting(false)
     }
   }, [starting, flow, disabled, provider, methodIndex])
 

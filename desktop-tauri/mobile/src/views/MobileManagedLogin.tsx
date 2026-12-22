@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { loadAliyunCaptchaApi, safeHttpsUrl } from '../../../ui-shared/plugin-captcha-frames'
 import { submitLoginInteraction, type ManagedInteractionStep } from '../core/api'
-import { isInAppAuthAvailable, openInAppAuth } from '../core/mobile-browser-login'
+import { cancelInAppAuth, isInAppAuthAvailable, openInAppAuth } from '../core/mobile-browser-login'
 import { extractCallbackTargets } from '../core/mobile-login-model'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
@@ -38,6 +38,8 @@ export function MobileManagedStep({
       alive.current = false
       controller.current?.abort()
       controller.current = null
+      // A2A-MOBILE-LOGIN-WAIT-FIX: 托管步骤关闭/过期时同样关闭 App 内登录窗口。
+      void cancelInAppAuth()
     }
   }, [step.id])
 

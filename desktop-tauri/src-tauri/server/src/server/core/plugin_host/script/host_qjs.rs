@@ -121,7 +121,7 @@ mod imp {
 
 /// A2A-BUN-IOS-FIX (v2)：Rust 桥 —— JS 侧 prelude 调用的同步函数（文件系统 / 摘要 / 随机 / 用户模块加载）。
 /// 挂到 rquickjs 全局：__a2a_fs / __a2a_digest / __a2a_hmac / __a2a_random / __a2a_uuid / __a2a_user_load。
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 pub mod bridges {
     use base64::Engine as _;
     use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -226,22 +226,31 @@ pub mod bridges {
     pub fn user_load(spec: &str, from_dir: &str, allowed: &[PathBuf]) -> String {
         let jerr = |msg: String, code: &str| serde_json::json!({ "ok": false, "error": msg, "code": code }).to_string();
         let from = if from_dir.is_empty() { allowed.first().cloned().unwrap_or_else(|| PathBuf::from("/")) } else { PathBuf::from(from_dir) };
-        let mut target: Option<PathBuf> = None;
-        if let Some(rest) = spec.strip_prefix("file://") {
-            target = Some(PathBuf::from(percent_decode(rest)));
+        // A2A-MOBILE-LOADER-FIX: URL 后缀不是文件名；裸包从最近目录查到当前插件根为止。
+        let filename = spec.split(['?', '#']).next().unwrap_or(spec);
+        let path = if let Some(rest) = filename.strip_prefix("file://") {
+            PathBuf::from(percent_decode(rest))
         } else if spec.starts_with('/') {
-            target = Some(PathBuf::from(spec));
+            PathBuf::from(spec)
         } else if spec.starts_with("./") || spec.starts_with("../") {
-            target = Some(from.join(spec));
+            from.join(filename)
         } else {
-            let nm = from.join("node_modules").join(spec);
-            let cand = resolve_module_path(&nm);
-            if cand.is_none() {
+            let from = normalize(&from);
+            let root = allowed.iter().map(|r| normalize(r)).filter(|r| from.starts_with(r))
+                .max_by_key(|r| r.components().count()).unwrap_or_else(|| from.clone());
+            let candidate = from.ancestors().take_while(|dir| dir.starts_with(&root))
+                .filter(|dir| !dir.ends_with("node_modules"))
+                .find_map(|dir| {
+                    if spec.is_empty() || spec.contains([':', '\\']) || spec.split('/').any(|c| matches!(c, "" | "." | "..")) { return None; }
+                    let base = dir.join("node_modules");
+                    let resolved = resolve_module_path(&base.join(spec))?;
+                    normalize(&resolved).starts_with(&base).then_some(resolved)
+                });
+            let Some(found) = candidate else {
                 return jerr(format!("Cannot find module '{spec}' from {from:?} (node_modules missing or unsupported in embedded engine)"), "MODULE_NOT_FOUND");
-            }
-            target = cand;
-        }
-        let Some(path) = target else { return jerr(format!("cannot resolve module '{spec}'"), "MODULE_NOT_FOUND") };
+            };
+            found
+        };
         let path = resolve_module_path(&path).unwrap_or(path);
         let norm = match confine(&path.to_string_lossy(), allowed) { Ok(p) => p, Err(e) => return jerr(e, "EACCES") };
         let ext = norm.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -281,13 +290,65 @@ pub mod bridges {
         None
     }
     fn percent_decode(s: &str) -> String {
-        let mut out = String::new(); let b = s.as_bytes(); let mut i = 0;
-        while i < b.len() {
-            if b[i] == b'%' && i + 2 < b.len() { if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v as char); i += 3; continue; } }
-            out.push(b[i] as char); i += 1;
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = ((bytes[i+1] as char).to_digit(16), (bytes[i+2] as char).to_digit(16)) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
         }
-        out
+        String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
     }
+    #[cfg(test)]
+    mod mobile_loader_tests {
+        use super::*;
+        fn load(root: &Path, spec: &str) -> serde_json::Value {
+            let from = root.join("dist/chunks");
+            std::fs::create_dir_all(&from).unwrap();
+            serde_json::from_str(&user_load(spec, from.to_str().unwrap(), &[root.to_owned()])).unwrap()
+        }
+        fn put(root: &Path, name: &str, source: &str) {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        #[test]
+        fn nested_entry_finds_root_and_prefers_nearest() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::path::absolute(dir.path()).unwrap();
+            put(&root, "node_modules/@scope/lib/index.mjs", "root");
+            assert_eq!(load(&root, "@scope/lib")["source"], "root");
+            put(&root, "dist/node_modules/@scope/lib/index.cjs", "near");
+            assert_eq!(load(&root, "@scope/lib")["source"], "near");
+        }
+        #[test]
+        fn lookup_stops_at_plugin_root() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::path::absolute(dir.path()).unwrap();
+            put(&base, "node_modules/lib/index.js", "other");
+            assert_eq!(load(&base.join("plugin"), "lib")["code"], "MODULE_NOT_FOUND");
+        }
+        #[test]
+        fn file_url_utf8_and_literal_percent() {
+            assert_eq!(percent_decode("/%E4%B8%AD/文%20件"), "/中/文 件");
+            assert_eq!(percent_decode("%文%"), "%文%");
+        }
+        #[test]
+        fn relative_chunk_ignores_url_suffix() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::path::absolute(dir.path()).unwrap();
+            put(&root, "dist/chunks/chunk.js", "ok");
+            assert_eq!(load(&root, "./chunk.js?v=1#part")["source"], "ok");
+        }
+    }
+
 }
 
 // A2A-BUN-IOS-FIX (v2) — iOS imp 内嵌引擎（完整）

@@ -1801,6 +1801,8 @@
   }
   g.__a2a_require = function (spec) {
     if (hasOwn(NODE_MODULES, spec)) return NODE_MODULES[spec];
+    // A2A-QJS-LOADER-COMPAT-FIX：部分内置模块只登记了 node:* 键（如 util），裸名回退到同源模块。
+    if (typeof spec === "string" && spec.indexOf("node:") !== 0 && hasOwn(NODE_MODULES, "node:" + spec)) return NODE_MODULES["node:" + spec];
     throw Object.assign(new Error("Cannot find module '" + spec + "'"), { code: "MODULE_NOT_FOUND" });
   };
 
@@ -1847,33 +1849,45 @@
   // code 是经 __a2a_user_rewrite 改写后的函数体（`(function(module,exports,__require,__import,__here){ ... })`），
   // here 是模块所在目录。这里执行它并缓存 exports。
   var userCache = {};
+  var userPathCache = {};
   var userNode = { __proto__: null };
+  // A2A-QJS-LOADER-COMPAT-FIX：内置模块列表与 NODE_MODULES 键一致，静态 require 与动态 import() 共用。
+  function isUserBuiltin(spec) {
+    return typeof spec === "string" && (spec.indexOf("node:") === 0 || spec === "fs" || spec === "fs/promises" || spec === "path" || spec === "url" || spec === "os" || spec === "crypto" || spec === "events" || spec === "async_hooks" || spec === "stream" || spec === "stream/promises" || spec === "net" || spec === "tls" || spec === "http2" || spec === "http" || spec === "https" || spec === "zlib" || spec === "child_process" || spec === "buffer" || spec === "util" || spec === "assert" || spec === "assert/strict" || spec === "timers" || spec === "timers/promises" || spec === "module" || spec === "worker_threads" || spec === "readline" || spec === "perf_hooks" || spec === "string_decoder" || spec === "vm" || spec === "dns/promises");
+  }
   function userRequireFor(fromDir) {
     return function (spec) {
-      if (typeof spec === "string" && (spec.indexOf("node:") === 0 || spec === "fs" || spec === "path" || spec === "url" || spec === "os" || spec === "crypto" || spec === "events" || spec === "async_hooks" || spec === "stream" || spec === "net" || spec === "tls" || spec === "http2" || spec === "child_process" || spec === "buffer" || spec === "util" || spec === "assert")) {
-        return g.__a2a_require(spec);
-      }
+      if (isUserBuiltin(spec)) return g.__a2a_require(spec);
       return userImportSync(spec, fromDir);
     };
   }
   function userImportSync(spec, fromDir) {
+    spec = String(spec);
+    if (isUserBuiltin(spec)) return g.__a2a_require(spec);
     var key = (fromDir || "") + "|" + spec;
-    if (hasOwn(userCache, key)) return userCache[key];
-    var resText = globalThis.__a2a_user_load(String(spec), String(fromDir || ""));
+    if (hasOwn(userCache, key)) return userCache[key].exports;
+    var resText = globalThis.__a2a_user_load(spec, String(fromDir || ""));
     var res = JSON.parse(resText);
     if (!res.ok) { var err = new Error(res.error || ("cannot load user module " + spec)); err.code = res.code || "MODULE_NOT_FOUND"; throw err; }
-    var module = { exports: {} };
-    // JSON modules (`import data from "./package.json"` / `with { type: "json" }`): parse directly, no JS rewrite.
-    if (/\.json$/i.test(String(res.path || spec))) {
-      var parsedJson = JSON.parse(String(res.source || "null"));
-      module.exports = parsedJson;
-      userCache[key] = module.exports;
-      return module.exports;
+    var pathKey = res.path ? String(res.path) : "";
+    // A2A-QJS-LOADER-COMPAT-FIX：同一真实文件经不同写法（扩展名省略、..、包名/相对路径）命中同一模块实例。
+    if (pathKey && hasOwn(userPathCache, pathKey)) {
+      var known = userPathCache[pathKey];
+      userCache[key] = known;
+      return known.exports;
     }
-    // A2A-BUN-IOS-FIX (v2-r2)：先入缓存再执行（CJS 式循环依赖）—— 否则 A→B→A 的 ESM 环会无限递归
-    // `Maximum call stack size exceeded`（gemini-acp-auth 等插件就是环）。
-    userCache[key] = module.exports;
+    var module = { exports: {} };
+    // 缓存模块记录而不是 exports 快照：CJS 执行中重赋 module.exports 后，循环依赖读到最新值。
+    userCache[key] = module;
+    if (pathKey) userPathCache[pathKey] = module;
     try {
+      // JSON modules (`import data from "./package.json"` / `with { type: "json" }`): parse directly, no JS rewrite.
+      if (/\.json$/i.test(String(res.path || spec))) {
+        module.exports = JSON.parse(String(res.source || "null"));
+        return module.exports;
+      }
+      // A2A-BUN-IOS-FIX (v2-r2)：先入缓存再执行（CJS 式循环依赖）—— 否则 A→B→A 的 ESM 环会无限递归
+      // `Maximum call stack size exceeded`（gemini-acp-auth 等插件就是环）。
       var code = res.code;
       if (!code && typeof res.source === "string") {
         try { code = globalThis.__a2a_user_rewrite(res.source); }
@@ -1883,10 +1897,10 @@
       var here = res.here || fromDir || "";
       var fn = new Function("return (" + code + ");")();
       fn(module, module.exports, userRequireFor(here), function (s2) { return userImport(s2, here); }, here, res.path || "");
-      userCache[key] = module.exports;
       return module.exports;
     } catch (e) {
-      delete userCache[key];
+      if (userCache[key] === module) delete userCache[key];
+      if (pathKey && userPathCache[pathKey] === module) delete userPathCache[pathKey];
       throw e;
     }
   }

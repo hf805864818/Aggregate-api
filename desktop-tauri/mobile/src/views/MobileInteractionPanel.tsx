@@ -9,8 +9,9 @@ import {
   type GenericInteractionStep,
   type ManagedInteractionStep,
 } from '../core/api'
-import { isInAppAuthAvailable, openInAppAuth } from '../core/mobile-browser-login'
+import { cancelInAppAuth, isInAppAuthAvailable, openInAppAuth } from '../core/mobile-browser-login'
 import {
+  callbackSaved,
   buildCookieHeader,
   extractCallbackTargets,
   isCookieCaptureFlow,
@@ -30,10 +31,11 @@ type Props = {
   method?: DynamicLoginMethod
   statusMsg: string
   onBusyChange: (busy: boolean) => void
+  onSaved: (state: string) => void
   onCancel: () => void
 }
 
-export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, onCancel }: Props) {
+export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, onCancel, onSaved }: Props) {
   const stateToken = flow.state || flow.flow || ''
   const [interaction, setInteraction] = useState<GenericInteractionStep | ManagedInteractionStep | null>(null)
   const [values, setValues] = useState<Record<string, string>>({})
@@ -103,6 +105,8 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
       readAbort.current?.abort()
       readAbort.current = null
       window.clearInterval(timer)
+      // A2A-MOBILE-LOGIN-WAIT-FIX: 面板卸载/切换流程时关闭 App 内登录窗口，避免遗留可操作的旧会话。
+      void cancelInAppAuth()
     }
   }, [stateToken, refresh])
 
@@ -138,10 +142,15 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
 
   const handleSubmitCallback = async () => {
     if (!stateToken || !callbackText.trim() || busy) return
+    const run = generation.current
+    const stillCurrent = () => alive.current && generation.current === run
+    if (!stillCurrent()) return
     setBusy(true)
     onBusyChange(true)
     try {
       const res = await submitDynamicCallback(stateToken, callbackText.trim())
+      if (!stillCurrent()) return
+      setError('')
       if (res.retryable === true) {
         store.toast(res.hint ? formatLoginError(t(res.hint), t) : t('回调未被接受，请重新复制本次登录的完整回调地址'), 'danger')
         setCallbackText('')
@@ -149,15 +158,19 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
         setNextAuthUrl(res.nextUrl)
         setCallbackText('')
         store.toast(t('还需继续授权，请打开下一步授权页，完成后回填新的完整回调地址。'), 'info')
-      } else if (res.accountId || res.accepted) {
+      } else if (callbackSaved(res)) {
+        onSaved(stateToken)
+      } else if (res.accepted) {
         store.toast(t('回调已提交，正在完成验证…'), 'success')
         setCallbackText('')
       }
     } catch (err) {
-      store.toast(err instanceof Error ? formatLoginError(t(err.message), t) : t('回调提交失败'), 'danger')
+      if (!stillCurrent()) return
+      const message = err instanceof Error ? formatLoginError(t(err.message), t) : t('回调提交失败')
+      store.toast(message, 'danger')
     } finally {
-      setBusy(false)
-      onBusyChange(false)
+      if (stillCurrent()) setBusy(false)
+      if (alive.current) onBusyChange(false)
     }
   }
 
@@ -169,6 +182,8 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
    */
   const handleInAppLogin = async (initialUrl: string) => {
     if (!stateToken || !initialUrl || inAppBusy) return
+    const run = generation.current
+    const stillCurrent = () => alive.current && generation.current === run
     setInAppBusy(true)
     onBusyChange(true)
     setError('')
@@ -184,6 +199,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
           captureCookies: cookieMode,
           captureCallback: !cookieMode,
         })
+        if (!stillCurrent()) return
         let callbackPayload = ''
         if (cookieMode || res.kind === 'cookie') {
           callbackPayload =
@@ -196,6 +212,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
           if (!callbackPayload) throw new Error('登录窗口未返回回调地址')
         }
         const submitted = await submitDynamicCallback(stateToken, callbackPayload)
+        if (!stillCurrent()) return
         if (submitted.retryable === true) {
           store.toast(
             submitted.hint
@@ -210,21 +227,28 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
           currentUrl = submitted.nextUrl
           continue
         }
-        if (submitted.accountId || submitted.accepted) {
+        if (callbackSaved(submitted)) {
+          onSaved(stateToken)
+          return
+        }
+        if (submitted.accepted) {
           store.toast(t('授权已提交，正在完成账号验证…'), 'success')
         }
         return
       }
       store.toast(t('授权步骤过多，请重新发起登录'), 'danger')
     } catch (err) {
+      if (!stillCurrent()) return
       const raw = err instanceof Error ? err.message : t('App 内登录失败')
       if (raw && raw !== '已取消登录') {
         setError(formatLoginError(t(raw), t))
       }
     } finally {
-      setInAppBusy(false)
-      onBusyChange(false)
-      void refresh()
+      if (alive.current) {
+        setInAppBusy(false)
+        onBusyChange(false)
+      }
+      if (stillCurrent()) void refresh()
     }
   }
 
@@ -442,7 +466,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
             </>
           ) : (
             <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
-              {t('正在等待登录授权结果…')}
+              {!statusMsg && t('正在等待登录授权结果…')}
             </div>
           )}
         </>

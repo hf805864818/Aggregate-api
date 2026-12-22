@@ -25,14 +25,17 @@ import { formatRelativeTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { openExternalUrl } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
-import { hasLegacyInAppLogin, isInAppAuthAvailable, openLegacyCookieLogin } from '../core/mobile-browser-login'
+import { cancelInAppAuth, hasLegacyInAppLogin, isInAppAuthAvailable, openLegacyCookieLogin } from '../core/mobile-browser-login'
 import {
+  classifyDynamicLoginWait,
+  fallbackLoginMethodIndex,
   flowAuthUrl,
   isLocalClientOnlyMethod,
   isPluginSideLauncher,
   loginMethodKind,
   pickMobileLoginMethodIndex,
   requiresEmbeddedWindow,
+  terminalWaitErrorMessage,
 } from '../core/mobile-login-model'
 import {
   DEFAULT_CREDENTIAL_ACCEPT,
@@ -337,6 +340,9 @@ export function AddAccountSheet({
   const [balanceQueryValues, setBalanceQueryValues] = useState<Record<string, string>>({})
   const [noAutoOpen, setNoAutoOpen] = useLoginNoAutoOpen()
   const activeFlowRef = useRef('')
+  // A2A-MOBILE-RACE-FIX: 异步启动/回调只允许当前生命周期和当前尝试修改状态。
+  const oauthAttemptRef = useRef(0)
+  const aliveRef = useRef(true)
   /**
    * 短信登录成功后要做的收尾（toast + 刷新账号列表 + 关抽屉）。
    *
@@ -347,14 +353,21 @@ export function AddAccountSheet({
   const smsSuccessRef = useRef<() => void>(() => {})
 
   const oauthFlowToken = loginFlow?.state || loginFlow?.flow || ''
-  activeFlowRef.current = oauthFlowToken || smsFlow
+  useEffect(() => {
+    if (smsFlow) activeFlowRef.current = smsFlow
+    else if (!oauthFlowToken) activeFlowRef.current = ''
+  }, [smsFlow, oauthFlowToken])
 
   const cancelActiveFlow = useCallback(() => {
+    oauthAttemptRef.current += 1
     const token = activeFlowRef.current
+    // A2A-MOBILE-LOGIN-WAIT-FIX: 取消登录时即使 flow token 尚未写入状态，也关闭 App 内原生登录窗口。
+    void cancelInAppAuth()
     if (!token) return
     activeFlowRef.current = ''
     setLoginFlow(null)
     setSmsFlow('')
+    setBusy(false)
     void cancelDynamicLogin(token)
   }, [])
 
@@ -388,8 +401,16 @@ export function AddAccountSheet({
 
   smsSuccessRef.current = finishSmsSuccess
 
-  useEffect(() => () => {
-    if (activeFlowRef.current) void cancelDynamicLogin(activeFlowRef.current)
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+      oauthAttemptRef.current += 1
+      const token = activeFlowRef.current
+      activeFlowRef.current = ''
+      if (token) void cancelDynamicLogin(token)
+      void cancelInAppAuth()
+    }
   }, [])
 
   /**
@@ -445,32 +466,65 @@ export function AddAccountSheet({
     return () => controller.abort()
   }, [selectedProvider, cancelActiveFlow])
 
+  // A2A-MOBILE-RETURN-FIX: 直接保存和异步等待共用一次性出口，父组件刷新不重置等待。
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+  const finishOAuth = useCallback((token: string) => {
+    if (!token || !aliveRef.current || activeFlowRef.current !== token) return
+    oauthAttemptRef.current += 1
+    activeFlowRef.current = ''
+    setLoginFlow(null)
+    closeRef.current()
+    store.toast(t('账号授权成功'), 'success')
+    void store.refresh(true)
+  }, [])
+
   useEffect(() => {
     if (!oauthFlowToken) return
     const controller = new AbortController()
-    const timer = setInterval(async () => {
+    let polling = false
+    const poll = async () => {
+      if (polling || controller.signal.aborted || activeFlowRef.current !== oauthFlowToken) return
+      polling = true
       try {
         const res = await waitDynamicLogin(oauthFlowToken, controller.signal)
-        if (res.done && res.saved) {
+        if (controller.signal.aborted || activeFlowRef.current !== oauthFlowToken) return
+        const outcome = classifyDynamicLoginWait(res)
+        if (outcome.kind === 'saved') {
+          finishOAuth(oauthFlowToken)
+        } else if (outcome.kind === 'error') {
           clearInterval(timer)
+          controller.abort()
+          if (activeFlowRef.current !== oauthFlowToken) return
           activeFlowRef.current = ''
-          store.toast(t('账号授权成功'), 'success')
-          void store.refresh(true)
-          onClose()
-        } else if (res.error) {
-          clearInterval(timer)
-          activeFlowRef.current = ''
-          setStatusMsg(formatLoginError(res.error, t))
+          setLoginFlow(null)
+          setStatusMsg(isDesktopBrowserLoginError(outcome.message)
+            ? t('此方式需要电脑浏览器，请选择插件提供的其他登录方式。')
+            : formatLoginError(outcome.message, t))
         }
-      } catch {
-        /* ignore transient poll error */
+      } catch (err) {
+        // 短暂断网后下一轮重试；任务过期(404)等不可重试错误要停下来提示。
+        const terminal = terminalWaitErrorMessage(err)
+        if (terminal) {
+          clearInterval(timer)
+          controller.abort()
+          if (activeFlowRef.current !== oauthFlowToken) return
+          activeFlowRef.current = ''
+          setLoginFlow(null)
+          setStatusMsg(formatLoginError(terminal, t))
+        }
+      } finally {
+        polling = false
       }
-    }, loginFlow?.pollIntervalMs || 2000)
+    }
+    const timer = setInterval(poll, Math.max(500, loginFlow?.pollIntervalMs || 2000))
+    document.addEventListener('visibilitychange', poll)
     return () => {
+      document.removeEventListener('visibilitychange', poll)
       clearInterval(timer)
       controller.abort()
     }
-  }, [oauthFlowToken, loginFlow?.pollIntervalMs, onClose])
+  }, [oauthFlowToken, loginFlow?.pollIntervalMs, finishOAuth])
 
   useEffect(() => {
     setAddSettings(initialAddAccountSettingsDraft())
@@ -564,6 +618,7 @@ export function AddAccountSheet({
       return
     }
     if (busy || methodUnavailableReason) return
+    const request = ++oauthAttemptRef.current
     setBusy(true)
     setStatusMsg('')
     try {
@@ -583,23 +638,25 @@ export function AddAccountSheet({
         inputs: payloadInputs,
         mode: inAppMode ? 'embedded' : 'external',
       })
+      const token = flow.state || flow.flow || ''
+      if (!aliveRef.current || oauthAttemptRef.current !== request) {
+        if (token) void cancelDynamicLogin(token)
+        return
+      }
+      activeFlowRef.current = token
       setLoginFlow(flow)
       const authUrl = flowAuthUrl(flow)
       if (authUrl && !inAppMode && !noAutoOpen) {
         void openExternalUrl(authUrl)
       }
     } catch (err) {
+      if (!aliveRef.current || oauthAttemptRef.current !== request) return
       const raw = err instanceof Error ? err.message : t('启动登录失败')
       store.toast(formatLoginError(raw, t), 'danger')
       // 手机端检测：登录方式依赖电脑上的 Chrome/Edge（插件自启本机浏览器 + CDP）→
       // 自动切到下一个可在手机上完成的登录方式（粘贴令牌 / 网页令牌 / API Key）。
       if ((inAppAvailable || embeddedEngine) && isDesktopBrowserLoginError(raw)) {
-        const fallbackIdx = methods.findIndex((m, i) =>
-          i !== methodIdx &&
-          !m.unavailableReason &&
-          !isPluginSideLauncher(m) &&
-          loginMethodKind(m) !== 'desktop' &&
-          !isLocalClientOnlyMethod(m))
+        const fallbackIdx = fallbackLoginMethodIndex(methods, methodIdx, inAppAvailable)
         if (fallbackIdx >= 0) {
           cancelActiveFlow()
           setMethodIdx(fallbackIdx)
@@ -611,7 +668,7 @@ export function AddAccountSheet({
         }
       }
     } finally {
-      setBusy(false)
+      if (oauthAttemptRef.current === request) setBusy(false)
     }
   }
 
@@ -622,10 +679,12 @@ export function AddAccountSheet({
    */
   const handleInAppBrowserLogin = async () => {
     if (busy || !selectedProvider) return
+    const request = ++oauthAttemptRef.current
     setBusy(true)
     setStatusMsg('')
     try {
       const { cookie } = await openLegacyCookieLogin(selectedProvider)
+      if (!aliveRef.current || oauthAttemptRef.current !== request) return
       const cookieMethod = methods.find((m, i) =>
         i !== methodIdx &&
         !isPluginSideLauncher(m) &&
@@ -646,13 +705,20 @@ export function AddAccountSheet({
       })
       const fieldKey = String(field?.key || field?.name || 'cookie')
       const flow = await startDynamicLogin({ provider: selectedProvider, methodIndex: mi, inputs: { [fieldKey]: cookie } })
+      const token = flow.state || flow.flow || ''
+      if (!aliveRef.current || oauthAttemptRef.current !== request) {
+        if (token) void cancelDynamicLogin(token)
+        return
+      }
+      activeFlowRef.current = token
       setLoginFlow(flow)
       setStatusMsg(t('已拿到登录 Cookie，正在完成账号登录…'))
     } catch (err) {
+      if (!aliveRef.current || oauthAttemptRef.current !== request) return
       const raw = err instanceof Error ? err.message : t('内嵌浏览器登录失败')
       store.toast(raw, 'danger')
     } finally {
-      setBusy(false)
+      if (oauthAttemptRef.current === request) setBusy(false)
     }
   }
 
@@ -1076,7 +1142,7 @@ export function AddAccountSheet({
 
                 {isOAuthMethod ? (
                   <>
-                    <div
+                    {!inAppAvailable && (<div
                       style={{
                         display: 'flex',
                         alignItems: 'center',
@@ -1093,7 +1159,7 @@ export function AddAccountSheet({
                         disabled={busy}
                         onChange={setNoAutoOpen}
                       />
-                    </div>
+                    </div>)}
                     <button
                       type='button'
                       className='fc-btn is-primary'
@@ -1106,7 +1172,7 @@ export function AddAccountSheet({
                           ? t('正在发起登录…')
                           : noAutoOpen
                             ? t('获取授权链接')
-                            : (currentMethod?.label || t('获取授权链接并登录'))}
+                            : inAppAvailable && /独立浏览器/.test(currentMethod?.label || '') ? t('在 App 内登录') : (currentMethod?.label || t('获取授权链接并登录'))}
                       </span>
                     </button>
                   </>
@@ -1147,8 +1213,14 @@ export function AddAccountSheet({
             onBalanceQueryValuesChange={setBalanceQueryValues}
           />
 
+          {!loginFlow && !isSmsMethod && statusMsg ? (
+            <div className='fc-plugin-error' role='alert' style={{ marginTop: 8 }}>{statusMsg}</div>
+          ) : null}
+
           {loginFlow && !isSmsMethod ? (
             <MobileInteractionPanel
+              key={oauthFlowToken}
+              onSaved={finishOAuth}
               flow={loginFlow}
               method={currentMethod}
               statusMsg={statusMsg}

@@ -53,6 +53,12 @@ import {
 } from '../core/plugins-file-install'
 import { describePluginStoreError, type PluginStoreFailure } from '../core/plugin-store'
 import { isEmbeddedScriptEngine, type ScriptRuntimeState } from '../core/plugins-bun-model'
+import { installFeedback, scriptInstallNotice } from '../core/plugin-install-feedback'
+import {
+  classifyPluginRuntime,
+  RUNTIME_COMPATIBILITY_NOTE,
+  type StoreEnvironment,
+} from '../core/store-environment'
 import { store } from '../core/store'
 import { CommonSwitch, EmptyBlock, ListGroup, ListItem, SearchField, SegmentedControl, TonalChip } from '../ui/components'
 import { GlyphIcon } from '../ui/icons'
@@ -168,9 +174,7 @@ function reportSettledOperation(settled: ProviderOperationWait): void {
 /**
  * 脚本插件（Magpie）安装 / 更新的结局上报。
  *
- * 与 wasm 包的 `reportSettledOperation` 同一口径，但失败要同时落到详情页红块与
- * 顶部 toast：安装任务失败的原因只在 `scripts.operation.error` 里，手机端不再
- * 静默弹「已在后台安装」把人骗去刷新列表（上次的线上现象就是它）。
+ * 脚本任务失败原因在 scripts.operation.error。由调用方按当前页选择红块或 toast。
  */
 function reportScriptSettled(
   settled: ScriptOperationWait | null,
@@ -186,7 +190,6 @@ function reportScriptSettled(
       kind === 'update' ? '更新「{name}」失败：{reason}' : '安装「{name}」失败：{reason}',
       { name: label, reason },
     )
-    store.toast(error ? describeProviderInstallFailureText(error) : message, 'danger')
     onFailure({
       kind: 'action-failed',
       messageKey: kind === 'update' ? '更新「{name}」失败：{reason}' : '安装「{name}」失败：{reason}',
@@ -302,6 +305,7 @@ export function ProviderPluginsSection({
   locked,
   onGoLogin,
   onDetailName,
+  environment,
 }: {
   /** 外层刷新按钮的计数器：变一次就重拉一次目录。 */
   reloadToken: number
@@ -324,11 +328,15 @@ export function ProviderPluginsSection({
   onGoLogin: () => void
   /** 选中条目的名字（外层用来画标题 / 返回键）。 */
   onDetailName: (name: string | null) => void
+  /** 由商城入口读取的当前网关运行环境；未知时不猜测手机平台。 */
+  environment?: StoreEnvironment
 }) {
   const [items, setItems] = useState<ProviderPlugin[]>([])
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState<PluginStoreFailure | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const currentDetail = useRef(selectedId)
+  currentDetail.current = selectedId
   /**
    * 来源筛选：全部 / 官方 / 社区 / Magpie / 自定义（默认「全部」）。
    *
@@ -678,6 +686,12 @@ export function ProviderPluginsSection({
 
   const runAction = async (kind: ProviderAction, item: ProviderPlugin): Promise<void> => {
     if (providerMutationBlocked(busy, bulkBusy)) return
+    // A2A-MOBILE-STORE-FIX: 同步拒绝和后台任务失败共用出口，离开详情后不污染其他插件。
+    const showFailure = (raw: PluginStoreFailure) => {
+      const failure = installFeedback(raw, kind, item.name || item.id, t)
+      if (currentDetail.current === item.id) setActionError(failure)
+      else store.toast(failure.message, 'danger')
+    }
     if ((kind === 'install' || kind === 'update') && isScriptPlugin(item)) {
       const trusted = await confirmScriptTrust(item, kind)
       if (!trusted || providerMutationBlocked(busy, bulkBusy)) return
@@ -698,7 +712,7 @@ export function ProviderPluginsSection({
         if (settled?.state === 'done') {
           store.toast(t('已安装 {name}', { name: item.name }), 'success')
         } else {
-          reportScriptSettled(settled, kind, item, setActionError)
+          reportScriptSettled(settled, kind, item, showFailure)
         }
       } else if (kind === 'update' && isScriptPlugin(item)) {
         const operation = await installScriptPlugin(item, controller.signal)
@@ -708,7 +722,7 @@ export function ProviderPluginsSection({
         if (settled?.state === 'done') {
           store.toast(t('已更新 {name}', { name: item.name }), 'success')
         } else {
-          reportScriptSettled(settled, kind, item, setActionError)
+          reportScriptSettled(settled, kind, item, showFailure)
         }
       } else if (kind === 'install') {
         await installProviderPlugin(item.id, controller.signal)
@@ -756,12 +770,7 @@ export function ProviderPluginsSection({
       if (isAbort(error)) return
       // 失败要说清「哪一步、哪个插件、为什么」：网关把「激活失败并回滚」也报 400，
       // 只显示通用 4xx 文案会把人引到「刷新重试」上，而真实原因在后面那行详情里。
-      const failure = describeProviderActionError(error, kind, item.name || item.id)
-      setActionError(failure)
-      // 同一句话只说一遍：上面那块红色错误就在动作按钮下面、还带着服务端原文与
-      // 「去登录」，再弹一条顶部红条就是同一句话出现两次（`PluginStoreView`
-      // 的定时任务插件走同一个判断）。
-      if (selectedId !== item.id) store.toast(failure.message, 'danger')
+      showFailure(describeProviderActionError(error, kind, item.name || item.id))
     } finally {
       if (actionControllerRef.current === controller) actionControllerRef.current = null
       setBusy(null)
@@ -1366,10 +1375,24 @@ export function ProviderPluginsSection({
         />
       )
     }
+    const runtimeNotice = visibleItems.some(isScriptPlugin) ? scriptInstallNotice(scriptRuntime?.engine) : ''
     return (
+      <>
+        {/* A2A-MOBILE-STORE-FIX: 列表直接安装也能提前看到网关脚本引擎约束。 */}
+        {runtimeNotice ? <div className='fc-plugin-note' style={{ marginBottom: 8 }}>{t(runtimeNotice)}</div> : null}
+        {environment ? (
+          <div className='fc-plugin-note' style={{ marginBottom: 8 }}>
+            {t('运行位置：{environment}。{hint} 目录来源已验证与运行兼容分别判断，{note}', {
+              environment: t(environment.label),
+              hint: t(environment.hint),
+              note: t(RUNTIME_COMPATIBILITY_NOTE),
+            })}
+          </div>
+        ) : null}
       <ListGroup>
         {visibleItems.map(item => {
           const pending = busy && busy.id === item.id ? busy.kind : null
+          const runtime = classifyPluginRuntime(item, { environment, engine: scriptRuntime?.engine })
           return (
             <button
               key={item.id}
@@ -1393,6 +1416,9 @@ export function ProviderPluginsSection({
               <div className='fc-plugin-row-foot'>
                 {permissionBadge(item, true)}
                 <span className='fc-plugin-row-source'>{sourceLabel(item)}</span>
+                <TonalChip tone={runtime.tone === 'blocked' ? 'warning' : 'neutral'}>
+                  {t(runtime.label)}
+                </TonalChip>
                 <span className='fc-plugin-row-state'>
                   {pending ? (
                     <span className='fc-plugin-pending'>{busyLabel(pending)}</span>
@@ -1426,6 +1452,7 @@ export function ProviderPluginsSection({
           )
         })}
       </ListGroup>
+      </>
     )
   }
 
@@ -1434,9 +1461,12 @@ export function ProviderPluginsSection({
   const renderDetail = () => {
     if (!selected) return <EmptyBlock icon='cube' title={t('插件已不在目录里')} />
     const item = selected
+    const notice = isScriptPlugin(item) && (!item.installed || item.updateAvailable)
+      ? scriptInstallNotice(scriptRuntime?.engine) : ''
     const pending = busy && busy.id === item.id ? busy.kind : null
     const disabled = providerMutationBlocked(busy, bulkBusy)
     const installable = isInstallable(item)
+    const runtime = classifyPluginRuntime(item, { environment, engine: scriptRuntime?.engine })
 
     return (
       <>
@@ -1474,8 +1504,14 @@ export function ProviderPluginsSection({
             ) : null}
           </div>
           {item.summary ? <div className='fc-plugin-hero-summary'>{item.summary}</div> : null}
+          {runtime ? (
+            <div className='fc-plugin-note'>
+              {t('{label}：{detail}', { label: t(runtime.label), detail: t(runtime.detail) })}
+            </div>
+          ) : null}
           {item.unavailableReason ? <div className='fc-plugin-note'>{item.unavailableReason}</div> : null}
-          {item.installed && isScriptPlugin(item) && embeddedScriptEngine ? (
+          {notice ? <div className='fc-plugin-note'>{t(notice)}</div> : null}
+          {!notice && item.installed && isScriptPlugin(item) && embeddedScriptEngine ? (
             <div className='fc-plugin-note'>
               {t('此脚本插件由 App 内置脚本引擎（QuickJS）运行，无需下载 Bun 运行时。')}
             </div>
@@ -1776,6 +1812,9 @@ export function ProviderPluginsSection({
           trailing={<span className='fc-mono'>{item.version ? `v${item.version}` : ''}</span>}
         />
         <ListItem icon='globe' title={t('来源')} subtitle={sourceLabel(item)} />
+        {environment ? (
+          <ListItem icon='globe' title={t('实际运行位置')} subtitle={`${t(environment.label)} · ${t(environment.hint)}`} />
+        ) : null}
         <ListItem
           icon='history'
           title={t('版本')}

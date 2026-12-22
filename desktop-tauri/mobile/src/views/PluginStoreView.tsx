@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { panelStatus } from '../core/client'
+import { fetchGatewaySystemInfo } from '../core/api-gateway'
+import { activeServer, isPackaged, nativePlatform } from '../core/servers'
+import { classifyStoreEnvironment, classifyAuxiliaryRuntime, RUNTIME_COMPATIBILITY_NOTE, type StoreEnvironment } from '../core/store-environment'
+import { installFeedback } from '../core/plugin-install-feedback'
 import { t } from '../core/i18n'
 import {
   describePluginStoreActionError,
@@ -199,7 +203,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
    * `useStore()` 这行是为了「登录后自己亮回来」：登录成功会触发 `store.refresh`，
    * 面板会话随之出现，置灰的按钮要跟着解锁，不能等用户退出商店再重进。
    */
-  const { server } = useStore()
+  const { server, profiles, profilesActiveId } = useStore()
   const sessionReady = hasPanelSession()
   /** null = 还没判完；false 才是「判过了，不能写」。 */
   const [writable, setWritable] = useState<boolean | null>(null)
@@ -230,6 +234,29 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
    * 的 Key 用户，判定一回来按钮就亮，点一下等于白跳一次登录页。
    */
   const probing = !sessionReady && writable === null
+
+  /** 运行环境：按当前网关系统信息与本机接入形态区分手机本机与远程桌面网关。 */
+  const [gatewayOs, setGatewayOs] = useState<string | null | undefined>(undefined)
+  useEffect(() => {
+    const controller = new AbortController()
+    setGatewayOs(undefined)
+    void fetchGatewaySystemInfo(controller.signal)
+      .then(info => {
+        if (!controller.signal.aborted) setGatewayOs(info.runtime?.os ?? null)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setGatewayOs(null)
+      })
+    return () => controller.abort()
+  }, [server?.id, server?.base])
+  const activeProfile = profiles.find(profile => profile.id === profilesActiveId)
+  const storeEnvironment: StoreEnvironment = classifyStoreEnvironment({
+    packaged: isPackaged(),
+    nativePlatform: nativePlatform(),
+    gatewayBase: server?.base || activeServer()?.base || '',
+    activeProfileKind: activeProfile?.kind ?? null,
+    gatewayOs,
+  })
 
   /**
    * 网关是不是**还没有管理员账号**（首启）。
@@ -445,7 +472,9 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       // 动作失败要说清「哪一步、哪个插件、为什么」：网关把「激活失败并回滚」也报
       // 400，用通用 4xx 文案（「无法接受这次请求，请刷新后重试」）会把人引到刷新上，
       // 而真实原因（例如包没导出 `a2a_abi_version`）只写在下面那行详情里。
-      const failure = describePluginStoreActionError(error, kind, item.name || item.id)
+      // A2A-MOBILE-STORE-FIX: 任务插件共享错误去重，不套用 Magpie 运行时判断。
+      const name = item.name || item.id
+      const failure = installFeedback(describePluginStoreActionError(error, kind, name), kind, name, t)
       setActionError(failure)
       /**
        * 同一句话只说一遍。
@@ -706,6 +735,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
         <ListGroup>
         {items.map(item => {
           const pending = busy && busy.id === item.id ? busy.kind : null
+          const runtime = classifyAuxiliaryRuntime(item, storeEnvironment)
           return (
             <button
               key={item.id}
@@ -731,11 +761,13 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
                 ) : null}
               </div>
               {item.summary ? <div className='fc-plugin-row-summary'>{item.summary}</div> : null}
+              <div className='fc-plugin-note'>{t('运行兼容：{detail}', { detail: t(runtime.detail) })}</div>
               <div className='fc-plugin-row-foot'>
                 {renderPermissionBadge(item, true)}
                 {item.source ? (
                   <span className='fc-plugin-row-source'>{sourceLabel(item.source)}</span>
                 ) : null}
+                <TonalChip tone={runtime.tone === 'blocked' ? 'warning' : 'neutral'}>{t(runtime.label)}</TonalChip>
                 <span className='fc-plugin-row-state'>
                   {pending ? (
                     <span className='fc-plugin-pending'>{busyLabel(pending)}</span>
@@ -786,6 +818,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
     const disabled = Boolean(busy)
     /** 没有回滚点就不要让「回滚」可点（D9）：服务端会回 409。 */
     const canRollback = Boolean(item.canRollback)
+    const taskRuntime = classifyAuxiliaryRuntime(item, storeEnvironment)
 
     return (
       <>
@@ -814,6 +847,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
             {item.source ? <TonalChip>{sourceLabel(item.source)}</TonalChip> : null}
           </div>
           {item.summary ? <div className='fc-plugin-hero-summary'>{item.summary}</div> : null}
+          <div className='fc-plugin-note'>{t('兼容性：{detail}', { detail: t(taskRuntime.detail) })}</div>
         </div>
 
         {detailLoading ? (
@@ -1133,6 +1167,15 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
       >
         {renderSessionNotice()}
         {atListLevel ? (
+          <div className='fc-plugin-note' style={{ marginBottom: 8 }}>
+            {t('运行位置：{environment}。{hint} 来源可信与运行时兼容分别判断，{note}', {
+              environment: t(storeEnvironment.label),
+              hint: t(storeEnvironment.hint),
+              note: t(RUNTIME_COMPATIBILITY_NOTE),
+            })}
+          </div>
+        ) : null}
+        {atListLevel ? (
           <div className='fc-plugin-source-switch'>
             <SegmentedControl options={sourceOptions} value={source} onChange={changeSource} />
           </div>
@@ -1154,6 +1197,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
             locked={locked}
             onGoLogin={goLogin}
             onDetailName={setProviderDetailName}
+            environment={storeEnvironment}
           />
         </div>
         <div hidden={source !== 'collectors'}>
@@ -1164,6 +1208,7 @@ export function PluginStoreView({ onClose }: { onClose: () => void }) {
             locked={locked}
             onGoLogin={goLogin}
             onDetailName={setCollectorDetailName}
+            environment={storeEnvironment}
           />
         </div>
         <div hidden={source !== 'tasks'}>

@@ -106,3 +106,26 @@
   - `mobile/ios/App/App/Info.plist`：必须保留 `NSCameraUsageDescription`、`NSPhotoLibraryUsageDescription`、`NSPhotoLibraryAddUsageDescription`、`NSMicrophoneUsageDescription`（缺相机用途说明会在 Take Photo 时被 iOS 终止）。
   - `mobile/src/core/assistant-chat.ts` + `views/ChatView.tsx`：任意文件可上传（`accept='*/*'`，`classifyIncomingFile` 只区分 image / text）；文本 UTF-8，二进制 base64 存入 `AssistantTextFile.text` 并带 `binary/mime`；解除文本/JSON 0.5MB 体积上限（`MAX_TEXT_FILE_BYTES = Number.MAX_SAFE_INTEGER`，只保留数量上限）。上游若改动附件策略需合并后保留本能力。
 - 同步注意：`scripts/i18n-check.mjs` 可能提示 17 个仅非基线语言存在的键，不影响 `--max-missing 0` 门禁；`desktop-tauri/ui/m/mobile.js` 与 `sw.js` 必须在版本号 bump 后再重建一次（否则 frontend-artifacts 的产物同源校验会失败）。
+
+## A2A-MOBILE-RETURN-FIX
+保留 mobile/src/core/mobile-login-model.ts、views 下 CheckinAndAddSheets、MobileInteractionPanel、PluginStoreView 的桌面方式分流、回调保存收窗、单路轮询及依赖拒绝提示，连同 mobile/test/mobile-unified-login.test.mjs。
+
+## A2A-MOBILE-CHANNEL-FIX / A2A-MOBILE-RACE-FIX / A2A-MOBILE-STORE-FIX
+保留 mobile/src/core/mobile-login-model.ts 的同渠道登录匹配、保守回退与 mobile/src/views/CheckinAndAddSheets.tsx 的异步生命周期隔离；保留 MobileInteractionPanel.tsx 的过期回调保护，保留 ProviderPluginsSection.tsx 与 PluginStoreView.tsx 的依赖错误分类、平台提示及 plugin-install-feedback.ts。对应 mobile-unified-login.test.mjs、plugin-install-feedback.test.mjs 一并保留。
+
+## A2A-MOBILE-DEPS-FIX
+保留 `desktop-tauri/src-tauri/server/src/server/core/plugin_host/script/dependencies.rs` 的必需依赖校验、内联构建入口扫描、内嵌引擎不启动外部包管理器的保护，以及 mobile `plugin-install-feedback.ts` / `ProviderPluginsSection.tsx` 对应的引擎提示；对应依赖计划 Rust 单测与 `plugin-install-feedback.test.mjs` 一并保留。
+
+### A2A-MOBILE-LOADER-FIX
+保留 `desktop-tauri/src-tauri/server/src/server/core/plugin_host/script/host_qjs.rs` 的最近插件根内逐层查找、UTF-8 文件 URL 解码、相对模块查询串处理与 mobile_loader_tests。
+
+### A2A-QJS-LOADER-COMPAT-FIX
+保留 `desktop-tauri/src-tauri/server/src/server/core/plugin_host/script/host/qjs_prelude.js` 的 CommonJS 兼容别名判定与 node:* 裸名回退、按 `res.path` 共享模块实例（含 JSON）、模块记录缓存（循环依赖读到最新 `module.exports`）和动态 `import()` 的内置模块路由；保留 `script/host/qjs_user_rewrite.js` 的 `require`/`__filename`/`__dirname` 按需注入（不覆盖插件自声明的 createRequire 写法）及 export default 函数体/表达式继续经过 token 改写（`import()`、`import.meta` 不再漏改）。
+
+### A2A-MOBILE-STORE-ENV-FIX
+保留 `desktop-tauri/mobile/src/core/store-environment.ts`（iOS/Android 本机网关与 Windows/macOS/Linux 远程网关分类、来源验证与运行兼容分级）、`views/PluginStoreView.tsx` 的网关系统信息读取与环境提示、`views/ProviderPluginsSection.tsx` 的列表/详情运行位置与兼容分级展示，以及 `test/store-environment.test.mjs`。来源已验证、目录可安装与运行兼容分开，未知不误拦。
+
+### A2A-MOBILE-STORE-ENV-FIX（第六轮扩展）
+保留 `store-environment.ts` 的 `classifyAuxiliaryRuntime` / `classifyCollectorRuntime`、`views/PluginCollectorsSection.tsx` 的逐卡片运行环境与采集兼容提示、`views/PluginStoreView.tsx` 定时任务卡片/详情的运行兼容展示及 `store-environment.test.mjs` 对应回归；采集器明确运行在网关所在机，错误/不可用与来源验证分开，未知不误拦、不宣称已兼容。
+
+### A2A-MOBILE-LOGIN-WAIT-FIX：保留 `desktop-tauri/mobile/src/core/mobile-login-model.ts` 的 `classifyDynamicLoginWait` / `terminalWaitErrorMessage`、`views/CheckinAndAddSheets.tsx` 的终态判定及可重试边界、`views/MobileInteractionPanel.tsx` 与 `views/MobileManagedLogin.tsx` 的卸载关闭 App 内登录窗口、`views/MobileSmsLogin.tsx` 的启动竞态取消，以及 `test/mobile-login-wait.test.mjs`。

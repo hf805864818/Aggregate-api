@@ -11,6 +11,10 @@
  */
 
 export type MobileLoginMethodLike = {
+  label?: string
+  title?: string
+  instructions?: string
+  channel?: string
   type?: string
   kind?: string
   browserMode?: string
@@ -54,6 +58,10 @@ export type MobileAuthResult = {
   cookies?: WebViewCookie[]
 }
 
+export function callbackSaved(result: {accountId?: string; accepted?: boolean; retryable?: boolean; nextUrl?: string; continue?: boolean}): boolean {
+  return !!result.accountId?.trim() && result.accepted !== false && !result.retryable && !result.nextUrl && !result.continue
+}
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const REDIRECT_KEYS = [
   'redirect_uri',
@@ -82,7 +90,13 @@ export function requiresEmbeddedWindow(method: MobileLoginMethodLike | null | un
  * 这类方式没有可供客户端打开的授权地址，手机端不能直接 start。
  */
 export function isPluginSideLauncher(method: MobileLoginMethodLike | null | undefined): boolean {
-  if (!method || method.browserMode !== 'plugin') return false
+  // A2A-MOBILE-RETURN-FIX: 旧脚本缺省上报 choice，实际却自行启动桌面浏览器。
+  if (!method) return false
+  const label = method.label || method.title || ''
+  if (loginMethodKind(method) === 'oauth' && !method.manualCallback && !requiresEmbeddedWindow(method)
+      && !/粘贴回调|paste callback/i.test(label)
+      && /独立(?:的)?浏览器|独立窗口登录|Chromium|standalone browser/i.test((label + ' ' + (method.instructions || '')).replaceAll('*', ''))) return true
+  if (method.browserMode !== 'plugin') return false
   return !requiresEmbeddedWindow(method)
 }
 
@@ -110,6 +124,51 @@ export function canUseInAppLoginMethod(
   return true
 }
 
+// A2A-MOBILE-CHANNEL-FIX: 渠道仅用于匹配同一份声明里的入口，不按 provider 名称硬编码。
+function cleanLoginLabel(method: MobileLoginMethodLike): string {
+  return String(method.label || method.title || '').replace(/[*_`]/g, '').trim()
+}
+
+function sameChannelText(raw: string): string {
+  const value = raw.toLowerCase().replace(/\s+/g, ' ').trim()
+  if (!value || /^(?:网页|web|oauth|浏览器|独立浏览器|手机|扫码|回调|callback|手动|manual|api|key|cookie|token|凭据|账号|登录|默认|login|sign in)$/i.test(value)) return ''
+  return value
+}
+
+/** 只从明确的 channel 字段或标签前缀提取渠道；无法唯一识别时返回空，不猜。 */
+export function loginMethodChannel(method: MobileLoginMethodLike | null | undefined): string {
+  if (!method) return ''
+  const explicit = sameChannelText(String(method.channel || ''))
+  if (explicit) return explicit
+  const label = cleanLoginLabel(method)
+  const head = label.split(/[（(【\[：:|｜]|\b(?:sign in|log in|login|oauth)\b|登录|登陆|授权|回调|粘贴|paste/i)[0]
+  return sameChannelText(head)
+}
+
+export function isManualCallbackMethod(method: MobileLoginMethodLike | null | undefined): boolean {
+  if (!method || loginMethodKind(method) !== 'oauth') return false
+  if (method.manualCallback === true) return true
+  return /(?:粘贴|填写|输入|提交|回填)[^。\n]{0,10}(?:回调|授权码|callback)|(?:paste)[^\n]{0,12}callback/i.test(cleanLoginLabel(method))
+}
+
+/** 同一授权失败时只退到同渠道可用入口，无法匹配返回 -1。 */
+export function fallbackLoginMethodIndex(
+  methods: readonly MobileLoginMethodLike[], failedIndex: number, inAppAvailable: boolean,
+): number {
+  const usable = methods.map((method,index)=>({method,index})).filter(({method}) => {
+    if (method.unavailableReason || isPluginSideLauncher(method) || isLocalClientOnlyMethod(method)) return false
+    return inAppAvailable || !requiresEmbeddedWindow(method)
+  })
+  const channel = loginMethodChannel(methods[failedIndex])
+  const candidates = usable.filter(({method,index})=>index!==failedIndex && loginMethodKind(method)==='oauth')
+  if (channel) {
+    const same = candidates.filter(({method})=>loginMethodChannel(method)===channel)
+    return (same.find(({method})=>isManualCallbackMethod(method)) || same[0])?.index ?? -1
+  }
+  // 失败方式本身无法识别渠道时，只退到没有渠道声明的入口，避免跨渠道。
+  return candidates.find(({method})=>!loginMethodChannel(method))?.index ?? -1
+}
+
 /**
  * 手机端默认选中的登录方式：
  *   1. 有 App 内 WebView 时，优先能直接在 App 内完成的 OAuth 方式（如 kuku / doubaowork）；
@@ -132,7 +191,17 @@ export function pickMobileLoginMethodIndex(
       return true
     })
   if (!usable.length) return 0
+  const needsFallback = methods.some(m => Boolean(m.unavailableReason) || isPluginSideLauncher(m) || isLocalClientOnlyMethod(m))
   if (inAppAvailable) {
+    const direct = usable.find(({ method }) => loginMethodKind(method) === 'oauth' && !isManualCallbackMethod(method))
+    const manual = usable.filter(({ method }) => isManualCallbackMethod(method))
+    if (manual.length) {
+      const channel = direct?.method ? loginMethodChannel(direct.method) : ''
+      const exact = channel ? manual.find(({ method }) => loginMethodChannel(method) === channel) : undefined
+      if (exact && (needsFallback || methods.some(isManualCallbackMethod))) return exact.index
+      if (!direct) return manual[0].index
+    }
+    if (direct) return direct.index
     const web = usable.find(({ method }) => loginMethodKind(method) === 'oauth')
     if (web) return web.index
   }
@@ -360,4 +429,47 @@ export function cookieCallbackPayload(
 /** start 响应里拿到的登录地址（兼容 authUrl / url 两个字段）。 */
 export function flowAuthUrl(flow: MobileLoginFlowLike | null | undefined): string {
   return String(flow?.authUrl || flow?.url || '').trim()
+}
+export type DynamicLoginWaitLike = {
+  pending?: boolean
+  done?: boolean
+  saved?: boolean | null
+  error?: string
+  session?: { accountUid?: string; accountId?: string } | null
+}
+
+export type DynamicLoginWaitOutcome =
+  | { kind: 'pending' }
+  | { kind: 'saved' }
+  | { kind: 'error'; message: string }
+
+/**
+ * A2A-MOBILE-LOGIN-WAIT-FIX: 统一 /api/session/login/wait 的终态判定。
+ * 托管登录返回 saved=true/false/null；普通 OAuth / Cookie 登录成功只返回
+ * { done:true, session:{accountUid} }，没有 saved 字段，不能据此判成未保存。
+ */
+export function classifyDynamicLoginWait(wait: DynamicLoginWaitLike | null | undefined): DynamicLoginWaitOutcome {
+  if (!wait) return { kind: 'pending' }
+  if (wait.error) return { kind: 'error', message: String(wait.error) }
+  if (!wait.done) return { kind: 'pending' }
+  if (wait.saved === true) return { kind: 'saved' }
+  const account = wait.session?.accountUid || wait.session?.accountId || ''
+  if (wait.saved === undefined && typeof account === 'string' && account.trim()) {
+    return { kind: 'saved' }
+  }
+  return { kind: 'error', message: '账号尚未保存，请重新登录' }
+}
+
+/**
+ * wait / poll 的 HTTP 错误是否已经不可重试。网络错误(0)/超时(408)/限流(429)/5xx
+ * 交给下一次轮询；其余 4xx（如 404 登录任务不存在或已过期）必须停止轮询并提示。
+ */
+export function terminalWaitErrorMessage(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null
+  const candidate = error as { name?: unknown; status?: unknown; message?: unknown }
+  if (candidate.name === 'AbortError') return null
+  const status = candidate.status
+  if (typeof status !== 'number' || status < 400) return null
+  if (status === 408 || status === 429 || status >= 500) return null
+  return typeof candidate.message === 'string' && candidate.message.trim() ? candidate.message.trim() : '登录任务已失效，请重新登录'
 }
