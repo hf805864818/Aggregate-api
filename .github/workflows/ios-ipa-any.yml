@@ -472,9 +472,9 @@ jobs:
           FAIL=0
           for marker in "${MARKERS[@]}"; do
             if grep -Fq "$marker" app-strings.txt; then
-              echo "✓ 标记存在：$marker"
+              echo "✓ 标记存在：${marker}"
             else
-              echo "::error::App 二进制里缺标记「$marker」—— 前端是新的，内嵌 .a 是旧的（或占位桩）"
+              echo "::error::App 二进制里缺标记「${marker}」—— 前端是新的，内嵌 .a 是旧的（或占位桩）"
               FAIL=1
             fi
           done
