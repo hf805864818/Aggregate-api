@@ -557,6 +557,17 @@ export type DynamicLoginMethod = {
    */
   browserMode?: 'none' | 'external' | 'embedded' | 'choice' | 'plugin'
   cookieCapture?: string | null
+  /** A2A-MOBILE-AUTH-PLUGIN-FIX：手机 WebView 打开官方 HTTPS 页并受限捕获
+   * 声明的 localStorage/Cookie，再交给插件换票。 */
+  mobileAuth?: {
+    url: string
+    allowedHosts: string[]
+    allowedOrigins?: string[]
+    profile?: string
+    capture:
+      | { kind: 'localStorage'; keys: string[] }
+      | { kind: 'cookies'; keys?: string[]; required?: string[]; optional?: string[] }
+  }
   validatesCallback?: boolean
   prompts?: DynamicLoginField[]
   fields?: DynamicLoginField[]
@@ -589,6 +600,8 @@ export type DynamicLoginStart = {
   cookieCapture?: string | null
   captureCallback?: boolean
   loopbackTargets?: string[]
+  mobileAuth?: DynamicLoginMethod['mobileAuth']
+  script_login?: { mobileAuth?: DynamicLoginMethod['mobileAuth'] }
 }
 
 export type SmsInteractionStep = {
@@ -685,7 +698,7 @@ export function startDynamicLogin(input: {
   methodIndex: number
   inputs: Record<string, string>
   /** external：系统浏览器；embedded：客户端 App 内嵌窗口（手机 App 的 WebView 登录）。 */
-  mode?: 'external' | 'embedded'
+  mode?: 'external' | 'embedded' | 'mobile'
 }): Promise<DynamicLoginStart> {
   return apiCall('/api/session/login/start', {
     method: 'POST',

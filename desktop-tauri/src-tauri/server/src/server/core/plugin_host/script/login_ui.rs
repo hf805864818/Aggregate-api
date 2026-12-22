@@ -15,6 +15,8 @@ struct LoginUi {
     capture_callback: Option<bool>,
     #[serde(default)]
     loopback_targets: Vec<String>,
+    #[serde(default)]
+    mobile_auth: Option<Value>,
 }
 
 struct Entry {
@@ -30,13 +32,20 @@ fn pending() -> &'static Mutex<HashMap<String, Entry>> {
 
 pub(crate) fn remember(provider: &str, flow: &str, value: &Value) -> Result<(), String> {
     let mut ui: LoginUi = serde_json::from_value(value.clone()).map_err(|_| "脚本登录窗口信息无效")?;
-    if !matches!(ui.browser_mode.as_str(), "choice" | "external" | "plugin" | "none")
+    if !matches!(ui.browser_mode.as_str(), "choice" | "external" | "plugin" | "none" | "embedded")
         || !matches!(ui.callback_input.as_str(), "url" | "code")
         || ui.callback_input == "code" && !ui.manual_callback
-        || ui.cookie_capture.as_deref().is_some_and(|id| provider != "wps-lingxi" || id != provider)
+        || ui.cookie_capture.as_deref().is_some_and(|id| id != provider && id != "mobile-capture")
         || ui.loopback_targets.len() > 8
     {
         return Err("脚本登录窗口契约不兼容".into());
+    }
+    // A2A-MOBILE-AUTH-PLUGIN-FIX：mobileAuth 会驱动手机原生 WebView，Rust 侧再做最小
+    // 结构校验（HTTPS 登录页 + cookies/localStorage 两大类捕获），不信任畸形字段。
+    if let Some(mobile) = ui.mobile_auth.as_ref() {
+        let url_ok = mobile.get("url").and_then(Value::as_str).and_then(|u| url::Url::parse(u).ok()).map(|u| u.scheme() == "https").unwrap_or(false);
+        let kind_ok = mobile.pointer("/capture/kind").and_then(Value::as_str).map(|k| k == "cookies" || k == "localStorage").unwrap_or(false);
+        if !url_ok || !kind_ok { return Err("手机登录授权声明无效".into()); }
     }
     for target in &mut ui.loopback_targets {
         let mut url = url::Url::parse(target).map_err(|_| "脚本登录本机回调地址无效")?;
@@ -65,4 +74,5 @@ pub(crate) fn decorate(provider: &str, flow: &str, response: &mut Value) {
     response["cookieCapture"] = json!(entry.ui.cookie_capture);
     if let Some(capture) = entry.ui.capture_callback { response["captureCallback"] = json!(capture); }
     response["loopbackTargets"] = json!(entry.ui.loopback_targets);
+    if let Some(mobile) = entry.ui.mobile_auth { response["mobileAuth"] = mobile; }
 }

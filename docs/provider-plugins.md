@@ -303,6 +303,35 @@ my-demo-provider-0.1.0-wasm32-unknown-unknown.zip
 
 ---
 
+## 五之二、手机 WebView 授权（`mobileAuth`，自 v3.7.4-oem.9 的脚本插件宿主起）
+
+Magpie 脚本插件可在 `auth.methods[]` 的 `type: "oauth"` 方法上声明手机端授权（旧插件不声明时行为不变）：
+
+```js
+{
+  type: "oauth",
+  label: "浏览器登录",
+  prompts: [], // 桌面可选；手机端不消费 prompts
+  authorize: async () => { /* 桌面原有自启浏览器流程，保持不变 */ },
+  mobileAuth: {
+    url: "https://example.com/login",
+    allowedHosts: ["example.com"],            // 捕获 Cookie 的允许域名
+    // allowedOrigins: ["https://example.com"], // localStorage 的精确 HTTPS origin
+    capture: { kind: "localStorage", keys: ["token"] }
+    // cookies 时: { kind: "cookies", keys: ["ssoSessionId","account_id"], required: [...], optional: [...] }
+  },
+  async completeMobile(capture, { signal }) {
+    // capture: { kind, origin, values } 或 { kind, url, cookies:[{name,value,domain,path,secure,httpOnly}] }
+    // 用捕获材料向官方接口换票，返回现有 authorize 成功结构（type:"success", key/access, accountId...）
+  }
+}
+```
+
+- 仅手机 App 的 `POST /api/session/login/start` 显式 `mode: "mobile"` 才走 `mobileAuth`，不调用桌面 `authorize()`（不 spawn Chrome/Edge/CDP），直接返回 `url` 与捕获声明，由 App 内 WebView 打开官方登录页；桌面 `mode=embedded/external` 仍走插件原 `authorize()`。
+- WebView 捕获完成后把 JSON 字符串作为 `callbackUrl` 提交 `POST /api/session/login/callback`，宿主校验 `allowedHosts/Origins` 与声明的 keys/required 后调用 `completeMobile`；成功结果沿用既有 `login.wait` 账号保存与模型刷新链路。
+- 安全约束：登录页必须 HTTPS；原生只读声明范围内的 Cookie 或精确 origin 的声明 localStorage key；不注入常驻脚本、不暴露通用 bridge；关闭/取消/超时清理，一次性使用，不写日志。
+- 旧插件没有 `mobileAuth` 时保持原有行为。内置宿主为市场已有 Agnes/AStudio 旧包提供等价兼容声明（`host/mobile-auth.mjs`）；其他自启浏览器插件需自行声明 `mobileAuth + completeMobile` 才可在手机端完成登录。
+
 ## 六、协议变更记录
 
 ### 2026-12（3.6.11-beta.1 之后）：脚本插件提供商支持图片生成与图片编辑通道，模型能力覆盖开放生图/修图开关

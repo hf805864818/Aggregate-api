@@ -9,12 +9,13 @@ import {
   type GenericInteractionStep,
   type ManagedInteractionStep,
 } from '../core/api'
-import { cancelInAppAuth, isInAppAuthAvailable, openInAppAuth } from '../core/mobile-browser-login'
+import { cancelInAppAuth, isInAppAuthAvailable, openInAppAuth, openMobileWebAuth } from '../core/mobile-browser-login'
 import {
   callbackSaved,
   buildCookieHeader,
   extractCallbackTargets,
   isCookieCaptureFlow,
+  mobileWebAuthOf,
 } from '../core/mobile-login-model'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
@@ -49,6 +50,8 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
   const [error, setError] = useState('')
   const inAppAvailable = useRef(isInAppAuthAvailable()).current
   const captureCookies = isCookieCaptureFlow(flow, method)
+  const mobileAuth = mobileWebAuthOf(flow, method)
+  const isMobileWebAuth = Boolean(inAppAvailable && mobileAuth)
 
   const alive = useRef(true)
   const submitting = useRef(false)
@@ -109,6 +112,15 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
       void cancelInAppAuth()
     }
   }, [stateToken, refresh])
+
+  // A2A-MOBILE-AUTH-PLUGIN-FIX：mobileAuth 方式进入后自动打开 App 内官方登录页，
+  // 用户不必再点第二次；同一 state 只自动发起一次，失败后由错误提示与重试按钮接管。
+  const mobileAutoRef = useRef('')
+  useEffect(() => {
+    if (!stateToken || !isMobileWebAuth || mobileAutoRef.current === stateToken) return
+    mobileAutoRef.current = stateToken
+    void handleMobileWebAuth()
+  }, [stateToken, mobileAuth?.url, inAppAvailable])
 
   const handleSubmitStep = async () => {
     if (!interaction || interaction.type === 'managed' || !stateToken || busy) return
@@ -252,10 +264,46 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
     }
   }
 
+  /**
+   * A2A-MOBILE-AUTH-PLUGIN-FIX：手机 WebView 打开插件声明的官方登录页，只捕获声明的
+   * Cookie / localStorage，并把结构化结果交回同一 flow 的 callback 换票保存账号。
+   */
+  const handleMobileWebAuth = async () => {
+    if (!stateToken || !mobileAuth || inAppBusy) return
+    const run = generation.current
+    const stillCurrent = () => alive.current && generation.current === run
+    setInAppBusy(true)
+    onBusyChange(true)
+    setError('')
+    try {
+      const captured = await openMobileWebAuth(flow, method)
+      if (!captured || !stillCurrent()) return
+      const submitted = await submitDynamicCallback(stateToken, captured.payload)
+      if (!stillCurrent()) return
+      if (submitted.retryable === true) {
+        setError(submitted.hint ? formatLoginError(t(submitted.hint), t) : t('回调未被接受，请完成手机登录后重试'))
+        return
+      }
+      if (callbackSaved(submitted)) {
+        onSaved(stateToken)
+        return
+      }
+      if (submitted.accepted) store.toast(t('授权已提交，正在完成账号验证…'), 'success')
+    } catch (err) {
+      if (!stillCurrent()) return
+      const raw = err instanceof Error ? err.message : t('手机登录失败')
+      if (raw && raw !== '已取消登录') setError(formatLoginError(t(raw), t))
+    } finally {
+      if (alive.current) setInAppBusy(false)
+      if (alive.current) onBusyChange(false)
+      if (stillCurrent()) void refresh()
+    }
+  }
+
   const isManaged = interaction?.type === 'managed'
   const genericInteraction = interaction && interaction.type !== 'managed' ? interaction : null
   const authLink = nextAuthUrl || flow.authUrl || flow.url || ''
-  const showManualCallback = Boolean(!isManaged && !captureCookies && (authLink || flow.manualCallback))
+  const showManualCallback = Boolean(!isManaged && !isMobileWebAuth && !captureCookies && (authLink || flow.manualCallback))
   const codeInput = flow.callbackInput === 'code'
   const qrSrc = genericInteraction?.qr ? resolveLoginQrSrc(genericInteraction.qr) : ''
   const needsSubmit = Boolean(genericInteraction && (!genericInteraction.qr || genericInteraction.fields.length > 0 || genericInteraction.captcha))
@@ -388,13 +436,19 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
             </div>
           ) : null}
 
-          {inAppAvailable && authLink && captureCookies ? (
+          {isMobileWebAuth ? (
+            <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
+              {t('请在 App 内打开官方登录页完成账号登录；登录成功后会自动回调并添加账号。')}
+            </div>
+          ) : null}
+
+          {inAppAvailable && authLink && captureCookies && !mobileAuth ? (
             <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
               {t('请在 App 内登录页完成登录，然后点下方「我已完成登录」提交本次登录凭据。')}
             </div>
           ) : null}
 
-          {authLink ? (
+          {authLink && !isMobileWebAuth ? (
             <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <input
                 type='text'
@@ -443,6 +497,18 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
             </div>
           ) : null}
 
+          {isMobileWebAuth ? (
+            <button
+              type='button'
+              className='fc-btn is-primary'
+              style={{ width: '100%' }}
+              disabled={inAppBusy || busy}
+              onClick={() => void handleMobileWebAuth()}
+            >
+              {inAppBusy ? t('正在等待手机登录页完成…') : t('打开官方登录页登录')}
+            </button>
+          ) : null}
+
           {showManualCallback ? (
             <>
               <input
@@ -472,6 +538,9 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
         </>
       )}
 
+      {error && !genericInteraction ? (
+        <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{error}</div>
+      ) : null}
       {statusMsg ? (
         <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{statusMsg}</div>
       ) : null}

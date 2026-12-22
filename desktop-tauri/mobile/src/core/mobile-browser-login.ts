@@ -14,8 +14,11 @@ import { Capacitor, registerPlugin } from '@capacitor/core'
 import {
   cookieCallbackPayload,
   filterCookiesForHosts,
+  mobileWebAuthOf,
   normalizeCookieHosts,
   type MobileAuthResult,
+  type MobileLoginFlowLike,
+  type MobileLoginMethodLike,
   type WebViewCookie,
 } from './mobile-login-model'
 
@@ -26,6 +29,8 @@ interface BrowserLoginPlugin {
     callbackTargets: string[]
     captureCookies: boolean
     captureCallback: boolean
+    captureStorage?: boolean
+    storageKeys?: string[]
     timeoutMs: number
   }): Promise<MobileAuthResult>
   cancel(): Promise<void>
@@ -49,6 +54,8 @@ export type InAppAuthRequest = {
   callbackTargets?: string[]
   captureCookies?: boolean
   captureCallback?: boolean
+  captureStorage?: boolean
+  storageKeys?: string[]
   timeoutMs?: number
 }
 
@@ -66,10 +73,79 @@ export async function openInAppAuth(request: InAppAuthRequest): Promise<MobileAu
     callbackTargets: (request.callbackTargets || []).filter(item => /^https?:\/\//i.test(String(item || ''))),
     captureCookies: request.captureCookies === true,
     captureCallback: request.captureCallback !== false,
+    captureStorage: request.captureStorage === true,
+    storageKeys: (request.storageKeys || []).filter(key => typeof key === 'string' && key.length > 0).slice(0, 16),
     timeoutMs,
   })
   if (!result || result.ok === false) throw new Error('登录窗口未返回结果')
   return result
+}
+
+/**
+ * A2A-MOBILE-AUTH-PLUGIN-FIX：插件声明了 mobileAuth 时，手机 App 内 WebView 打开官方
+ * 登录页并只捕获声明的 Cookie / localStorage 值，结果交给宿主 /api/session/login/callback。
+ * 不按 provider 写死；无 mobileAuth 返回 null，旧流程不受影响。
+ */
+export async function openMobileWebAuth(
+  flow: MobileLoginFlowLike | null | undefined,
+  method?: MobileLoginMethodLike | null,
+  timeoutMs = 300_000,
+): Promise<{ kind: 'cookie' | 'localStorage'; payload: string } | null> {
+  const mobile = mobileWebAuthOf(flow, method)
+  if (!mobile) return null
+  if (!isInAppAuthAvailable()) throw new Error('当前客户端不支持 App 内登录窗口')
+  if (mobile.capture.kind === 'localStorage') {
+    const keys = mobile.capture.keys.filter(key => /^[A-Za-z0-9_.-]{1,64}$/.test(key)).slice(0, 16)
+    if (!keys.length) throw new Error('当前登录方式没有声明可读取的页面存储')
+    mobile.capture.keys = keys
+  }
+  const result = mobile.capture.kind === 'localStorage'
+    ? await openInAppAuth({
+        url: mobile.url,
+        allowedHosts: mobile.allowedHosts || [],
+        callbackTargets: [],
+        captureCookies: false,
+        captureCallback: false,
+        captureStorage: true,
+        storageKeys: mobile.capture.keys,
+        timeoutMs,
+      })
+    : await openInAppAuth({
+        url: mobile.url,
+        allowedHosts: mobile.allowedHosts || [],
+        callbackTargets: [],
+        captureCookies: true,
+        captureCallback: false,
+        timeoutMs,
+      })
+  if (mobile.capture.kind === 'localStorage') {
+    const origin = String(result.origin || '').trim().toLowerCase()
+    const expected = new URL(mobile.url).origin.toLowerCase()
+    const allowedOrigins = Array.isArray(mobile.allowedOrigins) && mobile.allowedOrigins.length
+      ? mobile.allowedOrigins.map(value => { try { return new URL(value).origin.toLowerCase() } catch { return '' } })
+      : [expected]
+    if (!allowedOrigins.includes(origin)) throw new Error('手机登录页来源不在允许范围内')
+    const values = result.localStorage && typeof result.localStorage === 'object' ? result.localStorage : {}
+    const picked: Record<string, string> = {}
+    for (const key of mobile.capture.keys) {
+      const value = typeof values[key] === 'string' ? values[key].trim() : ''
+      if (!value) throw new Error(`手机登录页尚未返回所需凭据（${key}），请完成登录后再试`)
+      picked[key] = value
+    }
+    return { kind: 'localStorage', payload: JSON.stringify({ kind: 'localStorage', origin, values: picked }) }
+  }
+  const cookies: WebViewCookie[] = Array.isArray(result.cookies) ? result.cookies : []
+  const filtered = filterCookiesForHosts(cookies, mobile.allowedHosts || [])
+  const declared = mobile.capture
+  const wanted = new Set([...(declared.keys || []), ...(declared.required || []), ...(declared.optional || [])])
+  const selected = wanted.size ? filtered.filter(cookie => wanted.has(cookie.name)) : filtered
+  const missing = (declared.required || []).filter(name => !selected.some(cookie => cookie.name === name))
+  if (missing.length > 0) throw new Error(`手机登录页尚未返回所需凭据（${missing.join(' / ')}），请完成登录后再试`)
+  if (!selected.length) throw new Error('没有读取到登录凭据，请在页面内完成登录后再点「完成登录」')
+  return {
+    kind: 'cookie',
+    payload: JSON.stringify({ kind: 'cookie', url: String(result.url || ''), cookies: selected }),
+  }
 }
 
 export async function cancelInAppAuth(): Promise<void> {

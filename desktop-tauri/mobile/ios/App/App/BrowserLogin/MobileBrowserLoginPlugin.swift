@@ -41,6 +41,13 @@ public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
         let targets = (call.getArray("callbackTargets") as? [String] ?? []).compactMap { URL(string: $0) }
         let captureCookies = call.getBool("captureCookies") ?? false
         let captureCallback = call.getBool("captureCallback") ?? true
+        // A2A-MOBILE-AUTH-PLUGIN-FIX：受控 localStorage 捕获，仅 HTTPS 精确 origin 和声明 key；
+        // 点击「完成登录」时按当前 URL 校验后读取，不向页面注入任何常驻脚本或 bridge。
+        let captureStorage = call.getBool("captureStorage") ?? false
+        let storageKeys = Array((call.getArray("storageKeys") as? [String] ?? [])
+            .filter { $0.range(of: "^[A-Za-z0-9_.-]{1,64}$", options: .regularExpression) != nil }
+            .reduce(into: [String]()) { acc, key in if !acc.contains(key) { acc.append(key) } }
+            .prefix(16))
         let timeoutMs = max(30_000, min(call.getInt("timeoutMs") ?? 300_000, 15 * 60_000))
         DispatchQueue.main.async(execute: {
             if self.controller != nil { call.reject("已有登录窗口在打开"); return }
@@ -54,6 +61,8 @@ public class MobileBrowserLoginPlugin: CAPPlugin, CAPBridgedPlugin {
                 callbackTargets: targets,
                 captureCookies: captureCookies,
                 captureCallback: captureCallback,
+                captureStorage: captureStorage,
+                storageKeys: storageKeys,
                 timeoutMs: timeoutMs
             ) { result in
                 self.controller = nil
@@ -97,6 +106,8 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
     private let callbackTargets: [URL]
     private let captureCookies: Bool
     private let captureCallback: Bool
+    private let captureStorage: Bool
+    private let storageKeys: [String]
     private let timeoutMs: Int
     private let completion: (Result<[String: Any], MobileBrowserLoginError>) -> Void
     private var webView: WKWebView!
@@ -116,6 +127,8 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
         callbackTargets: [URL],
         captureCookies: Bool,
         captureCallback: Bool,
+        captureStorage: Bool = false,
+        storageKeys: [String] = [],
         timeoutMs: Int,
         completion: @escaping (Result<[String: Any], MobileBrowserLoginError>) -> Void
     ) {
@@ -124,6 +137,8 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
         self.callbackTargets = callbackTargets
         self.captureCookies = captureCookies
         self.captureCallback = captureCallback
+        self.captureStorage = captureStorage
+        self.storageKeys = storageKeys
         self.timeoutMs = timeoutMs
         self.completion = completion
         super.init(nibName: nil, bundle: nil)
@@ -140,7 +155,7 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
         bar.alignment = .center
         bar.spacing = 8
         bar.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.text = captureCookies ? "登录完成后点右侧「完成登录」" : "登录"
+        titleLabel.text = (captureCookies || captureStorage) ? "登录完成后点右侧「完成登录」" : "登录"
         titleLabel.font = .systemFont(ofSize: 14)
         titleLabel.textColor = .secondaryLabel
         titleLabel.numberOfLines = 2
@@ -150,7 +165,7 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
         doneButton.setTitle("完成登录", for: .normal)
         doneButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         doneButton.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
-        doneButton.isHidden = !captureCookies
+        doneButton.isHidden = !(captureCookies || captureStorage)
         closeButton.setTitle("关闭", for: .normal)
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         view.addSubview(bar)
@@ -184,7 +199,63 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
         }
     }
 
-    @objc private func doneTapped() { submitCookies() }
+    @objc private func doneTapped() {
+        if captureStorage { submitStorage() }
+        else { submitCookies() }
+    }
+
+    /// A2A-MOBILE-AUTH-PLUGIN-FIX：只读取声明的 localStorage key；要求当前页面仍为
+    /// 与 startURL 相同的 HTTPS origin。调用前不修改页面内容，不注入 bridge。
+    private func submitStorage() {
+        if finished { return }
+        guard !storageKeys.isEmpty, let expectedOrigin = httpsOrigin(startURL) else {
+            finish(.failure(.failed("当前登录流程没有声明可读取的页面存储")))
+            return
+        }
+        guard let current = webView?.url, httpsOrigin(current) == expectedOrigin else {
+            finish(.failure(.failed("当前页面不是指定的登录页，请返回登录页完成登录后再试")))
+            return
+        }
+        let keysJSON = (try? JSONSerialization.data(withJSONObject: storageKeys))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let script = "(function(){try{var k=\(keysJSON);var r={};for(var i=0;i<k.length;i++){var v=window.localStorage.getItem(k[i]);if(typeof v==='string'&&v.length<=16384)r[k[i]]=v;}return JSON.stringify(r);}catch(e){return '';}})()"
+        webView?.evaluateJavaScript(script) { [weak self] value, _ in
+            guard let self = self, !self.finished else { return }
+            // 脚本异步执行期间页面可能已重定向；回调后再以当前 URL 校验同一 HTTPS origin。
+            guard self.httpsOrigin(self.webView?.url) == expectedOrigin else {
+                self.finish(.failure(.failed("当前页面不是指定的登录页，请返回登录页完成登录后再试")))
+                return
+            }
+            guard let text = value as? String, !text.isEmpty,
+                  let data = text.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                self.finish(.failure(.failed("还没有读取到登录凭据，请在页面内完成登录后再点「完成登录」")))
+                return
+            }
+            var picked: [String: String] = [:]
+            for key in self.storageKeys {
+                if let raw = parsed[key] as? String, !raw.isEmpty { picked[key] = raw }
+            }
+            if picked.isEmpty {
+                self.finish(.failure(.failed("还没有读取到登录凭据，请在页面内完成登录后再点「完成登录」")))
+                return
+            }
+            self.finish(.success([
+                "ok": true,
+                "kind": "localStorage",
+                "origin": expectedOrigin,
+                "localStorage": picked,
+                "url": current.absoluteString,
+            ]))
+        }
+    }
+
+    private func httpsOrigin(_ url: URL?) -> String? {
+        guard let url = url, url.scheme?.lowercased() == "https", let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        // 与 JS URL.origin 一致：省略默认 443 端口。
+        let port = url.port.flatMap { $0 == 443 ? nil : ":" + String($0) } ?? ""
+        return "https://" + host + port
+    }
 
     @objc private func closeTapped() { finish(.failure(.failed("已取消登录"))) }
 

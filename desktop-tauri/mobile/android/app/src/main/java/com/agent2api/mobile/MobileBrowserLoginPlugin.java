@@ -59,6 +59,9 @@ public class MobileBrowserLoginPlugin extends Plugin {
     private boolean finished;
     private boolean captureCookies;
     private boolean captureCallback;
+    private boolean captureStorage;
+    private List<String> storageKeys = new ArrayList<>();
+    private String allowedOrigin = "";
     private String startUrl;
     private List<String> allowedHosts = new ArrayList<>();
     private List<String> callbackTargets = new ArrayList<>();
@@ -89,9 +92,24 @@ public class MobileBrowserLoginPlugin extends Plugin {
         }
         final boolean captureCookies = call.getBoolean("captureCookies", false);
         final boolean captureCallback = call.getBoolean("captureCallback", true);
+        // A2A-MOBILE-AUTH-PLUGIN-FIX：受控 localStorage 捕获（仅 HTTPS 与精确 origin），
+        // 只读调用方声明的 key；登录窗口关闭后立即结束，不暴露 JS bridge 给页面。
+        final boolean captureStorage = call.getBoolean("captureStorage", false);
+        final List<String> storageKeys = new ArrayList<>();
+        JSONArray keysArr = call.getData().optJSONArray("storageKeys");
+        if (keysArr != null) {
+            for (int i = 0; i < keysArr.length() && i < 16; i++) {
+                String key = keysArr.optString(i);
+                if (key != null && key.matches("[A-Za-z0-9_.-]{1,64}") && !storageKeys.contains(key)) storageKeys.add(key);
+            }
+        }
         final int timeoutMs = Math.max(30_000, Math.min(call.getInt("timeoutMs", 300_000), 15 * 60_000));
 
         getActivity().runOnUiThread(() -> {
+            if (getActivity() == null || getActivity().isFinishing() || getActivity().isDestroyed()) {
+                call.reject("当前无法打开登录窗口");
+                return;
+            }
             if (dialog != null) {
                 call.reject("已有登录窗口在打开");
                 return;
@@ -100,6 +118,9 @@ public class MobileBrowserLoginPlugin extends Plugin {
                 activeCall = call;
                 this.captureCookies = captureCookies;
                 this.captureCallback = captureCallback;
+                this.captureStorage = captureStorage;
+                this.storageKeys = storageKeys;
+                this.allowedOrigin = originOf(url);
                 this.startUrl = url;
                 this.allowedHosts = hosts;
                 this.callbackTargets = targets;
@@ -115,14 +136,17 @@ public class MobileBrowserLoginPlugin extends Plugin {
                 bar.setOrientation(LinearLayout.HORIZONTAL);
                 bar.setPadding(24, 16, 24, 8);
                 TextView title = new TextView(getActivity());
-                title.setText(captureCookies ? "登录完成后点右侧按钮" : "登录");
+                title.setText(captureStorage ? "登录完成后点右侧「完成登录」" : captureCookies ? "登录完成后点右侧按钮" : "登录");
                 title.setTextColor(Color.DKGRAY);
                 title.setTextSize(14f);
                 bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                if (captureCookies) {
+                if (captureCookies || captureStorage) {
                     Button done = new Button(getActivity());
                     done.setText("完成登录");
-                    done.setOnClickListener(v -> submitCookies());
+                    done.setOnClickListener(v -> {
+                        if (captureStorage) submitStorage();
+                        else submitCookies();
+                    });
                     bar.addView(done);
                 }
                 Button close = new Button(getActivity());
@@ -156,6 +180,11 @@ public class MobileBrowserLoginPlugin extends Plugin {
                     public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
                         // 第三方登录常以 window.open / target=_blank 打开：在同一窗口加载以保持登录态与回调拦截。
                         final WebView popup = new WebView(getActivity());
+                        popup.getSettings().setJavaScriptEnabled(true);
+                        popup.getSettings().setDomStorageEnabled(true);
+                        popup.getSettings().setAllowFileAccess(false);
+                        popup.getSettings().setAllowContentAccess(false);
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true);
                         popup.setWebViewClient(new WebViewClient() {
                             @Override
                             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
@@ -400,6 +429,84 @@ public class MobileBrowserLoginPlugin extends Plugin {
         }
     }
 
+    private String originOf(String rawUrl) {
+        try {
+            Uri uri = Uri.parse(rawUrl);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            int port = uri.getPort();
+            if (!scheme.equals("https") || host.isEmpty()) return "";
+            return scheme + "://" + host + (port > 0 && port != 443 ? ":" + port : "");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * 只读插件声明 key 的 localStorage 值，并且要求当前 WebView 恰好停留在同一 HTTPS origin。
+     * 用 evaluateJavascript 在当前页面内取值，不注入任何常驻脚本或 bridge。
+     */
+    private void submitStorage() {
+        if (finished) return;
+        final String expectedOrigin = originOf(webView == null ? null : webView.getUrl());
+        if (storageKeys.isEmpty() || allowedOrigin.isEmpty() || !allowedOrigin.equals(expectedOrigin)) {
+            finishWithError("当前登录流程没有声明可读取的页面存储", true);
+            return;
+        }
+        if (webView == null) {
+            finishWithError("登录窗口已关闭，请重新发起登录", true);
+            return;
+        }
+        String current = webView.getUrl();
+        if (current == null) {
+            finishWithError("当前页面不是指定的登录页，请返回登录页完成登录后再试", true);
+            return;
+        }
+        StringBuilder js = new StringBuilder("(function(){try{var k=");
+        js.append(org.json.JSONArray(storageKeys).toString());
+        js.append(";var r={};for(var i=0;i<k.length;i++){var v=window.localStorage.getItem(k[i]);if(typeof v==='string'&&v.length<=16384)r[k[i]]=v;}return JSON.stringify(r);}catch(e){return '';}})()");
+        final String evalOrigin = allowedOrigin;
+        webView.evaluateJavascript(js.toString(), value -> {
+            if (finished) return;
+            // 脚本异步执行期间页面可能已跳转；回到主线程后再确认当前页面仍是同一 HTTPS origin。
+            String nowUrl = webView == null ? null : webView.getUrl();
+            if (nowUrl == null || !originOf(nowUrl).equals(evalOrigin)) {
+                finishWithError("当前页面不是指定的登录页，请返回登录页完成登录后再试", true);
+                return;
+            }
+            try {
+                if (value == null || value.length() < 3 || value.equals("null") || value.equals("\"\"")) {
+                    finishWithError("还没有读取到登录凭据，请在页面内完成登录后再点「完成登录」", true);
+                    return;
+                }
+                // evaluateJavascript 返回值是 JSON 字符串字面量，需先解一次得到 {key:value}。
+                String json = value;
+                if (json.startsWith("\"") && json.endsWith("\"")) {
+                    // 标准 JSON 解析器解码 evaluateJavascript 的字符串返回值，避免 token 含转义符时被破坏。
+                    json = new org.json.JSONArray("[" + json + "]").optString(0);
+                }
+                org.json.JSONObject obj = new org.json.JSONObject(json);
+                JSObject values = new JSObject();
+                for (String key : storageKeys) {
+                if (obj.has(key) && !obj.isNull(key)) values.put(key, obj.optString(key));
+                }
+                if (values.length() == 0) {
+                    finishWithError("还没有读取到登录凭据，请在页面内完成登录后再点「完成登录」", true);
+                    return;
+                }
+                JSObject result = new JSObject();
+                result.put("ok", true);
+                result.put("kind", "localStorage");
+                result.put("origin", expectedOrigin);
+                result.put("localStorage", values);
+                result.put("url", current);
+                finish(result, null);
+            } catch (Exception e) {
+                finishWithError("读取登录凭据失败，请重试或重新发起登录", true);
+            }
+        });
+    }
+
     private void finishWithError(String message, boolean isReject) {
         finish(null, message == null ? "登录失败" : message);
     }
@@ -423,7 +530,8 @@ public class MobileBrowserLoginPlugin extends Plugin {
                 if (dialog != null) dialog.dismiss();
             } catch (Exception ignored) {
             }
-            boolean clearCookies = captureCookies || !allowedHosts.isEmpty();
+            // 仅 Cookie 型登录清理；localStorage 登录不能清掉主 App 的 Capacitor Cookie。
+            boolean clearCookies = captureCookies;
             resetState();
             if (clearCookies) {
                 try {
@@ -447,6 +555,11 @@ public class MobileBrowserLoginPlugin extends Plugin {
         finished = false;
         allowedHosts = new ArrayList<>();
         callbackTargets = new ArrayList<>();
+        captureCookies = false;
+        captureCallback = true;
+        captureStorage = false;
+        storageKeys = new ArrayList<>();
+        allowedOrigin = "";
         lastError = "";
     }
 

@@ -1,6 +1,7 @@
 import { localizedText } from "./localization.mjs"
 import { applies } from "./login-prompts.mjs"
 import { untilCancelled } from "./fetch.mjs"
+import { builtinMobileAuth } from "./mobile-auth.mjs"
 
 const WPS_SITE = "https://lingxi.wps.cn/"
 const LOCAL_CLIENT_HINT = "读取的是网关电脑上已登录的客户端，不是打开面板的电脑；也可改用粘贴凭据。"
@@ -203,10 +204,55 @@ export function methodFile(method, prompts, dynamicPrompts) {
 export function loginMethods(provider, locale = "zh-CN") {
   const original = provider.hooks.auth?.methods ?? []
   const methods = original.map((method, methodIndex) => ({ ...method, methodIndex,
+    sourceLabel: typeof method.label === "string" ? method.label : "",
     label: localizedText(method.label, method.labels, locale) }))
+  // A2A-MOBILE-AUTH-PLUGIN-FIX：插件可用 mobileAuth 声明「手机 WebView 打开官方登录页、
+  // 捕获声明范围内的一次性材料，再交给插件换票」的通用登录方式。这里不按 provider 写死：
+  // 规范化 mobileAuth 的字段，并把它显式带给客户端；旧插件没有 mobileAuth，行为不变。
+  const mobileAuthOf = method => {
+    const raw = method?.mobileAuth
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+    const urlText = typeof raw.url === "string" ? raw.url.trim() : ""
+    let page
+    try { page = new URL(urlText) } catch { return null }
+    if (page.protocol !== "https:") return null
+    const cleanList = (list, max) => Array.isArray(list) ? [...new Set(list.map(v => String(v || "")
+      .trim().toLowerCase()).filter(v => v && v.length <= 128 && !/[\/\\\s\u0000-\u001f]/.test(v)))].slice(0, max) : []
+    const allowedHosts = cleanList(raw.allowedHosts, 8)
+    const allowedOrigins = Array.isArray(raw.allowedOrigins) ? [...new Set(raw.allowedOrigins.map(v => {
+      try { const u = new URL(String(v || "").trim()); return u.protocol === "https:" && !u.username && !u.password && !u.search && !u.hash ? u.origin : "" } catch { return "" }
+    }).filter(Boolean))].slice(0, 8) : []
+    if (!allowedHosts.length && !allowedOrigins.length) return null
+    const capture = raw.capture && typeof raw.capture === "object" && !Array.isArray(raw.capture) ? raw.capture : null
+    const kind = capture?.kind === "localStorage" ? "localStorage" : "cookies"
+    const keys = Array.isArray(capture?.keys) ? capture.keys.map(v => String(v || "").trim())
+      .filter(v => /^[A-Za-z0-9_.-]{1,64}$/.test(v)).slice(0, 16) : []
+    const required = Array.isArray(capture?.required) ? capture.required.map(v => String(v || "").trim())
+      .filter(v => /^[A-Za-z0-9_.-]{1,64}$/.test(v)).slice(0, 16) : []
+    const optional = Array.isArray(capture?.optional) ? capture.optional.map(v => String(v || "").trim())
+      .filter(v => /^[A-Za-z0-9_.-]{1,64}$/.test(v)).slice(0, 16) : []
+    if (kind === "localStorage" && !keys.length) return null
+    if (kind === "cookies" && !required.length && !keys.length) return null
+    const hosts = allowedHosts.length ? allowedHosts : allowedOrigins.map(v => new URL(v).hostname)
+    const pageHost = page.hostname.toLowerCase()
+    if (!hosts.includes(pageHost) && !allowedOrigins.includes(page.origin)) return null
+    return { url: page.href, allowedHosts: hosts,
+      ...(allowedOrigins.length ? { allowedOrigins } : {}),
+      ...(raw.profile === "plan" || raw.profile === "default" || raw.profile === "enterprise" ? { profile: raw.profile } : {}),
+      capture: kind === "localStorage" ? { kind, keys } : { kind, keys, required, optional } }
+  }
+  for (const method of methods) {
+    const mobileAuth = mobileAuthOf(method) || builtinMobileAuth(provider.id, { ...method, label: method.sourceLabel || method.label })
+    if (mobileAuth && method.type === "oauth" && typeof method.authorize === "function") {
+      method.mobileAuth = mobileAuth
+      // 不改写 browserMode：桌面/网页解析器只认 choice/external/plugin/none；
+      // 手机端由 mobileAuth 字段和 mobile model 的 isPluginSideLauncher 识别。
+    }
+  }
   if (provider.id === "wps-lingxi") {
     const paste = methods.find(method => method.type === "oauth" && method.prompts?.some(prompt => prompt.key === "cookie"))
     for (const method of methods) {
+      if (method.mobileAuth) continue
       method.browserMode = method.prompts?.length ? "none" : /导入|客户端/.test(method.label) ? "none" : "plugin"
       if (method.browserMode === "plugin") {
         method.label = "由插件打开浏览器登录"

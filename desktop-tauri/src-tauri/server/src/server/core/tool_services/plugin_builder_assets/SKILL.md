@@ -112,3 +112,8 @@ Serve a static JSON file over public HTTPS (no localhost/private IPs) supporting
 - Web providers (`provider_category: "web"`): https://github.com/ProvidersPlugin/Agent2WebProviders
 - Scheduled task plugins & `scripts/pack.mjs`: https://github.com/ProvidersPlugin/Agent2TaskPlugins
 - Local usage collectors & `agent2api-collector-sdk`: https://github.com/ProvidersPlugin/Agent2LocalCollectors
+
+
+## 手机 WebView 登录（mobileAuth）
+
+脚本插件的 `type:"oauth"` 登录方式可声明 `mobileAuth: { url, allowedHosts, allowedOrigins?, capture:{kind:"cookies"|"localStorage", ...} }` 并实现 `completeMobile(capture, {signal})`；手机 App 以 `mode:"mobile"` 发起时不执行桌面自启浏览器 `authorize()`，改用 App 内 WebView 打开官方 HTTPS 登录页捕获声明范围内凭据，回调 `login.callback` 后由 `completeMobile` 换票并返回现有成功结构。旧插件不声明则行为不变；桌面 `mode=embedded/external` 仍走插件原 `authorize()`。

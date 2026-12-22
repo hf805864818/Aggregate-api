@@ -129,3 +129,6 @@
 保留 `store-environment.ts` 的 `classifyAuxiliaryRuntime` / `classifyCollectorRuntime`、`views/PluginCollectorsSection.tsx` 的逐卡片运行环境与采集兼容提示、`views/PluginStoreView.tsx` 定时任务卡片/详情的运行兼容展示及 `store-environment.test.mjs` 对应回归；采集器明确运行在网关所在机，错误/不可用与来源验证分开，未知不误拦、不宣称已兼容。
 
 ### A2A-MOBILE-LOGIN-WAIT-FIX：保留 `desktop-tauri/mobile/src/core/mobile-login-model.ts` 的 `classifyDynamicLoginWait` / `terminalWaitErrorMessage`、`views/CheckinAndAddSheets.tsx` 的终态判定及可重试边界、`views/MobileInteractionPanel.tsx` 与 `views/MobileManagedLogin.tsx` 的卸载关闭 App 内登录窗口、`views/MobileSmsLogin.tsx` 的启动竞态取消，以及 `test/mobile-login-wait.test.mjs`。
+
+### A2A-MOBILE-AUTH-PLUGIN-FIX
+保留 `desktop-tauri/src-tauri/server/src/server/core/plugin_host/script/host/{login-policy.mjs,login.mjs,mobile-auth.mjs,qjs_host_bundle.js}`、`script/{login_ui.rs,mod.rs}`、`api/session.rs` 的手机 `mode=mobile` + `mobileAuth` 声明与换票兼容（Agnes/AStudio），以及 `mobile/src/core/{api.ts,mobile-login-model.ts,mobile-browser-login.ts}`、`views/{MobileInteractionPanel.tsx,CheckinAndAddSheets.tsx}`、iOS/Android `MobileBrowserLoginPlugin` 的受限 storage/cookie 捕获与错误显示；不要回退桌面 `mode=embedded` 的原有插件 `authorize()` 路径。

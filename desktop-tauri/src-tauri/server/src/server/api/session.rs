@@ -245,6 +245,10 @@ struct LoginMethodMetadata {
     desktop_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     browser_mode: Option<String>,
+    /// A2A-MOBILE-AUTH-PLUGIN-FIX：插件声明的手机 WebView 授权页与受限捕获范围。
+    /// 只投影已由脚本/插件侧校验过的结构，不包含任何秘密。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mobile_auth: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sms: Option<crate::server::core::login::sms_contract::SmsConfig>,
 }
@@ -359,7 +363,7 @@ async fn read_login_methods(
             return Err(GatewayError::with_status(502, "插件登录方式索引无效或重复"));
         }
         if method.desktop_only && (!method.embedded_only || !matches!(method.kind, LoginMethodType::Oauth))
-            || method.browser_mode.as_deref().is_some_and(|mode| !matches!(mode, "choice" | "external" | "plugin" | "none"))
+            || method.browser_mode.as_deref().is_some_and(|mode| !matches!(mode, "choice" | "external" | "plugin" | "none" | "embedded"))
         {
             return Err(GatewayError::with_status(502, "插件登录窗口契约无效"));
         }
@@ -698,19 +702,26 @@ pub async fn login_start(State(state): State<ServerState>, headers: HeaderMap, b
                 Err(error) => management_error(error.status_code, error.message),
             };
         }
-        let inputs = match checked_login_inputs(method, request.get("inputs")) {
-            Ok(inputs) => inputs,
-            Err(error) => return management_error(error.status_code, error.message),
+        let mode = request.get("mode").and_then(Value::as_str).unwrap_or("external");
+        if !matches!(mode, "external" | "embedded" | "auto" | "mobile") {
+            return management_error(400, "登录打开方式无效");
+        }
+        // A2A-MOBILE-AUTH-PLUGIN-FIX：只有手机 App 显式 mode=mobile 才进入 mobileAuth
+        // 路径（不消费桌面 prompts，也不触发桌面插件自启浏览器）；桌面默认 embedded 保持原行为。
+        let mobile_web_auth = mode == "mobile" && method.mobile_auth.is_some();
+        let inputs = if mobile_web_auth {
+            json!({})
+        } else {
+            match checked_login_inputs(method, request.get("inputs")) {
+                Ok(inputs) => inputs,
+                Err(error) => return management_error(error.status_code, error.message),
+            }
         };
         let proxy = match checked_login_proxy(request.get("proxy")) {
             Ok(proxy) => proxy,
             Err(error) => return management_error(error.status_code, error.message),
         };
-        let mode = request.get("mode").and_then(Value::as_str).unwrap_or("external");
-        if !matches!(mode, "external" | "embedded" | "auto") {
-            return management_error(400, "登录打开方式无效");
-        }
-        if method.desktop_only && mode != "embedded" {
+        if method.desktop_only && mode != "embedded" && !mobile_web_auth {
             return management_error(400, "此登录方式需要桌面应用的内嵌窗口；浏览器或手机端请使用其他登录方式");
         }
         let mut options = json!({ "methodIndex": index, "inputs": inputs, "mode": mode, "locale": locale });

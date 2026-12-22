@@ -140,6 +140,7 @@ fn script_files() -> &'static [(&'static str, &'static str)] {
         ("login.mjs", include_str!("host/login.mjs")),
         ("localization.mjs", include_str!("host/localization.mjs")),
         ("login-policy.mjs", include_str!("host/login-policy.mjs")),
+        ("mobile-auth.mjs", include_str!("host/mobile-auth.mjs")),
         ("login-prompts.mjs", include_str!("host/login-prompts.mjs")),
         ("login-network.mjs", include_str!("host/login-network.mjs")),
         ("models.mjs", include_str!("host/models.mjs")),

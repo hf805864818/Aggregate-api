@@ -625,6 +625,9 @@ export function AddAccountSheet({
       // 手机 App 自带 WebView：要求内嵌窗口的 desktopOnly / embeddedOnly 与普通 OAuth
       // 都用 mode=embedded 发起；授权地址由宿主返回，回调由 App 内 WebView 拦截后回传。
       const inAppMode = inAppAvailable && isOAuthMethod
+      // A2A-MOBILE-AUTH-PLUGIN-FIX：显式 mode=mobile 才进入手机 WebView mobileAuth 路径；
+      // 桌面内嵌模式 embedded 仍走插件原 authorize，不被手机分支截走。
+      const mobileWebMode = inAppMode && Boolean(currentMethod?.mobileAuth)
       const payloadInputs: Record<string, string> = {}
       for (const field of visiblePrompts) {
         const key = field.key || field.name || ''
@@ -636,7 +639,7 @@ export function AddAccountSheet({
         provider: selectedProvider,
         methodIndex,
         inputs: payloadInputs,
-        mode: inAppMode ? 'embedded' : 'external',
+        mode: mobileWebMode ? 'mobile' : (inAppMode ? 'embedded' : 'external'),
       })
       const token = flow.state || flow.flow || ''
       if (!aliveRef.current || oauthAttemptRef.current !== request) {

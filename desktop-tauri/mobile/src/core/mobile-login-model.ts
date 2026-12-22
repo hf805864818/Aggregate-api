@@ -24,6 +24,7 @@ export type MobileLoginMethodLike = {
   manualCallback?: boolean
   prompts?: unknown[]
   unavailableReason?: string
+  mobileAuth?: MobileWebAuth | null
 }
 
 export type MobileLoginFlowLike = {
@@ -31,6 +32,7 @@ export type MobileLoginFlowLike = {
   flow?: string
   authUrl?: string
   url?: string
+  script_login?: { mobileAuth?: MobileWebAuth | null } | null
   browserMode?: string
   manualCallback?: boolean
   captureCallback?: boolean
@@ -38,6 +40,7 @@ export type MobileLoginFlowLike = {
   allowedHosts?: string[] | null
   loopbackTargets?: string[] | null
   pollIntervalMs?: number
+  mobileAuth?: MobileWebAuth | null
 }
 
 export type WebViewCookie = {
@@ -56,6 +59,16 @@ export type MobileAuthResult = {
   url?: string
   cookie?: string
   cookies?: WebViewCookie[]
+  origin?: string
+  localStorage?: Record<string, string>
+}
+
+export type MobileWebAuth = {
+  url: string
+  allowedHosts?: string[]
+  allowedOrigins?: string[]
+  profile?: string
+  capture: { kind: 'localStorage'; keys: string[] } | { kind: 'cookies'; keys?: string[]; required?: string[]; optional?: string[] }
 }
 
 export function callbackSaved(result: {accountId?: string; accepted?: boolean; retryable?: boolean; nextUrl?: string; continue?: boolean}): boolean {
@@ -353,12 +366,29 @@ export function isCookieCaptureFlow(
 ): boolean {
   if (!flow) return false
   if (flow.cookieCapture) return true
+  if (flow.mobileAuth) return flow.mobileAuth.capture?.kind === 'cookies'
   const pluginMode = flow.browserMode === 'plugin' || method?.browserMode === 'plugin'
   if (!pluginMode) return false
   if (flow.manualCallback === true) return false
   if (flow.captureCallback === true) return false
   if (flow.captureCallback === false) return true
   return Boolean(method && (method.desktopOnly === true || method.embeddedOnly === true))
+}
+
+/** A2A-MOBILE-AUTH-PLUGIN-FIX：手机 WebView 授权流程，不按 provider 写特例。 */
+export function mobileWebAuthOf(
+  flow: MobileLoginFlowLike | null | undefined,
+  method?: MobileLoginMethodLike | null,
+): MobileWebAuth | null {
+  const mobile = flow ? (flow.mobileAuth || flow.script_login?.mobileAuth) : method?.mobileAuth
+  if (!mobile || typeof mobile.url !== 'string' || !/^https:\/\//i.test(mobile.url)) return null
+  const kind = mobile.capture?.kind
+  if (kind === 'localStorage') {
+    const keys = (mobile.capture.keys || []).filter((key): key is string => typeof key === 'string' && key.length > 0)
+    return keys.length ? { url: mobile.url, allowedHosts: mobile.allowedHosts || [], allowedOrigins: mobile.allowedOrigins, profile: mobile.profile, capture: { kind, keys } } : null
+  }
+  if (kind === 'cookies') return { url: mobile.url, allowedHosts: mobile.allowedHosts || [], allowedOrigins: mobile.allowedOrigins, profile: mobile.profile, capture: mobile.capture }
+  return null
 }
 
 /**

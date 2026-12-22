@@ -277,3 +277,8 @@ Rename `target/wasm32-unknown-unknown/release/<crate>.wasm` to match `pack.json.
   - Old plugin + new host: unchanged behavior at 16 MiB. Larger requests are rejected before entering the instance with HTTP 413 / `plugin_request_too_large` and a message telling the user to update the plugin.
   - New plugin + old host: unchanged behavior. The old host ignores the extra export and keeps enforcing its own 16 MiB cap.
 - **Migration**: rebuild against the updated `agent2api-wasm-sdk`; no code changes are required and `a2a_message_limit` must not be hand-written. Derive your own transport guards from `agent2api_wasm_sdk::MAX_MESSAGE` instead of hard-coding 14/16 MiB, and keep sending large bodies through `resources.v1` chunking (the SDK switches automatically above 1 MiB).
+
+
+## 手机 WebView 登录（mobileAuth）
+
+Magpie 脚本插件的 `type: "oauth"` 登录方式可声明 `mobileAuth: { url, allowedHosts, allowedOrigins?, capture }` 并提供 `completeMobile(capture, { signal })`：手机 App 以 `mode: "mobile"` 发起时不执行桌面自启浏览器 `authorize()`，改为 App 内 WebView 打开官方 HTTPS 登录页并仅捕获声明的 Cookie 或 localStorage key，结果经 `login.callback` 交给 `completeMobile` 换票并返回既有成功结构。旧插件不声明时行为不变；桌面仍走原 `authorize()`。

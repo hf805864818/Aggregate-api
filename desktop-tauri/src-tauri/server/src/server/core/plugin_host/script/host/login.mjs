@@ -7,6 +7,7 @@ import { safeMessage } from "./diagnostics.mjs"
 import { loginNetwork } from "./login-network.mjs"
 import { loginMethods, methodFile, validateInputs, authorizationPolicy, checkedCallback, loopbackPorts } from "./login-policy.mjs"
 import { promptView, keyPrompt } from "./login-prompts.mjs"
+import { validateMobileCapture, completeBuiltinMobileAuth } from "./mobile-auth.mjs"
 
 const flows = new Map()
 const starting = new Set()
@@ -27,7 +28,8 @@ export function methods(provider, locale = "zh-CN") {
         localOnly: method.localOnly === true, manualCallback: method.manualCallback === true,
         callbackInput: method.callbackInput || "url", instructions: method.instructions || "",
         embeddedOnly: method.embeddedOnly === true, desktopOnly: method.desktopOnly === true,
-        browserMode: method.browserMode || (method.type === "oauth" ? "choice" : "none"),
+        browserMode: method.mobileAuth ? "choice" : method.browserMode || (method.type === "oauth" ? "choice" : "none"),
+        ...(method.mobileAuth ? { mobileAuth: method.mobileAuth } : {}),
       }
     }).filter(method => method.type === "oauth" || method.type === "api"),
   }
@@ -44,6 +46,50 @@ export async function start(provider, params) {
   const index = payload.methodIndex ?? 0
   const method = loginMethods(provider, payload.locale).find(method => method.methodIndex === index)
   if (method?.type !== "oauth" || typeof method.authorize !== "function") throw new Error("Unsupported sign-in method")
+  // A2A-MOBILE-AUTH-PLUGIN-FIX：手机 App（mode=embedded）请求有 mobileAuth 的方式时，
+  // 不调用桌面 authorize()（它会直接 spawn Chrome/Edge + CDP）。直接返回官方 HTTPS
+  // 登录页与受限捕获声明，由手机 WebView 登录后把捕获结果交给 login.callback。
+  if (payload.mode === "mobile" && method.mobileAuth) {
+    const mobile = method.mobileAuth
+    const controller = new AbortController()
+    const parent = scope.getStore()
+    const context = { ...parent, provider: provider.id, account: "", signal: controller.signal, resources: new Set(), sockets: new Set(),
+      localCleanups: new Set(), proxy: payload.proxy ?? params.proxy ?? null, inputSecrets: [] }
+    const abort = () => controller.abort(parent.signal.reason)
+    parent.signal.addEventListener("abort", abort, { once: true })
+    let authorization
+    try {
+      authorization = {
+        url: mobile.url,
+        method: "code",
+        browserMode: "embedded",
+        manualCallback: false,
+        callbackInput: "url",
+        instructions: method.instructions || "",
+        callback: async captured => {
+          const data = validateMobileCapture(mobile, captured)
+          const complete = typeof method.completeMobile === "function"
+            ? method.completeMobile.bind(method)
+            : (capturedValue, options) => completeBuiltinMobileAuth(provider.id, method, capturedValue, options)
+          return complete(data, { signal: controller.signal })
+        },
+      }
+      parent.signal.throwIfAborted()
+      controller.signal.throwIfAborted()
+    } catch (error) { controller.abort(); await cleanup(context); throw error }
+    finally { parent.signal.removeEventListener("abort", abort) }
+    const id = randomUUID()
+    const flow = { provider: provider.id, single: provider.hooks.auth?.single === true, controller, context, authorization, policy: {
+      ports: [], targets: [], allowedHosts: mobile.allowedHosts || [], mobileAuth: mobile,
+      ui: { browserMode: "embedded", manualCallback: false, callbackInput: "url", cookieCapture: mobile.capture?.kind === "cookies" ? "mobile-capture" : null,
+        loopbackTargets: [], mobileAuth: mobile },
+    }, instructions: method.instructions || "", started: Date.now(), result: null, running: false, relaying: false, name: payload.name }
+    flows.set(id, flow)
+    const expire = setTimeout(() => { controller.abort(); flows.delete(id); void cleanup(context) }, 15 * 60_000)
+    expire.unref()
+    return { flow: id, url: mobile.url, instructions: flow.instructions, poll_interval_ms: 1500,
+      external_browser: false, allowed_hosts: mobile.allowedHosts || [], script_login: flow.policy.ui }
+  }
   if (method.desktopOnly && payload.mode !== "embedded") throw new Error("此登录方式需要应用内嵌窗口，请在桌面应用中发起")
   const controller = new AbortController()
   const parent = scope.getStore()
@@ -137,7 +183,30 @@ export function poll(provider, id) {
 
 export async function callback(provider, params) {
   const flow = find(provider, params.flow)
-  if (flow.result) return flow.result
+  if (flow.result) {
+    // A2A-MOBILE-AUTH-PLUGIN-FIX：手机网页可能停留很久，换票瞬态失败后允许同一
+    // 仍存活的 flow 由用户再次点「完成登录」重试；成功终态保持幂等。
+    if (!(flow.policy.mobileAuth && flow.result.state === "failed")) return flow.result
+    flow.result = null
+  }
+  if (flow.policy.mobileAuth) {
+    const raw = params.url ?? params.code
+    if (typeof raw !== "string" || !raw.trim()) {
+      return { state: "pending", retryable: true, hint: "手机登录页尚未提交凭据，请完成登录后再试" }
+    }
+    if (flow.relaying || flow.running) return { state: "pending", hint: "正在完成手机登录，请稍候…" }
+    let captured
+    try {
+      captured = validateMobileCapture(flow.policy.mobileAuth, raw)
+      flow.context.inputSecrets.push(raw)
+    } catch (error) {
+      return { state: "pending", retryable: true, hint: safeMessage(error, flow.context) }
+    }
+    flow.relaying = true
+    run(flow, captured)
+    flow.relaying = false
+    return poll(provider, params.flow)
+  }
   if (flow.authorization.method === "code") {
     const code = flow.policy.ui.cookieCapture ? params.url : params.code
     if (typeof code !== "string" || !code.trim()) {

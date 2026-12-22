@@ -2128,7 +2128,9 @@ __define("login-policy.mjs", function(module, exports, __require){
 const __m0 = __require("./localization.mjs");
 const __m1 = __require("./login-prompts.mjs");
 const __m2 = __require("./fetch.mjs");
+const __m3 = __require("./mobile-auth.mjs");
 return (async function(){
+
 
 
 
@@ -2333,10 +2335,55 @@ function methodFile(method, prompts, dynamicPrompts) {
 function loginMethods(provider, locale = "zh-CN") {
   const original = provider.hooks.auth?.methods ?? []
   const methods = original.map((method, methodIndex) => ({ ...method, methodIndex,
+    sourceLabel: typeof method.label === "string" ? method.label : "",
     label: __m0["localizedText"](method.label, method.labels, locale) }))
+  // A2A-MOBILE-AUTH-PLUGIN-FIX：插件可用 mobileAuth 声明「手机 WebView 打开官方登录页、
+  // 捕获声明范围内的一次性材料，再交给插件换票」的通用登录方式。这里不按 provider 写死：
+  // 规范化 mobileAuth 的字段，并把它显式带给客户端；旧插件没有 mobileAuth，行为不变。
+  const mobileAuthOf = method => {
+    const raw = method?.mobileAuth
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+    const urlText = typeof raw.url === "string" ? raw.url.trim() : ""
+    let page
+    try { page = new URL(urlText) } catch { return null }
+    if (page.protocol !== "https:") return null
+    const cleanList = (list, max) => Array.isArray(list) ? [...new Set(list.map(v => String(v || "")
+      .trim().toLowerCase()).filter(v => v && v.length <= 128 && !/[\/\\\s\u0000-\u001f]/.test(v)))].slice(0, max) : []
+    const allowedHosts = cleanList(raw.allowedHosts, 8)
+    const allowedOrigins = Array.isArray(raw.allowedOrigins) ? [...new Set(raw.allowedOrigins.map(v => {
+      try { const u = new URL(String(v || "").trim()); return u.protocol === "https:" && !u.username && !u.password && !u.search && !u.hash ? u.origin : "" } catch { return "" }
+    }).filter(Boolean))].slice(0, 8) : []
+    if (!allowedHosts.length && !allowedOrigins.length) return null
+    const capture = raw.capture && typeof raw.capture === "object" && !Array.isArray(raw.capture) ? raw.capture : null
+    const kind = capture?.kind === "localStorage" ? "localStorage" : "cookies"
+    const keys = Array.isArray(capture?.keys) ? capture.keys.map(v => String(v || "").trim())
+      .filter(v => /^[A-Za-z0-9_.-]{1,64}$/.test(v)).slice(0, 16) : []
+    const required = Array.isArray(capture?.required) ? capture.required.map(v => String(v || "").trim())
+      .filter(v => /^[A-Za-z0-9_.-]{1,64}$/.test(v)).slice(0, 16) : []
+    const optional = Array.isArray(capture?.optional) ? capture.optional.map(v => String(v || "").trim())
+      .filter(v => /^[A-Za-z0-9_.-]{1,64}$/.test(v)).slice(0, 16) : []
+    if (kind === "localStorage" && !keys.length) return null
+    if (kind === "cookies" && !required.length && !keys.length) return null
+    const hosts = allowedHosts.length ? allowedHosts : allowedOrigins.map(v => new URL(v).hostname)
+    const pageHost = page.hostname.toLowerCase()
+    if (!hosts.includes(pageHost) && !allowedOrigins.includes(page.origin)) return null
+    return { url: page.href, allowedHosts: hosts,
+      ...(allowedOrigins.length ? { allowedOrigins } : {}),
+      ...(raw.profile === "plan" || raw.profile === "default" || raw.profile === "enterprise" ? { profile: raw.profile } : {}),
+      capture: kind === "localStorage" ? { kind, keys } : { kind, keys, required, optional } }
+  }
+  for (const method of methods) {
+    const mobileAuth = mobileAuthOf(method) || __m3["builtinMobileAuth"](provider.id, { ...method, label: method.sourceLabel || method.label })
+    if (mobileAuth && method.type === "oauth" && typeof method.authorize === "function") {
+      method.mobileAuth = mobileAuth
+      // 不改写 browserMode：桌面/网页解析器只认 choice/external/plugin/none；
+      // 手机端由 mobileAuth 字段和 mobile model 的 isPluginSideLauncher 识别。
+    }
+  }
   if (provider.id === "wps-lingxi") {
     const paste = methods.find(method => method.type === "oauth" && method.prompts?.some(prompt => prompt.key === "cookie"))
     for (const method of methods) {
+      if (method.mobileAuth) continue
       method.browserMode = method.prompts?.length ? "none" : /导入|客户端/.test(method.label) ? "none" : "plugin"
       if (method.browserMode === "plugin") {
         method.label = "由插件打开浏览器登录"
@@ -2657,7 +2704,9 @@ const __m5 = __require("./diagnostics.mjs");
 const __m6 = __require("./login-network.mjs");
 const __m7 = __require("./login-policy.mjs");
 const __m8 = __require("./login-prompts.mjs");
+const __m9 = __require("./mobile-auth.mjs");
 return (async function(){
+
 
 
 
@@ -2686,7 +2735,8 @@ function methods(provider, locale = "zh-CN") {
         localOnly: method.localOnly === true, manualCallback: method.manualCallback === true,
         callbackInput: method.callbackInput || "url", instructions: method.instructions || "",
         embeddedOnly: method.embeddedOnly === true, desktopOnly: method.desktopOnly === true,
-        browserMode: method.browserMode || (method.type === "oauth" ? "choice" : "none"),
+        browserMode: method.mobileAuth ? "choice" : method.browserMode || (method.type === "oauth" ? "choice" : "none"),
+        ...(method.mobileAuth ? { mobileAuth: method.mobileAuth } : {}),
       }
     }).filter(method => method.type === "oauth" || method.type === "api"),
   }
@@ -2703,6 +2753,50 @@ async function start(provider, params) {
   const index = payload.methodIndex ?? 0
   const method = __m7["loginMethods"](provider, payload.locale).find(method => method.methodIndex === index)
   if (method?.type !== "oauth" || typeof method.authorize !== "function") throw new Error("Unsupported sign-in method")
+  // A2A-MOBILE-AUTH-PLUGIN-FIX：手机 App（mode=embedded）请求有 mobileAuth 的方式时，
+  // 不调用桌面 authorize()（它会直接 spawn Chrome/Edge + CDP）。直接返回官方 HTTPS
+  // 登录页与受限捕获声明，由手机 WebView 登录后把捕获结果交给 login.callback。
+  if (payload.mode === "mobile" && method.mobileAuth) {
+    const mobile = method.mobileAuth
+    const controller = new AbortController()
+    const parent = __m4["scope"].getStore()
+    const context = { ...parent, provider: provider.id, account: "", signal: controller.signal, resources: new Set(), sockets: new Set(),
+      localCleanups: new Set(), proxy: payload.proxy ?? params.proxy ?? null, inputSecrets: [] }
+    const abort = () => controller.abort(parent.signal.reason)
+    parent.signal.addEventListener("abort", abort, { once: true })
+    let authorization
+    try {
+      authorization = {
+        url: mobile.url,
+        method: "code",
+        browserMode: "embedded",
+        manualCallback: false,
+        callbackInput: "url",
+        instructions: method.instructions || "",
+        callback: async captured => {
+          const data = __m9["validateMobileCapture"](mobile, captured)
+          const complete = typeof method.completeMobile === "function"
+            ? method.completeMobile.bind(method)
+            : (capturedValue, options) => __m9["completeBuiltinMobileAuth"](provider.id, method, capturedValue, options)
+          return complete(data, { signal: controller.signal })
+        },
+      }
+      parent.signal.throwIfAborted()
+      controller.signal.throwIfAborted()
+    } catch (error) { controller.abort(); await __m4["cleanup"](context); throw error }
+    finally { parent.signal.removeEventListener("abort", abort) }
+    const id = __m0["randomUUID"]()
+    const flow = { provider: provider.id, single: provider.hooks.auth?.single === true, controller, context, authorization, policy: {
+      ports: [], targets: [], allowedHosts: mobile.allowedHosts || [], mobileAuth: mobile,
+      ui: { browserMode: "embedded", manualCallback: false, callbackInput: "url", cookieCapture: mobile.capture?.kind === "cookies" ? "mobile-capture" : null,
+        loopbackTargets: [], mobileAuth: mobile },
+    }, instructions: method.instructions || "", started: Date.now(), result: null, running: false, relaying: false, name: payload.name }
+    flows.set(id, flow)
+    const expire = setTimeout(() => { controller.abort(); flows.delete(id); void __m4["cleanup"](context) }, 15 * 60_000)
+    expire.unref()
+    return { flow: id, url: mobile.url, instructions: flow.instructions, poll_interval_ms: 1500,
+      external_browser: false, allowed_hosts: mobile.allowedHosts || [], script_login: flow.policy.ui }
+  }
   if (method.desktopOnly && payload.mode !== "embedded") throw new Error("此登录方式需要应用内嵌窗口，请在桌面应用中发起")
   const controller = new AbortController()
   const parent = __m4["scope"].getStore()
@@ -2796,7 +2890,30 @@ function poll(provider, id) {
 
 async function callback(provider, params) {
   const flow = find(provider, params.flow)
-  if (flow.result) return flow.result
+  if (flow.result) {
+    // A2A-MOBILE-AUTH-PLUGIN-FIX：手机网页可能停留很久，换票瞬态失败后允许同一
+    // 仍存活的 flow 由用户再次点「完成登录」重试；成功终态保持幂等。
+    if (!(flow.policy.mobileAuth && flow.result.state === "failed")) return flow.result
+    flow.result = null
+  }
+  if (flow.policy.mobileAuth) {
+    const raw = params.url ?? params.code
+    if (typeof raw !== "string" || !raw.trim()) {
+      return { state: "pending", retryable: true, hint: "手机登录页尚未提交凭据，请完成登录后再试" }
+    }
+    if (flow.relaying || flow.running) return { state: "pending", hint: "正在完成手机登录，请稍候…" }
+    let captured
+    try {
+      captured = __m9["validateMobileCapture"](flow.policy.mobileAuth, raw)
+      flow.context.inputSecrets.push(raw)
+    } catch (error) {
+      return { state: "pending", retryable: true, hint: __m5["safeMessage"](error, flow.context) }
+    }
+    flow.relaying = true
+    run(flow, captured)
+    flow.relaying = false
+    return poll(provider, params.flow)
+  }
   if (flow.authorization.method === "code") {
     const code = flow.policy.ui.cookieCapture ? params.url : params.code
     if (typeof code !== "string" || !code.trim()) {
@@ -2986,6 +3103,268 @@ catch { process.exitCode = 1 }
 finally { for (const item of __m2["packages"]) item.controller.abort(); __m5["stop"](); __m0["cancelAll"](); __m8["stopLocalProcesses"]() }
 process.exit(process.exitCode || 0)
 exports.__esModule = true;
+})();
+});
+__define("mobile-auth.mjs", function(module, exports, __require){
+return (async function(){/**
+ * A2A-MOBILE-AUTH-PLUGIN-FIX
+ *
+ * 手机 App 内 WebView 授权完成的兼容层。
+ *
+ * 插件可以在登录方式上声明 mobileAuth（和可选的 completeMobile）让手机打开官方
+ * 网页完成登录。市场里已经安装的 Agnes / AStudio 旧包没有这些声明：它们只会在
+ * 网关电脑上 spawn Chrome/Edge + CDP。这里为这两个既有插件提供等价的声明与换票
+ * 实现，不依赖网关机器上安装浏览器；将来插件自己声明 mobileAuth 时以插件为准。
+ */
+
+const AGNES_PLATFORM = "https://platform-backend.agnes-ai.com/api"
+const AGNES_LOGIN = "https://platform.agnes-ai.com/login?redirect=%2Fsettings%2FapiKeys"
+const AGNES_HOSTS = ["platform.agnes-ai.com"]
+const AGNES_ORIGINS = ["https://platform.agnes-ai.com"]
+
+const ASTUDIO_STUDIO_API = "https://agent.xfyun.cn/xingchen-studio/"
+const ASTUDIO_WEB_URL = "https://agent.xfyun.cn/studio-credits"
+const ASTUDIO_HOSTS = ["agent.xfyun.cn", "xfyun.cn"]
+const ASTUDIO_CLIENT_TYPE = "21"
+const ASTUDIO_VERSION = "3.5.5"
+
+const str = value => typeof value === "string" ? value.trim() : ""
+
+function agnesProfile(method) {
+  const pinned = method?.mobileAuth?.profile
+  if (pinned === "plan" || pinned === "default" || pinned === "enterprise") return pinned
+  const label = str(method?.sourceLabel || method?.label).toLowerCase()
+  if (label.includes("personal")) return "default"
+  if (label.includes("enterprise")) return "enterprise"
+  return "plan"
+}
+
+function builtinMobileAuth(providerId, method) {
+  if (method?.type !== "oauth" || typeof method?.authorize !== "function") return null
+  const label = str(method.label)
+  if (providerId === "agnes" && /^Agnes browser sign-in\b/i.test(label)) {
+    return {
+      url: AGNES_LOGIN,
+      allowedHosts: [...AGNES_HOSTS],
+      allowedOrigins: [...AGNES_ORIGINS],
+      profile: /personal/i.test(label) ? "default" : /enterprise/i.test(label) ? "enterprise" : "plan",
+      capture: { kind: "localStorage", keys: ["token"] },
+    }
+  }
+  if (providerId === "astudio" && /浏览器登录/.test(label)) {
+    return {
+      url: ASTUDIO_WEB_URL,
+      allowedHosts: [...ASTUDIO_HOSTS],
+      allowedOrigins: ["https://agent.xfyun.cn"],
+      capture: { kind: "cookies", keys: ["ssoSessionId", "account_id", "token"], required: ["ssoSessionId", "account_id"], optional: ["token"] },
+    }
+  }
+  return null
+}
+
+function validateMobileCapture(mobileAuth, rawCapture) {
+  let capture
+  try { capture = typeof rawCapture === "string" ? JSON.parse(rawCapture) : rawCapture } catch { throw new Error("手机登录凭据格式无效，请重新发起登录") }
+  if (!capture || typeof capture !== "object" || Array.isArray(capture)) throw new Error("手机登录未返回凭据，请重新发起登录")
+  const declared = mobileAuth?.capture
+  if (declared?.kind === "localStorage") {
+    if (capture.kind !== "localStorage") throw new Error("手机登录返回了不匹配的凭据类型")
+    const origin = str(capture.origin).toLowerCase()
+    const originAllowed = Array.isArray(mobileAuth.allowedOrigins) && mobileAuth.allowedOrigins.includes(origin)
+      || (() => { try { const host = new URL(origin).hostname.toLowerCase(); return (mobileAuth.allowedHosts || []).some(h => host === h || host.endsWith("." + h)) } catch { return false } })()
+    if (!originAllowed) throw new Error("手机登录页来源不在允许范围内")
+    const values = capture.values && typeof capture.values === "object" && !Array.isArray(capture.values) ? capture.values : {}
+    const picked = {}
+    for (const key of declared.keys || []) {
+      const value = str(values[key])
+      if (!value || value.length > 16384 || /[\u0000-\u001f\u007f]/.test(value)) {
+        throw new Error("手机登录页尚未返回登录凭据，请完成登录后再试")
+      }
+      picked[key] = value
+    }
+    return { kind: "localStorage", origin, values: picked }
+  }
+  if (capture.kind !== "cookie") throw new Error("手机登录返回了不匹配的凭据类型")
+  const cookies = Array.isArray(capture.cookies) ? capture.cookies : []
+  const allowed = Array.isArray(mobileAuth.allowedHosts) ? mobileAuth.allowedHosts : []
+  const keepNames = new Set([...(declared.keys || []), ...(declared.required || []), ...(declared.optional || [])])
+  const result = []
+  for (const item of cookies.slice(0, 128)) {
+    if (!item || typeof item !== "object") continue
+    const name = str(item.name)
+    const value = str(item.value)
+    const domain = str(item.domain).toLowerCase().replace(/^\./, "")
+    if (!name || !value || value.length > 8192 || /[\u0000-\u001f\u007f]/.test(value)) continue
+    if (keepNames.size && !keepNames.has(name)) continue
+    if (!allowed.some(host => domain === host || domain.endsWith("." + host))) continue
+    result.push({ name, value, domain, path: str(item.path) || "/", secure: item.secure !== false, httpOnly: item.httpOnly === true })
+  }
+  for (const name of declared.required || []) {
+    if (!result.some(cookie => cookie.name === name)) {
+      throw new Error(`手机登录页尚未返回所需凭据（${(declared.required || []).join(" / ")}），请完成登录后再试`)
+    }
+  }
+  return { kind: "cookie", url: str(capture.url), cookies: result }
+}
+
+function agnesHeaders(token, method) {
+  return {
+    authorization: `Bearer ${token}`,
+    accept: "application/json",
+    "x-user-language": "en-US",
+    ...(method === "POST" ? { "content-type": "application/json" } : {}),
+  }
+}
+
+async function agnesPlatform(path, token, { method = "GET", fetchImpl, signal } = {}) {
+  let res
+  try {
+    res = await fetchImpl(`${AGNES_PLATFORM}${path}`, {
+      method, headers: agnesHeaders(token, method),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+      redirect: "error",
+    })
+  } catch {
+    return { error: "无法连接 Agnes 登录服务，请检查网关网络后重试" }
+  }
+  if (res.status === 401 || res.status === 403) return { lapsed: true }
+  if (!res.ok) return { error: `Agnes 登录服务返回 HTTP ${res.status}` }
+  let body
+  try { body = await res.json() } catch { return { error: "Agnes 登录服务返回了无法解析的数据" } }
+  if (body?.code === 401 || body?.code === 403) return { lapsed: true }
+  if (body?.code === 404) return { missing: true }
+  if (body?.code !== 200) return { error: "Agnes 登录服务未能确认本次登录" }
+  return { data: body.data }
+}
+
+async function agnesPlanKey(token, deps) {
+  const agent = await agnesPlatform("/user/agentplan/subscription", token, deps)
+  if (agent?.data) {
+    const reveal = await agnesPlatform("/user/agentplan/key/reveal", token, { ...deps, method: "POST" })
+    if (reveal?.data?.key) return reveal.data.key
+  }
+  const legacy = await agnesPlatform("/user/subscription/key/reveal", token, { ...deps, method: "POST" })
+  if (legacy?.data?.key) return legacy.data.key
+  const again = await agnesPlatform("/user/agentplan/key/reveal", token, { ...deps, method: "POST" })
+  if (again?.data?.key) return again.data.key
+  throw new Error("Agnes 当前账号没有可用的套餐 API Key；请确认该账号已开通套餐，或使用 Agnes API key 方式登录")
+}
+
+async function agnesProfileKey(token, profile, deps) {
+  const list = await agnesPlatform(`/token?key_profile=${encodeURIComponent(profile)}`, token, deps)
+  const items = Array.isArray(list?.data?.items) ? list.data.items : []
+  const active = items.find(item => item && item.status === 1 && Number.isInteger(item.id))
+  if (!active) throw new Error(`Agnes 当前账号没有可用的 ${profile} API Key，请先在 Agnes 平台创建后重试`)
+  const revealed = await agnesPlatform(`/token/${active.id}/key`, token, { ...deps, method: "POST" })
+  if (!revealed?.data?.key) throw new Error("Agnes 未能取出该账号的 API Key，请重新登录")
+  return revealed.data.key
+}
+
+async function completeAgnes(method, capture, { signal, fetchImpl = globalThis.fetch } = {}) {
+  const token = str(capture?.values?.token).replace(/^Bearer\s+/i, "")
+  if (!token) throw new Error("手机登录页没有返回 Agnes 登录凭据，请重新登录")
+  const deps = { fetchImpl, signal }
+  const self = await agnesPlatform("/user/self", token, deps)
+  if (self?.lapsed) throw new Error("Agnes 登录会话已过期，请重新登录")
+  if (self?.error) throw new Error(self.error)
+  const profile = agnesProfile(method)
+  const key = profile === "plan" ? await agnesPlanKey(token, deps) : await agnesProfileKey(token, profile, deps)
+  if (!str(key)) throw new Error("Agnes 未能取得账号 API Key，请重新登录")
+  return {
+    type: "success",
+    refresh: "",
+    access: str(key),
+    expires: 0,
+    consoleToken: token,
+    accountId: profile === "default" ? "Agnes Personal" : profile === "enterprise" ? "Agnes Enterprise" : "Agnes Plan",
+    source: "mobile",
+    keyProfile: profile,
+  }
+}
+
+function astudioCookieHeader(session) {
+  const parts = []
+  if (session?.ssoSessionId) parts.push(`ssoSessionId=${session.ssoSessionId}`, `sso_sessionid=${session.ssoSessionId}`)
+  if (session?.accountId) parts.push(`account_id=${session.accountId}`)
+  if (session?.token) parts.push(`token=${session.token}`)
+  return parts.join("; ")
+}
+
+function astudioPickCookie(cookies, names) {
+  const rank = domain => domain === "agent.xfyun.cn" ? 3 : domain === "xfyun.cn" ? 2 : 1
+  return cookies
+    .filter(cookie => names.includes(cookie.name) && /(^|\.)xfyun\.cn$/i.test(cookie.domain || "") && cookie.value)
+    .sort((a, b) => rank(b.domain) - rank(a.domain))[0]
+}
+
+async function astudioJson(path, { session, signal, fetchImpl = globalThis.fetch, method = "GET" }) {
+  const url = new URL(path, ASTUDIO_STUDIO_API)
+  let res
+  try {
+    res = await fetchImpl(url, {
+      method,
+      headers: {
+        accept: "application/json",
+        clientType: ASTUDIO_CLIENT_TYPE,
+        studioVersion: ASTUDIO_VERSION,
+        cookie: astudioCookieHeader(session),
+      },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+      redirect: "error",
+    })
+  } catch {
+    throw new Error("无法连接 AStudio 登录服务，请检查网关网络后重试")
+  }
+  if (res.status === 401 || res.status === 403) throw new Error("AStudio 登录会话已失效，请重新登录")
+  let payload
+  try { payload = await res.json() } catch { throw new Error("AStudio 登录服务返回了无法解析的数据") }
+  const envelope = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {}
+  if (!res.ok || envelope.flag === false || (envelope.code !== undefined && envelope.code !== 0)) {
+    throw new Error(`AStudio 登录服务未能确认本次登录（HTTP ${res.status}）`)
+  }
+  return envelope.data
+}
+
+async function completeAStudio(_method, capture, { signal, fetchImpl = globalThis.fetch } = {}) {
+  const cookies = capture?.cookies || []
+  const account = astudioPickCookie(cookies, ["account_id", "accountId"])
+  const sso = astudioPickCookie(cookies, ["ssoSessionId", "sso_sessionid"])
+  const token = astudioPickCookie(cookies, ["token"])
+  if (!account?.value || !sso?.value) throw new Error("AStudio 登录页尚未返回所需会话，请完成登录后再试")
+  const session = {
+    ...(token?.value ? { token: token.value } : {}),
+    accountId: account.value,
+    ssoSessionId: sso.value,
+  }
+  const membership = await astudioJson("membership/me", { session, signal, fetchImpl })
+  const uid = str(membership?.uid)
+  if (!uid) throw new Error("AStudio 账号信息里没有 uid，无法确定账号")
+  if (uid !== session.accountId) throw new Error("AStudio 账号与登录会话不匹配")
+  const data = await astudioJson("auth/bearer-token", { session, signal, fetchImpl, method: "POST" })
+  const key = str(data?.modelBearerToken)
+  if (!key) throw new Error("AStudio 换发模型凭据失败，返回里没有 modelBearerToken")
+  return {
+    type: "success",
+    key,
+    accountId: uid,
+    metadata: {
+      uid,
+      method: "web",
+      source: ASTUDIO_WEB_URL,
+      session,
+    },
+  }
+}
+
+async function completeBuiltinMobileAuth(providerId, method, capture, options = {}) {
+  if (providerId === "agnes") return completeAgnes(method, capture, options)
+  if (providerId === "astudio") return completeAStudio(method, capture, options)
+  throw new Error("当前插件未提供手机登录的凭据换票实现")
+}
+exports.__esModule = true;
+exports.builtinMobileAuth = builtinMobileAuth;
+exports.validateMobileCapture = validateMobileCapture;
+exports.completeBuiltinMobileAuth = completeBuiltinMobileAuth;
 })();
 });
 __define("model-records.mjs", function(module, exports, __require){
@@ -5581,7 +5960,7 @@ function timestamp(value) {
   const time = typeof value === "number" && raw > 0 && raw < 1e11 ? raw * 1000 : raw
   return Number.isFinite(time) && time > 0 && time <= 8.64e15 ? Math.round(time) : null
 }
-const text = value => typeof value === "string" ? __m0["safeMessage"](value).slice(0, 2000) : ""
+const text = value => typeof value === "string" && value ? __m0["safeMessage"](value).slice(0, 2000) : ""
 
 const BALANCE_STRING_RE = /^([+-])?\s*(?:(US\$|HK\$|NT\$|CN¥|[$¥￥€£])\s*)?([+-])?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*([^\d/\-+~·:|,;()（）\s][^\d/\-+~·:|,;()（）]*))?$/
 const PERCENT_UNIT_RE = /^(?:%|percent(?:age)?)$/i
@@ -5787,7 +6166,7 @@ function usageReport(value, providerId = "") {
   const seenKeys = new Set()
   let windows = []
   const modelQuotas = []
-  for (const [index, row] of rawWindows.entries()) {
+  for (const row of rawWindows) {
     const model = text(row.model)
     const pool = text(row.pool)
     const family = text(row.family)
@@ -5812,8 +6191,15 @@ function usageReport(value, providerId = "") {
     const code = windowCode(text(row.window) || rawName, metrics.span) || "Allowance"
     const displayName = WINDOW_DISPLAY[code] || rawName || "Allowance"
     const label = group ? `${group} · ${displayName}` : (rawName || "Allowance")
-    let key = group ? `${group}:${code}` : `script-${index}`
-    if (seenKeys.has(key)) key = `${key}-${index}`
+    // 无 group 的窗口改用稳定窗口名派生 key，避免可选窗口出现/消失导致源 id 按下标漂移（#1027）。
+    const stableWindow = rawName.trim() || code || "Allowance"
+    const baseKey = group ? `${group}:${code}` : `script:${stableWindow}`
+    let key = baseKey
+    if (seenKeys.has(key)) {
+      let seq = 2
+      while (seenKeys.has(`${baseKey}-${seq}`)) seq += 1
+      key = `${baseKey}-${seq}`
+    }
     seenKeys.add(key)
     windows.push({
       key,
