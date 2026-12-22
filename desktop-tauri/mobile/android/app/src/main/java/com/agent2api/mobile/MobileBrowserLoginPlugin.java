@@ -29,6 +29,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.net.URI;
 import java.util.ArrayList;
@@ -463,7 +464,7 @@ public class MobileBrowserLoginPlugin extends Plugin {
             return;
         }
         StringBuilder js = new StringBuilder("(function(){try{var k=");
-        js.append(org.json.JSONArray(storageKeys).toString());
+        js.append(new JSONArray(storageKeys).toString());
         js.append(";var r={};for(var i=0;i<k.length;i++){var v=window.localStorage.getItem(k[i]);if(typeof v==='string'&&v.length<=16384)r[k[i]]=v;}return JSON.stringify(r);}catch(e){return '';}})()");
         final String evalOrigin = allowedOrigin;
         webView.evaluateJavascript(js.toString(), value -> {
@@ -483,9 +484,9 @@ public class MobileBrowserLoginPlugin extends Plugin {
                 String json = value;
                 if (json.startsWith("\"") && json.endsWith("\"")) {
                     // 标准 JSON 解析器解码 evaluateJavascript 的字符串返回值，避免 token 含转义符时被破坏。
-                    json = new org.json.JSONArray("[" + json + "]").optString(0);
+                    json = new JSONArray("[" + json + "]").optString(0);
                 }
-                org.json.JSONObject obj = new org.json.JSONObject(json);
+                JSONObject obj = new JSONObject(json);
                 JSObject values = new JSObject();
                 for (String key : storageKeys) {
                 if (obj.has(key) && !obj.isNull(key)) values.put(key, obj.optString(key));
