@@ -13,6 +13,7 @@ import {
 import { connectToGateway } from '../core/profile-connect'
 import { activateProfile, createProfile, type ProfileKind } from '../core/profiles'
 import { openModePicker } from '../core/onboarding'
+import { isLocalGatewayBase } from '../core/local-gateway'
 import { store, useStore } from '../core/store'
 import { DashboardCard, SegmentedControl } from '../ui/components'
 import { InsecureHttpNotice } from '../ui/security-notice'
@@ -124,7 +125,7 @@ export function ProfileOnboardingView() {
   const { profiles, server, profileWizardOpen, profileWizardPreset } = useStore()
   const { reloadStuck, reload } = useReloadSoon()
   /** 从首装页「用本机网关」进来时预置 local；否则回落到网关形态。 */
-  const [mode, setMode] = useState<WizardMode>(profileWizardPreset === 'local' ? 'local' : 'gateway')
+  const [mode, setMode] = useState<WizardMode>(profileWizardPreset === 'local' || isLocalGatewayBase(server?.base || '') ? 'local' : 'gateway')
   const [label, setLabel] = useState(draft.label)
   // 地址只填一次：已经配好的服务器直接用它的 base（首装页刚写过的那条），
   // 用户不用在两张表单里各输一遍。

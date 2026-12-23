@@ -400,6 +400,7 @@ export function SettingsView() {
       const hasNew = res.hasUpdate === true
       setUpdatePhase(hasNew ? 'available' : res.hasUpdate === false ? 'latest' : 'idle')
       if (res.hasUpdate === false) store.toast('当前已是最新版本', 'success')
+      else if (res.noAsset) store.toast(`发现新版本 ${res.latestVersion || ''}，但当前发布暂无可直接安装的安装包`, 'info')
       else if (res.hasUpdate === null) store.toast('暂未发现适配当前设备的安装包', 'info')
     } catch (err) {
       setUpdateErr(err instanceof Error ? err.message : '检查更新失败')
@@ -1090,9 +1091,11 @@ export function SettingsView() {
                   ? `发现新版本 ${updateInfo?.latestVersion || ''}`
                   : updatePhase === 'downloaded'
                     ? '新版本安装包已就绪'
-                    : updatePhase === 'latest'
-                      ? '已是最新版本'
-                      : `移动端 v${APP_VERSION}`}
+                    : updateInfo?.noAsset && updatePhase === 'idle'
+                      ? `发现新版本 ${updateInfo?.latestVersion || ''}（暂无当前平台安装包）`
+                      : updatePhase === 'latest'
+                        ? '已是最新版本'
+                        : `移动端 v${APP_VERSION}`}
               </div>
               <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
                 {updatePhase === 'downloading'
@@ -1133,6 +1136,14 @@ export function SettingsView() {
               onClick={selfUpdate ? handleDownloadApk : handleOpenExternalUpdate}
             >
               {selfUpdate ? '立即更新' : hasDirectIpa ? '下载 IPA' : '官网下载'}
+            </button>
+          ) : updateInfo?.noAsset && updatePhase === 'idle' ? (
+            <button
+              type='button'
+              className='fc-btn is-primary is-sm is-pill'
+              onClick={() => void openExternalUrl(updatePageUrl)}
+            >
+              打开发布页
             </button>
           ) : (
             <button
@@ -1185,7 +1196,7 @@ export function SettingsView() {
           </div>
         ) : null}
 
-        {updateInfo?.notes && (updatePhase === 'available' || updatePhase === 'downloaded') ? (
+        {updateInfo?.notes && (updatePhase === 'available' || updatePhase === 'downloaded' || (updateInfo?.noAsset && updatePhase === 'idle')) ? (
           <div
             className='fc-inner-block'
             style={{ fontSize: 12, color: 'var(--fc-text-secondary)', whiteSpace: 'pre-wrap' }}

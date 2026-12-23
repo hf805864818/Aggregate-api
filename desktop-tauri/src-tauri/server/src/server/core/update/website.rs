@@ -26,6 +26,27 @@ pub const API_UPSTREAM_VERSIONS_URL: &str = "https://agent2api.dev/api/providers
 pub const CDN_MODELS_METADATA_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/providers/models-metadata.json";
 pub const API_MODELS_METADATA_URL: &str = "https://agent2api.dev/api/providers/models-metadata";
 pub const CDN_MODELS_CATALOG_URL: &str = "https://cdn.agent2api.dev/agent2api/feeds/providers/models-catalog.json";
+pub const OEM_UPDATE_REPO: &str = "hf805864818/Aggregate-api";
+pub const OEM_GITHUB_ORIGIN: &str = "https://github.com";
+
+/// 只允许本 fork 的 OEM 发布附件：GitHub 原生 Release 下载地址。
+/// 路径固定为 /hf805864818/Aggregate-api/releases/download/oem-v.../Agent2API-...
+pub fn oem_github_asset_url(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else { return false; };
+    if url.origin().ascii_serialization() != OEM_GITHUB_ORIGIN
+        || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
+    { return false; }
+    let Some(parts) = decoded_segments(&url) else { return false; };
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    if parts.len() != 6 || parts[0] != "hf805864818" || parts[1] != "Aggregate-api"
+        || parts[2] != "releases" || parts[3] != "download" { return false; }
+    let tag = parts[4];
+    let name = parts[5];
+    if !tag.to_ascii_lowercase().starts_with("oem-v") { return false; }
+    let name_lower = name.to_ascii_lowercase();
+    let named_ok = name_lower.ends_with(".apk") || name_lower.ends_with(".ipa") || name == "SHA256SUMS";
+    named_ok && (name == "SHA256SUMS" || name.starts_with("Agent2API-"))
+}
 pub const API_MODELS_CATALOG_URL: &str = "https://agent2api.dev/api/providers/models-catalog";
 
 pub struct JsonResponse {
@@ -90,7 +111,18 @@ pub fn api_url(value: &str) -> bool {
     })
 }
 
+/// OEM GitHub Release 附件下载跳转目标：GitHub 会 302 到带签名的
+/// objects.githubusercontent.com / release-assets.githubusercontent.com。
+/// 只放行这三个 GitHub 资产域名，不接受任意 https 地址。
+pub fn oem_github_redirect_url(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else { return false; };
+    let host = url.host_str().unwrap_or("");
+    let allowed_host = host == "github.com" || host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com";
+    allowed_host && url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
+}
+
 pub fn download_url(value: &str) -> bool {
+    if oem_github_asset_url(value) { return true; }
     trusted_url(value) && url::Url::parse(value).is_ok_and(|url| {
         let origin = url.origin().ascii_serialization();
         let valid_path = if origin == ORIGIN {
@@ -176,6 +208,15 @@ pub fn parse_installer_url(value: &str) -> Option<InstallerTarget> {
         return None;
     }
     let url = url::Url::parse(value).ok()?;
+    if oem_github_asset_url(value) {
+        let parts = decoded_segments(&url)?;
+        return Some(InstallerTarget {
+            repository: OEM_UPDATE_REPO.to_string(),
+            tag: parts.get(4)?.clone(),
+            name: parts.get(5)?.clone(),
+            cdn_sha256: None,
+        });
+    }
     let origin = url.origin().ascii_serialization();
     let parts = decoded_segments(&url)?;
     let (owner, repo, tag, name, cdn_sha256) = if origin == CDN_ORIGIN {
@@ -223,10 +264,12 @@ pub async fn request(
     headers: &[(String, String)],
     timeout_ms: Option<u64>,
 ) -> Result<reqwest::Response, UpdateError> {
-    if !trusted_url(value) { return Err(UpdateError::new("更新只允许访问 Agent2API 官网")); }
+    let oem_github = oem_github_asset_url(value);
+    if !trusted_url(value) && !oem_github { return Err(UpdateError::new("更新只允许访问 Agent2API 官网")); }
     let download = download_url(value);
     let valid: fn(&str) -> bool = if api_url(value) { api_url }
         else if plugin_download_url(value) { plugin_download_url }
+        else if oem_github_asset_url(value) { oem_github_asset_url }
         else if download_url(value) { download_url }
         else { trusted_url };
     let mut last_error = "无法连接官网更新服务".to_string();
@@ -251,7 +294,8 @@ pub async fn request(
                 let location = response.headers().get(reqwest::header::LOCATION).and_then(|value| value.to_str().ok())
                     .ok_or_else(|| UpdateError::new("官网更新跳转缺少地址"))?;
                 let next = target.join(location).map_err(|_| UpdateError::new("官网更新跳转地址无效"))?;
-                if !valid(next.as_str()) { return Err(UpdateError::new("官网更新请求跳转到未允许的地址")); }
+                let allowed = valid(next.as_str()) || (oem_github && oem_github_redirect_url(next.as_str()));
+                if !allowed { return Err(UpdateError::new("官网更新请求跳转到未允许的地址")); }
                 target = next;
             }
             Err(UpdateError::new("官网更新跳转次数过多"))

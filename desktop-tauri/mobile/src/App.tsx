@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { t } from './core/i18n'
-import { isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
+import { isProfileGateCompleted, isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
 import { runBackHandler, store, useStore } from './core/store'
 import { hasStoredCredential } from './core/client'
 import { ConnectionBanner } from './ui/ConnectionBanner'
@@ -382,7 +382,7 @@ export function App() {
   // 主界面骨架先闪一下，所以放在 authLost 之后、正常布局之前。
   // 「首装页 → 用本机网关」会直接把向导硬打开（profileWizardOpen）；那一瞬
   // profilesStatus 往往还在 loading，只看 ready 会先闪一下主界面再跳回向导。
-  if (server && (profileWizardOpen || (profilesStatus === 'ready' && profiles.length === 0))) {
+  if (server && (profileWizardOpen || (profilesStatus === 'ready' && profiles.length === 0 && !isProfileGateCompleted()))) {
     return (
       <>
         <ProfileOnboardingView />

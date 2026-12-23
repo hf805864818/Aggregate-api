@@ -9,8 +9,45 @@ export const APP_VERSION: string =
 
 const UPDATE_WEBSITE = 'https://agent2api.dev'
 const UPDATE_CDN = 'https://cdn.agent2api.dev'
+const OEM_REPO_PATH = '/hf805864818/Aggregate-api'
+
+/** OEM 自建 fork 的 GitHub Release 下载地址（精确路径，不接受任意 GitHub URL）。 */
+function isAllowedOemGithubDownload(value: string): boolean {
+  try {
+    const url = new URL(value)
+    if (url.origin !== 'https://github.com' || url.username || url.password || url.search || url.hash) return false
+    const prefix = `${OEM_REPO_PATH}/releases/download/`
+    if (!url.pathname.startsWith(prefix)) return false
+    const rest = url.pathname.slice(prefix.length)
+    const slash = rest.indexOf('/')
+    if (slash <= 0) return false
+    const tag = rest.slice(0, slash).toLowerCase()
+    const name = rest.slice(slash + 1)
+    if (!tag.startsWith('oem-v') || !name || name.includes('/')) return false
+    return name === 'SHA256SUMS' || (name.startsWith('Agent2API-') && (name.endsWith('.apk') || name.endsWith('.ipa')))
+  } catch {
+    return false
+  }
+}
+
+function isAllowedOemReleasePage(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return (
+      url.origin === 'https://github.com' &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash &&
+      url.pathname.startsWith(`${OEM_REPO_PATH}/releases/tag/oem-v`)
+    )
+  } catch {
+    return false
+  }
+}
 
 function isAllowedWebsiteDownload(value: string): boolean {
+  if (isAllowedOemGithubDownload(value)) return true
   try {
     const url = new URL(value)
     if (url.username || url.password || url.search || url.hash) return false
@@ -37,6 +74,7 @@ export function resolveUpdatePageUrl(
 ): string {
   let target: URL
   try {
+    if (value && isAllowedOemReleasePage(value)) return value
     const parsed = value ? new URL(value) : new URL(`${UPDATE_WEBSITE}/downloads`)
     target =
       parsed.origin === UPDATE_WEBSITE && !parsed.username && !parsed.password && !parsed.hash
@@ -76,6 +114,8 @@ export type MobileUpdateInfo = {
   pageUrl: string
   prerelease: boolean
   asset: MobileUpdateAsset | null
+  /** 有新版本但当前平台没有可直接安装的资产（例如服务端过滤后缺 apk/ipa） */
+  noAsset: boolean
 }
 
 export type ApkUpdateInfo = MobileUpdateInfo
@@ -124,6 +164,7 @@ function normalizeUpdateResult(raw: RawCheckResult): MobileUpdateInfo {
     currentVersion: APP_VERSION,
     latestVersion,
     hasUpdate,
+    noAsset: raw.hasUpdate === true && asset === null,
     notes: raw.notes || '',
     publishedAt: raw.publishedAt || '',
     pageUrl: resolveUpdatePageUrl(raw.pageUrl, {

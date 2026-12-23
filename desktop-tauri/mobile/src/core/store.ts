@@ -43,7 +43,7 @@ import {
   syncNetworkTarget,
 } from './network'
 import { getCachedMobileUpdate, type MobileUpdateInfo } from './updater'
-import { markSetupPending, openModePicker } from './onboarding'
+import { markProfileGateCompleted, markSetupPending, openModePicker } from './onboarding'
 import {
   activeServer,
   apiBase,
@@ -727,7 +727,17 @@ export const store = {
     })
   },
 
-  selectServer(id: string): void {
+  async selectServer(id: string): Promise<void> {
+    const target = listServers().find(item => item.id === id)
+    if (!target) return
+    if (isLocalGatewayBase(target.base)) {
+      try {
+        await ensureLocalGateway(PROFILE_BOOT_TIMEOUT_MS)
+      } catch (error) {
+        store.toast(error instanceof Error ? error.message : String(error), 'danger')
+        return
+      }
+    }
     setActiveServer(id)
     keysMutationSeq += 1
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
@@ -741,6 +751,9 @@ export const store = {
       authLost: null,
       mobileUpdate: null,
     })
+    // 用户显式切换过服务器：目标网关即使 profiles 为空也不再按「首装」整页拦截。
+    markSetupPending(false)
+    markProfileGateCompleted(true)
     void store.refresh(true)
     syncKeepAliveGateway(activeServer()?.base)
   },
@@ -955,6 +968,7 @@ export const store = {
       const payload = await fetchProfiles()
       if (serverIdentity() !== identity) return
       const list = Array.isArray(payload?.profiles) ? payload.profiles : []
+      if (list.length > 0) markProfileGateCompleted(true)
       patchState({
         profiles: list,
         profilesActiveId: payload?.activeId || '',

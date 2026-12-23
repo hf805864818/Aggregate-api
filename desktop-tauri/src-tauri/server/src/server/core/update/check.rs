@@ -375,6 +375,24 @@ impl UpdateManager {
         let beta = channels.beta;
         let target = required.and_then(|rule| rule["targetVersion"].as_str());
 
+        // OEM 更新源直连 GitHub Releases 列表，不再依赖官网 CDN feed（后者只服务 Agent2Builder 仓库）
+        // 和 /releases/latest（受 make_latest 标记影响，曾停留在旧 oem.9）。
+        if repository == super::website::OEM_UPDATE_REPO && target.is_none() {
+            let url = format!("https://api.github.com/repos/{repository}/releases?per_page={RELEASE_LIST_PER_PAGE}");
+            let headers = vec![("Accept".to_string(), "application/vnd.github+json".to_string()), ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string())];
+            if let Ok(response) = super::client::fetch_public(&url, &headers, Some(REQUEST_TIMEOUT_MS)).await {
+                if response.status().is_success() {
+                    if let Ok(payload) = response.json::<Value>().await {
+                        if let Some(list) = payload.as_array() {
+                            let picked = super::version::pick_listed_release(&Value::Array(list.clone()), channels).cloned();
+                            let picked = oem_gate(picked);
+                            return Ok(into_fetched_release(picked, repository));
+                        }
+                    }
+                }
+            }
+        }
+
         if let Ok(feed) = super::website::fetch_json(super::website::CDN_RELEASES_URL, REQUEST_TIMEOUT_MS).await {
             if feed.status.is_success()
                 && feed.value.get("repository").and_then(Value::as_str) == Some(repository.as_str())
@@ -531,7 +549,7 @@ fn release_json(payload: &Value, repository: &str) -> Value {
         "name": if name.is_empty() { raw_tag } else { name },
         "notes": text("body").chars().take(4000).collect::<String>(),
         "publishedAt": if published_at.is_empty() { text("created_at") } else { published_at },
-        "pageUrl": super::website::release_page(&page_url),
+        "pageUrl": if repository == super::website::OEM_UPDATE_REPO && page_url.starts_with("https://github.com/hf805864818/Aggregate-api/releases/tag/") { page_url.clone() } else { super::website::release_page(&page_url) },
         "prerelease": payload.get("prerelease").and_then(Value::as_bool) == Some(true)
             || version::is_prerelease_version(&tag),
         "asset": pick_installer(assets),

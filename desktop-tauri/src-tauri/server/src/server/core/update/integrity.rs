@@ -259,6 +259,18 @@ pub async fn trusted_digest(value: &str) -> Option<(String, u64)> {
         }
     }
     let endpoint = website::release_tag_api_url(&target.repository, &target.tag);
+    if target.repository == website::OEM_UPDATE_REPO {
+        let github = format!("https://api.github.com/repos/{}/releases/tags/{}", target.repository, target.tag);
+        let headers = vec![("Accept".to_string(), "application/vnd.github+json".to_string())];
+        if let Ok(response) = super::client::fetch_public(&github, &headers, Some(DIGEST_FETCH_TIMEOUT_MS)).await {
+            if response.status().is_success() {
+                if let Ok(payload) = response.json::<Value>().await {
+                    remember_website_release(&payload, &target.repository);
+                    if let Some(digest) = cached_for_target(&target) { return Some(digest); }
+                }
+            }
+        }
+    }
     let response = website::fetch_json(&endpoint, DIGEST_FETCH_TIMEOUT_MS).await.ok()?;
     if !response.status.is_success() {
         return None;

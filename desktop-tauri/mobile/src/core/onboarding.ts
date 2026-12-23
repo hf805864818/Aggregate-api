@@ -24,6 +24,7 @@ import { useSyncExternalStore } from 'react'
 
 const MODE_PICKED_KEY = 'agent2api.modePicked'
 const SETUP_PENDING_KEY = 'agent2api.setupPending'
+const PROFILE_GATE_DONE_KEY = 'agent2api.profileGateCompleted'
 
 export type OnboardingState = {
   /** 在本机 / 网关服务器 / 稍后 之间做过选择 */
@@ -145,4 +146,21 @@ export function shouldShowModePicker(input: {
 }): boolean {
   if (input.pickerOpen) return true
   return input.packaged && !input.hasServer && !input.modePicked
+}
+
+
+/**
+ * 接入档案首装门禁是否已经完成过。
+ *
+ * 只在「用户已经成功看到过某个网关的 profiles」或「用户主动切换过服务器」后置位。
+ * 这样从已有网关切到本机网关（首次启动、profiles 为空）时，不会把空档案误判成首装。
+ * 用户仍可从设置里的「重新选择连接方式 / 新建接入方式」主动打开向导。
+ */
+export function isProfileGateCompleted(): boolean {
+  return readFlag(PROFILE_GATE_DONE_KEY)
+}
+
+export function markProfileGateCompleted(on = true): void {
+  writeFlag(PROFILE_GATE_DONE_KEY, on)
+  refresh()
 }
