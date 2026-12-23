@@ -7809,7 +7809,7 @@ dependencies = [
 
 [[package]]
 name = "workbuddy-proxy-desktop"
-version = "3.7.4-oem.9"
+version = "3.7.4-oem.10"
 dependencies = [
  "aes",
  "aes-gcm",
