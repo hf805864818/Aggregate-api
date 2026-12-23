@@ -69,8 +69,8 @@ oem-v3.6.7-oem.1
 | 本次的取值规则 | `-oem.N` 的序号即构建号：oem.1 → `1`、oem.2 → `2` | `(major*10000 + minor*100 + patch) * 100 + oem序号`；`3.6.7-oem.1` → `3070701`、`3.6.7-oem.2` → `3070702`，序号落在低两位 |
 | 谁在 CI 里读它 | `ios-ipa.yml` 直接 `xcodebuild`，**没有**传 `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` | `android-build.yml` 走 `./gradlew`，读 `variables.gradle` 派生的 ext 值 |
 
-> **为什么把 iOS 写成字面量**：`Info.plist` 原本是 `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` 引用，而本仓库的 `xcodebuild` 不传这两个构建设置，它们的实际值来自 `App.xcodeproj/project.pbxproj` 里的 `MARKETING_VERSION = 1.0`、`CURRENT_PROJECT_VERSION = 1` —— 也就是说，此前打出的 IPA，版本号显示的是 `1.0`。写成字面量后，IPA 里的键值才是真正的 `3.6.7-oem.1`。
-> `project.pbxproj` 里那两个构建设置本次**没有改**：plist 已不再引用它们，留着不影响产物。若日后想回到「构建设置驱动」，把 plist 两行还原成 `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)`，并把 pbxproj 里对应的两处置成目标值。
+> **为什么把 iOS 写成字面量**：`Info.plist` 原本是 `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` 引用，而本仓库的 `xcodebuild` 不传这两个构建设置，它们的实际值来自 `App.xcodeproj/project.pbxproj` 里的 `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` —— 写成字面量后，IPA 里的键值才是真正的版本号。
+> **自动递增（A2A-IOS-BUILD-AUTO-FIX）**：`scripts/prepare-release.mjs`、`scripts/bump-version.mjs`、`scripts/release.mjs` 现在共用 `scripts/lib/release-utils.mjs` 的 `updateIosVersionFiles()`：每次改版本号时同时更新 `Info.plist` 的 `CFBundleShortVersionString` / `CFBundleVersion`，并把 `project.pbxproj` 的 Debug/Release 两份 `MARKETING_VERSION` 与 `CURRENT_PROJECT_VERSION` 一并同步。`CFBundleVersion` 取 `max(-oem.N 的 N, 旧 Build 号 + 1)`；同一版本重复执行保持幂等，因此不会把 Build 号往回写或重复消耗。CI 的 `ios-ipa-any.yml` 会断言 `CFBundleVersion` 为正整数且与 `project.pbxproj` 的 `CURRENT_PROJECT_VERSION` 一致。
 
 ## 6. 复用脚本 `scripts/bump-version.mjs`
 

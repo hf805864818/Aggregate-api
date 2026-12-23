@@ -147,7 +147,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 - [ ] APK 能装：`adb install -r Agent2API-<版本>.apk`，装完在「关于」里看到的版本号与 tag 一致
 - [ ] 若发了 IPA：它是**未签名**的，需自签（Sideloadly / AltStore / TrollStore）才能装；解包后的 `Info.plist`
-      `CFBundleShortVersionString` 应为 `3.6.7-oem.N`、`CFBundleVersion` 为 `N`
+      `CFBundleShortVersionString` 应为目标版本（如 `3.7.4-oem.N`）、`CFBundleVersion` 为由版本脚本自动递增的正整数（通常为 `N`，且不得低于旧 Build + 1）
 - [ ] Release 正文的「IPA 腿」一节写明**本次用的是哪条腿**（`App-ipa` / `App-ipa-macos-15` /
       `App-ipa-macos-26` / `App-ipa-stub`）与 **IPA 的 sha256**（REL-03）
 - [ ] 若用的是 `App-ipa-stub`：正文里有「⚠️ 本次发布用的是占位桩包」的引用块，且 `publish` 日志里有

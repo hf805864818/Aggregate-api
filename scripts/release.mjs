@@ -274,10 +274,18 @@ function collectVersions(root) {
       } else if (target.kind === 'plist') {
         const plist = plistVersions(root, target.rel)
         observed = plist.short
-        const expectedBuild = iosBuildNumber(plist.short)
-        if (plist.build !== expectedBuild) {
-          problems.push(`${target.rel}: CFBundleVersion=${plist.build} 与 -oem.N 序号 ${expectedBuild} 不符`)
+        const seq = iosBuildNumber(plist.short)
+        const numericBuild = /^[0-9]+$/.test(plist.build) ? Number(plist.build) : NaN
+        if (!Number.isFinite(numericBuild) || numericBuild < seq) {
+          problems.push(`${target.rel}: CFBundleVersion=${plist.build} 低于 -oem.N 下限 ${seq}`)
         }
+        try {
+          const pbxRaw = readText(root, 'desktop-tauri/mobile/ios/App/App.xcodeproj/project.pbxproj')
+          const cur = [...pbxRaw.matchAll(/CURRENT_PROJECT_VERSION = ([0-9]+);/g)].map(m => m[1])
+          const mar = [...pbxRaw.matchAll(/MARKETING_VERSION = ([^;]+);/g)].map(m => m[1])
+          if (!cur.length || cur.some(v => v !== plist.build) || cur.length < 2) problems.push(`${target.rel}: project.pbxproj CURRENT_PROJECT_VERSION 与 plist CFBundleVersion=${plist.build} 不一致`)
+          if (!mar.length || mar.some(v => v !== plist.short) || mar.length < 2) problems.push(`${target.rel}: project.pbxproj MARKETING_VERSION 与 plist CFBundleShortVersionString=${plist.short} 不一致`)
+        } catch (err) { problems.push(`project.pbxproj: ${err.message}`) }
         note = `build ${plist.build}`
       } else {
         throw new Error(`未知目标类型：${target.kind}`)

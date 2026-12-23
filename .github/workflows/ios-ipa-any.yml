@@ -108,7 +108,7 @@ jobs:
               | select((.created_at | fromdateiso8601) >= (now - 604800));
             [ .artifacts[] | usable ] as $all
             | ($all | map(select(.workflow_run.head_sha == $sha)) | sort_by(.created_at) | reverse) as $same
-            | ($all | map(select(.workflow_run.head_branch == "main" or .workflow_run.head_branch == "fix/mobile-compat-round6")) | sort_by(.created_at) | reverse) as $main
+            | ($all | map(select(.workflow_run.head_branch == "main")) | sort_by(.created_at) | reverse) as $main
             | (if ($same | length) > 0 then { art: $same[0], how: "head_sha" }
                elif ($main | length) > 0 then { art: $main[0], how: "main-7d" }
                else { art: {}, how: "none" } end)
@@ -352,16 +352,12 @@ jobs:
           cat > "$WORK/stub.c" <<'STUB'
           #include <stdint.h>
           #include <stdbool.h>
-          #include <stddef.h>
           /* 占位桩：只为让 App 链接得过；真库由 platform/native/ios 产出。 */
           int32_t agent2api_start(const char *home, const char *ui, uint16_t port) {
               (void)home; (void)ui; (void)port; return -100;
           }
           int32_t agent2api_stop(void) { return 0; }
           bool agent2api_is_running(void) { return false; }
-          int32_t agent2api_capability(char *buffer, size_t length) {
-              (void)buffer; (void)length; return -100;
-          }
           /* Swift 侧探针：这个符号存在 => 是占位桩 => available=false */
           bool agent2api_is_placeholder_stub(void) { return true; }
           STUB
@@ -472,9 +468,9 @@ jobs:
           FAIL=0
           for marker in "${MARKERS[@]}"; do
             if grep -Fq "$marker" app-strings.txt; then
-              echo "✓ 标记存在：${marker}"
+              echo "✓ 标记存在：$marker"
             else
-              echo "::error::App 二进制里缺标记「${marker}」—— 前端是新的，内嵌 .a 是旧的（或占位桩）"
+              echo "::error::App 二进制里缺标记「$marker」—— 前端是新的，内嵌 .a 是旧的（或占位桩）"
               FAIL=1
             fi
           done
@@ -482,9 +478,9 @@ jobs:
           # 3) /health 的 version 来自 server crate 的 CARGO_PKG_VERSION：
           #    链进去的 Rust 库必须是本提交编的，二进制里才会出现这个版本字符串。
           if grep -Fq "$PKG_VERSION" app-strings.txt; then
-            echo "✓ 二进制版本字符串与 package.json 一致：${PKG_VERSION}"
+            echo "✓ 二进制版本字符串与 package.json 一致：$PKG_VERSION"
           else
-            echo "::error::App 二进制里找不到版本字符串 ${PKG_VERSION}（/health 的 version 来自 CARGO_PKG_VERSION）—— 链进去的 Rust 库不是本提交编的"
+            echo "::error::App 二进制里找不到版本字符串 $PKG_VERSION（/health 的 version 来自 CARGO_PKG_VERSION）—— 链进去的 Rust 库不是本提交编的"
             FAIL=1
           fi
 
@@ -496,6 +492,19 @@ jobs:
           else
             echo "::error::Info.plist CFBundleShortVersionString='${PLIST_VERSION:-<空>}' 与 package.json '${PKG_VERSION}' 不一致"
             FAIL=1
+          fi
+
+          # 5) CFBundleVersion 必须是正整数，且与 project.pbxproj 的 CURRENT_PROJECT_VERSION 一致（自动递增门禁）
+          PLIST_BUILD="$(plutil -extract CFBundleVersion raw -o - /tmp/Info.plist 2>/dev/null || true)"
+          PBX_BUILD="$(grep -m1 -E 'CURRENT_PROJECT_VERSION = [0-9]+;' desktop-tauri/mobile/ios/App/App.xcodeproj/project.pbxproj 2>/dev/null | sed -E 's/.*CURRENT_PROJECT_VERSION = ([0-9]+);.*/\1/' || true)"
+          if ! printf '%s' "${PLIST_BUILD:-}" | grep -Eq '^[0-9]+$' || [ "${PLIST_BUILD:-0}" -le 0 ]; then
+            echo "::error::Info.plist CFBundleVersion='${PLIST_BUILD:-<空>}' 不是正整数"
+            FAIL=1
+          elif [ "${PLIST_BUILD:-0}" != "${PBX_BUILD:-}" ]; then
+            echo "::error::Info.plist CFBundleVersion=${PLIST_BUILD:-<空>} 与 project.pbxproj CURRENT_PROJECT_VERSION=${PBX_BUILD:-<空>} 不一致，请运行 prepare-release/bump-version 同步"
+            FAIL=1
+          else
+            echo "✓ Info.plist CFBundleVersion=${PLIST_BUILD} 与 project.pbxproj 一致（正整数）"
           fi
 
           if [ "$FAIL" -ne 0 ]; then

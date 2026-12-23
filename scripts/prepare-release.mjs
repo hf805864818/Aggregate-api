@@ -31,6 +31,8 @@ import {
   updateCargoPackageVersion,
   updateJsonTopVersion,
   updateNpmLockVersion,
+  updateIosVersionFiles,
+  nextIosBuildNumber,
 } from './lib/release-utils.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -44,13 +46,22 @@ const VERSION_TARGETS = [
   { id: '5. 服务端 Cargo.toml', rel: 'desktop-tauri/src-tauri/server/Cargo.toml', type: 'cargo' },
   { id: '6. 手机端 package.json', rel: 'desktop-tauri/mobile/package.json', type: 'json' },
   { id: '6b. 手机端 package-lock.json', rel: 'desktop-tauri/mobile/package-lock.json', type: 'npm-lock' },
+  { id: '7. iOS Info.plist', rel: 'desktop-tauri/mobile/ios/App/App/Info.plist', type: 'ios-plist' },
 ]
+
+const IOS_PBXPROJ = 'desktop-tauri/mobile/ios/App/App.xcodeproj/project.pbxproj'
 
 function readCurrentVersions() {
   return VERSION_TARGETS.map(item => {
     const abs = path.join(ROOT, item.rel)
     if (item.type === 'cargo') {
       return { ...item, abs, current: readCargoPackageVersion(abs) }
+    }
+    if (item.type === 'ios-plist') {
+      const raw = readFileSync(abs, 'utf8')
+      const short = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/.exec(raw)?.[1] || ''
+      const build = /<key>CFBundleVersion<\/key>\s*<string>([^<]*)<\/string>/.exec(raw)?.[1] || ''
+      return { ...item, abs, current: short, iosBuild: build }
     }
     const parsed = JSON.parse(readFileSync(abs, 'utf8'))
     if (item.type === 'npm-lock') {
@@ -147,11 +158,20 @@ function printStatusReport() {
     : `ℹ️  尚无 docs/release-notes/${curVer}.md 草稿`)
 }
 
-function applyVersionBump(targetVersion, dryRun) {
+function applyVersionBump(targetVersion, dryRun, currentVersion) {
+  const iosRow = readCurrentVersions().find(row => row.type === 'ios-plist')
   for (const item of VERSION_TARGETS) {
     const abs = path.join(ROOT, item.rel)
     if (dryRun) {
-      console.log(`  [预演] ${item.rel} → ${targetVersion}`)
+      if (item.type === 'ios-plist') {
+        const nextBuild = nextIosBuildNumber(iosRow?.current, targetVersion, iosRow?.iosBuild)
+        console.log(`  [预演] ${item.rel} → ${targetVersion} / Build ${nextBuild}；${IOS_PBXPROJ} CURRENT_PROJECT_VERSION=${nextBuild} / MARKETING_VERSION=${targetVersion}`)
+      } else console.log(`  [预演] ${item.rel} → ${targetVersion}`)
+      continue
+    }
+    if (item.type === 'ios-plist') {
+      const ios = updateIosVersionFiles(abs, path.join(ROOT, IOS_PBXPROJ), targetVersion, currentVersion, iosRow?.iosBuild)
+      console.log(`  ✓ ${item.rel} → ${ios.after}；${IOS_PBXPROJ} CURRENT_PROJECT_VERSION=${ios.buildNumber} / MARKETING_VERSION=${targetVersion}`)
       continue
     }
     if (item.type === 'json') {
@@ -199,7 +219,7 @@ function main() {
   }
 
   console.log(`→ 准备主程序版本：${currentVersion} → ${targetVersion}（分支：${branch}${dryRun ? '，预演模式' : ''}）`)
-  applyVersionBump(targetVersion, dryRun)
+  applyVersionBump(targetVersion, dryRun, currentVersion)
 
   if (dryRun) {
     console.log('预演完成：未写入任何文件。')

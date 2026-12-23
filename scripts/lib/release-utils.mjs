@@ -346,3 +346,49 @@ export function ensureExists(filePath, hint) {
     throw new Error(hint || `缺少文件：${path.basename(filePath)}`)
   }
 }
+
+
+/**
+ * A2A-IOS-BUILD-AUTO-FIX：iOS CFBundleVersion 自动递增辅助。
+ * 统一处理三处：Info.plist 的 CFBundleVersion、project.pbxproj 的
+ * CURRENT_PROJECT_VERSION 与 MARKETING_VERSION（Debug/Release 两份配置）。
+ * 规则：oem.N 以 N 为基准；同时保证新 Build 号严格大于当前 Info.plist Build 号，
+ * 避免只升展示版本时 Build 号卡在旧值导致 iOS 覆盖安装失败。
+ */
+export const IOS_INFO_PLIST_REL = 'desktop-tauri/mobile/ios/App/App/Info.plist'
+export const IOS_PBXPROJ_REL = 'desktop-tauri/mobile/ios/App/App.xcodeproj/project.pbxproj'
+
+export function nextIosBuildNumber(currentVersion, nextVersion, currentBuild) {
+  const old = Number.isFinite(Number(currentBuild)) ? Number(currentBuild) : 0
+  // 同一版本重复运行保持幂等，不无故消耗 Build 号。
+  if (String(currentVersion || '').trim() === String(nextVersion || '').trim() && old > 0) return old
+  const se = /-oem\.([0-9]+)$/.exec(String(nextVersion || ''))
+  const seq = se ? Number(se[1]) : 1
+  // 普通版本号没有 oem 序号时，仍保证比旧 CFBundleVersion 至少 +1，避免倒退。
+  return Math.max(seq, old + 1)
+}
+
+export function updateIosVersionFiles(plistPath, pbxPath, nextVersion, currentVersion, currentBuild) {
+  const { normalized, eol, trailingNewline } = readTextPreserveEol(plistPath)
+  const shortRe = /(<key>CFBundleShortVersionString<\/key>\s*<string>)([^<]*)(<\/string>)/
+  const buildRe = /(<key>CFBundleVersion<\/key>\s*<string>)([^<]*)(<\/string>)/
+  const sm = shortRe.exec(normalized); const bm = buildRe.exec(normalized)
+  if (!sm || !bm) throw new Error(`${plistPath}: 找不到版本字段`)
+  const buildNumber = nextIosBuildNumber(currentVersion, nextVersion, currentBuild ?? bm[2])
+  let text = normalized
+    .replace(shortRe, (_m, head, _old, tail) => `${head}${nextVersion}${tail}`)
+    .replace(buildRe, (_m, head, _old, tail) => `${head}${buildNumber}${tail}`)
+  if (!text.includes(`<string>${nextVersion}</string>`) || !text.includes(`<string>${buildNumber}</string>`)) {
+    throw new Error(`${plistPath}: 写入后复核失败`)
+  }
+  writeTextPreserveEol(plistPath, text, eol, trailingNewline)
+  const pbxInfo = readTextPreserveEol(pbxPath)
+  let pbx = pbxInfo.normalized
+  pbx = pbx.replace(/CURRENT_PROJECT_VERSION = [0-9]+;/g, `CURRENT_PROJECT_VERSION = ${buildNumber};`)
+  pbx = pbx.replace(/MARKETING_VERSION = [^;]+;/g, `MARKETING_VERSION = ${nextVersion};`)
+  if (!pbx.includes(`CURRENT_PROJECT_VERSION = ${buildNumber};`) || !pbx.includes(`MARKETING_VERSION = ${nextVersion};`)) {
+    throw new Error(`${pbxPath}: 写入后复核失败`)
+  }
+  writeTextPreserveEol(pbxPath, pbx, pbxInfo.eol, pbxInfo.trailingNewline)
+  return { before: `${sm[2]} / ${bm[2]}`, after: `${nextVersion} / ${buildNumber}`, buildNumber }
+}

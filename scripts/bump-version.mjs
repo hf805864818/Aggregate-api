@@ -39,6 +39,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { IOS_PBXPROJ_REL } from './lib/release-utils.mjs'
 
 const ROOT = process.cwd()
 
@@ -237,26 +238,19 @@ function updatePlistVersion(rel, version) {
   const raw = readText(rel)
   const shortRe = /(<key>CFBundleShortVersionString<\/key>\s*<string>)([^<]*)(<\/string>)/
   const buildRe = /(<key>CFBundleVersion<\/key>\s*<string>)([^<]*)(<\/string>)/
-
   const shortHit = shortRe.exec(raw)
   const buildHit = buildRe.exec(raw)
   if (!shortHit) throw new Error(`${rel}: 找不到 CFBundleShortVersionString`)
   if (!buildHit) throw new Error(`${rel}: 找不到 CFBundleVersion`)
-
-  const buildNumber = iosBuildNumber(version)
-  const text = raw
+  const oldBuild = Number.isFinite(Number(buildHit[2])) ? Number(buildHit[2]) : 0
+  const oemSeq = (() => { const m = /-oem\.([0-9]+)$/.exec(version); return m ? Number(m[1]) : 1 })()
+  const buildNumber = shortHit[2].trim() === version.trim() && oldBuild > 0 ? oldBuild : Math.max(oemSeq, oldBuild + 1)
+  let text = raw
     .replace(shortRe, (_m, head, _old, tail) => `${head}${version}${tail}`)
     .replace(buildRe, (_m, head, _old, tail) => `${head}${buildNumber}${tail}`)
-
-  if (!text.includes(`<string>${version}</string>`) || !text.includes(`<string>${buildNumber}</string>`)) {
-    throw new Error(`${rel}: 写入后复核失败`)
-  }
-  const before = `${shortHit[2]} / ${buildHit[2]}`
-  const after = `${version} / ${buildNumber}`
-  // 已经是目标值时是幂等重跑，不算失败：原样返回，让其余落点照常核对。
-  return { text, before, after, unchanged: before === after }
+  if (!text.includes(`<string>${version}</string>`) || !text.includes(`<string>${buildNumber}</string>`)) throw new Error(`${rel}: 写入后复核失败`)
+  return { text, before: `${shortHit[2]} / ${buildHit[2]}`, after: `${version} / ${buildNumber}`, buildNumber }
 }
-
 function applyTarget(target, version) {
   switch (target.kind) {
     case 'json': return updateJsonTopVersion(target.rel, version)
@@ -326,7 +320,14 @@ function main() {
     for (const { target, result } of planned) {
       writeFileSync(abs(target.rel), result.text, 'utf8')
     }
-    console.log(`\n✓ 已写入 ${planned.length} 个文件`)
+    const iosP = planned.find(p => p.target.kind === 'plist')
+    const buildNo = iosP?.result?.buildNumber ?? iosP?.result?.after.split(' / ')[1]
+    if (buildNo) {
+      let pbx = readText(IOS_PBXPROJ_REL)
+      pbx = pbx.replace(/CURRENT_PROJECT_VERSION = [0-9]+;/g, `CURRENT_PROJECT_VERSION = ${buildNo};`).replace(/MARKETING_VERSION = [^;]+;/g, `MARKETING_VERSION = ${opts.version};`)
+      writeFileSync(abs(IOS_PBXPROJ_REL), pbx, 'utf8')
+    }
+    console.log(`\n✓ 已写入 ${planned.length} 个文件 + ${IOS_PBXPROJ_REL}`)
   }
 
   console.log('\n派生值（不写进文件，但决定产物）：')
