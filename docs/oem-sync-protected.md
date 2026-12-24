@@ -196,3 +196,17 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
 
 ### A2A-SMS-GATEWAY-FIX 短信验证码登录固定原网关
 `api.startDynamicLogin` 支持可选 `gatewayBase`（不进入请求体），`MobileSmsLogin` 在发起时记录 `apiBase()`，start/fetchInteraction/wait/submit/cancel 全链路带原网关；父组件把 SMS base 写入 `activeFlowBaseRef`，取消/切网关不会提交到错误网关。未推送前验证。
+
+
+### 同步官方 v3.7.5（本地未推送）
+以官方 v3.7.4 快照为 base，三方合并官方 v3.7.5 与本地 OEM oem.14。保留所有 A2A 区域及 OEM 行为（http 路由/插件商店、model_test_key_required、lan-panel/web_shim、rpc sms 502、Bun iOS/QJS 导出、手机端登录/回调/更新/根入口/SMS 网关绑定等），合并官方新增配额快照、TTS/改图协议、管理员改名/IP 黑名单、额度接口、插件导出、移动端折叠/今日用量、设置与 UI 更新；Cargo Windows 新特性 Win32_System_Com/Win32_UI_Shell 已并入，forward_assistant_chat 参数按新签名修复。版本统一 3.7.5-oem.15。`cargo check --lib` 本地通过，mobile tsc + 759/759 测试通过；桌面生成 UI chunks 不手抄官方，本地缺 ui-islands/node_modules 待 CI/完整依赖重建；i18n `--max-missing 0` 失败 1623 来自官方 empty 基线，未擅自猜译。
+
+
+### 同步官方 v3.7.5 收尾（本地未推送）
+补齐移动端 `flclash.css` 的 `.fc-dashboard-header-btn` 官方折叠按钮样式与 `KeysView.tsx` `formatCompactNum` 导入、已用/今日两枚用量芯片；根与 desktop-tauri 的 `package-lock.json` 版本由旧 oem.12 同步到 `3.7.5-oem.15`。再次验证 mobile tsc 通过、759/759 单测通过、Web/APK Web 重编成功；仍未执行桌面 ui-islands 重新打包（缺 node_modules）和官方 i18n 空值补齐。
+
+
+### 官方 v3.7.5 多代理自检修复与桌面 UI 重建（本地未推送）
+- 自检 P0 修复：`rotate.rs` 恢复官方2条+OEM1条测试共8条；iOS/Android `attach_db` 后 `load_ip_blacklist()`；dispatch TTS 隐私拒绝；`db/schema.rs` RESERVED_KV_KEYS 补 voucher 两键；删除根游离冲突副本。
+- 桌面 UI：独立 `oem15-ui-deps`（不写仓库 lock）按 official lock 精确版本安装（@base-ui/react 1.8.0、react 19.3.0、vite 7.3.6、vitest 5.1.2、typescript 5.9.3 等），并 junction 到 ui-islands/ui-kit node_modules 临时用于本地构建。`ui-islands tsc --noEmit` 通过；正式 vite build 主包/login/float-island 成功，重新生成 `ui/islands/{ui.js,ui.css,login.js,float-island.js,float-island.css}` 和81 chunks（旧145 chunks清空，同官方集合数量）；`ui/table-columns.js`、`ui/providers.js`、`ui/preset-providers.js` 本地与官方3.7.4一致故快进到3.7.5（修复桌面列登记与 TTS/image_edits 协议）。桌面 vitest 首次因 5s 超时 2 failed，提高 `--testTimeout=20000` 后 30 files/162 tests 全部通过；需注意 CI 默认 5s 可能因转换慢超时风险。7 CSS快进、page-gateway 合并 OEM 列宽与官方冻结样式；zh-Hant 用官方 lock opencc-js 1.4.2 全量恢复 1566768B，并重编 mobile web/apkweb。
+- 仍待：`i18n-check --max-missing 0` 官方空值 1623 未补齐；Rust test build 因工作区磁盘满最终链接失败(ENOSPC)，已清 debug 缓存、尚未重跑完成；iOS/Android 交叉编译未跑；尚未 commit/push/tag。

@@ -55,3 +55,8 @@
 超过 300 条时恒为 300（本次实测正好返回 300，已被截断），682 是按两棵 git tree 递归比对 blob sha
 算出的精确值（`GET /git/trees/<tree>?recursive=1`，两侧均 `truncated=false`）。
 这与上面 `34994ceb` 的 175/156 不矛盾 —— 前者是 v3.6.7 同步之后的 main head，后者是更早那个提交的快照。
+| 已同步（代码/文案） | v3.7.5 | 50281f8cb6 | 2026-12-24 官方 3.7.5 同步到 OEM；98 commits，官方 v3.7.4→v3.7.5 470 路径（含生成物）。已合入后端/客户端/手机端非冲突源文件、i18n 键并集、插件文档与新增文件；保留全部 A2A OEM 保护。当前版本 `3.7.5-oem.15`。桌面端生成产物待具备 ui-islands 构建依赖时重建。 |
+
+
+### 3.7.5-oem.15 发布
+以官方 v3.7.5 同步并修补 OEM；包含桌面 ui-islands 正式生成产物（81 chunks）、完整 zh-Hant 词典、7 CSS 与 TTS/隐私/KV 等自检修复。详见 `oem15-release-notes.txt` 对应 Release 正文。

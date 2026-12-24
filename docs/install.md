@@ -169,6 +169,9 @@ http://<服务器IP>:3065/
 | `AGENT2API_PLUGIN_MIRROR` | 插件包下载的镜像前缀（逗号分隔，仅在直连失败后使用；留空＝只用直连）。详见 [插件下载镜像](./plugin-mirror.md) |
 | `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 空闲进程池上限（默认 `4`，范围 0~64；设为 `0` 时空闲进程用完即关） |
 | `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 空闲进程超时回收时间（秒，默认 `180`，范围 10~3600） |
+| `AGENT2API_SAFEGUARDS_ENABLED` | 开启 Claude Code Auto mode 服务器端安全检查：默认 `0` 关闭，置 `1` 开启（面板「设置 → 网关 → Claude Code 自动模式安全检查」保存的配置优先于环境变量） |
+| `AGENT2API_SAFEGUARDS_CLASSIFIER_MODEL` | Claude Code Auto mode 安全审核模型（填网关内任意已启用模型、别名或路由组，建议轻量模型；面板保存的配置优先于环境变量） |
+| `AGENT2API_SAFEGUARDS_TIMEOUT_SECS` | Claude Code Auto mode 单次安全审核超时（秒，默认 `20`，范围 5~120；面板保存的配置优先于环境变量） |
 
 **HTTPS**
 
@@ -230,6 +233,9 @@ services:
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 会话图片压缩结果的内存缓存上限（MiB，默认 `128`，范围 8~4096，口径同上） |
 | `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 空闲进程池上限（默认 `4`，范围 0~64；设为 `0` 时空闲进程用完即关） |
 | `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 空闲进程超时回收时间（秒，默认 `180`，范围 10~3600） |
+| `AGENT2API_SAFEGUARDS_ENABLED` | 开启 Claude Code Auto mode 服务器端安全检查：默认 `0` 关闭，置 `1` 开启（面板「设置 → 网关 → Claude Code 自动模式安全检查」保存的配置优先于环境变量） |
+| `AGENT2API_SAFEGUARDS_CLASSIFIER_MODEL` | Claude Code Auto mode 安全审核模型（填网关内任意已启用模型、别名或路由组，建议轻量模型；面板保存的配置优先于环境变量） |
+| `AGENT2API_SAFEGUARDS_TIMEOUT_SECS` | Claude Code Auto mode 单次安全审核超时（秒，默认 `20`，范围 5~120；面板保存的配置优先于环境变量） |
 
 软件与插件更新只通过 [Agent2API 官网](https://agent2api.dev/downloads) 检查版本和下载安装包，不再支持自定义更新源或 GitHub 加速源，也不需要 GitHub 令牌。连接官网的出网代理仍可在「更新设置」中选择。
 

@@ -719,10 +719,11 @@ export type ForwardingBundle = {
   developerRoleCompat: boolean
   reasoningCollapse: boolean
   corsEnabled: boolean
+  quotaApiEnabled: boolean
 }
 
 export async function fetchForwardingBundle(signal?: AbortSignal): Promise<ForwardingBundle> {
-  const [ac, retry, timeouts, san, priv, ka, dev, rc, cors] = await Promise.all([
+  const [ac, retry, timeouts, san, priv, ka, dev, rc, cors, quotaApi] = await Promise.all([
     apiCall<{ autoContinue?: boolean; autoContinueMaxRounds?: number }>('/api/auto-continue', {
       signal,
     }).catch(() => ({})),
@@ -753,6 +754,7 @@ export async function fetchForwardingBundle(signal?: AbortSignal): Promise<Forwa
       () => ({}),
     ),
     apiCall<{ corsEnabled?: boolean }>('/api/cors', { signal }).catch(() => ({})),
+    apiCall<{ quotaApiEnabled?: boolean }>('/api/quota', { signal }).catch(() => ({})),
   ])
   return {
     autoContinue: ac,
@@ -770,6 +772,7 @@ export async function fetchForwardingBundle(signal?: AbortSignal): Promise<Forwa
       (rc as { thirdPartyReasoningCollapse?: boolean }).thirdPartyReasoningCollapse,
     ),
     corsEnabled: Boolean((cors as { corsEnabled?: boolean }).corsEnabled),
+    quotaApiEnabled: Boolean((quotaApi as { quotaApiEnabled?: boolean }).quotaApiEnabled),
   }
 }
 
@@ -902,7 +905,7 @@ export function saveWebToolEmulation(enabled: boolean): Promise<WebToolEmulation
 }
 
 export function saveCompatSwitch(
-  kind: 'sanitize' | 'privacy' | 'keepalive-strip' | 'developer-role-compat' | 'reasoning-collapse' | 'cors',
+  kind: 'sanitize' | 'privacy' | 'keepalive-strip' | 'developer-role-compat' | 'reasoning-collapse' | 'cors' | 'quota-api',
   enabled: boolean,
 ): Promise<unknown> {
   const map: Record<typeof kind, { path: string; body: Record<string, boolean> }> = {
@@ -918,6 +921,7 @@ export function saveCompatSwitch(
       body: { thirdPartyReasoningCollapse: enabled },
     },
     cors: { path: '/api/cors', body: { corsEnabled: enabled } },
+    'quota-api': { path: '/api/quota', body: { quotaApiEnabled: enabled } },
   }
   const target = map[kind]
   return apiCall(target.path, { method: 'PUT', body: target.body })

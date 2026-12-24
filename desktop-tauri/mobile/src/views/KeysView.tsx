@@ -17,7 +17,7 @@ import {
 } from '../ui/components'
 import { ConfirmDialog } from '../ui/confirm-dialog'
 import { GlyphIcon } from '../ui/icons'
-import { PERIOD_KEYS, formatMetricShort, periodShort } from './KeyUsageLimitCard'
+import { PERIOD_KEYS, formatCompactNum, formatMetricShort, periodShort } from './KeyUsageLimitCard'
 import { ccSwitchImportBlockReason } from '../core/cc-switch'
 
 type ConfirmAction = {
@@ -493,6 +493,21 @@ export function KeysView() {
                         </TonalChip>
                       )
                     })
+                  ) : item.usage && (item.usage.total.tokens > 0 || item.usage.total.requests > 0) ? (
+                    <TonalChip tone='neutral'>
+                      {t('已用 {tokens} · {requests} 次', {
+                        tokens: formatCompactNum(item.usage.total.tokens),
+                        requests: Math.max(0, Math.round(item.usage.total.requests)).toLocaleString('en-US'),
+                      })}
+                    </TonalChip>
+                  ) : null}
+                  {item.usage && (item.usage.daily.tokens > 0 || item.usage.daily.requests > 0) ? (
+                    <TonalChip tone='neutral'>
+                      {t('今日 {tokens} tokens · {requests} 次', {
+                        tokens: formatCompactNum(item.usage.daily.tokens),
+                        requests: Math.max(0, Math.round(item.usage.daily.requests)).toLocaleString('en-US'),
+                      })}
+                    </TonalChip>
                   ) : null}
                 </div>
 
