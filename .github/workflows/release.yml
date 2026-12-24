@@ -500,9 +500,16 @@ jobs:
             unzip -p "$IPA" "Payload/App.app/App" > /tmp/ipa-app-bin 2>/dev/null || true
             if [ ! -s /tmp/ipa-app-bin ]; then
               echo "::warning::解包 ${IPA} 的 Payload/App.app/App 失败，无法判定真库/占位桩"
+            elif command -v llvm-nm >/dev/null 2>&1 && llvm-nm -gU /tmp/ipa-app-bin 2>/dev/null | grep -q ' _agent2api_is_placeholder_stub$'; then
+              # 用符号表判定：真库二进制里可能以字符串形式保留占位桩说明/日志文本，
+              # grep 原始字节会误报；iOS 侧流程也是用 llvm-nm 判断未定义符号。
+              IPA_STUB="true"
+              echo "::warning::本次发布用的是占位桩包（腿=${IPA_LEG}）：Payload/App.app/App 含占位桩符号，iOS 本机网关不可用"
+            elif command -v llvm-nm >/dev/null 2>&1; then
+              echo "✓ 选中的 IPA（腿=${IPA_LEG}）符号表不含占位桩符号，链接的是真库"
             elif grep -q -a "agent2api_is_placeholder_stub" /tmp/ipa-app-bin; then
               IPA_STUB="true"
-              echo "::warning::本次发布用的是占位桩包（腿=${IPA_LEG}）：Payload/App.app/App 含 agent2api_is_placeholder_stub，iOS 本机网关不可用"
+              echo "::warning::本次发布用的是占位桩包（腿=${IPA_LEG}）：Payload/App.app/App 含占位桩符号，iOS 本机网关不可用"
             else
               echo "✓ 选中的 IPA（腿=${IPA_LEG}）不含占位桩符号，链接的是真库"
             fi
