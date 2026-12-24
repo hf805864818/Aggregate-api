@@ -473,6 +473,17 @@ export function ChatView() {
     setPendingFiles([])
     if (isFirst) setSessionTitle(nextTitle)
 
+    // A2A-CHAT-KEEPALIVE-SAVE-FIX：用户消息先展示并落库，再开始流式请求；
+    // 切页/崩溃/主动停止时不至于连刚发送的问题都找不到。
+    setMessages(nextHistory)
+    void saveAssistantSession(
+      sessionId,
+      nextHistory,
+      selectedModel || null,
+      nextTitle,
+      config?.reasoning ?? null,
+    ).catch(() => {})
+
     const controller = new AbortController()
     abortRef.current = controller
     setStreaming(true)
@@ -502,6 +513,23 @@ export function ChatView() {
           'danger',
         )
       }
+    }
+
+    // 节流保存流式中的部分回答；不能等整轮结束才第一次持久化。
+    let partialSavedAt = 0
+    let partialSaving: Promise<void> | null = null
+    const savePartial = (text: string, reasoning?: string) => {
+      if (!text && !reasoning) return
+      const now = Date.now()
+      if (partialSaving || now - partialSavedAt < 1500) return
+      partialSavedAt = now
+      const partial: ChatMessage[] = [...wire, {
+        id: '__streaming__', role: 'assistant', content: text,
+        ...(reasoning ? { reasoning } : {}),
+        model: selectedModel || undefined,
+        createdAt: now,
+      }]
+      partialSaving = persist(partial).finally(() => { partialSaving = null })
     }
 
     const updateLive = (callId: string, state: LiveToolState | null) => {
@@ -561,6 +589,7 @@ export function ChatView() {
               if (event.type === 'delta') {
                 if (event.content) accContent += event.content
                 if (event.reasoning) accReasoning += event.reasoning
+                savePartial(accContent, accReasoning)
                 setMessages(prev =>
                   prev.map(m =>
                     m.id === assistantId
@@ -589,6 +618,9 @@ export function ChatView() {
           wire = [...wire, failedMessage]
           setMessages(wire)
           break
+        } finally {
+          // A2A-CHAT-KEEPALIVE-SAVE-FIX：等待最后一次节流保存，避免延迟响应覆盖最终回答。
+          if (partialSaving) await partialSaving
         }
         setStreamingMessageId(null)
 

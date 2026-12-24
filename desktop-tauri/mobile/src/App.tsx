@@ -243,6 +243,12 @@ export function App() {
   const { tab, packaged, server, authLost, authPrompt, profiles, profilesStatus, profileWizardOpen } =
     useStore()
   const { modePicked, setupPending, pickerOpen } = useOnboarding()
+  // A2A-CHAT-PAGE-KEEPALIVE-FIX：ChatView 的会话状态、流式请求和工具确认都保存在组件内部。
+  // 离开对话页只隐藏、不卸载；首次进入对话页后才挂载，避免首屏为未用页面建立连接。
+  const [chatMounted, setChatMounted] = useState(false)
+  useEffect(() => {
+    if (tab === 'chat') setChatMounted(true)
+  }, [tab])
   // A2A-PANEL-FIX：仅网络模式做 Cookie 会话探测；探测期间展示空白壳，401 才进登录页。
   const [cookieChecked, setCookieChecked] = useState(false)
   const [cookieSession, setCookieSession] = useState<'checking' | 'authenticated' | 'unauthenticated' | 'unavailable'>('checking')
@@ -442,7 +448,16 @@ export function App() {
       {tab === 'models' ? <ModelsView /> : null}
       {tab === 'routing' ? <RoutingView /> : null}
       {tab === 'keys' ? <KeysView /> : null}
-      {tab === 'chat' ? <ChatView /> : null}
+      {/* A2A-CHAT-PAGE-KEEPALIVE-FIX：保留已挂载的 ChatView，切页只隐藏。 */}
+      {chatMounted ? (
+        <div
+          className='mobile-chat-keepalive'
+          style={{ display: tab === 'chat' ? 'block' : 'none' }}
+          aria-hidden={tab !== 'chat'}
+        >
+          <ChatView />
+        </div>
+      ) : null}
       {tab === 'settings' ? <SettingsView /> : null}
       {packaged && <ProfileHintBanner />}
       <ConnectionBanner />

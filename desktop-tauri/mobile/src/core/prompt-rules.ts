@@ -1,6 +1,10 @@
 import type { Translate } from '../../../ui-shared/assistant-read-types'
 import {
+  conditionText,
+  fieldLabel,
+  isModelField,
   modeLabel,
+  operatorLabel,
   operators,
   uid,
   type GatewayBlocks,
@@ -35,6 +39,28 @@ import {
 
 export const PROMPT_FIELDS: readonly PromptField[] = ['provider', 'client', 'model', 'upstream_model']
 export const PROMPT_MODES: readonly PromptMode[] = ['custom', 'append', 'passthrough']
+
+/** 规则卡片折叠时的条件摘要：长列表只保留前几项与总数，完整值仍在展开区显示。 */
+export function conditionSummaryText(
+  condition: PromptCondition,
+  view: PromptView,
+  t: Translate,
+  maxVisibleValues = 4,
+): string {
+  const values = condition.values || []
+  if (values.length === 0 || isModelField(condition.field) || values.length <= maxVisibleValues) {
+    return conditionText(condition, view, t)
+  }
+  const options = condition.field === 'provider' ? view.providers : view.clients
+  const labels = values.map(value => options.find(option => option.id === value)?.label || value)
+  const shown = labels.slice(0, maxVisibleValues).join('、')
+  return `${fieldLabel(condition.field, t)} ${operatorLabel(condition.op, t)} ${shown}… · ${t('共 {n} 个', { n: values.length })}`
+}
+
+/** 条件摘要外是否还有未展开的条件；用于「+N」提示而不是塞进长文本。 */
+export function hiddenConditionCount(conditions: readonly PromptCondition[], maxVisibleConditions = 2): number {
+  return Math.max(0, conditions.length - maxVisibleConditions)
+}
 export const GATEWAY_FIELDS = ['identity', 'stable', 'dynamic'] as const
 
 export type PromptLimits = Pick<PromptView, 'maxRules' | 'maxConditions' | 'maxValues' | 'maxTextBytes'>

@@ -697,3 +697,91 @@ textarea {
   padding: 0 10px;
   min-width: 64px;
 }
+
+
+/* ─── A2A-PROMPT-RULE-LONG-VALUES-FIX：系统提示词规则很多值时的防溢出排版 ───
+   `.fc-chip` 为单行标签固定 height:24px；在窄屏里放很长的提供商值时会
+   换行并溢出 24px 的盒子，覆盖到后面的操作按钮。摘要 chip 单独取消固定高度。 */
+.prompt-rule-summary-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: flex-start;
+  min-width: 0;
+}
+.prompt-rule-summary-item {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+.prompt-rule-summary-chip {
+  display: block;
+  height: auto;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 5px 9px;
+  border-radius: var(--fc-r-sm);
+  background: var(--fc-inset);
+  color: var(--fc-text-secondary);
+  font-size: 11px;
+  font-family: var(--fc-mono, monospace);
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.prompt-rule-summary-more {
+  flex: none;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--fc-r-sm);
+  background: var(--fc-primary-soft);
+  color: var(--fc-primary);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.prompt-rule-condition-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 2px 2px 0;
+  overscroll-behavior: contain;
+}
+.prompt-rule-condition-line {
+  flex: none;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fc-text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+.prompt-value-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: flex-start;
+  max-height: 200px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 2px 2px 2px 0;
+  min-width: 0;
+}
+.prompt-value-list > * {
+  max-width: 100%;
+  min-height: 24px;
+  height: auto;
+  white-space: normal;
+}

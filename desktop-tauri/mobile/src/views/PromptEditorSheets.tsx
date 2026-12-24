@@ -99,8 +99,12 @@ const VALUE_CHIP: CSSProperties = {
   color: 'var(--fc-text)',
   background: 'var(--fc-inset, rgba(127,127,127,.12))',
   borderRadius: 999,
-  padding: '3px 8px',
-  wordBreak: 'break-all',
+  padding: '5px 8px',
+  minHeight: 24,
+  lineHeight: 1.4,
+  whiteSpace: 'normal',
+  wordBreak: 'break-word',
+  overflowWrap: 'anywhere',
 }
 
 function ModelValueField({
@@ -193,7 +197,7 @@ function ChoiceValueField({
   const atLimit = condition.values.length >= view.maxValues
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+      <div className='prompt-value-list'>
         {condition.values.length === 0 ? (
           <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>{t('选择…')}</span>
         ) : (

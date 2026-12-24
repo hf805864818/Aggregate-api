@@ -24,10 +24,12 @@ import { t } from '../core/i18n'
 import {
   appendRule,
   captureActive,
+  conditionSummaryText,
   defaultSample,
   gatewayEnabled,
   gatewayOptions,
   gatewayOverrideCount,
+  hiddenConditionCount,
   modelCandidates,
   moveRule,
   previewSummary,
@@ -684,31 +686,32 @@ export function PromptRulesSheet({ onClose }: { onClose: () => void }) {
                     </div>
 
                     {rule.conditions.length ? (
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                        {rule.conditions.map((condition, position) => (
+                      <div className='prompt-rule-summary-list'>
+                        {rule.conditions.slice(0, 2).map((condition, position) => (
                           <span
                             key={condition.id}
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}
+                            className='prompt-rule-summary-item'
                           >
                             {position ? (
-                              <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)' }}>
+                              <span style={{ fontSize: 11, color: 'var(--fc-text-tertiary)', flex: 'none' }}>
                                 {rule.logic === 'all' ? t('且') : t('或')}
                               </span>
                             ) : null}
-                            <span
-                              className='fc-chip'
-                              style={{
-                                fontSize: 11,
-                                fontFamily: 'var(--fc-mono, monospace)',
-                                whiteSpace: 'normal',
-                                wordBreak: 'break-word',
-                                maxWidth: '100%',
-                              }}
-                            >
-                              {conditionText(condition, view, t)}
+                            <span className='prompt-rule-summary-chip'>
+                              {conditionSummaryText(condition, view, t, 3)}
                             </span>
                           </span>
                         ))}
+                        {hiddenConditionCount(rule.conditions, 2) > 0 ? (
+                          <button
+                            type='button'
+                            className='prompt-rule-summary-more'
+                            aria-label={t('展开全部')}
+                            onClick={() => setExpandedId(current => (current === rule.id ? null : rule.id))}
+                          >
+                            +{hiddenConditionCount(rule.conditions, 2)}
+                          </button>
+                        ) : null}
                       </div>
                     ) : (
                       <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>{t('未设置条件')}</span>
@@ -779,11 +782,13 @@ export function PromptRulesSheet({ onClose }: { onClose: () => void }) {
                         <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)' }}>
                           {t('条件组合')}：{rule.logic === 'all' ? t('全部满足') : t('任一满足')}
                         </div>
-                        {rule.conditions.map((condition, position) => (
-                          <div key={condition.id} style={{ fontSize: 12, color: 'var(--fc-text)' }}>
-                            {position + 1}. {conditionText(condition, view, t)}
-                          </div>
-                        ))}
+                        <div className='prompt-rule-condition-details'>
+                          {rule.conditions.map((condition, position) => (
+                            <div key={condition.id} className='prompt-rule-condition-line'>
+                              {position + 1}. {conditionText(condition, view, t)}
+                            </div>
+                          ))}
+                        </div>
                         <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.6 }}>
                           {modeHint(rule.mode, t)}
                         </div>

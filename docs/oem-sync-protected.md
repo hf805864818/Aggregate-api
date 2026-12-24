@@ -214,3 +214,13 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
 
 ### v3.7.5-oem.15 构建修复 1（重复路由）
 - `server/http.rs`：删除 panel_router_inner 中与 OEM `plugin_routes()` 重复的官方 /api/plugins 旧路由块（47 组重叠），保留 plugin_routes 统一写闸门，并在其中补官方 `/api/plugins/{id}/export`。修复服务启动 `Overlapping method route` panic 及由此导致的 CI 10 个 native/keys/http 测试失败。
+
+
+### A2A-PROMPT-RULE-LONG-VALUES-FIX 手机系统提示词规则长条件摘要
+- 共享 `.fc-chip` 固定 24px 高度在大量提供商值时换行溢出并覆盖操作栏。`PromptRulesSheet` 折叠卡最多展示 2 个条件、每条件摘要只列前 3 个值并显示总数，展开区用 `prompt-rule-condition-details` 限高滚动展示完整条件；`PromptEditorSheets` 值列表用 `prompt-value-list` 限高滚动并取消固定高度。`core/prompt-rules.ts` 新增 `conditionSummaryText` / `hiddenConditionCount`，完整 conditionText 与保存数据不变。
+
+
+### A2A-CHAT-PAGE-KEEPALIVE-FIX / A2A-CHAT-KEEPALIVE-SAVE-FIX 手机对话切页保留与提前保存
+- `mobile/src/App.tsx`：首次进入 chat 后保持 `ChatView` 挂载，切换 tab 只通过 `display:none` 隐藏，不能恢复条件渲染 `tab === 'chat' ? <ChatView /> : null`，否则 `messages/sessionId/streaming/abortRef/工具确认` 随卸载丢失、后台生成完成后返回仍是空白新对话。
+- `mobile/src/views/ChatView.tsx`：`handleSend` 在任何流式等待前先 `setMessages(nextHistory)` 并调用 `saveAssistantSession` 保存用户消息；流式 delta 通过 `savePartial(accContent, accReasoning)` 每约 1.5 秒节流保存部分回答；整轮完成/错误保持最终覆盖保存。
+- 合并上游时本文件 regions 为 ours 必赢；若上游重构 ChatView 生命周期/发送循环，必须保留以上行为并跑 `mobile/test/chat-keepalive.test.mjs`。

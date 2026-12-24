@@ -291,3 +291,15 @@ test('shared conditionText, labels and configPayload strip view fields', async t
   assert.deepEqual(blank.conditions[0], { id: blank.conditions[0].id, field: 'provider', op: 'is', values: [] })
   assert.match(blank.id, /^prompt-[0-9a-f]{24}$/)
 })
+
+
+test('conditionSummaryText keeps long provider lists compact and preserves full conditionText', () => {
+  const many = Array.from({ length: 10 }, (_, index) => ({ id: `p${index}`, label: `Provider ${index}`, gatewayNote: null, gatewayChars: 0, gatewayBlocks: null }))
+  const view = makeView({ providers: many })
+  const condition = { id: 'c-many', field: 'provider', op: 'is', values: many.slice(0, 8).map(item => item.id) }
+  const summary = logic.conditionSummaryText(condition, view, tr, 3)
+  assert.equal(summary, '提供商 是 Provider 0、Provider 1、Provider 2… · 共 8 个')
+  assert.equal(shared.conditionText(condition, view, tr), '提供商 是 Provider 0、Provider 1、Provider 2、Provider 3、Provider 4、Provider 5、Provider 6、Provider 7')
+  assert.equal(logic.conditionSummaryText({ ...condition, values: many.slice(0, 2).map(item => item.id) }, view, tr, 3), '提供商 是 Provider 0、Provider 1')
+  assert.equal(logic.hiddenConditionCount([1, 2, 3, 4].map(id => ({ id: String(id), field: 'provider', op: 'is', values: ['p0'] }))), 2)
+})
