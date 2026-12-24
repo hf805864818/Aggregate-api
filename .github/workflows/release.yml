@@ -559,16 +559,25 @@ jobs:
                   key = '其他'
               buckets[key].append(text[hit.end():] if hit else text)
 
-          print('### 变更')
-          for key in ('feat', 'fix', 'docs', 'ci', 'build', 'refactor', 'perf', 'test', 'milestone', '其他'):
-              items = buckets[key]
-              if not items:
-                  continue
+          # OEM: the release commit already contains the structured 核心更新/其他更新 log.
+          # Keep that verbatim instead of flattening it into per-commit bullets.
+          body = [line.strip() for line in raw if line.strip()]
+          structured = any(line.startswith('## 核心更新') for line in body)
+          if structured:
+              print('### 更新日志')
               print('')
-              print('**%s**' % ('里程碑' if key == 'milestone' else key))
-              print('')
-              for item in items:
-                  print('- %s' % item)
+              print('\n'.join(body))
+          else:
+              print('### 变更')
+              for key in ('feat', 'fix', 'docs', 'ci', 'build', 'refactor', 'perf', 'test', 'milestone', '其他'):
+                  items = buckets[key]
+                  if not items:
+                      continue
+                  print('')
+                  print('**%s**' % ('里程碑' if key == 'milestone' else key))
+                  print('')
+                  for item in items:
+                      print('- %s' % item)
           PY
 
           {
