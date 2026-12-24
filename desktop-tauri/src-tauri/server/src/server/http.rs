@@ -278,6 +278,7 @@ fn plugin_routes() -> Router<ServerState> {
             )),
         )
         .route("/api/plugins/uninstall", post(api::plugins::uninstall))
+        .route("/api/plugins/{id}/export", get(api::plugins::export_pack))
         .route("/api/plugins/reload", post(api::plugins::reload))
         .route("/api/plugins/enable", post(api::plugins::set_enabled))
         .route("/api/plugins/provider", post(api::plugins::set_provider))
@@ -1105,68 +1106,6 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
             "/api/task-jobs/{id}/runs",
             get(api::task_jobs::list_runs).delete(api::task_jobs::clear_runs),
         )
-        .route("/api/plugins/helpers", get(api::plugin_helpers::list).patch(api::plugin_helpers::configure))
-        .route("/api/plugins/desktop-launch/pending", get(api::plugin_desktop_launch::pending))
-        .route("/api/plugins/desktop-launch/recovery-prepare", post(api::plugin_desktop_launch::recovery_prepare))
-        .route("/api/plugins/desktop-launch/prepare", post(api::plugin_desktop_launch::prepare))
-        .route("/api/plugins/desktop-launch/confirm", post(api::plugin_desktop_launch::confirm))
-        .route("/api/plugins/desktop-launch/status", get(api::plugin_desktop_launch::status))
-        .route("/api/plugins/desktop-launch/cancel", post(api::plugin_desktop_launch::cancel))
-        .route("/api/plugins/desktop-launch/retry-start", post(api::plugin_desktop_launch::retry_start))
-        .route("/api/plugins/desktop-launch/restore", post(api::plugin_desktop_launch::restore))
-        .route("/api/plugins/desktop-launch/settings", post(api::plugin_desktop_launch::settings).patch(api::plugin_desktop_launch::configure))
-        .route("/api/plugins/desktop-launch/remote-spec", post(api::plugin_desktop_launch::remote_spec))
-        .route("/api/plugins/desktop-launch/remote-check", post(api::plugin_desktop_launch::remote_check))
-        .route("/api/plugins/desktop-launch/remote-prepare", post(api::plugin_desktop_launch::remote_prepare))
-        .route("/api/plugins/desktop-import/chatglm/prepare", post(api::plugin_desktop_import::prepare))
-        .route("/api/plugins/desktop-import/chatglm/confirm", post(api::plugin_desktop_import::confirm))
-        .route("/api/plugins/desktop-import/chatglm/cancel", post(api::plugin_desktop_import::cancel))
-        .route("/api/plugins/desktop-import/chatglm/status", get(api::plugin_desktop_import::status))
-        .route("/api/plugins/permissions", get(api::plugin_permissions::list).patch(api::plugin_permissions::configure))
-        .route("/api/plugins/settings", get(api::plugins::settings).patch(api::plugins::save_settings))
-        .route("/api/plugins/capacity", get(api::runtime_capacity::get).patch(api::runtime_capacity::save))
-        .route("/api/plugins/provider-settings", get(api::plugin_provider_settings::list).patch(api::plugin_provider_settings::configure))
-        .route("/api/plugins/provider-settings/upstream-sync", post(api::plugin_provider_settings::sync_upstream))
-        .route("/api/plugins/progress", get(api::plugins::progress))
-        .route("/api/plugins/scripts/install", post(api::plugins::install_script))
-        .route("/api/plugins/scripts/change", post(api::plugins::change_script))
-        .route("/api/plugins/scripts/settings", post(api::plugins::script_settings))
-        .route(
-            "/api/plugins/scripts/runtime",
-            get(api::plugins::script_runtime).post(api::plugins::save_script_runtime),
-        )
-        .route("/api/plugins/scripts/runtime/test", post(api::plugins::test_script_runtime))
-        .route("/api/plugins/scripts/prompts", post(api::plugins::script_prompts))
-        .route("/api/plugins/scripts/check", get(api::plugins::check_script_updates))
-        .route("/api/plugins/scripts/catalog/refresh", post(api::plugins::refresh_script_catalog))
-        .route(
-            "/api/plugins/install",
-            post(api::plugins::install).route_layer(axum::extract::DefaultBodyLimit::max(
-                api::plugins::MAX_PACK_UPLOAD_BYTES,
-            )),
-        )
-        .route("/api/plugins/uninstall", post(api::plugins::uninstall))
-        .route("/api/plugins/{id}/export", get(api::plugins::export_pack))
-        .route("/api/plugins/reload", post(api::plugins::reload))
-        .route("/api/plugins/enable", post(api::plugins::set_enabled))
-        .route("/api/plugins/provider", post(api::plugins::set_provider))
-        // 应用内更新：查插件仓库的最新版 / 一键升级。同样挂 protected ——
-        // 升级会下载并执行新二进制，敏感度与安装同级。
-        .route("/api/plugins/update", get(api::plugins::check_update).post(api::plugins::run_update))
-        // 商店页：查仓库里有什么可装 / 从仓库直接装（不要求已装过包）。
-        // 「安装」同样能 spawn 任意二进制，敏感度与 /api/plugins/install 同级。
-        .route("/api/plugins/release", get(api::plugins::release))
-        .route("/api/plugins/install-from-release", post(api::plugins::install_from_release))
-        .route(
-            "/api/plugins/sources",
-            get(api::plugin_third_party::list_sources)
-                .post(api::plugin_third_party::add_source)
-                .patch(api::plugin_third_party::update_source)
-                .delete(api::plugin_third_party::delete_source),
-        )
-        .route("/api/plugins/sources/refresh", post(api::plugin_third_party::refresh_sources))
-        .route("/api/plugins/third-party/prepare", post(api::plugin_third_party::prepare_install))
-        .route("/api/plugins/third-party/confirm", post(api::plugin_third_party::confirm_install))
         // ── 插件商店（`/api/plugin-store/*`，本地目录源）──
         // 六条全挂 protected：它们与上面 `/api/plugins/*` 是同一敏感度（安装会
         // 落盘并起子进程），区别只在「来源是商店目录索引」而不是本地上传的 zip。

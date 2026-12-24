@@ -210,3 +210,7 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
 - 自检 P0 修复：`rotate.rs` 恢复官方2条+OEM1条测试共8条；iOS/Android `attach_db` 后 `load_ip_blacklist()`；dispatch TTS 隐私拒绝；`db/schema.rs` RESERVED_KV_KEYS 补 voucher 两键；删除根游离冲突副本。
 - 桌面 UI：独立 `oem15-ui-deps`（不写仓库 lock）按 official lock 精确版本安装（@base-ui/react 1.8.0、react 19.3.0、vite 7.3.6、vitest 5.1.2、typescript 5.9.3 等），并 junction 到 ui-islands/ui-kit node_modules 临时用于本地构建。`ui-islands tsc --noEmit` 通过；正式 vite build 主包/login/float-island 成功，重新生成 `ui/islands/{ui.js,ui.css,login.js,float-island.js,float-island.css}` 和81 chunks（旧145 chunks清空，同官方集合数量）；`ui/table-columns.js`、`ui/providers.js`、`ui/preset-providers.js` 本地与官方3.7.4一致故快进到3.7.5（修复桌面列登记与 TTS/image_edits 协议）。桌面 vitest 首次因 5s 超时 2 failed，提高 `--testTimeout=20000` 后 30 files/162 tests 全部通过；需注意 CI 默认 5s 可能因转换慢超时风险。7 CSS快进、page-gateway 合并 OEM 列宽与官方冻结样式；zh-Hant 用官方 lock opencc-js 1.4.2 全量恢复 1566768B，并重编 mobile web/apkweb。
 - 仍待：`i18n-check --max-missing 0` 官方空值 1623 未补齐；Rust test build 因工作区磁盘满最终链接失败(ENOSPC)，已清 debug 缓存、尚未重跑完成；iOS/Android 交叉编译未跑；尚未 commit/push/tag。
+
+
+### v3.7.5-oem.15 构建修复 1（重复路由）
+- `server/http.rs`：删除 panel_router_inner 中与 OEM `plugin_routes()` 重复的官方 /api/plugins 旧路由块（47 组重叠），保留 plugin_routes 统一写闸门，并在其中补官方 `/api/plugins/{id}/export`。修复服务启动 `Overlapping method route` panic 及由此导致的 CI 10 个 native/keys/http 测试失败。
