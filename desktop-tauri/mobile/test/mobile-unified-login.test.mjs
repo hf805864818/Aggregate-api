@@ -236,3 +236,18 @@ test('login lifecycle: async flow guarded, failure closes waiting panel once', (
   assert.match(panel, /const stillCurrent = \(\) => alive\.current && generation\.current === run/)
   assert.match(panel, /callbackSaved\(res\)/)
 })
+
+
+test('A2A-AUTH-FLOW-CANCEL-FIX：发起登录不因 loginBase 变化重跑加载 effect 而自取消', () => {
+  const sheet = read('../src/views/CheckinAndAddSheets.tsx')
+  assert.match(sheet, /const flowBase = activeFlowBaseRef\.current \|\| loginBaseRef\.current \|\| apiBase\(\)/)
+  assert.doesNotMatch(sheet, /\}, \[loginBase\]\)\n\n  const handleClose/)
+  assert.match(sheet, /\}, \[selectedProvider, cancelActiveFlow\]\)/)
+  assert.match(sheet, /loginBaseRef\.current = loginBase/)
+})
+test('A2A-AUTH-INAPP-RESTORE-FIX：原生 App 普通 OAuth 自动打开旧内嵌 WebView 并可重试', () => {
+  const panel = read('../src/views/MobileInteractionPanel.tsx')
+  assert.match(panel, /autoInAppRef\.current = stateToken/)
+  assert.match(panel, /void handleInAppLogin\(authLinkForAuto\)/)
+  assert.match(panel, /onClick=\{\(\) => void handleInAppLogin\(authLink\)\}/)
+})

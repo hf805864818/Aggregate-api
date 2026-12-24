@@ -337,6 +337,8 @@ export function AddAccountSheet({
   const [loginFlow, setLoginFlow] = useState<DynamicLoginStart | null>(null)
   // A2A-AUTH-FIX：登录任务绑定发起时的网关，切服务器后不得把旧 state 送到新网关。
   const [loginBase, setLoginBase] = useState('')
+  const loginBaseRef = useRef('')
+  loginBaseRef.current = loginBase
   const [smsFlow, setSmsFlow] = useState('')
   const [busy, setBusy] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
@@ -371,7 +373,10 @@ export function AddAccountSheet({
   const cancelActiveFlow = useCallback(() => {
     oauthAttemptRef.current += 1
     const token = activeFlowRef.current
-    const flowBase = activeFlowBaseRef.current || loginBase || apiBase()
+    // A2A-AUTH-FLOW-CANCEL-FIX：取消回调必须稳定，不能依赖 loginBase。
+    // 发起登录后 setLoginBase 会重渲染；若 cancelActiveFlow 的依赖变化，加载登录方式的
+    // effect 会重跑并立即取消刚创建的任务（网页登录闪一下无反应）或清空短信流程。
+    const flowBase = activeFlowBaseRef.current || loginBaseRef.current || apiBase()
     activeFlowBaseRef.current = ''
     // A2A-MOBILE-LOGIN-WAIT-FIX: 取消登录时即使 flow token 尚未写入状态，也关闭 App 内原生登录窗口。
     void cancelInAppAuth()
@@ -382,7 +387,7 @@ export function AddAccountSheet({
     setSmsFlow('')
     setBusy(false)
     void cancelDynamicLogin(token, flowBase)
-  }, [loginBase])
+  }, [])
 
   const handleClose = useCallback(() => {
     clearSystemBrowserAuthPending()
@@ -401,6 +406,7 @@ export function AddAccountSheet({
    */
   const finishSmsSuccess = useCallback(() => {
     activeFlowRef.current = ''
+    activeFlowBaseRef.current = ''
     setLoginFlow(null)
     setLoginBase('')
     setSmsFlow('')
@@ -1107,7 +1113,7 @@ export function AddAccountSheet({
                 config={currentMethod.sms}
                 remark={accountName}
                 disabled={Boolean(methodUnavailableReason)}
-                onFlowChange={setSmsFlow}
+                onFlowChange={(state, gateway) => { if (gateway) activeFlowBaseRef.current = gateway; setSmsFlow(state) }}
                 onSuccess={() => smsSuccessRef.current()}
               />
             ) : (
@@ -1316,6 +1322,7 @@ export function AddAccountSheet({
               onSaved={finishOAuth}
               flow={loginFlow}
               gatewayBase={loginBase}
+              autoOpenInApp={!systemBrowser}
               method={currentMethod}
               statusMsg={statusMsg}
               onBusyChange={setBusy}

@@ -61,8 +61,9 @@ export function GatewaySection() {
   const lanPanel = info?.deployment?.lanPanel === true
   const uiHosted = info?.deployment?.uiHosted === true || lanPanel
   const base = (server?.base || '').replace(/\/$/, '')
-  // A2A-PANEL-FIX：原生 App 也用系统浏览器打开同一网关的网页面板；不在 WebView 内嵌套管理页。
-  const openPanel = () => { if (base && uiHosted) void openExternalUrl(`${base}/m`) }
+  // A2A-WEB-ENTRY-FIX：手机内嵌网关把移动管理页挂在站点根路径（public/index.html）；
+  // 地址展示与打开均使用 base 根入口，不再拼接并不存在的 `/m` 子路径。
+  const openPanel = () => { if (base && uiHosted) void openExternalUrl(`${base}/`) }
   const toggleLanPanel = async (next: boolean) => {
     if (panelBusy) return
     setPanelBusy(true)

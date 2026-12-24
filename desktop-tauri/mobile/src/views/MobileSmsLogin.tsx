@@ -3,7 +3,7 @@ import { formatSmsNotice, safeHttpsUrl } from '../../../ui-shared/plugin-captcha
 import { cancelDynamicLogin, fetchLoginInteraction, startDynamicLogin, submitLoginInteraction, waitDynamicLogin, type SmsConfig, type SmsInteractionStep } from '../core/api'
 import { t } from '../core/i18n'
 import { formatLoginError } from '../core/login-browser-hint'
-import { openExternalUrl } from '../core/servers'
+import { apiBase, openExternalUrl } from '../core/servers'
 import { judgeSmsLogin, smsCountdownRemaining, smsSendButtonLabel } from '../core/sms-login-flow'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
 import { MobileAlicom4Captcha, MobileAliyunCaptcha, MobileGeetestCaptcha } from './MobileCaptcha'
@@ -14,7 +14,7 @@ type Props = {
   config: SmsConfig
   remark: string
   disabled?: boolean
-  onFlowChange: (stateToken: string) => void
+  onFlowChange: (stateToken: string, gatewayBase?: string) => void
   onSuccess: () => void
 }
 
@@ -59,6 +59,8 @@ export function MobileSmsLogin({
   const signature = useRef('')
   const flowDoneRef = useRef(false)
   const generation = useRef(0)
+  // A2A-SMS-GATEWAY-FIX：短信登录的所有步骤只提交到发起任务的原网关。
+  const flowBaseRef = useRef('')
   const completed = useRef(false)
   // A2A-MOBILE-LOGIN-WAIT-FIX: 关闭/切换短信面板后，尚未返回的 start 请求生成的 flow 必须取消。
   const startAttempt = useRef(0)
@@ -90,6 +92,7 @@ export function MobileSmsLogin({
     completed.current = true
     flowDoneRef.current = true
     setFlowDone(true)
+    flowBaseRef.current = ''
     callbacks.current.onFlowChange('')
     callbacks.current.onSuccess()
   }, [])
@@ -100,12 +103,12 @@ export function MobileSmsLogin({
     const controller = new AbortController()
     readController.current = controller
     try {
-      const result = await fetchLoginInteraction(flow, controller.signal)
+      const result = await fetchLoginInteraction(flow, controller.signal, flowBaseRef.current || apiBase())
       if (!alive.current || generation.current !== token || submitting.current || controller.signal.aborted) return
       if (result.interaction === null) {
         flowDoneRef.current = true
         setFlowDone(true)
-        const wait = await waitDynamicLogin(flow, controller.signal)
+        const wait = await waitDynamicLogin(flow, controller.signal, flowBaseRef.current || apiBase())
         if (!alive.current || generation.current !== token) return
         // 判据统一走 judgeSmsLogin：wait.saved 为真，或验证码已提交且步骤结束，
         // 都算成功（用户报的「已经加上了但没提示、抽屉也不关」根因就在这里）。
@@ -123,7 +126,8 @@ export function MobileSmsLogin({
         }
         if (verdict.kind === 'error') {
           setReadError(t(verdict.message))
-          callbacks.current.onFlowChange('')
+          flowBaseRef.current = ''
+    callbacks.current.onFlowChange('')
         }
         return
       }
@@ -201,14 +205,16 @@ export function MobileSmsLogin({
     setError('')
     const attempt = ++startAttempt.current
     try {
-      const started = await startDynamicLogin({ provider, methodIndex, inputs: {} })
+      const requestBase = apiBase()
+      const started = await startDynamicLogin({ provider, methodIndex, inputs: {}, gatewayBase: requestBase })
       const state = started.state || started.flow || ''
       if (!alive.current || startAttempt.current !== attempt) {
-        if (state) void cancelDynamicLogin(state)
+        if (state) void cancelDynamicLogin(state, requestBase)
         return false
       }
       if (!state) throw new Error(t('启动登录失败'))
-      callbacks.current.onFlowChange(state)
+      flowBaseRef.current = requestBase
+      callbacks.current.onFlowChange(state, requestBase)
       setFlow(state)
       return true
     } catch (cause) {
@@ -262,7 +268,7 @@ export function MobileSmsLogin({
         action,
         inputs: action === 'send' ? { phone, countryCode: country } : action === 'verify' ? { code, name: remark } : {},
         captcha: submittedCaptcha,
-      })
+      }, flowBaseRef.current || apiBase())
       if (action === 'verify') {
         verified.current = true
         ack.current = result ?? null

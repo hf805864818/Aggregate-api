@@ -30,7 +30,7 @@ test('A2A-AUTH-BROWSER-FIX：外部授权保持默认 App 内、前后台恢复�
 
 test('A2A-PANEL-FIX：原生 App 有系统浏览器管理入口，且 HTML 入口不是目录地址', () => {
   const gateway = read('../src/views/GatewaySection.tsx')
-  assert.match(gateway, /openExternalUrl\(`\$\{base\}\/m`\)/)
+  assert.match(gateway, /openExternalUrl\(`\$\{base\}\/`\)/)
   assert.doesNotMatch(gateway, /`\$\{base\}\/m\/`/)
   assert.match(gateway, /打开网页管理面板/)
 })
@@ -226,4 +226,22 @@ test('移动系统回调只识别受控 agent2api-auth 回调值', async () => {
   assert.equal(model.systemBrowserCallbackScheme('https://oauth.test/auth?redirect_uri=agent2api-auth%3A%2F%2Foauth%2Fcallback'), 'agent2api-auth')
   assert.equal(model.systemBrowserCallbackScheme('https://oauth.test/auth?mobile_callback_url=agent2api-auth%3A%2F%2Foauth%2Fcallback'), 'agent2api-auth')
   assert.equal(model.systemBrowserCallbackScheme('https://oauth.test/auth?redirect_uri=agent2api-auth%3A%2F%2Fevil'), '')
+})
+
+
+test('移动网页管理入口使用站点根路径并保留 /m 兼容', () => {
+  const gateway = read('../src/views/GatewaySection.tsx')
+  assert.match(gateway, /openExternalUrl\(`\$\{base\}\/`\)/)
+  assert.doesNotMatch(gateway, /openExternalUrl\(`\$\{base\}\/m`\)/)
+  assert.match(read('../../src-tauri/server/src/server/http.rs'), /"\/login" \| "\/login\/" \| "\/m" \| "\/m\/"/)
+})
+
+
+test('A2A-SMS-GATEWAY-FIX：短信登录所有步骤绑定发起时网关', () => {
+  const sms = read('../src/views/MobileSmsLogin.tsx')
+  assert.match(sms, /const requestBase = apiBase\(\)/)
+  assert.match(sms, /gatewayBase: requestBase/)
+  assert.match(sms, /fetchLoginInteraction\(flow, controller\.signal, flowBaseRef\.current \|\| apiBase\(\)\)/)
+  assert.match(sms, /waitDynamicLogin\(flow, controller\.signal, flowBaseRef\.current \|\| apiBase\(\)\)/)
+  assert.match(sms, /callbacks\.current\.onFlowChange\(state, requestBase\)/)
 })

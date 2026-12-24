@@ -30,7 +30,7 @@ export function resolveGatewayHref(url: string): string {
   const base = resolveGatewayBase(url)
   if (!base) return ''
   try {
-    return new URL('/m', base).href
+    return new URL('/', base).href
   } catch {
     return ''
   }

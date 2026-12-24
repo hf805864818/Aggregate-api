@@ -702,11 +702,14 @@ export function startDynamicLogin(input: {
   /** external：系统浏览器；embedded：客户端 App 内嵌窗口（手机 App 的 WebView 登录）。 */
   mode?: 'external' | 'embedded' | 'mobile'
   mobileCallbackUrl?: string
+  gatewayBase?: string
 }): Promise<DynamicLoginStart> {
+  const { gatewayBase, ...body } = input
   return apiCall('/api/session/login/start', {
     method: 'POST',
-    body: { ...input, mode: input.mode || 'external' },
+    body: { ...body, mode: input.mode || 'external' },
     quiet: true,
+    ...(gatewayBase ? { gatewayBase } : {}),
   })
 }
 

@@ -57,5 +57,5 @@ test('TSX wiring: 取消/卸载同时关闭原生窗口，wait 终态走统一�
   assert.match(managed, /void cancelInAppAuth\(\)/)
   const sms = read('../src/views/MobileSmsLogin.tsx')
   assert.match(sms, /startAttempt\.current !== attempt/)
-  assert.match(sms, /if \(state\) void cancelDynamicLogin\(state\)/)
+  assert.match(sms, /if \(state\) void cancelDynamicLogin\(state, requestBase\)/)
 })

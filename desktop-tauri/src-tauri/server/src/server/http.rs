@@ -1414,7 +1414,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
                     }
                 }
                 // A2A-MOBILE-WEBUI-FIX：手机 SPA 没有 login.html，/login 当 SPA 首页处理。
-                let request = if mobile_ui && matches!(request.uri().path(), "/login" | "/login/") {
+                let request = if mobile_ui && matches!(request.uri().path(), "/login" | "/login/" | "/m" | "/m/") {
                     let mut r = request;
                     *r.uri_mut() = "/".parse().unwrap_or_else(|_| r.uri().clone());
                     r

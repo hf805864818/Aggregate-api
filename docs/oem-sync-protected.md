@@ -178,3 +178,21 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
 
 ### oem.13 修复：Rust 编译
 `session.rs` 移动回调响应校验将 query_pairs 的 Cow<str> 使用 `&*value == mobile_callback`，替代会导致 rustc E0658 unstable `str_as_str` 的 `value.as_str()`；Swift `IosUpdaterPlugin.swift` 在后台队列闭包内显式 `self.resolve/self.reject`，修复 Xcode 编译。此修复确保 Android native-lib 的 cargo build、APK 与 IPA 构建通过。
+
+
+### A2A-WEB-ENTRY-FIX 网页管理地址根入口（未推送）
+`GatewaySection.tsx` 的网页管理地址展示为网关 base，打开使用 `${base}/` 根入口，不再追加 `/m`；网关移动 SPA（无 login.html 的 ui_dir）保留旧 `/m`、`/m/` 兼容，均回退到根 `index.html`。修复手机 127.0.0.1:3065 打开 `/m` 返回 `Not found: GET /m`。保留管理员认证与系统浏览器打开行为。仅本地修改、测试、构建，不提交、不推送、不改版本、不发 Release。
+
+
+### A2A-WEB-ENTRY-FIX 添加账号与回调影响复核
+复核 `CheckinAndAddSheets`、`core/api.ts`、`core/client.ts`、`core/auth.ts`、`core/mobile-browser-login.ts`、`core/profile-connect.ts` 与 `mobile-login-model.ts`：添加账号及登录任务的 `apiBase()`/`location.origin` 为站点根 origin，不依赖 `/m`；动态登录 start/wait/cancel/callback 仍走 `/api/session/login/*`，OAuth 系统回调使用固定 `agent2api-auth://oauth/callback`，原网关固定提交与 token 续期逻辑未改动。网关移动静态页保留 `/m` 兼容，并已将网页模式 `profile-connect` 的目标地址从 `/m` 统一为根 `/`；`AuthView` 的面板 OAuth `next=%2Fm` 与 `panel_oauth.rs` 的 `/m` 白名单为原有认证回跳链，`/m` 对移动 SPA 已回退根入口，因此不再 404。仅本地改动，未提交推送。
+
+
+### A2A-AUTH-FLOW-CANCEL-FIX / A2A-AUTH-INAPP-RESTORE-FIX 登录回归修复（本地未推送）
+根因：`cancelActiveFlow` 新增 `[loginBase]` 依赖，`handleStartOAuth` 的 `setLoginBase(requestBase)` 触发重渲染，使加载登录方式 effect `[selectedProvider, cancelActiveFlow]` 重跑并立刻取消新 flow。修复：`cancelActiveFlow` 恢复稳定空依赖并用 `loginBaseRef.current`；`MobileInteractionPanel` 原生普通 OAuth 在拿到 authUrl 后自动调用 `handleInAppLogin`（同 state 一次），恢复旧 App 内 WebView 自动登录和按钮重试。SMS 组件和登录等待请求未改接口；稳定取消回调避免状态 effect 误清理短信 flow。保留原网关绑定、系统浏览器手动开关。手机端测试 758/758 通过，tsc 通过。仅本地修改，未提交推送；真机仍需安装新包验证。
+
+补充：`autoOpenInApp={!systemBrowser}`，显式选择系统浏览器时不再同时弹 App 内 WebView。
+
+
+### A2A-SMS-GATEWAY-FIX 短信验证码登录固定原网关
+`api.startDynamicLogin` 支持可选 `gatewayBase`（不进入请求体），`MobileSmsLogin` 在发起时记录 `apiBase()`，start/fetchInteraction/wait/submit/cancel 全链路带原网关；父组件把 SMS base 写入 `activeFlowBaseRef`，取消/切网关不会提交到错误网关。未推送前验证。

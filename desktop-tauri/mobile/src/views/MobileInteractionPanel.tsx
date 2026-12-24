@@ -33,11 +33,12 @@ type Props = {
   statusMsg: string
   onBusyChange: (busy: boolean) => void
   gatewayBase?: string
+  autoOpenInApp?: boolean
   onSaved: (state: string) => void
   onCancel: () => void
 }
 
-export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, onCancel, onSaved, gatewayBase }: Props) {
+export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, onCancel, onSaved, gatewayBase, autoOpenInApp = true }: Props) {
   const [gatewayEventTick, setGatewayEventTick] = useState(0)
   // setActiveServer 发管理会话事件，不推进 store.revision；这里订阅以立即重算 gatewayMismatch。
   useEffect(() => {
@@ -55,6 +56,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
   const [nextAuthUrl, setNextAuthUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [inAppBusy, setInAppBusy] = useState(false)
+  const isManaged = interaction?.type === 'managed'
   const [error, setError] = useState('')
   // gatewayEventTick 仅用于订阅管理会话事件触发重算，不写入 UI。
   void gatewayEventTick
@@ -137,6 +139,17 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
     mobileAutoRef.current = stateToken
     void handleMobileWebAuth()
   }, [stateToken, mobileAuth?.url, inAppAvailable, gatewayMismatch])
+
+  // A2A-AUTH-INAPP-RESTORE-FIX：普通 OAuth 在原生 App 内默认直接打开 App 内登录 WebView，
+  // 不再要求用户再找“在 App 内登录”按钮；同一登录任务只自动打开一次，失败/取消后保留重试按钮。
+  const autoInAppRef = useRef('')
+  const authLinkForAuto = nextAuthUrl || flow.authUrl || flow.url || ''
+  useEffect(() => {
+    if (!stateToken || !inAppAvailable || !autoOpenInApp || isMobileWebAuth || gatewayMismatch || isManaged) return
+    if (!authLinkForAuto || autoInAppRef.current === stateToken) return
+    autoInAppRef.current = stateToken
+    void handleInAppLogin(authLinkForAuto)
+  }, [stateToken, inAppAvailable, autoOpenInApp, isMobileWebAuth, gatewayMismatch, isManaged, authLinkForAuto])
 
   const handleSubmitStep = async () => {
     if (gatewayMismatch || !interaction || interaction.type === 'managed' || !stateToken || busy) return
@@ -317,7 +330,6 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
     }
   }
 
-  const isManaged = interaction?.type === 'managed'
   const genericInteraction = interaction && interaction.type !== 'managed' ? interaction : null
   const authLink = nextAuthUrl || flow.authUrl || flow.url || ''
   const showManualCallback = Boolean(!isManaged && !isMobileWebAuth && !captureCookies && (authLink || flow.manualCallback))
