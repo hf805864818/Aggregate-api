@@ -2078,5 +2078,6 @@
   "未读取到有效的本机客户端登录态": "No valid local desktop client sign-in state was found",
   "读取当前电脑上已登录的客户端账号快照，并导入到远端网关保存。请先在这台电脑的客户端完成登录。": "Reads a one-time sign-in snapshot from the signed-in client on this computer and imports it to the remote gateway. Sign in to the client on this computer first.",
   "将读取当前电脑的客户端登录态": "Reads client sign-in state from this computer",
-  "当前处于远端模式，将直接从这台电脑读取已登录客户端的一次性登录快照，并上传到远端网关保存。": "In remote mode, a one-time sign-in snapshot is read directly from the signed-in client on this computer and uploaded to the remote gateway."
+  "当前处于远端模式，将直接从这台电脑读取已登录客户端的一次性登录快照，并上传到远端网关保存。": "In remote mode, a one-time sign-in snapshot is read directly from the signed-in client on this computer and uploaded to the remote gateway.",
+  "此登录方式依赖网关机器上的原生 CLI，当前 iOS 本机网关没有可用构建。请连接桌面/服务器网关完成登录，或改用其他登录方式（粘贴令牌 / Cookie / API Key）。": "This sign-in method relies on a native CLI on the gateway host; the current iOS local gateway has no build available. Connect to a desktop/server gateway or use another sign-in method (token / cookie / API key)."
 }

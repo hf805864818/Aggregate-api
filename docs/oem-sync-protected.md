@@ -224,3 +224,12 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
 - `mobile/src/App.tsx`：首次进入 chat 后保持 `ChatView` 挂载，切换 tab 只通过 `display:none` 隐藏，不能恢复条件渲染 `tab === 'chat' ? <ChatView /> : null`，否则 `messages/sessionId/streaming/abortRef/工具确认` 随卸载丢失、后台生成完成后返回仍是空白新对话。
 - `mobile/src/views/ChatView.tsx`：`handleSend` 在任何流式等待前先 `setMessages(nextHistory)` 并调用 `saveAssistantSession` 保存用户消息；流式 delta 通过 `savePartial(accContent, accReasoning)` 每约 1.5 秒节流保存部分回答；整轮完成/错误保持最终覆盖保存。
 - 合并上游时本文件 regions 为 ours 必赢；若上游重构 ChatView 生命周期/发送循环，必须保留以上行为并跑 `mobile/test/chat-keepalive.test.mjs`。
+
+
+### A2A-MOBILE-AUTH-CLOSE-GUARD-FIX 手机内嵌回调型登录关闭保护
+- iOS `MobileBrowserLoginPlugin.swift` / Android `MobileBrowserLoginPlugin.java`：回调型（captureCallback=true 且未启用 captureCookies/captureStorage）顶栏提示“登录后自动返回；未返回可取消”，关闭按钮改“取消登录”并二次确认，说明关闭不会提交当前网页登录状态；不得把回调型伪装成有“完成登录”。Cookie/localStorage 捕获型仍显示“完成登录”并在成功后读取白名单凭据。
+- 原生回调拦截（http(s) 回环/自定义 scheme、window.open 同窗口、callbackTargets 匹配）保持自动提交；若插件只停留在站内登录成功页而无 redirect，需插件补 mobileAuth/callback 或由用户在宿主面板使用回调链接提交，不改宿主自动捕获语义。
+
+
+### A2A-MOBILE-AUTH-CLI-PLATFORM-FIX Antigravity iOS CLI 登录错误可读指引
+- `mobile/src/core/login-browser-hint.ts`：`formatLoginError` 识别 `has no build for iOS`/Antigravity no build iOS，保留原始错误并追加“依赖网关原生 CLI，请连接桌面/服务器网关或改用其它登录方式”的中文提示；新增对应 en/ja/ko/pt-BR 翻译（zh-Hant 自动生成）。

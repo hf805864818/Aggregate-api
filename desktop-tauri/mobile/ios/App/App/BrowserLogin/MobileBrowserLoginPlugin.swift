@@ -155,8 +155,12 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
         bar.alignment = .center
         bar.spacing = 8
         bar.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.text = (captureCookies || captureStorage) ? "登录完成后点右侧「完成登录」" : "登录"
-        titleLabel.font = .systemFont(ofSize: 14)
+        // A2A-MOBILE-AUTH-CLOSE-GUARD-FIX：回调型登录需要等待页面自动 redirect_uri；
+        // 顶栏不能写成“关闭”让用户误以为关闭即提交。回调型没有 Cookie/localStorage 授权，
+        // 因此只提供“取消登录”，并在确认后明确丢弃本次页面会话。
+        let manualCapture = captureCookies || captureStorage
+        titleLabel.text = manualCapture ? "登录完成后点右侧「完成登录」" : "登录后自动返回；未返回可取消"
+        titleLabel.font = .systemFont(ofSize: 13)
         titleLabel.textColor = .secondaryLabel
         titleLabel.numberOfLines = 2
         bar.addArrangedSubview(titleLabel)
@@ -165,8 +169,8 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
         doneButton.setTitle("完成登录", for: .normal)
         doneButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         doneButton.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
-        doneButton.isHidden = !(captureCookies || captureStorage)
-        closeButton.setTitle("关闭", for: .normal)
+        doneButton.isHidden = !manualCapture
+        closeButton.setTitle(manualCapture ? "关闭" : "取消登录", for: .normal)
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         view.addSubview(bar)
 
@@ -257,7 +261,25 @@ final class BrowserLoginViewController: UIViewController, WKNavigationDelegate, 
         return "https://" + host + port
     }
 
-    @objc private func closeTapped() { finish(.failure(.failed("已取消登录"))) }
+    @objc private func closeTapped() {
+        // A2A-MOBILE-AUTH-CLOSE-GUARD-FIX：用户已看到网站登录成功时，直接点关闭会取消
+        // 整轮授权且页面显示成功并不会自动等于网关已有凭证。回调型关闭前必须二次确认，
+        // 手工完成型保留直接关闭（取消语义不变）。
+        if captureCookies || captureStorage {
+            finish(.failure(.failed("已取消登录")))
+            return
+        }
+        let alert = UIAlertController(
+            title: "取消登录？",
+            message: "当前页面尚未把授权回调交给 App。关闭会取消本次登录，不会保存刚才的网站登录状态；请在网页里继续完成授权，等待自动返回 App。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "继续登录", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "取消登录", style: .destructive) { [weak self] _ in
+            self?.finish(.failure(.failed("已取消登录")))
+        })
+        present(alert, animated: true)
+    }
 
     // MARK: - Navigation policy
 

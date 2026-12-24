@@ -81,7 +81,14 @@ export function isDesktopBrowserLoginError(message: string): boolean {
 /** 命中桌面浏览器失败特征时追加统一兜底指引；其余原文返回。 */
 export function formatLoginError(message: string, t: Translate): string {
   const text = (message || '').trim()
-  if (!text || !isDesktopBrowserLoginError(text)) return text
+  if (!text) return text
+  // A2A-MOBILE-AUTH-CLI-PLATFORM-FIX：部分登录方式依赖网关机器上的原生 CLI（如
+  // Antigravity agy）；本机 iOS 网关没有对应可执行构建。原文保留以便诊断，但
+  // 明确告知用户改用远程/桌面网关或其他登录方式，别把它误当成浏览器故障。
+  if (/has\s+no\s+build\s+for\s+iOS|Antigravity.*no build.*iOS/i.test(text)) {
+    return `${text}\n${t('此登录方式依赖网关机器上的原生 CLI，当前 iOS 本机网关没有可用构建。请连接桌面/服务器网关完成登录，或改用其他登录方式（粘贴令牌 / Cookie / API Key）。')}`
+  }
+  if (!isDesktopBrowserLoginError(text)) return text
   if (text.includes('手机端无法启动电脑浏览器')) return text
   return `${text}${t('（手机端无法启动电脑浏览器：请改用该插件的「粘贴令牌 / 网页令牌」或「API Key」登录方式）')}`
 }

@@ -137,7 +137,10 @@ public class MobileBrowserLoginPlugin extends Plugin {
                 bar.setOrientation(LinearLayout.HORIZONTAL);
                 bar.setPadding(24, 16, 24, 8);
                 TextView title = new TextView(getActivity());
-                title.setText(captureStorage ? "登录完成后点右侧「完成登录」" : captureCookies ? "登录完成后点右侧按钮" : "登录");
+                // A2A-MOBILE-AUTH-CLOSE-GUARD-FIX：回调型顶栏说明需等待自动回调；
+                // 仅手工捕获型才提供“完成登录”。
+                boolean manualCapture = captureCookies || captureStorage;
+                title.setText(manualCapture ? "登录完成后点右侧「完成登录」" : "登录后自动返回；未返回可取消");
                 title.setTextColor(Color.DKGRAY);
                 title.setTextSize(14f);
                 bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -151,8 +154,19 @@ public class MobileBrowserLoginPlugin extends Plugin {
                     bar.addView(done);
                 }
                 Button close = new Button(getActivity());
-                close.setText("关闭");
-                close.setOnClickListener(v -> finishWithError("已取消登录", true));
+                close.setText(manualCapture ? "关闭" : "取消登录");
+                close.setOnClickListener(v -> {
+                    if (manualCapture) {
+                        finishWithError("已取消登录", true);
+                        return;
+                    }
+                    new android.app.AlertDialog.Builder(getActivity())
+                        .setTitle("取消登录？")
+                        .setMessage("当前页面尚未把授权回调交给 App。关闭会取消本次登录，不会保存刚才的网站登录状态；请在网页里继续完成授权，等待自动返回 App。")
+                        .setNegativeButton("继续登录", null)
+                        .setPositiveButton("取消登录", (d, which) -> finishWithError("已取消登录", true))
+                        .show();
+                });
                 bar.addView(close);
                 root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 

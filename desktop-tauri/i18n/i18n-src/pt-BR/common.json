@@ -2078,5 +2078,6 @@
   "未读取到有效的本机客户端登录态": "Nenhum estado de login válido do cliente local foi encontrado",
   "读取当前电脑上已登录的客户端账号快照，并导入到远端网关保存。请先在这台电脑的客户端完成登录。": "Lê um snapshot único da conta conectada no cliente deste computador e importa para o gateway remoto. Faça login primeiro no cliente deste computador.",
   "将读取当前电脑的客户端登录态": "Lerá o estado de login do cliente deste computador",
-  "当前处于远端模式，将直接从这台电脑读取已登录客户端的一次性登录快照，并上传到远端网关保存。": "No modo remoto, um snapshot único de login é lido diretamente do cliente conectado neste computador e enviado para ser salvo no gateway remoto."
+  "当前处于远端模式，将直接从这台电脑读取已登录客户端的一次性登录快照，并上传到远端网关保存。": "No modo remoto, um snapshot único de login é lido diretamente do cliente conectado neste computador e enviado para ser salvo no gateway remoto.",
+  "此登录方式依赖网关机器上的原生 CLI，当前 iOS 本机网关没有可用构建。请连接桌面/服务器网关完成登录，或改用其他登录方式（粘贴令牌 / Cookie / API Key）。": "Este método de login depende de um CLI nativo no host do gateway; o gateway local iOS atual não tem build disponível. Conecte-se a um gateway desktop/servidor ou use outro método de login (token / cookie / chave API)."
 }
