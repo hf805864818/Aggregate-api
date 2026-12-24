@@ -37,6 +37,7 @@ interface BrowserLoginPlugin {
 }
 
 const BrowserLogin = registerPlugin<BrowserLoginPlugin>('MobileBrowserLogin')
+const BrowserAuth = registerPlugin<{ open(options: { url: string; callbackScheme: string; timeoutMs: number }): Promise<{ ok?: boolean; callbackUrl?: string }>; cancel(): Promise<void>; consume(): Promise<{ callbackUrl?: string }> }>('MobileBrowserAuth')
 
 /** 当前客户端是否具备 App 内登录 WebView（仅打包后的 iOS/Android App 为 true）。 */
 export function isInAppAuthAvailable(): boolean {
@@ -148,7 +149,48 @@ export async function openMobileWebAuth(
   }
 }
 
+
+export type SystemBrowserAuthPending = { base: string; state: string; provider?: string; methodIndex?: number }
+const SYSTEM_AUTH_PENDING = 'agent2api.systemAuthPending'
+
+export function saveSystemBrowserAuthPending(pending: SystemBrowserAuthPending): void {
+  try { if (typeof localStorage !== 'undefined') localStorage.setItem(SYSTEM_AUTH_PENDING, JSON.stringify(pending)) } catch { /* ignore */ }
+}
+export function readSystemBrowserAuthPending(): SystemBrowserAuthPending | null {
+  try {
+    if (typeof localStorage === 'undefined') return null
+    const raw = localStorage.getItem(SYSTEM_AUTH_PENDING); if (!raw) return null
+    const value = JSON.parse(raw) as Partial<SystemBrowserAuthPending>
+    return typeof value.state === 'string' && value.state && typeof value.base === 'string' && value.base ? value as SystemBrowserAuthPending : null
+  } catch { return null }
+}
+export function clearSystemBrowserAuthPending(): void {
+  try { if (typeof localStorage !== 'undefined') localStorage.removeItem(SYSTEM_AUTH_PENDING) } catch { /* ignore */ }
+}
+export async function consumeSystemBrowserAuth(): Promise<string> {
+  if (!hasSystemBrowserAuth()) return ''
+  try { const result = await BrowserAuth.consume(); return typeof result?.callbackUrl === 'string' ? result.callbackUrl : '' } catch { return '' }
+}
+
+/** 系统浏览器授权（ASWebAuthenticationSession / Android Custom Tabs）：完成授权后把完整回调 URL 返回给 App。
+ * 与内嵌 WebView 不同，它使用系统浏览器和独立认证会话；不支持或取消时返回已取消。
+ */
+export function hasSystemBrowserAuth(): boolean {
+  try { return Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('MobileBrowserAuth') } catch { return false }
+}
+
+export async function openSystemBrowserAuth(input: { url: string; callbackScheme: string; timeoutMs?: number }): Promise<{ ok: boolean; callbackUrl?: string }> {
+  const url = String(input.url || '').trim()
+  if (!/^https?:\/\//i.test(url)) throw new Error('授权地址无效')
+  if (!/^[a-z][a-z0-9+.-]*$/i.test(input.callbackScheme)) throw new Error('系统授权回调协议无效')
+  const timeoutMs = Math.max(30_000, Math.min(input.timeoutMs || 300_000, 15 * 60_000))
+  const result = await BrowserAuth.open({ url, callbackScheme: input.callbackScheme, timeoutMs })
+  if (!result || result.ok === false) throw new Error('系统浏览器授权已取消')
+  return { ok: true, callbackUrl: result.callbackUrl || '' }
+}
+
 export async function cancelInAppAuth(): Promise<void> {
+  if (hasSystemBrowserAuth()) void BrowserAuth.cancel().catch(() => {})
   try {
     await BrowserLogin.cancel()
   } catch {

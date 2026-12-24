@@ -1090,7 +1090,9 @@ export const store = {
             if (serverIdentity() !== identity || controller.signal.aborted || !info) return
             patchState({ mobileUpdate: info })
           })
-          .catch(() => {})
+          .catch(() => {
+            if (serverIdentity() === identity && !controller.signal.aborted) patchState({ mobileUpdate: null })
+          })
       }
     } catch (error) {
       if (controller.signal.aborted || serverIdentity() !== identity) return

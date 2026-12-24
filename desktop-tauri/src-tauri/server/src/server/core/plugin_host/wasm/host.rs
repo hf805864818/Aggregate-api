@@ -343,6 +343,12 @@ impl Host {
                 if !flow_id.is_empty() {
                     params["callback_url_with_flow"] = json!(format!("{origin}/api/session/login/wasm-callback/{flow_id}"));
                 }
+                // A2A-AUTH-BROWSER-FIX：移动端可通过网关注册系统回调中转；不改变旧插件默认回调行为。
+                if let Some(scheme) = params["payload"].get("mobileCallbackUrl").and_then(Value::as_str) {
+                    if scheme == "agent2api-auth://oauth/callback" {
+                        params["mobile_callback_url"] = json!(scheme);
+                    }
+                }
             }
         }
         let flow = params["flow"].as_str().unwrap_or("").to_string();

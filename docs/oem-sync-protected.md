@@ -132,3 +132,45 @@
 
 ### A2A-MOBILE-AUTH-PLUGIN-FIX
 保留 `desktop-tauri/src-tauri/server/src/server/core/plugin_host/script/host/{login-policy.mjs,login.mjs,mobile-auth.mjs,qjs_host_bundle.js}`、`script/{login_ui.rs,mod.rs}`、`api/session.rs` 的手机 `mode=mobile` + `mobileAuth` 声明与换票兼容（Agnes/AStudio），以及 `mobile/src/core/{api.ts,mobile-login-model.ts,mobile-browser-login.ts}`、`views/{MobileInteractionPanel.tsx,CheckinAndAddSheets.tsx}`、iOS/Android `MobileBrowserLoginPlugin` 的受限 storage/cookie 捕获与错误显示；不要回退桌面 `mode=embedded` 的原有插件 `authorize()` 路径。
+
+### A2A-PANEL-AUTH-UPDATE-FIX（手机网页面板、浏览器授权与 OEM 更新）
+保留 `desktop-tauri/mobile/src/App.tsx` 的浏览器仅管理当前 origin 分支及 `SettingsView.tsx` 接入区的原生限定；`GatewaySection.tsx` 的网页管理地址在已托管时调用系统浏览器打开 `/m`。保留 `mobile-login-model.ts` 的 `canRunLoginInSystemBrowser`、`CheckinAndAddSheets.tsx` 的系统浏览器开关与登录任务 `loginBase` 绑定、`MobileInteractionPanel.tsx` 的 `gatewayBase` 检查，`test/mobile-gateway-auth-update.test.mjs` 与 `panel-origin.test.mjs`。保留 `core/updater.ts` 固定 OEM 仓库读取正式 Release、文本标签比较（不把官方版本当升级）及 SHA-256 必填，Android `ApkUpdateConnection.java` 对 OEM Release 及 GitHub 重定向目标的严格白名单；不得通过业务网关 `/api/update/*` 替代原生 OEM 检查。
+
+### A2A-PANEL-AUTH-UPDATE-FIX 审查补修
+保留普通浏览器 Cookie 会话探测（App.tsx `hasCookieSession`、client.ts、auth.ts Cookie 模式与浏览器换票）、登录任务原始网关绑定（`client.ts` gatewayBase、`api.ts` wait/cancel/interaction/callback 网关参数、CheckinAndAddSheets、MobileInteractionPanel）、系统浏览器仅兼容非内嵌 OAuth 且有效偏好由方法决定；保留 updater.ts 15 分钟 checkedAt 缓存/20 秒超时/429、SettingsView 失败清旧状态/超时提示，及 Android 下载白名单 tag 与资产名强绑定。缺 SHA256SUMS 交叉验证、iOS 外链下载无法 App 内校验、第三方页面自动回调仍需插件协议支持，不得在发布说明声称全部插件全自动。
+
+
+### A2A-PANEL-AUTH-UPDATE-FIX 第二轮复审补修
+保留普通浏览器 Cookie 失败时按服务端返回的 body token 回退保存、自动更新过期缓存失败清空并上报状态、手动更新检查 generation 防止旧响应覆盖；保留原生 App 固定网关授权请求允许已保存服务器地址并仅对回环目标附带 iOS capability；交互提交（含超管登录步骤）和所有迟到取消/卸载关窗绑定原网关，界面订阅 management session 事件刷新 mismatch。保留接口/单元回归 `mobile-gateway-auth-update.test.mjs`（含显式 android/ios/web 平台）与 `panel-origin.test.mjs`；不恢复业务网关 update 查询，不把普通 OAuth 推广为所有插件自动回调。iOS 外链 IPA 下载仍然无法 App 内校验 SHA-256，依赖用户按 OEM Release SHA256SUMS 核对。
+
+
+### A2A-PANEL-AUTH-UPDATE-FIX 第三轮复审补修
+保留浏览器 Cookie 状态机四态（checking/authenticated/unauthenticated/unavailable）及网络未知态重试入口、管理会话/在线/前台恢复后重探测；普通浏览器同源固定网关请求沿用 buildHeaders（支持 Cookie 和 Cookie 不可用时的回退 body 令牌），原生 App 仅对已保存服务器生成固定网关凭据，能力令牌仅限原生 3065 回环网关；pinned 请求不受当前服务器 management generation 影响；浏览器登出失败不报成功并强制重新探测 Cookie；更新检查增加取消与超时的区分、更完整缓存 schema 校验，下载中失败不覆盖可用状态。保留对应测试与最新 ui/m 静态产物。iOS 外链 IPA 下载仍依赖用户核对 SHA256SUMS，第三方 OAuth 自动完成仍受插件协议能力限制。
+
+
+### A2A-PANEL-AUTH-UPDATE-FIX 遗留项修复
+保留固定旧网关 body-token 目标续期（`tryRefreshPinned`/`ensureFreshPinnedSession`，只读写目标 server，不影响当前活动服务器）；Android 签名 CDN 允许带查询串但只限精确 `github-production-release-asset-` 路径，普通来源继续禁止 query；OEM Android 下载前拉取同 Release 的 `SHA256SUMS` 与 API digest 交叉核验（仅 APK，iOS 外链仍需用户核对）。不修改第三方插件协议，系统浏览器回调支持范围仍随插件能力。
+
+
+### OEM 更新检查时间展示补修
+设置页更新卡片展示 `updateInfo.checkedAt` 的本地化“最近检查”时间，便于区分没检查/缓存/新结果；保留该展示字段与 `mobile-gateway-auth-update.test.mjs` 回归。
+
+
+### A2A-AUTH-BROWSER-FIX 系统授权与 iOS 下载闭环
+保留 iOS ASWebAuthenticationSession（MobileBrowserAuthPlugin.swift）、Android 自定义 scheme agent2api-auth（MobileBrowserAuthPlugin.java + MainActivity onNewIntent）、JS openSystemBrowserAuth 回调到发起网关；保留 iOS 原生 IosUpdaterPlugin.swift（下载 OEM IPA、SHA-256+大小校验、系统分享，不调用无签名的安装 API）及 Xcode 工程登记。未签名 IPA 安装仍经用户通过 AltStore/SideStore；不支持该回调的第三方插件需要手工回填。
+
+
+### A2A-AUTH-BROWSER-FIX 原生闭环最终补充
+保留 `systemBrowserCallbackScheme` 只接管授权地址明确声明 `agent2api-auth:` 回跳的 OAuth，不劫持 `127.0.0.1` 网关回调；iOS `MobileBrowserAuthPlugin.swift` 使用 ASWebAuthenticationSession，Android `MobileBrowserAuthPlugin.java` + Manifest/MainActivity 通过自定义 scheme 回传；`IosUpdaterPlugin.swift` 使用 URLSession 下载任务和流式 SHA-256 校验、通过系统分享由用户安装，JS `updater.ts` 的 iOS 路径改接 IosUpdater 的 download/share。这些原生变更尚未在 Xcode/Gradle 真机构建验收，发布前必须验证。
+
+
+### 原生闭环复查修正
+IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowserLoginPlugin.swift 同置于 App/BrowserLogin（Xcode group path 匹配），ASWebAuthenticationSession 仅在窗口存在时启动、结果派发主线程；IosUpdaterPlugin 结果派发主线程；Android 增加 Context 导入和 coldCallback/SharedPreferences 缓存，MainActivity onCreate/onNewIntent 均接回调。注意进程被杀后 JS 登录流程尚未持久化，系统授权回调可被缓存但不会自动恢复原登录任务，需后续持久化 flow 才能全自动冷启动恢复。
+
+
+### 原生闭环复查修正2
+保留 `consumeSystemBrowserAuth` 与 `agent2api.systemAuthPending` 登录任务元数据，Android 回调经 SharedPreferences/coldCallback 在重建后由 consume 恢复并向原网关提交。`cancelActiveFlow` 不再因组件初始化清掉系统授权待回调；仅用户关闭/取消和成功回调清除。iOS 系统认证会话跨进程被杀无法保活属系统限制，不承诺冷启动恢复。
+
+
+### A2A-AUTH-BROWSER-FIX 服务端契约补齐
+`api/session.rs` 登录启动只接受固定 `mobileCallbackUrl=agent2api-auth://oauth/callback`，经 options 传入插件 host；响应仅在授权 URL 的 redirect_uri/redirect/mobile_callback_url 实际使用该值时返回 mobileCallbackUrl，客户端据此选择系统认证会话，不伪造或劫持回环回调。`wasm/host.rs` 支持 payload mobileCallbackUrl -> params mobile_callback_url。尚未改独立第三方插件仓库，只有声明/消费该回调的插件能自动回跳；原生桥仍需 Xcode/Gradle 真机验收。

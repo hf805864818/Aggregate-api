@@ -25,6 +25,7 @@ export type MobileLoginMethodLike = {
   prompts?: unknown[]
   unavailableReason?: string
   mobileAuth?: MobileWebAuth | null
+  cookieCapture?: string | boolean | null
 }
 
 export type MobileLoginFlowLike = {
@@ -119,6 +120,44 @@ export function isLocalClientOnlyMethod(method: MobileLoginMethodLike | null | u
   if (kind === 'desktop') return true
   if (kind === 'oauth' && method?.localOnly === true) return true
   return false
+}
+
+/** 手机系统浏览器可使用独立的 OAuth 登录标签页；内嵌依赖和 Cookie 抓取仍留在 App 内。 */
+export function canRunLoginInSystemBrowser(method: MobileLoginMethodLike | null | undefined, authUrl = ''): boolean {
+  if (!method || method.unavailableReason) return false
+  if (loginMethodKind(method) !== 'oauth') return false
+  if (requiresEmbeddedWindow(method) || isPluginSideLauncher(method) || isLocalClientOnlyMethod(method)) return false
+  // 需要人工回填或读 Cookie 的流程不能承诺系统浏览器自动完成，留给 App 内 WebView / 手动回调。
+  if (method.mobileAuth || method.cookieCapture || method.manualCallback) return false
+  // 只交给系统浏览器 https 授权入口；认证回调由同源网关注册的任务接收，不读 Safari Cookie。
+  if (authUrl && !/^https:\/\//i.test(authUrl)) return false
+  return true
+}
+
+
+/** 系统认证会话仅能在授权地址明确声明 agent2api-auth 回跳协议时接管；不能劫持网关回环回调。 */
+export function systemBrowserCallbackScheme(authUrl: string): string {
+  try {
+    const url = new URL(authUrl)
+    // A2A-AUTH-BROWSER-FIX：系统认证会话由网关代理回环回调时，授权 URL 必须声明手机回传中转地址。
+    // 不把插件原有的 127.0.0.1 回调直接交给 ASWebAuthenticationSession，避免在手机本机等错端口。
+    for (const key of ['mobile_callback_url', 'redirect_uri', 'redirect']) {
+      if (url.searchParams.get(key) === 'agent2api-auth://oauth/callback') return 'agent2api-auth'
+    }
+    return ''
+  } catch { /* 非 URL 回退普通外部浏览器 */ }
+  return ''
+}
+/** 系统浏览器不能取代内嵌 Cookie 捕获；需要粘贴回调的插件仍允许浏览器登录但 UI 必须明示回填。 */
+export function systemBrowserNeedsManualCallback(flow: { manualCallback?: boolean; callbackInput?: string } | null | undefined, method: MobileLoginMethodLike | null | undefined): boolean {
+  return Boolean(flow?.manualCallback || method?.manualCallback || method?.mobileAuth || method?.cookieCapture)
+}
+
+/** 手机系统浏览器仅在远端登录任务具有网关侧轮询时才有自动完成保证。 */
+export function systemBrowserLikelyAutoCompletes(flow: { pollIntervalMs?: number; mobileAuth?: unknown; manualCallback?: boolean; callbackInput?: string } | null | undefined, method?: MobileLoginMethodLike | null): boolean {
+  if (flow?.mobileAuth || method?.mobileAuth || method?.cookieCapture || flow?.manualCallback || method?.manualCallback) return false
+  if (flow?.callbackInput === 'code') return false
+  return (Number(flow?.pollIntervalMs) || 0) > 0
 }
 
 /**

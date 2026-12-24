@@ -6,21 +6,24 @@ import { extractCallbackTargets } from '../core/mobile-login-model'
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
 import { formatLoginError } from '../core/login-browser-hint'
-import { openExternalUrl } from '../core/servers'
+import { apiBase, normalizeBase, openExternalUrl } from '../core/servers'
 import { store } from '../core/store'
 
 export function MobileManagedStep({
   step,
   stateToken,
+  gatewayBase,
   onBusyChange,
   onRefresh,
 }: {
   step: ManagedInteractionStep
   stateToken: string
+  gatewayBase?: string
   onBusyChange: (busy: boolean) => void
   onRefresh: () => Promise<void>
 }) {
   const [callbackUrl, setCallbackUrl] = useState('')
+  const gatewayMismatch = Boolean(gatewayBase && normalizeBase(apiBase()) !== normalizeBase(gatewayBase))
   const [busy, setBusy] = useState(false)
   const [inAppBusy, setInAppBusy] = useState(false)
   const [error, setError] = useState('')
@@ -46,7 +49,7 @@ export function MobileManagedStep({
   const browserUrl = step.browser ? safeHttpsUrl(step.browser.url) : ''
 
   const handleCaptcha = async () => {
-    if (!step.captcha || busy || step.status !== 'ready') return
+    if (gatewayMismatch || !step.captcha || busy || step.status !== 'ready') return
     const abort = new AbortController()
     controller.current = abort
     setBusy(true)
@@ -75,7 +78,7 @@ export function MobileManagedStep({
         interaction: step.id,
         inputs: {},
         captcha: { engine: 'aliyun', configId: step.captcha.configId, param },
-      })
+      }, gatewayBase)
       if (alive.current) await onRefresh()
     } catch (cause) {
       if (!alive.current || abort.signal.aborted) return
@@ -93,7 +96,7 @@ export function MobileManagedStep({
 
   const handleSubmitCallback = async () => {
     const trimmed = callbackUrl.trim()
-    if (!trimmed || busy || step.status !== 'ready') return
+    if (gatewayMismatch || !trimmed || busy || step.status !== 'ready') return
     setBusy(true)
     onBusyChange(true)
     setError('')
@@ -104,7 +107,7 @@ export function MobileManagedStep({
         interaction: step.id,
         inputs: { callbackUrl: trimmed },
         captcha: null,
-      })
+      }, gatewayBase)
       if (alive.current) {
         setCallbackUrl('')
         setNotice(t('回调已提交，仍需等待网关确认账号登录完成。'))
@@ -125,7 +128,7 @@ export function MobileManagedStep({
    * 原生 WebView 拦下回环 / 自定义协议回调后，按当前步骤提交完整回调地址。
    */
   const handleInAppLogin = async () => {
-    if (!browserUrl || busy || inAppBusy || step.status !== 'ready') return
+    if (gatewayMismatch || !browserUrl || busy || inAppBusy || step.status !== 'ready') return
     setInAppBusy(true)
     onBusyChange(true)
     setError('')
@@ -145,7 +148,7 @@ export function MobileManagedStep({
         interaction: step.id,
         inputs: { callbackUrl: callback },
         captcha: null,
-      })
+      }, gatewayBase)
       if (alive.current) {
         setNotice(t('回调已提交，仍需等待网关确认账号登录完成。'))
         await onRefresh()

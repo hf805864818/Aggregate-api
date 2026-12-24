@@ -1,4 +1,4 @@
-﻿// A2A-MOBILE-LOGIN-WAIT-FIX 回归：移动端登录等待/取消/过期状态机。
+// A2A-MOBILE-LOGIN-WAIT-FIX 回归：移动端登录等待/取消/过期状态机。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -47,7 +47,7 @@ test('TSX wiring: 取消/卸载同时关闭原生窗口，wait 终态走统一�
   assert.match(sheet, /classifyDynamicLoginWait\(res\)/)
   assert.match(sheet, /terminalWaitErrorMessage\(err\)/)
   assert.match(sheet, /cancelInAppAuth\(\)/)
-  assert.match(sheet, /cancelDynamicLogin\(token\)/)
+  assert.match(sheet, /cancelDynamicLogin\(token,/)
   // 取消应在 flow token 为空时也关闭原生登录窗口
   assert.match(sheet, /void cancelInAppAuth\(\)\s+if \(!token\) return/)
   const panel = read('../src/views/MobileInteractionPanel.tsx')

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   cancelDynamicLogin,
   checkinStoppedNote,
@@ -7,6 +7,7 @@ import {
   fetchLoginMethods,
   fetchProviderSummary,
   runCheckin,
+  submitDynamicCallback,
   setAutoCheckin,
   startDynamicLogin,
   waitDynamicLogin,
@@ -23,10 +24,11 @@ import {
 } from '../core/add-account-providers'
 import { formatRelativeTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
-import { openExternalUrl } from '../core/servers'
+import { apiBase, openExternalUrl, serverIdentity } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
-import { cancelInAppAuth, hasLegacyInAppLogin, isInAppAuthAvailable, openLegacyCookieLogin } from '../core/mobile-browser-login'
+import { cancelInAppAuth, clearSystemBrowserAuthPending, consumeSystemBrowserAuth, hasLegacyInAppLogin, hasSystemBrowserAuth, isInAppAuthAvailable, openLegacyCookieLogin, openSystemBrowserAuth, readSystemBrowserAuthPending, saveSystemBrowserAuthPending } from '../core/mobile-browser-login'
 import {
+  callbackSaved,
   classifyDynamicLoginWait,
   fallbackLoginMethodIndex,
   flowAuthUrl,
@@ -35,6 +37,9 @@ import {
   loginMethodKind,
   pickMobileLoginMethodIndex,
   requiresEmbeddedWindow,
+  canRunLoginInSystemBrowser,
+  systemBrowserLikelyAutoCompletes,
+  systemBrowserCallbackScheme,
   terminalWaitErrorMessage,
 } from '../core/mobile-login-model'
 import {
@@ -330,6 +335,8 @@ export function AddAccountSheet({
   const [bundlePassword, setBundlePassword] = useState('')
   const [accountName, setAccountName] = useState('')
   const [loginFlow, setLoginFlow] = useState<DynamicLoginStart | null>(null)
+  // A2A-AUTH-FIX：登录任务绑定发起时的网关，切服务器后不得把旧 state 送到新网关。
+  const [loginBase, setLoginBase] = useState('')
   const [smsFlow, setSmsFlow] = useState('')
   const [busy, setBusy] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
@@ -339,7 +346,10 @@ export function AddAccountSheet({
   const [proxyDraft, setProxyDraft] = useState<ProxyDraft>(() => initialProxyDraft())
   const [balanceQueryValues, setBalanceQueryValues] = useState<Record<string, string>>({})
   const [noAutoOpen, setNoAutoOpen] = useLoginNoAutoOpen()
+  // A2A-AUTH-BROWSER-FIX: 非内嵌 OAuth 可由系统浏览器完成；插件声明内嵌或 Cookie 捕获时仍用 App 内窗口。
+  const [systemBrowserPreference, setSystemBrowser] = useState(false)
   const activeFlowRef = useRef('')
+  const activeFlowBaseRef = useRef('')
   // A2A-MOBILE-RACE-FIX: 异步启动/回调只允许当前生命周期和当前尝试修改状态。
   const oauthAttemptRef = useRef(0)
   const aliveRef = useRef(true)
@@ -361,17 +371,21 @@ export function AddAccountSheet({
   const cancelActiveFlow = useCallback(() => {
     oauthAttemptRef.current += 1
     const token = activeFlowRef.current
+    const flowBase = activeFlowBaseRef.current || loginBase || apiBase()
+    activeFlowBaseRef.current = ''
     // A2A-MOBILE-LOGIN-WAIT-FIX: 取消登录时即使 flow token 尚未写入状态，也关闭 App 内原生登录窗口。
     void cancelInAppAuth()
     if (!token) return
     activeFlowRef.current = ''
     setLoginFlow(null)
+    setLoginBase('')
     setSmsFlow('')
     setBusy(false)
-    void cancelDynamicLogin(token)
-  }, [])
+    void cancelDynamicLogin(token, flowBase)
+  }, [loginBase])
 
   const handleClose = useCallback(() => {
+    clearSystemBrowserAuthPending()
     cancelActiveFlow()
     onClose()
   }, [cancelActiveFlow, onClose])
@@ -388,6 +402,7 @@ export function AddAccountSheet({
   const finishSmsSuccess = useCallback(() => {
     activeFlowRef.current = ''
     setLoginFlow(null)
+    setLoginBase('')
     setSmsFlow('')
     // 顺序与桌面端 afterAdd 一致：toast → refresh(true) → 关闭抽屉。
     // 动作清单在 core/sms-login-flow.ts 里（有单测覆盖），这里只做执行适配。
@@ -408,7 +423,8 @@ export function AddAccountSheet({
       oauthAttemptRef.current += 1
       const token = activeFlowRef.current
       activeFlowRef.current = ''
-      if (token) void cancelDynamicLogin(token)
+      if (token) void cancelDynamicLogin(token, activeFlowBaseRef.current || apiBase())
+      activeFlowBaseRef.current = ''
       void cancelInAppAuth()
     }
   }, [])
@@ -439,6 +455,24 @@ export function AddAccountSheet({
     const next = resolveSelectedProvider(providers, selectedProvider)
     if (next && next !== selectedProvider) setSelectedProvider(next)
   }, [providers, selectedProvider])
+
+  useEffect(() => {
+    if (!inAppAvailable) return
+    void consumeSystemBrowserAuth().then(callbackUrl => {
+      const pending = readSystemBrowserAuthPending()
+      if (!callbackUrl || !pending) return
+      void submitDynamicCallback(pending.state, callbackUrl, pending.base)
+        .then(result => {
+          clearSystemBrowserAuthPending()
+          if (callbackSaved(result) || result.accepted) {
+            store.toast(t('系统浏览器授权已收到，正在完成账号验证…'), 'success')
+            void store.refresh(true)
+            onClose()
+          } else if (result.hint) store.toast(t(result.hint), 'danger')
+        })
+        .catch(() => { clearSystemBrowserAuthPending() })
+    })
+  }, [])
 
   useEffect(() => {
     if (!selectedProvider) return
@@ -481,13 +515,14 @@ export function AddAccountSheet({
 
   useEffect(() => {
     if (!oauthFlowToken) return
+    const flowBase = loginBase || apiBase()
     const controller = new AbortController()
     let polling = false
     const poll = async () => {
       if (polling || controller.signal.aborted || activeFlowRef.current !== oauthFlowToken) return
       polling = true
       try {
-        const res = await waitDynamicLogin(oauthFlowToken, controller.signal)
+        const res = await waitDynamicLogin(oauthFlowToken, controller.signal, flowBase)
         if (controller.signal.aborted || activeFlowRef.current !== oauthFlowToken) return
         const outcome = classifyDynamicLoginWait(res)
         if (outcome.kind === 'saved') {
@@ -524,7 +559,7 @@ export function AddAccountSheet({
       clearInterval(timer)
       controller.abort()
     }
-  }, [oauthFlowToken, loginFlow?.pollIntervalMs, finishOAuth])
+  }, [oauthFlowToken, loginFlow?.pollIntervalMs, finishOAuth, loginBase])
 
   useEffect(() => {
     setAddSettings(initialAddAccountSettingsDraft())
@@ -538,6 +573,8 @@ export function AddAccountSheet({
   const addSupportsUsage = session?.accountFeatures?.[selectedProvider]?.usage !== false
   const methodIndex = currentMethod?.methodIndex ?? currentMethod?.index ?? methodIdx
   const methodKind = currentMethod?.type || currentMethod?.kind || ''
+  // A2A-AUTH-BROWSER-FIX：切换方式时不可让旧的浏览器偏好绕过内嵌或 Cookie 限制。
+  const systemBrowser = systemBrowserPreference && canRunLoginInSystemBrowser(currentMethod)
   const rawPrompts: DynamicLoginField[] = currentMethod?.prompts || currentMethod?.fields || currentMethod?.inputs || []
   const visiblePrompts = rawPrompts.filter(field => {
     if (!field.when) return true
@@ -619,12 +656,14 @@ export function AddAccountSheet({
     }
     if (busy || methodUnavailableReason) return
     const request = ++oauthAttemptRef.current
+    const requestBase = apiBase()
     setBusy(true)
     setStatusMsg('')
     try {
       // 手机 App 自带 WebView：要求内嵌窗口的 desktopOnly / embeddedOnly 与普通 OAuth
       // 都用 mode=embedded 发起；授权地址由宿主返回，回调由 App 内 WebView 拦截后回传。
       const inAppMode = inAppAvailable && isOAuthMethod
+      // A2A-AUTH-BROWSER-FIX：浏览器模式不能触发需要内嵌窗口的桌面登录；Cookie 型插件继续使用 App 内隔离窗口。
       // A2A-MOBILE-AUTH-PLUGIN-FIX：显式 mode=mobile 才进入手机 WebView mobileAuth 路径；
       // 桌面内嵌模式 embedded 仍走插件原 authorize，不被手机分支截走。
       const mobileWebMode = inAppMode && Boolean(currentMethod?.mobileAuth)
@@ -639,18 +678,57 @@ export function AddAccountSheet({
         provider: selectedProvider,
         methodIndex,
         inputs: payloadInputs,
-        mode: mobileWebMode ? 'mobile' : (inAppMode ? 'embedded' : 'external'),
+        mode: mobileWebMode ? 'mobile' : (inAppMode && !systemBrowser ? 'embedded' : 'external'),
+        ...(inAppAvailable && systemBrowser && hasSystemBrowserAuth() ? { mobileCallbackUrl: 'agent2api-auth://oauth/callback' } : {}),
       })
       const token = flow.state || flow.flow || ''
       if (!aliveRef.current || oauthAttemptRef.current !== request) {
-        if (token) void cancelDynamicLogin(token)
+        if (token) void cancelDynamicLogin(token, requestBase)
         return
       }
       activeFlowRef.current = token
+      activeFlowBaseRef.current = requestBase
+      setLoginBase(requestBase)
       setLoginFlow(flow)
       const authUrl = flowAuthUrl(flow)
-      if (authUrl && !inAppMode && !noAutoOpen) {
+      if (authUrl && (!inAppMode || systemBrowser) && !noAutoOpen) {
+        // A2A-AUTH-BROWSER-FIX：原生 App 优先使用系统认证会话，授权回调 URL 直接回到 App 并提交给发起任务的原网关；不支持时才回退普通外部浏览器。
+        // 系统授权桥仅处理网关代理回环回调的授权链接；普通外部授权继续走浏览器/轮询。
+        const callbackScheme = inAppAvailable && systemBrowser ? systemBrowserCallbackScheme(flow.mobileCallbackUrl || authUrl) : ''
+        if (inAppAvailable && systemBrowser && callbackScheme && hasSystemBrowserAuth()) {
+          saveSystemBrowserAuthPending({ base: requestBase, state: token, provider: selectedProvider, methodIndex })
+          void openSystemBrowserAuth({ url: authUrl, callbackScheme })
+            .then(result => {
+              if (!aliveRef.current || oauthAttemptRef.current !== request || !result.callbackUrl) return
+              return submitDynamicCallback(token, result.callbackUrl, requestBase).then(submitted => {
+                if (!aliveRef.current || oauthAttemptRef.current !== request) return
+                if (submitted.retryable) { setStatusMsg(submitted.hint || t('回调未被接受，请重新授权')); return }
+                if (callbackSaved(submitted)) {
+                  clearSystemBrowserAuthPending()
+                  oauthAttemptRef.current += 1
+                  activeFlowRef.current = ''
+                  activeFlowBaseRef.current = ''
+                  setLoginFlow(null)
+                  setLoginBase('')
+                  onClose()
+                  store.toast(t('账号授权成功'), 'success')
+                  void store.refresh(true)
+                } else if (submitted.accepted) {
+                  store.toast(t('授权已提交，正在完成账号验证…'), 'success')
+                }
+              })
+            })
+            .catch(error => {
+              if (!aliveRef.current || oauthAttemptRef.current !== request) return
+              const text = error instanceof Error ? error.message : ''
+              if (text && text !== '系统浏览器授权已取消') setStatusMsg(formatLoginError(text, t))
+            })
+          return
+        }
         void openExternalUrl(authUrl)
+        if (inAppAvailable && systemBrowser) store.toast(systemBrowserLikelyAutoCompletes(flow, currentMethod)
+          ? t('已用系统浏览器打开授权页；插件将自动完成授权，返回 App 后同步账号。')
+          : t('已用系统浏览器打开授权页；完成后返回 App，必要时粘贴授权回调。'), 'info')
       }
     } catch (err) {
       if (!aliveRef.current || oauthAttemptRef.current !== request) return
@@ -683,6 +761,7 @@ export function AddAccountSheet({
   const handleInAppBrowserLogin = async () => {
     if (busy || !selectedProvider) return
     const request = ++oauthAttemptRef.current
+    const requestBase = apiBase()
     setBusy(true)
     setStatusMsg('')
     try {
@@ -710,10 +789,12 @@ export function AddAccountSheet({
       const flow = await startDynamicLogin({ provider: selectedProvider, methodIndex: mi, inputs: { [fieldKey]: cookie } })
       const token = flow.state || flow.flow || ''
       if (!aliveRef.current || oauthAttemptRef.current !== request) {
-        if (token) void cancelDynamicLogin(token)
+        if (token) void cancelDynamicLogin(token, requestBase)
         return
       }
       activeFlowRef.current = token
+      activeFlowBaseRef.current = requestBase
+      setLoginBase(requestBase)
       setLoginFlow(flow)
       setStatusMsg(t('已拿到登录 Cookie，正在完成账号登录…'))
     } catch (err) {
@@ -1145,6 +1226,14 @@ export function AddAccountSheet({
 
                 {isOAuthMethod ? (
                   <>
+                    {inAppAvailable && canRunLoginInSystemBrowser(currentMethod) ? (
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '4px 2px' }}>
+                        <span style={{ fontSize: 13, color: 'var(--fc-text-secondary)' }}>
+                          {t('用手机系统浏览器登录（需插件支持自动回调/轮询）')}
+                        </span>
+                        <CommonSwitch checked={systemBrowser} disabled={busy} onChange={setSystemBrowser} />
+                      </div>
+                    ) : null}
                     {!inAppAvailable && (<div
                       style={{
                         display: 'flex',
@@ -1175,6 +1264,7 @@ export function AddAccountSheet({
                           ? t('正在发起登录…')
                           : noAutoOpen
                             ? t('获取授权链接')
+                            : inAppAvailable && systemBrowser ? t('用系统浏览器登录')
                             : inAppAvailable && /独立浏览器/.test(currentMethod?.label || '') ? t('在 App 内登录') : (currentMethod?.label || t('获取授权链接并登录'))}
                       </span>
                     </button>
@@ -1225,10 +1315,11 @@ export function AddAccountSheet({
               key={oauthFlowToken}
               onSaved={finishOAuth}
               flow={loginFlow}
+              gatewayBase={loginBase}
               method={currentMethod}
               statusMsg={statusMsg}
               onBusyChange={setBusy}
-              onCancel={cancelActiveFlow}
+              onCancel={() => { clearSystemBrowserAuthPending(); cancelActiveFlow() }}
             />
           ) : null}
         </>

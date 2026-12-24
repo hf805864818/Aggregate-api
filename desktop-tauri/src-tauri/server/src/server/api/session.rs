@@ -744,6 +744,14 @@ pub async fn login_start(State(state): State<ServerState>, headers: HeaderMap, b
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        // A2A-AUTH-BROWSER-FIX：只接受固定的系统回调中转 scheme，不允许客户端任意 callback URL。
+        if let Some(raw_mobile) = request.get("mobileCallbackUrl").and_then(Value::as_str) {
+            if raw_mobile == "agent2api-auth://oauth/callback" {
+                options["mobileCallbackUrl"] = json!(raw_mobile);
+            } else {
+                return management_error(400, "移动系统回调地址不在允许范围");
+            }
+        }
         let instructions = [metadata.instructions.as_deref(), method.instructions.as_deref()]
             .into_iter().flatten().filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>().join("\n");
@@ -794,6 +802,8 @@ async fn start_plugin_web_login(
     if cancel_token.is_cancelled() {
         return management_error(400, "登录已取消");
     }
+    // 在 options 移交给插件生成登录 URL 前保存移动回调地址；响应只回显插件实际使用的值。
+    let requested_mobile_callback = options.get("mobileCallbackUrl").and_then(Value::as_str).map(str::to_string);
     let start_result = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => return management_error(400, "登录已取消"),
@@ -864,6 +874,12 @@ async fn start_plugin_web_login(
         });
     }
     let mut response = login_start_response(&start, &provider, edition, manual_callback, callback_input);
+    if let Some(mobile_callback) = requested_mobile_callback.as_deref() {
+        let used_mobile_callback = url::Url::parse(&start.url).ok().is_some_and(|url| {
+            url.query_pairs().any(|(key, value)| (key == "redirect_uri" || key == "redirect" || key == "mobile_callback_url") && value.as_str() == mobile_callback)
+        });
+        if used_mobile_callback { response["mobileCallbackUrl"] = json!(mobile_callback); }
+    }
     if let Some(index) = method_index { response["methodIndex"] = json!(index); }
     if method_index.is_some() { response["localOnly"] = json!(local_only); }
     crate::server::core::plugin_host::script::decorate_login(&provider, &start.flow, &mut response);

@@ -1,6 +1,6 @@
 import { apiCall, url, type PanelStatus } from './client'
 import { markNetworkFailure, markNetworkSuccess } from './network'
-import { activeServerId, readServerAuth, serverIdentity, storeServerAuth } from './servers'
+import { activeServerId, isPackaged, notifyManagementSessionChanged, readServerAuth, serverIdentity, storeServerAuth } from './servers'
 
 import { solve, type Challenge, type SolveProgress } from '../../../ui-shared/altcha'
 export type { SolveProgress } from '../../../ui-shared/altcha'
@@ -62,17 +62,19 @@ export async function authenticate(input: {
   }
   if (input.captcha) body.captcha = input.captcha
 
+  const cookieMode = !isPackaged()
+  const authQuery = cookieMode ? '' : '?auth-mode=body'
   const path =
     input.mode === 'setup'
-      ? '/api/panel/setup?auth-mode=body'
-      : '/api/panel/login?auth-mode=body'
+      ? `/api/panel/setup${authQuery}`
+      : `/api/panel/login${authQuery}`
   try {
     const response = await fetch(url(path), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'x-panel-auth-mode': 'body',
+        ...(cookieMode ? {} : { 'x-panel-auth-mode': 'body' }),
       },
       body: JSON.stringify(body),
     })
@@ -92,6 +94,15 @@ export async function authenticate(input: {
       return { error: readError(payload?.error) || `HTTP ${response.status}` }
     }
     const data = payload?.data
+    if (cookieMode) {
+      // A2A-PANEL-FIX：浏览器优先走 HttpOnly Cookie；若服务端判定 Cookie 不可用而返回 body 令牌，才仅在该会话浏览器保存，避免隐私模式/中转环境登录后又被踢回。
+      if (data?.accessToken && data?.refreshToken) {
+        storeServerAuth(serverId, data.accessToken, data.refreshToken, data.expiresIn)
+        return { access: data.accessToken, refresh: data.refreshToken }
+      }
+      notifyManagementSessionChanged(serverId)
+      return { access: '', refresh: '' }
+    }
     if (!data?.accessToken || !data?.refreshToken) {
       return { error: '网关没有返回登录令牌，请确认网关版本' }
     }
@@ -114,21 +125,22 @@ function readError(error: unknown): string {
   return ''
 }
 
-export async function logout(): Promise<void> {
+export async function logout(): Promise<{ ok: boolean; error?: string }> {
   const auth = readServerAuth(activeServerId())
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'x-panel-auth-mode': 'body',
-  }
-  if (auth?.access) {
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (isPackaged() && auth?.access) {
     headers['x-panel-token'] = auth.access
     headers.Authorization = `Bearer ${auth.access}`
   }
-  if (auth?.refresh) headers['x-panel-refresh'] = auth.refresh
+  if (isPackaged() && auth?.refresh) headers['x-panel-refresh'] = auth.refresh
   try {
-    await fetch(url('/api/panel/logout'), { method: 'POST', headers, body: '{}' })
+    const response = await fetch(url('/api/panel/logout'), { method: 'POST', headers, body: '{}' })
+    notifyManagementSessionChanged(activeServerId())
+    if (!response.ok) return { ok: false, error: `退出网关会话失败（HTTP ${response.status}）` }
+    return { ok: true }
   } catch {
-    /* ignore */
+    notifyManagementSessionChanged(activeServerId())
+    return { ok: false, error: '无法连接网关，退出会话未确认' }
   }
 }
 
@@ -166,7 +178,7 @@ export async function exchangeOauthTicket(ticket: string): Promise<AuthResult> {
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'x-panel-auth-mode': 'body',
+        ...(isPackaged() ? { 'x-panel-auth-mode': 'body' } : {}),
       },
       body: JSON.stringify({ ticket }),
     })
@@ -186,6 +198,14 @@ export async function exchangeOauthTicket(ticket: string): Promise<AuthResult> {
       return { error: readError(payload?.error) || `HTTP ${response.status}` }
     }
     const data = payload?.data
+    if (!isPackaged()) {
+      if (data?.accessToken && data?.refreshToken) {
+        storeServerAuth(serverId, data.accessToken, data.refreshToken, data.expiresIn)
+        return { access: data.accessToken, refresh: data.refreshToken }
+      }
+      notifyManagementSessionChanged(serverId)
+      return { access: '', refresh: '' }
+    }
     if (!data?.accessToken || !data?.refreshToken) {
       return { error: '网关没有返回登录令牌，请重试' }
     }

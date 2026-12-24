@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+﻿import { useEffect, useState } from 'react'
 import { fetchGatewaySystemInfo, setGatewayLanPanel, type GatewaySystemInfo } from '../core/api-gateway'
 import { t } from '../core/i18n'
-import { serverIdentity } from '../core/servers'
+import { openExternalUrl, serverIdentity } from '../core/servers'
 import { store, useStore } from '../core/store'
 import { ListGroup, ListItem, SectionHeader, TonalChip } from '../ui/components'
 
@@ -61,6 +61,8 @@ export function GatewaySection() {
   const lanPanel = info?.deployment?.lanPanel === true
   const uiHosted = info?.deployment?.uiHosted === true || lanPanel
   const base = (server?.base || '').replace(/\/$/, '')
+  // A2A-PANEL-FIX：原生 App 也用系统浏览器打开同一网关的网页面板；不在 WebView 内嵌套管理页。
+  const openPanel = () => { if (base && uiHosted) void openExternalUrl(`${base}/m`) }
   const toggleLanPanel = async (next: boolean) => {
     if (panelBusy) return
     setPanelBusy(true)
@@ -120,7 +122,14 @@ export function GatewaySection() {
           <ListItem icon='link' title={t('本机 API 地址')} subtitle={`${base}/v1`} />
         ) : null}
         {base && uiHosted ? (
-          <ListItem icon='eye' title={t('网页管理地址')} subtitle={base} />
+          <ListItem
+            icon='eye'
+            title={t('网页管理地址')}
+            subtitle={base}
+            trailing={<button type='button' className='fc-btn is-tonal is-sm is-pill' onClick={event => { event.stopPropagation(); openPanel() }}>{t('打开网页管理面板')}</button>}
+            onClick={openPanel}
+            chevron
+          />
         ) : null}
         <ListItem
           icon='accounts'

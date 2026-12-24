@@ -88,21 +88,21 @@ public class ApkUpdaterPlugin extends Plugin {
         }
         String expectedHash = call.getString("sha256", "");
         if (expectedHash == null || !expectedHash.matches("[0-9a-fA-F]{64}")) {
-            call.reject("官网安装包缺少可信校验值");
+            call.reject("安装包缺少可信校验值");
             return;
         }
         try {
             if (!ApkUpdateConnection.isWebsiteAsset(new URL(url))) {
-                call.reject("更新包只能从 Agent2API 官网下载");
+                call.reject("更新包只能从 Agent2API 官网或 OEM 仓库下载");
                 return;
             }
         } catch (Exception error) {
-            call.reject("官网安装包地址无效");
+            call.reject("安装包地址无效");
             return;
         }
         final String hash = expectedHash;
         final long expectedSize = call.getData().optLong("size", 0);
-        if (expectedSize <= 0 || expectedSize > MAX_BYTES) { call.reject("官网安装包大小无效"); return; }
+        if (expectedSize <= 0 || expectedSize > MAX_BYTES) { call.reject("安装包大小无效"); return; }
         if (!operationActive.compareAndSet(false, true)) { call.reject("下载正在进行"); return; }
         cancelled.set(false);
 

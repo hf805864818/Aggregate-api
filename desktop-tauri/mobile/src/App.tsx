@@ -2,10 +2,10 @@ import { useEffect, useState } from 'react'
 import { t } from './core/i18n'
 import { isProfileGateCompleted, isSetupPending, markSetupPending, openModePicker, useOnboarding } from './core/onboarding'
 import { runBackHandler, store, useStore } from './core/store'
-import { hasStoredCredential } from './core/client'
+import { hasCookieSession, hasStoredCredential } from './core/client'
 import { ConnectionBanner } from './ui/ConnectionBanner'
 import { ProfileHintBanner } from './ui/ProfileHintBanner'
-import { NavigationDock, ToastHost } from './ui/components'
+import { CommonCard, NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
 import { AccountsBatchSheet } from './views/AccountsBatchSheet'
 import { AccountsGroupSettingsSheet, AccountsGroupsSheet } from './views/accounts-groups'
@@ -243,6 +243,29 @@ export function App() {
   const { tab, packaged, server, authLost, authPrompt, profiles, profilesStatus, profileWizardOpen } =
     useStore()
   const { modePicked, setupPending, pickerOpen } = useOnboarding()
+  // A2A-PANEL-FIX：仅网络模式做 Cookie 会话探测；探测期间展示空白壳，401 才进登录页。
+  const [cookieChecked, setCookieChecked] = useState(false)
+  const [cookieSession, setCookieSession] = useState<'checking' | 'authenticated' | 'unauthenticated' | 'unavailable'>('checking')
+  const [cookieRetry, setCookieRetry] = useState(0)
+  useEffect(() => {
+    if (packaged) return
+    const controller = new AbortController()
+    setCookieSession('checking')
+    void hasCookieSession(controller.signal).then(state => {
+      if (!controller.signal.aborted) { setCookieSession(state); setCookieChecked(true) }
+    })
+    const probe = () => { if (!controller.signal.aborted) void hasCookieSession(controller.signal).then(state => { if (!controller.signal.aborted) setCookieSession(state) }) }
+    const onChange = () => probe()
+    window.addEventListener('wb:management-session-changed', onChange)
+    window.addEventListener('online', probe)
+    document.addEventListener('visibilitychange', probe)
+    return () => {
+      controller.abort()
+      window.removeEventListener('wb:management-session-changed', onChange)
+      window.removeEventListener('online', probe)
+      document.removeEventListener('visibilitychange', probe)
+    }
+  }, [packaged, server?.base, cookieRetry, authLost])
 
   useEffect(() => {
     // 只补冷启动那一刀：切服务器 / 写服务器 / 删服务器都自己刷新过（defer 写入
@@ -309,7 +332,8 @@ export function App() {
   // 首装二选一：还没配任何服务器、也没做过选择时，先问「本机网关 / 网关服务器」，
   // 而不是直接甩出地址表单。选过之后（agent2api.modePicked = '1'）不再重复拦。
   // pickerOpen 优先：设置页「重新选择连接方式」要在已配置服务器时也能盖住主界面。
-  if (pickerOpen || (packaged && !server && !modePicked)) {
+  // A2A-PANEL-FIX：浏览器始终管理提供网页的 origin，不能启动或切换原生网关。
+  if (packaged && (pickerOpen || (!server && !modePicked))) {
     return (
       <>
         <ModePickerView />
@@ -337,7 +361,7 @@ export function App() {
       <>
         <AuthGateView
           mode={authLost}
-          onClose={() => store.setAuthLost(null)}
+          onClose={() => { if (!packaged) { setCookieChecked(false); setCookieSession('checking'); setCookieRetry(n => n + 1) } store.setAuthLost(null) }}
           closeLabel={t('返回')}
         />
         <ConnectionBanner />
@@ -351,8 +375,26 @@ export function App() {
   // `packaged` 为假、activeServer 就是当前 origin；未登录（没有面板会话/Key）时
   // 首屏直接落到登录门禁（AuthGateView 的 login 模式），而不是一个空壳主界面。
   // 原生 App 形态（packaged=true）不走这里：App 自己的登录/首装流程由上面分支处理。
+  // A2A-PANEL-FIX：浏览器 /login 写入的是 HttpOnly Cookie，localStorage 看不到；
+  // 首屏必须用 GET /api/session（同源默认携带 cookie）确认会话后才决定是否拦截。
   if (!packaged && !hasStoredCredential()) {
-    return (
+    if (!cookieChecked || cookieSession === 'checking') return (
+      <div className='fc-page'>
+        <CommonCard>正在确认网关登录状态…</CommonCard>
+        <ToastHost />
+      </div>
+    )
+    if (cookieSession === 'unavailable') return (
+      <div className='fc-page'>
+        <CommonCard>
+          <div>暂时无法连接网关，无法确认登录状态。</div>
+          <button type='button' className='fc-btn is-primary is-sm is-pill' onClick={() => setCookieRetry(n => n + 1)}>重试</button>
+        </CommonCard>
+        <ConnectionBanner />
+        <ToastHost />
+      </div>
+    )
+    if (cookieSession !== 'authenticated') return (
       <>
         <AuthGateView mode='login' onClose={() => undefined} />
         <ConnectionBanner />
@@ -382,7 +424,7 @@ export function App() {
   // 主界面骨架先闪一下，所以放在 authLost 之后、正常布局之前。
   // 「首装页 → 用本机网关」会直接把向导硬打开（profileWizardOpen）；那一瞬
   // profilesStatus 往往还在 loading，只看 ready 会先闪一下主界面再跳回向导。
-  if (server && (profileWizardOpen || (profilesStatus === 'ready' && profiles.length === 0 && !isProfileGateCompleted()))) {
+  if (packaged && server && (profileWizardOpen || (profilesStatus === 'ready' && profiles.length === 0 && !isProfileGateCompleted()))) {
     return (
       <>
         <ProfileOnboardingView />
@@ -402,7 +444,7 @@ export function App() {
       {tab === 'keys' ? <KeysView /> : null}
       {tab === 'chat' ? <ChatView /> : null}
       {tab === 'settings' ? <SettingsView /> : null}
-      <ProfileHintBanner />
+      {packaged && <ProfileHintBanner />}
       <ConnectionBanner />
       <MobileClaimVerificationNotice />
       <MobileTaskCaptchaNotice />

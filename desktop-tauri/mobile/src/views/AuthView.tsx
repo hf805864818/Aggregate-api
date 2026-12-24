@@ -10,6 +10,7 @@ import {
 import { probe, storeApiKey, url } from '../core/client'
 import { markSetupPending, openModePicker } from '../core/onboarding'
 import { apiBase, baseLabel, isPackaged, normalizeBase, openExternalUrl, serverIdentity } from '../core/servers'
+import { hasStoredCredential as localStorageHasCredential } from '../core/client'
 import { t } from '../core/i18n'
 import { resumePendingLocalProfile } from '../core/local-profile-flow'
 import { store, useStore } from '../core/store'
@@ -425,6 +426,7 @@ export function AuthGateView({
       void prepareCaptcha({ preserveError: true })
       return
     }
+    if (!packaged) { window.location.reload(); return }
     clearTimeout(expiryRef.current)
     if (store.getState().pendingLocalProfile) {
       // 续跑期间保持 busy：登录按钮不能再点第二次（会重复建档 / 重复激活）。

@@ -17,7 +17,7 @@ import { formatBytes, formatNumber } from '../core/format'
 import { localeOptions, rawLocale, setLocale, t } from '../core/i18n'
 import { resolveCanWrite } from '../core/plugin-store'
 import { isChineseUnits, type UnitsPreference } from '../core/units'
-import { baseLabel, nativePlatform, openExternalUrl, serverIdentity } from '../core/servers'
+import { baseLabel, isPackaged, nativePlatform, openExternalUrl, serverIdentity } from '../core/servers'
 import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
 import { fetchPanelAccount } from '../core/settings-misc-api'
 import {
@@ -168,6 +168,7 @@ export function SettingsView() {
   /** 从插件设置弹层（检查计划 / 运行容量 / 出网代理 / Bun）返回后重读一次。 */
   const [pluginReload, setPluginReload] = useState(0)
   const previousSheetKind = useRef<string | null>(null)
+  const updateCheckGeneration = useRef(0)
   /**
    * 这一节对当前身份**不开放**（读路径 403）。
    *
@@ -388,13 +389,16 @@ export function SettingsView() {
     prerelease: updateInfo?.prerelease,
   })
   const hasDirectIpa = platform === 'ios' && Boolean(updateInfo?.asset?.url)
+  const iosNativeUpdate = platform === 'ios' && selfUpdate
 
   const handleCheckAppUpdate = async () => {
     if (updatePhase === 'checking' || updatePhase === 'downloading') return
+    const generation = ++updateCheckGeneration.current
     setUpdatePhase('checking')
     setUpdateErr('')
     try {
       const res = await checkMobileUpdate()
+      if (generation !== updateCheckGeneration.current) return
       setUpdateInfo(res)
       store.setMobileUpdate(res)
       const hasNew = res.hasUpdate === true
@@ -403,8 +407,16 @@ export function SettingsView() {
       else if (res.noAsset) store.toast(`发现新版本 ${res.latestVersion || ''}，但当前发布暂无可直接安装的安装包`, 'info')
       else if (res.hasUpdate === null) store.toast('暂未发现适配当前设备的安装包', 'info')
     } catch (err) {
-      setUpdateErr(err instanceof Error ? err.message : '检查更新失败')
-      setUpdatePhase('idle')
+      if (generation !== updateCheckGeneration.current) return
+      // A2A-UPDATE-FIX：失败不能用旧检查结果继续冒充当前可用更新/红点。
+      const message = err instanceof Error ? err.message : '检查更新失败'
+      setUpdateErr(message)
+      if (updatePhase !== 'downloaded') {
+        setUpdateInfo(null)
+        store.setMobileUpdate(null)
+        setUpdatePhase('idle')
+      }
+      store.toast(message, 'danger')
     }
   }
 
@@ -425,7 +437,7 @@ export function SettingsView() {
     try {
       await downloadApk(url, p => setDlProgress(p))
       setUpdatePhase('downloaded')
-      store.toast('新版本安装包下载完成', 'success')
+      store.toast(platform === 'ios' ? 'IPA 下载完成并通过 SHA-256 校验，可点「分享安装」' : '新版本安装包下载完成', 'success')
     } catch (err) {
       setUpdateErr(err instanceof Error ? err.message : '下载失败')
       setUpdatePhase('available')
@@ -453,9 +465,13 @@ export function SettingsView() {
   }
 
   const handleLogout = async () => {
-    await logout()
+    const result = await logout()
+    if (!result.ok && !isPackaged()) {
+      store.toast(result.error || '退出网关会话失败，请重试', 'danger')
+      return
+    }
     store.clearCredentials()
-    store.toast('已退出当前网关会话', 'info')
+    store.toast(result.ok ? '已退出当前网关会话' : (result.error || '本地已退出，网关会话未确认'), result.ok ? 'info' : 'danger')
   }
 
   const hiddenTabs = TAB_CATALOG.filter(item => !navTabs.includes(item.id))
@@ -624,13 +640,14 @@ export function SettingsView() {
         />
       </ListGroup>
 
-      <ProfileSettingsSection />
+      {/* A2A-PANEL-FIX：网页沿用当前网关，不提供原生接入向导。 */}
+      {packaged && <ProfileSettingsSection />}
 
       <GatewaySection />
 
-      <LocalGatewaySection />
+      {packaged && <LocalGatewaySection />}
 
-      <KeepAliveSection />
+      {packaged && <KeepAliveSection />}
 
       <PluginStoreSection />
 
@@ -1101,10 +1118,8 @@ export function SettingsView() {
                 {updatePhase === 'downloading'
                   ? dlProgress && dlProgress.percent >= 0
                     ? `正在下载安装包 (${dlProgress.percent}%)…`
-                    : '正在连接官网下载安装包…'
-                  : gatewayVer
-                    ? `网关服务端 v${gatewayVer}`
-                    : '检查官方网站最新客户端版本'}
+                    : '正在下载 OEM 安装包…'
+                  : '检查 OEM 仓库的正式手机版更新'}
               </div>
             </div>
           </div>
@@ -1127,7 +1142,7 @@ export function SettingsView() {
               className='fc-btn is-primary is-sm is-pill'
               onClick={handleInstallApk}
             >
-              安装
+              {platform === 'ios' ? '分享安装' : '安装'}
             </button>
           ) : updatePhase === 'available' ? (
             <button
@@ -1135,7 +1150,7 @@ export function SettingsView() {
               className='fc-btn is-primary is-sm is-pill'
               onClick={selfUpdate ? handleDownloadApk : handleOpenExternalUpdate}
             >
-              {selfUpdate ? '立即更新' : hasDirectIpa ? '下载 IPA' : '官网下载'}
+              {selfUpdate ? (platform === 'ios' ? '下载并校验 IPA' : '立即更新') : hasDirectIpa ? '下载 IPA' : '打开 OEM 发布页'}
             </button>
           ) : updateInfo?.noAsset && updatePhase === 'idle' ? (
             <button
@@ -1182,7 +1197,9 @@ export function SettingsView() {
         {updatePhase === 'available' && platform === 'ios' ? (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-              未签名 IPA，下载后需通过 AltStore / SideStore 或自签名安装
+              {iosNativeUpdate
+                ? '未签名 IPA：先由 App 内原生下载并校验 SHA-256，再通过系统分享交给 AltStore / SideStore 或自签名工具安装。'
+                : '未签名 IPA；系统浏览器下载不经过 App 内 SHA-256 校验，请核对 OEM Release 的 SHA256SUMS 后通过 AltStore / SideStore 或自签名安装'}
             </span>
             {hasDirectIpa ? (
               <button
@@ -1190,10 +1207,18 @@ export function SettingsView() {
                 className='fc-btn is-tonal is-sm is-pill'
                 onClick={() => void openExternalUrl(updatePageUrl)}
               >
-                官网下载页
+                打开发布页
               </button>
             ) : null}
           </div>
+        ) : null}
+
+        {updateInfo?.checkedAt ? (
+          <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>最近检查：{new Date(updateInfo.checkedAt).toLocaleString()}</div>
+        ) : null}
+
+        {updateInfo?.digest && (updatePhase === 'available' || updatePhase === 'downloaded') ? (
+          <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', wordBreak: 'break-all' }}>SHA-256：{updateInfo.digest}</div>
         ) : null}
 
         {updateInfo?.notes && (updatePhase === 'available' || updatePhase === 'downloaded' || (updateInfo?.noAsset && updatePhase === 'idle')) ? (

@@ -10,12 +10,30 @@ final class ApkUpdateConnection {
     static boolean isWebsiteAsset(URL url) {
         if (!"https".equals(url.getProtocol())
             || (url.getPort() != -1 && url.getPort() != 443)
-            || url.getUserInfo() != null || url.getQuery() != null || url.getRef() != null) {
+            || url.getUserInfo() != null || url.getRef() != null) {
             return false;
         }
         String host = url.getHost();
         String path = url.getPath();
+        boolean signedAssetHost = "objects.githubusercontent.com".equalsIgnoreCase(host)
+            || "github-releases.githubusercontent.com".equalsIgnoreCase(host)
+            || "release-assets.githubusercontent.com".equalsIgnoreCase(host);
+        // 签名 CDN 下载链接必须带查询串；普通来源地址仍禁止 query，防止伪造参数或缓存键。
+        if (url.getQuery() != null && !signedAssetHost) return false;
         if ("agent2api.dev".equalsIgnoreCase(host)) return path.startsWith("/downloads/");
+        // A2A-UPDATE-FIX: 仅 OEM 仓库的 oem-v* 正式安装包来自 GitHub。
+        if ("github.com".equalsIgnoreCase(host)) {
+            String prefix = "/hf805864818/Aggregate-api/releases/download/oem-v";
+            int tagEnd = path.indexOf('/', prefix.length());
+            if (!path.startsWith(prefix) || tagEnd < 0) return false;
+            String tag = path.substring(prefix.length(), tagEnd);
+            String asset = path.substring(tagEnd + 1);
+            return tag.matches("[0-9.]+-oem\\.[0-9]+") && asset.equals("Agent2API-" + tag + ".apk");
+        }
+        if (signedAssetHost) {
+            // GitHub release 的签名 CDN 仅允许其 release-asset 路径（最终仍校验 SHA-256 和大小）。
+            return path.startsWith("/github-production-release-asset-");
+        }
         if ("cdn.agent2api.dev".equalsIgnoreCase(host)) return path.startsWith("/agent2api/installers/");
         return false;
     }

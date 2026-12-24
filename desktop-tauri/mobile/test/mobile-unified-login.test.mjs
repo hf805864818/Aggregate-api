@@ -182,11 +182,11 @@ test('flowAuthUrl 兼容 authUrl/url；原生容器接口与视图调用已接�
     assert.match(text, /"kind": "cookie"|\"kind\", \"cookie\"/)
   }
   const sheet = read('../src/views/CheckinAndAddSheets.tsx')
-  assert.match(sheet, /mode: mobileWebMode \? 'mobile' : \(inAppMode \? 'embedded' : 'external'\)/)
+  assert.match(sheet, /mode: mobileWebMode \? 'mobile' : \(inAppMode && !systemBrowser \? 'embedded' : 'external'\)/)
   assert.match(sheet, /isPluginSideLauncher\(currentMethod\)/)
   const panel = read('../src/views/MobileInteractionPanel.tsx')
   assert.match(panel, /openInAppAuth\(/)
-  assert.match(panel, /submitDynamicCallback\(stateToken, callbackPayload\)/)
+  assert.match(panel, /submitDynamicCallback\(stateToken, callbackPayload, gatewayBase\)/)
 })
 
 test('callback: only persisted terminal results close', async () => {

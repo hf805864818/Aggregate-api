@@ -190,6 +190,8 @@ class KeepAliveBridgeViewController: AppBridgeViewController, WKNavigationDelega
         bridge?.registerPluginInstance(LocalGatewayPlugin())
         // 方案 2：App 内嵌 WKWebView 登录（Cookie 型插件用）
         bridge?.registerPluginInstance(MobileBrowserLoginPlugin())
+        bridge?.registerPluginInstance(IosUpdaterPlugin())
+        bridge?.registerPluginInstance(MobileBrowserAuthPlugin())
         installWebViewResilience()
         // A2A-PLATFORM S-14：先装引导脚本（不依赖令牌的那一半），令牌本身等
         // `LocalGatewayPlugin.start` 成功后再补 —— 见 `applyLocalGatewayCapability`。

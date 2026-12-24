@@ -3,7 +3,9 @@ import {
   apiBase,
   clearServerAuth,
   isPackaged,
+  listServers,
   managementSessionGeneration,
+  normalizeBase,
   notifyManagementSessionChanged,
   readServerAuth,
   readServerKey,
@@ -39,7 +41,18 @@ export class ApiError extends Error {
   }
 }
 
-export function url(path: string): string {
+export function url(path: string, baseOverride?: string): string {
+  if (baseOverride) {
+    const target = normalizeBase(baseOverride)
+    if (!isPackaged()) {
+      if (typeof location === 'undefined' || target !== normalizeBase(location.origin)) {
+        throw new ApiError('授权任务只能提交到当前网页所属网关', 0)
+      }
+    } else if (target !== normalizeBase(apiBase()) && !listServers().some(item => normalizeBase(item.base) === target)) {
+      throw new ApiError('授权任务只能提交到已保存的网关', 0)
+    }
+    return `${baseOverride.replace(/\/$/, '')}${path}`
+  }
   if (!isPackaged()) return path
   const base = apiBase()
   if (!base) throw new ApiError('还没有配置服务器地址', 0)
@@ -113,6 +126,32 @@ export function hasPanelSession(): boolean {
   return Boolean(readPanelAuth()?.access)
 }
 
+export type CookieSessionProbe = 'authenticated' | 'unauthenticated' | 'unavailable'
+
+/** 普通浏览器 Cookie 会话由服务端判定；区分未登录/失效和网络故障，不把离线当成登出。 */
+export async function hasCookieSession(signal?: AbortSignal): Promise<CookieSessionProbe> {
+  if (isPackaged()) return 'unauthenticated'
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 10_000)
+  const onAbort = () => controller.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    const headers = buildHeaders()
+    const response = await fetch(url('/api/session?accounts=index'), { headers, signal: controller.signal })
+    if (response.status === 401 || response.status === 403) return 'unauthenticated'
+    if (!response.ok) return 'unavailable'
+    const payload = await response.json().catch(() => null) as { success?: boolean; data?: unknown } | null
+    if (!payload) return 'unavailable'
+    if (payload.success === false) return 'unauthenticated'
+    return payload.data ? 'authenticated' : 'unavailable'
+  } catch {
+    return signal?.aborted ? 'unauthenticated' : 'unavailable'
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
+
 let onAuthLost: ((mode: 'login' | 'key') => void) | null = null
 export function setAuthLostHandler(handler: ((mode: 'login' | 'key') => void) | null): void {
   onAuthLost = handler
@@ -168,6 +207,37 @@ function buildHeaders(extra?: Record<string, string>): Record<string, string> {
   return headers
 }
 
+function isLoopbackBase(base: string): boolean {
+  try {
+    const host = new URL(base).hostname
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+  } catch { return false }
+}
+
+/** A2A-AUTH-FIX：为固定原网关请求读取该网关自己的凭据，不发送当前活动网关的令牌。 */
+export function buildPinnedHeaders(gatewayBase: string, extra?: Record<string, string>): Record<string, string> {
+  // Web 的 activeServerId 固定为 origin，listServers 没有该条目；同源 Cookie/回退 body 令牌必须沿用普通请求头。
+  if (!isPackaged() && typeof location !== 'undefined' && normalizeBase(gatewayBase) === normalizeBase(location.origin)) {
+    return buildHeaders(extra)
+  }
+  const headers: Record<string, string> = { Accept: 'application/json', ...extra }
+  const targetBase = gatewayBase.replace(/\/$/, '')
+  const target = listServers().find(s => normalizeBase(s.base) === normalizeBase(targetBase))
+  if (target) {
+    const key = readServerKey(target.id)
+    const auth = readServerAuth(target.id)
+    if (key) headers['x-api-key'] = key
+    if (auth?.access) {
+      headers['x-panel-token'] = auth.access
+      headers.Authorization = `Bearer ${auth.access}`
+    }
+  }
+  // A2A-PLATFORM S-14：原生 App 的 iOS 本机回环网关需要宿主注入的能力令牌；仅发往回环目标。
+  const capability = isPackaged() && isLoopbackBase(targetBase) && new URL(targetBase).port === '3065' ? localCapability() : ''
+  if (capability) headers['x-a2a-capability'] = capability
+  return headers
+}
+
 const refreshInFlight = new Map<string, Promise<boolean>>()
 
 function requireCurrentServer(identity: string): void {
@@ -216,6 +286,45 @@ async function doRefresh(identity: string): Promise<boolean> {
   }
 }
 
+/** 固定旧网关的 body-token 续期：只读写目标服务器，绝不刷新或覆盖当前活动服务器的会话。 */
+async function tryRefreshPinned(gatewayBase: string): Promise<boolean> {
+  if (!isPackaged() || typeof location === 'undefined' && !gatewayBase) return false
+  const base = gatewayBase.replace(/\/$/, '')
+  const target = listServers().find(item => normalizeBase(item.base) === normalizeBase(base))
+  if (!target) return false
+  const auth = readServerAuth(target.id)
+  const refreshToken = auth?.refresh || ''
+  if (!refreshToken) return false
+  const pendingKey = `pinned:${target.id}`
+  const pending = refreshInFlight.get(pendingKey)
+  if (pending) return pending
+  const request = (async () => {
+    try {
+      const headers = buildPinnedHeaders(base, { 'Content-Type': 'application/json' })
+      headers['x-panel-refresh'] = refreshToken
+      headers['x-panel-auth-mode'] = 'body'
+      const response = await fetch(url('/api/panel/refresh', base), { method: 'POST', headers, body: '{}' })
+      if (!response.ok) return false
+      const payload = await response.json().catch(() => null) as { data?: { accessToken?: string; refreshToken?: string; expiresIn?: number } } | null
+      const data = payload?.data
+      if (!data?.accessToken || !data?.refreshToken) return false
+      storeServerAuth(target.id, data.accessToken, data.refreshToken, data.expiresIn)
+      return true
+    } catch { return false }
+  })().finally(() => refreshInFlight.delete(pendingKey))
+  refreshInFlight.set(pendingKey, request)
+  return request
+}
+
+async function ensureFreshPinnedSession(gatewayBase: string): Promise<void> {
+  const target = listServers().find(item => normalizeBase(item.base) === normalizeBase(gatewayBase))
+  if (!target) return
+  const auth = readServerAuth(target.id)
+  const expiresAt = Number(auth?.expiresAt)
+  if (!Number.isFinite(expiresAt) || expiresAt <= 0 || Date.now() < expiresAt - REFRESH_AHEAD_MS) return
+  await tryRefreshPinned(gatewayBase)
+}
+
 const REFRESH_AHEAD_MS = 2 * 60 * 1000
 
 async function ensureFreshSession(): Promise<void> {
@@ -227,6 +336,8 @@ async function ensureFreshSession(): Promise<void> {
 }
 
 export type RequestInitLite = {
+  /** A2A-AUTH-FIX：登录任务绑定目标网关，不因活动服务器切换而改投。 */
+  gatewayBase?: string
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
   quiet?: boolean
@@ -245,7 +356,8 @@ async function requestApi<T>(
   identity: string,
   retry: boolean,
 ): Promise<T> {
-  requireCurrentServer(identity)
+  const pinned = Boolean(init.gatewayBase)
+  if (!pinned) requireCurrentServer(identity)
   if (init.signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
   const method = init.method || 'GET'
   const noAuthReplay =
@@ -260,13 +372,15 @@ async function requestApi<T>(
         path === '/api/checkin-activity'))
 
   const management = managementSessionGeneration()
-  await ensureFreshSession()
-  requireCurrentServer(identity)
-  if (noAuthReplay && managementSessionGeneration() !== management) {
+  // 固定旧网关的任务不刷新当前活动服务器的会话，避免串用/覆盖令牌。
+  if (!pinned) await ensureFreshSession()
+  if (pinned && init.gatewayBase) await ensureFreshPinnedSession(init.gatewayBase)
+  if (!pinned) requireCurrentServer(identity)
+  if (!pinned && noAuthReplay && managementSessionGeneration() !== management) {
     throw new ApiError('管理会话已变化，请重新操作', 401, 'panel_login_required')
   }
   if (init.signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
-  const headers = buildHeaders()
+  const headers = pinned ? buildPinnedHeaders(init.gatewayBase!, init.apiKey !== undefined ? {} : undefined) : buildHeaders()
   if (init.apiKey !== undefined) {
     headers['x-api-key'] = init.apiKey
     headers.Authorization = `Bearer ${init.apiKey}`
@@ -283,22 +397,22 @@ async function requestApi<T>(
 
   let response: Response
   try {
-    response = await fetch(url(path), requestInit)
+    response = await fetch(url(path, init.gatewayBase), requestInit)
   } catch (error) {
-    requireCurrentServer(identity)
+    if (!pinned) requireCurrentServer(identity)
     if (init.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
       throw error
     }
     const netMsg = `无法连接网关：${error instanceof Error ? error.message : String(error)}`
-    markNetworkFailure(netMsg, identity)
+    if (!pinned) markNetworkFailure(netMsg, identity)
     throw new ApiError(netMsg, 0)
   }
 
   const text = await response.text()
-  requireCurrentServer(identity)
+  if (!pinned) requireCurrentServer(identity)
   if (isGatewayProxyError(response.status, text)) {
     const proxyMsg = `网关服务暂不可用（HTTP ${response.status}）`
-    markNetworkFailure(proxyMsg, identity)
+    if (!pinned) markNetworkFailure(proxyMsg, identity)
     throw new ApiError(proxyMsg, response.status)
   }
   let payload: unknown = null
@@ -307,9 +421,13 @@ async function requestApi<T>(
   } catch {
     throw new ApiError(text.trim() || `网关返回了空响应（HTTP ${response.status}）`, response.status)
   }
-  markNetworkSuccess(identity)
+  if (!pinned) markNetworkSuccess(identity)
 
-  if (response.status === 401 && !init.quiet) {
+  if (response.status === 401 && !init.quiet && pinned && init.gatewayBase && readErrorType(payload) === 'panel_login_required' && retry) {
+    const refreshed = await tryRefreshPinned(init.gatewayBase)
+    if (refreshed) return requestApi<T>(path, init, identity, false)
+  }
+  if (response.status === 401 && !init.quiet && !pinned) {
     const type = readErrorType(payload)
     if (type === CAPABILITY_REQUIRED_TYPE || isCapabilityPayload(payload)) {
       // 能力令牌缺失是**本机宿主与网关之间**的事（`http.rs::capability_denied_response`）：
@@ -353,7 +471,7 @@ async function requestApi<T>(
    *   · 已经有面板会话时不动：那说明是 Key 本身的角色不够（会话没生效或已过期
    *     但还没被 401 发现），把人再送去登录只会绕回同一页。
    */
-  if (response.status === 403 && !init.quiet && readErrorCode(payload) === 'management_access_denied') {
+  if (response.status === 403 && !init.quiet && !pinned && readErrorCode(payload) === 'management_access_denied') {
     if (!hasPanelSession()) onAuthLost?.('login')
   }
 

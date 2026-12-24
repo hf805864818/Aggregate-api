@@ -600,6 +600,8 @@ export type DynamicLoginStart = {
   cookieCapture?: string | null
   captureCallback?: boolean
   loopbackTargets?: string[]
+  /** A2A-AUTH-BROWSER-FIX：网关代理回环回调时返回的手机系统认证中转 URL。 */
+  mobileCallbackUrl?: string
   mobileAuth?: DynamicLoginMethod['mobileAuth']
   script_login?: { mobileAuth?: DynamicLoginMethod['mobileAuth'] }
 }
@@ -699,6 +701,7 @@ export function startDynamicLogin(input: {
   inputs: Record<string, string>
   /** external：系统浏览器；embedded：客户端 App 内嵌窗口（手机 App 的 WebView 登录）。 */
   mode?: 'external' | 'embedded' | 'mobile'
+  mobileCallbackUrl?: string
 }): Promise<DynamicLoginStart> {
   return apiCall('/api/session/login/start', {
     method: 'POST',
@@ -707,49 +710,57 @@ export function startDynamicLogin(input: {
   })
 }
 
-export function waitDynamicLogin(state: string, signal?: AbortSignal): Promise<DynamicLoginWait> {
+export function waitDynamicLogin(state: string, signal?: AbortSignal, gatewayBase?: string): Promise<DynamicLoginWait> {
   return apiCall(`/api/session/login/wait?state=${encodeURIComponent(state)}`, {
     signal,
     quiet: true,
+    ...(gatewayBase ? { gatewayBase } : {}),
   })
 }
 
-export function cancelDynamicLogin(state: string): Promise<{ canceled?: boolean }> {
+export function cancelDynamicLogin(state: string, gatewayBase?: string): Promise<{ canceled?: boolean }> {
   return apiCall('/api/session/login/cancel', {
     method: 'POST',
     body: { state },
     quiet: true,
+    ...(gatewayBase ? { gatewayBase } : {}),
   })
 }
 
 export function fetchLoginInteraction(
   state: string,
   signal?: AbortSignal,
+  gatewayBase?: string,
 ): Promise<{ interaction: LoginInteractionStep | null }> {
   return apiCall(`/api/session/login/interaction?state=${encodeURIComponent(state)}`, {
     signal,
     quiet: true,
+    ...(gatewayBase ? { gatewayBase } : {}),
   })
 }
 
 export function submitLoginInteraction(
   body: Record<string, unknown>,
+  gatewayBase?: string,
 ): Promise<{ accepted?: boolean; accountId?: string }> {
   return apiCall('/api/session/login/interaction', {
     method: 'POST',
     body,
     quiet: true,
+    ...(gatewayBase ? { gatewayBase } : {}),
   })
 }
 
 export function submitDynamicCallback(
   state: string,
   callbackUrl: string,
+  gatewayBase?: string,
 ): Promise<{ accountId?: string; accepted?: boolean; retryable?: boolean; nextUrl?: string; hint?: string }> {
   return apiCall('/api/session/login/callback', {
     method: 'POST',
     body: { state, callbackUrl },
     quiet: true,
+    ...(gatewayBase ? { gatewayBase } : {}),
   })
 }
 

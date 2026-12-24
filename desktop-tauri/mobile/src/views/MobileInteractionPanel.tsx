@@ -20,7 +20,7 @@ import {
 import { copyText } from '../core/format'
 import { t } from '../core/i18n'
 import { formatLoginError } from '../core/login-browser-hint'
-import { openExternalUrl } from '../core/servers'
+import { apiBase, listServers, normalizeBase, openExternalUrl, setActiveServer } from '../core/servers'
 import { store } from '../core/store'
 import { CommonCard } from '../ui/components'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
@@ -32,11 +32,19 @@ type Props = {
   method?: DynamicLoginMethod
   statusMsg: string
   onBusyChange: (busy: boolean) => void
+  gatewayBase?: string
   onSaved: (state: string) => void
   onCancel: () => void
 }
 
-export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, onCancel, onSaved }: Props) {
+export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, onCancel, onSaved, gatewayBase }: Props) {
+  const [gatewayEventTick, setGatewayEventTick] = useState(0)
+  // setActiveServer 发管理会话事件，不推进 store.revision；这里订阅以立即重算 gatewayMismatch。
+  useEffect(() => {
+    const onChange = () => setGatewayEventTick(value => value + 1)
+    window.addEventListener('wb:management-session-changed', onChange)
+    return () => window.removeEventListener('wb:management-session-changed', onChange)
+  }, [])
   const stateToken = flow.state || flow.flow || ''
   const [interaction, setInteraction] = useState<GenericInteractionStep | ManagedInteractionStep | null>(null)
   const [values, setValues] = useState<Record<string, string>>({})
@@ -48,6 +56,14 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
   const [busy, setBusy] = useState(false)
   const [inAppBusy, setInAppBusy] = useState(false)
   const [error, setError] = useState('')
+  // gatewayEventTick 仅用于订阅管理会话事件触发重算，不写入 UI。
+  void gatewayEventTick
+  const gatewayMismatch = Boolean(gatewayBase && normalizeBase(apiBase()) !== normalizeBase(gatewayBase))
+  const restoreOriginalGateway = () => {
+    const own = listServers().find(item => normalizeBase(item.base) === normalizeBase(gatewayBase || ''))
+    if (own) setActiveServer(own.id)
+    else setError('原网关连接已移除，请取消登录并重新连接原网关后再试')
+  }
   const inAppAvailable = useRef(isInAppAuthAvailable()).current
   const captureCookies = isCookieCaptureFlow(flow, method)
   const mobileAuth = mobileWebAuthOf(flow, method)
@@ -60,12 +76,12 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
   const readAbort = useRef<AbortController | null>(null)
 
   const refresh = useCallback(async () => {
-    if (!stateToken || submitting.current || readAbort.current) return
+    if (gatewayMismatch || !stateToken || submitting.current || readAbort.current) return
     const token = generation.current
     const controller = new AbortController()
     readAbort.current = controller
     try {
-      const result = await fetchLoginInteraction(stateToken, controller.signal)
+      const result = await fetchLoginInteraction(stateToken, controller.signal, gatewayBase)
       if (!alive.current || generation.current !== token || submitting.current || controller.signal.aborted) return
       if (!result.interaction || result.interaction.type === 'sms') {
         if (signature.current !== 'null') {
@@ -87,7 +103,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
     } finally {
       if (readAbort.current === controller) readAbort.current = null
     }
-  }, [stateToken])
+  }, [stateToken, gatewayMismatch])
 
   useEffect(() => {
     alive.current = true
@@ -117,13 +133,13 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
   // 用户不必再点第二次；同一 state 只自动发起一次，失败后由错误提示与重试按钮接管。
   const mobileAutoRef = useRef('')
   useEffect(() => {
-    if (!stateToken || !isMobileWebAuth || mobileAutoRef.current === stateToken) return
+    if (!stateToken || !isMobileWebAuth || gatewayMismatch || mobileAutoRef.current === stateToken) return
     mobileAutoRef.current = stateToken
     void handleMobileWebAuth()
-  }, [stateToken, mobileAuth?.url, inAppAvailable])
+  }, [stateToken, mobileAuth?.url, inAppAvailable, gatewayMismatch])
 
   const handleSubmitStep = async () => {
-    if (!interaction || interaction.type === 'managed' || !stateToken || busy) return
+    if (gatewayMismatch || !interaction || interaction.type === 'managed' || !stateToken || busy) return
     submitting.current = true
     readAbort.current?.abort()
     readAbort.current = null
@@ -137,7 +153,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
         inputs: values,
       }
       if (captcha !== null && captcha !== undefined) body.captcha = captcha
-      await submitLoginInteraction(body)
+      await submitLoginInteraction(body, gatewayBase)
       setCaptcha(null)
       setCaptchaGeneration(v => v + 1)
     } catch (err) {
@@ -153,20 +169,20 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
   }
 
   const handleSubmitCallback = async () => {
-    if (!stateToken || !callbackText.trim() || busy) return
+    if (gatewayMismatch || !stateToken || !callbackText.trim() || busy) return
     const run = generation.current
     const stillCurrent = () => alive.current && generation.current === run
     if (!stillCurrent()) return
     setBusy(true)
     onBusyChange(true)
     try {
-      const res = await submitDynamicCallback(stateToken, callbackText.trim())
+      const res = await submitDynamicCallback(stateToken, callbackText.trim(), gatewayBase)
       if (!stillCurrent()) return
       setError('')
       if (res.retryable === true) {
         store.toast(res.hint ? formatLoginError(t(res.hint), t) : t('回调未被接受，请重新复制本次登录的完整回调地址'), 'danger')
         setCallbackText('')
-      } else if (typeof res.nextUrl === 'string' && res.nextUrl.startsWith('https://')) {
+      } else if (typeof res.nextUrl === 'string' && /^https?:\/\//i.test(res.nextUrl)) {
         setNextAuthUrl(res.nextUrl)
         setCallbackText('')
         store.toast(t('还需继续授权，请打开下一步授权页，完成后回填新的完整回调地址。'), 'info')
@@ -193,7 +209,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
    * Cookie 型流程只回传 allowedHosts 范围内的 Cookie。
    */
   const handleInAppLogin = async (initialUrl: string) => {
-    if (!stateToken || !initialUrl || inAppBusy) return
+    if (gatewayMismatch || !stateToken || !initialUrl || inAppBusy) return
     const run = generation.current
     const stillCurrent = () => alive.current && generation.current === run
     setInAppBusy(true)
@@ -202,6 +218,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
     try {
       let currentUrl = initialUrl
       for (let round = 0; round < 5; round++) {
+        if (gatewayBase && apiBase() !== gatewayBase) throw new Error('当前已切换到其他网关，请返回原网关继续本次登录')
         const cookieMode = round === 0 && captureCookies
         const targets = extractCallbackTargets(currentUrl, flow.loopbackTargets || [])
         const res = await openInAppAuth({
@@ -223,7 +240,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
           callbackPayload = String(res.url || '').trim()
           if (!callbackPayload) throw new Error('登录窗口未返回回调地址')
         }
-        const submitted = await submitDynamicCallback(stateToken, callbackPayload)
+        const submitted = await submitDynamicCallback(stateToken, callbackPayload, gatewayBase)
         if (!stillCurrent()) return
         if (submitted.retryable === true) {
           store.toast(
@@ -269,7 +286,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
    * Cookie / localStorage，并把结构化结果交回同一 flow 的 callback 换票保存账号。
    */
   const handleMobileWebAuth = async () => {
-    if (!stateToken || !mobileAuth || inAppBusy) return
+    if (gatewayMismatch || !stateToken || !mobileAuth || inAppBusy) return
     const run = generation.current
     const stillCurrent = () => alive.current && generation.current === run
     setInAppBusy(true)
@@ -278,7 +295,7 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
     try {
       const captured = await openMobileWebAuth(flow, method)
       if (!captured || !stillCurrent()) return
-      const submitted = await submitDynamicCallback(stateToken, captured.payload)
+      const submitted = await submitDynamicCallback(stateToken, captured.payload, gatewayBase)
       if (!stillCurrent()) return
       if (submitted.retryable === true) {
         setError(submitted.hint ? formatLoginError(t(submitted.hint), t) : t('回调未被接受，请完成手机登录后重试'))
@@ -319,8 +336,16 @@ export function MobileInteractionPanel({ flow, method, statusMsg, onBusyChange, 
         </button>
       </div>
 
+      {gatewayMismatch ? (
+        <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>当前已切换到其他网关。本次登录任务属于 {gatewayBase}，为避免账号保存到错误网关，已暂停提交。</div>
+          <button type='button' className='fc-btn is-tonal is-sm is-pill' onClick={restoreOriginalGateway}>返回原网关</button>
+        </div>
+      ) : null}
+
       {isManaged && interaction ? (
         <MobileManagedStep
+          gatewayBase={gatewayBase}
           step={interaction}
           stateToken={stateToken}
           onBusyChange={onBusyChange}

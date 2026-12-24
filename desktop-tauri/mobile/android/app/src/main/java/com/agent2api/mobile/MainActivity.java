@@ -4,6 +4,7 @@ import android.Manifest;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.content.Intent;
 
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -20,12 +21,20 @@ public class MainActivity extends BridgeActivity {
     private static final int REQUEST_POST_NOTIFICATIONS = 10762;
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getData() != null) MobileBrowserAuthPlugin.receiveCallback(intent.getData().toString());
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(ApkUpdaterPlugin.class);
         registerPlugin(ImageSaverPlugin.class);
         registerPlugin(ExternalUrlPlugin.class);
         registerPlugin(LocalGatewayPlugin.class);
         registerPlugin(MobileBrowserLoginPlugin.class);
+        registerPlugin(MobileBrowserAuthPlugin.class);
         super.onCreate(savedInstanceState);
 
         // 只申请权限，**不**在这里启动本机网关。
@@ -33,6 +42,11 @@ public class MainActivity extends BridgeActivity {
         // GatewayForegroundService.start(context, home, ui, port) 触发，
         // 启动即弹常驻通知。放到 onCreate 里自动起，等于一开 App 就常驻，
         // 用户既没同意也没法预期。
+        if (getIntent() != null && getIntent().getData() != null) {
+            String uri = getIntent().getData().toString();
+            getSharedPreferences("a2a_browser_auth", MODE_PRIVATE).edit().putString("pending_callback", uri).apply();
+            MobileBrowserAuthPlugin.receiveCallback(uri);
+        }
         requestNotificationPermissionIfNeeded();
     }
 

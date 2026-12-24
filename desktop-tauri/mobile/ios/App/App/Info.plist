@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.7.4-oem.12</string>
+	<string>3.7.4-oem.13</string>
 	<key>CFBundleVersion</key>
-	<string>12</string>
+	<string>13</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<!--
@@ -145,5 +145,16 @@
 	<string>启用「增强常驻」时读取位置，用于在你离开当前网络后自动恢复与网关的连接；不开启该功能时不请求定位。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>启用「增强常驻」后，App 需要在你离开当前网络时被系统唤醒并重连网关；可随时在系统设置里关闭。</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.agent2api.mobile.auth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>agent2api-auth</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>
