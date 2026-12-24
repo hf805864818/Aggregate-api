@@ -11,7 +11,7 @@ test('A2A-CHAT-PAGE-KEEPALIVE-FIX keeps ChatView mounted while switching tabs', 
   const app = read('src/App.tsx')
   assert.match(app, /A2A-CHAT-PAGE-KEEPALIVE-FIX/)
   assert.match(app, /chatMounted \? \(/)
-  assert.match(app, /display: tab === 'chat' \? 'block' : 'none'/)
+  assert.match(app, /display: tab === 'chat' \? 'block' : 'none', width: '100%', height: '100%', minHeight: 0/)
   assert.doesNotMatch(app, /\{tab === 'chat' \? <ChatView \/> : null\}/)
 })
 

@@ -233,3 +233,7 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
 
 ### A2A-MOBILE-AUTH-CLI-PLATFORM-FIX Antigravity iOS CLI 登录错误可读指引
 - `mobile/src/core/login-browser-hint.ts`：`formatLoginError` 识别 `has no build for iOS`/Antigravity no build iOS，保留原始错误并追加“依赖网关原生 CLI，请连接桌面/服务器网关或改用其它登录方式”的中文提示；新增对应 en/ja/ko/pt-BR 翻译（zh-Hant 自动生成）。
+
+
+### A2A-CHAT-KEEPALIVE-LAYOUT-FIX 保活包装层高度修复
+- `mobile/src/App.tsx` 的 `mobile-chat-keepalive` 外层必须同时设置 `width:100%; height:100%; minHeight:0`（否则 `#root > .fc-app-shell {height:100%}` 失去确定高度，`.fc-chat-list {flex:1}` 被内容高度撑开，输入框贴到上方）。测试 `chat-keepalive.test.mjs` 已断言该高度样式，上游同步时不得改成只有 `display:block` 的裸 div。

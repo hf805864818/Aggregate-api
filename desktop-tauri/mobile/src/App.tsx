@@ -452,7 +452,10 @@ export function App() {
       {chatMounted ? (
         <div
           className='mobile-chat-keepalive'
-          style={{ display: tab === 'chat' ? 'block' : 'none' }}
+          // A2A-CHAT-PAGE-KEEPALIVE-FIX：包装层必须继承 #root 的完整高度，
+          // 否则内部 .fc-app-shell height:100% 失去确定高度，消息区被内容撑开、
+          // 输入框贴到上方而不是固定底部。
+          style={{ display: tab === 'chat' ? 'block' : 'none', width: '100%', height: '100%', minHeight: 0 }}
           aria-hidden={tab !== 'chat'}
         >
           <ChatView />
