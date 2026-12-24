@@ -174,3 +174,7 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
 
 ### A2A-AUTH-BROWSER-FIX 服务端契约补齐
 `api/session.rs` 登录启动只接受固定 `mobileCallbackUrl=agent2api-auth://oauth/callback`，经 options 传入插件 host；响应仅在授权 URL 的 redirect_uri/redirect/mobile_callback_url 实际使用该值时返回 mobileCallbackUrl，客户端据此选择系统认证会话，不伪造或劫持回环回调。`wasm/host.rs` 支持 payload mobileCallbackUrl -> params mobile_callback_url。尚未改独立第三方插件仓库，只有声明/消费该回调的插件能自动回跳；原生桥仍需 Xcode/Gradle 真机验收。
+
+
+### oem.13 修复：Rust 编译
+`session.rs` 移动回调响应校验将 query_pairs 的 Cow<str> 使用 `&*value == mobile_callback`，替代会导致 rustc E0658 unstable `str_as_str` 的 `value.as_str()`；Swift `IosUpdaterPlugin.swift` 在后台队列闭包内显式 `self.resolve/self.reject`，修复 Xcode 编译。此修复确保 Android native-lib 的 cargo build、APK 与 IPA 构建通过。

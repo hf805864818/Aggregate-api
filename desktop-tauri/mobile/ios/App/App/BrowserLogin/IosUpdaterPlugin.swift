@@ -52,7 +52,7 @@ public class IosUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let raw = call.getString("url"), validURL(raw), let url = URL(string: raw),
               let digest = call.getString("sha256"), digest.range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil,
               let expectedSize = call.getDouble("size"), expectedSize > 0, expectedSize <= 600 * 1024 * 1024 else {
-            reject(call, "OEM IPA 地址、大小或 SHA-256 无效"); return
+            self.reject(call, "OEM IPA 地址、大小或 SHA-256 无效"); return
         }
         task?.cancel()
         let config = URLSessionConfiguration.ephemeral
@@ -64,16 +64,16 @@ public class IosUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             session.invalidateAndCancel()
             guard let self else { return }
             self.task = nil
-            if let error { reject(call, "下载失败：\(error.localizedDescription)"); return }
+            if let error { self.reject(call, "下载失败：\(error.localizedDescription)"); return }
             guard let tempURL, let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                reject(call, "OEM IPA 下载失败，请检查网络或稍后重试"); return
+                self.reject(call, "OEM IPA 下载失败，请检查网络或稍后重试"); return
             }
             self.queue.async {
                 defer { try? FileManager.default.removeItem(at: tempURL) }
                 do {
                     let values = try tempURL.resourceValues(forKeys: [.fileSizeKey])
                     let actualSize = Int64(values.fileSize ?? 0)
-                    guard actualSize > 0, actualSize == Int64(expectedSize) else { reject(call, "IPA 大小与 Release 不一致，已拒绝保存"); return }
+                    guard actualSize > 0, actualSize == Int64(expectedSize) else { self.reject(call, "IPA 大小与 Release 不一致，已拒绝保存"); return }
                     let handle = try FileHandle(forReadingFrom: tempURL)
                     defer { try? handle.close() }
                     var hasher = SHA256()
@@ -83,12 +83,12 @@ public class IosUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         hasher.update(data: data)
                     }
                     let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                    guard actual == digest.lowercased() else { reject(call, "IPA SHA-256 与可信发布校验值不一致，已拒绝保存"); return }
+                    guard actual == digest.lowercased() else { self.reject(call, "IPA SHA-256 与可信发布校验值不一致，已拒绝保存"); return }
                     let dest = self.fileURL()
                     try? FileManager.default.removeItem(at: dest)
                     try FileManager.default.moveItem(at: tempURL, to: dest)
-                    resolve(call, ["path": dest.path, "size": actualSize, "sha256": actual])
-                } catch { reject(call, "无法保存校验后的 IPA：\(error.localizedDescription)") }
+                    self.resolve(call, ["path": dest.path, "size": actualSize, "sha256": actual])
+                } catch { self.reject(call, "无法保存校验后的 IPA：\(error.localizedDescription)") }
             }
         }
         self.task = download

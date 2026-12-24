@@ -876,7 +876,7 @@ async fn start_plugin_web_login(
     let mut response = login_start_response(&start, &provider, edition, manual_callback, callback_input);
     if let Some(mobile_callback) = requested_mobile_callback.as_deref() {
         let used_mobile_callback = url::Url::parse(&start.url).ok().is_some_and(|url| {
-            url.query_pairs().any(|(key, value)| (key == "redirect_uri" || key == "redirect" || key == "mobile_callback_url") && value.as_str() == mobile_callback)
+            url.query_pairs().any(|(key, value)| (key == "redirect_uri" || key == "redirect" || key == "mobile_callback_url") && &*value == mobile_callback)
         });
         if used_mobile_callback { response["mobileCallbackUrl"] = json!(mobile_callback); }
     }
