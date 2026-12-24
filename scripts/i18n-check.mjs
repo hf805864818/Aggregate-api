@@ -260,6 +260,9 @@ function scan(srcDir, baseline, locales, domains, includeGenerated) {
           continue
         }
         if (generated) { covered++; continue }
+        // 基线源值本身为空的键没有可翻译文案，不是目标语言漏译；仍保留在
+        // baselineBlank 诊断统计中，非空基线键的缺译门禁保持零容忍。
+        if (isBlank(baseTable[key])) continue
         missing++
         if (samples.length < 3) samples.push(key)
       }
@@ -351,7 +354,7 @@ function report(opts, baselineInfo, locales, domains, result) {
       .map(([domain, count]) => `${domain} ${count}`)
       .join(' · ')
     push(`  注：基线 ${baselineInfo.locale} 自身还有 ${result.baselineBlank} 条空值（${detail}），`)
-    push('      这类键其它语言通常也一起空着；补一条能同时消掉多份缺译，优先修。')
+    push('      这类键没有可翻译的源文案，不计入目标语言缺译（仍在上方诊断统计中）。')
   }
   if (result.missingFiles.length > 0) {
     push(`  ⚠ 以下域文件在目标语言里整份缺失，已按「全部键缺译」计：${result.missingFiles.join(', ')}`)
