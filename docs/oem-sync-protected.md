@@ -251,3 +251,12 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
   - 版本号 8 文件维持 `3.7.5-oem.15`；`Cargo.lock` 版本 ours；桌面/移动生成物由本地依赖重建：移动 Vite 产物 `ui/m/mobile.*` + `ui/sw.js`、i18n `ui/i18n` + zh-Hant opencc 11202 条、桌面 ui-islands（`ui/islands/ui.js`、`ui.css`、`login.js`、`float-island.*` 与 chunks）。
   - 移动端 `tsc --noEmit` 通过、手机 764/764 单测通过；`cargo check --lib --locked` 通过；`cargo test --lib --locked --no-run` 正在/已通过（详见同步报告）；`scripts/i18n-check.mjs --max-missing 0` exit 0。
 - 待办：若用户确认发布，再更新版本与日志需另行确认；本轮未推 main/tag、未动 Release。
+
+
+### A2A-OEM-EXPLICIT-ROLE-USER-GATE / A2A-PLATFORM S-01 回归修复（3.7.7-oem.1 修正）
+
+v3.7.7 上游重写 `http.rs` 的 `check_management_auth` 后两处 OEM 保护被覆盖：
+
+- `role=user` 只读白名单未接入：`user_key_may_access(method, path)`（`/api/profiles` 读、`/api/plugin-store/*` 只读、`/api/plugins` 四条只读）此前已定义却无人调用，所有 `role=user` 管理面请求一律 403（上游 fail 测试 `key_roles_gate_management_surface`）。恢复：`check_management_auth` 增加 `method`、`peer` 两个参数；三段角色闸门都在受限判定/角色拒绝之前统一对白名单放行（`AllowApiKey`）；`panel_events::authorized` 调用点同步改为 `check_management_auth(&axum::http::Method::GET, "/api/panel/events", headers, None)`。
+- `A2A-PLATFORM S-01`（无 Key 时只放行回环 TCP peer，非回环一律 401）与 `S-14`（无 Key + 回环还须本机能力令牌）从 `check_management_auth` 的 `AllowAnonymous` 分支丢失：`active_api_keys().is_empty()` 分支恢复 `ConnectInfo` 的 `addr.ip().is_loopback()` 判定（返回 `DenyAnonymousRemote` → 401 `management_error`）与 `local_capability()` / `capability_matches(headers, token)` 判定（返回 `DenyCapabilityRequisite` → `capability_denied_response(StatusCode::UNAUTHORIZED)`）。`require_api_key` 传入 `request.extensions()` 的 `ConnectInfo` peer。
+- 同步保护：改动 `http.rs` 时以上区域 ours 必赢；上游若再重构 `check_management_auth` / `require_api_key`，必须先核对这两项判定（测试 `key_roles_gate_management_surface`、`require_api_key_extracts_client_ip_only_for_trusted_proxies`）。

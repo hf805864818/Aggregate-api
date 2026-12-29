@@ -2063,9 +2063,21 @@ pub(crate) enum ManagementAuthDecision {
     },
     DenyLoginRequired,
     DenyUnauthorized,
+    /// A2A-PLATFORM S-01：没有创建任何网关 Key，且请求不是回环来源。
+    DenyAnonymousRemote,
+    /// A2A-PLATFORM S-14：无 Key + 回环，但缺少/不符本机能力令牌。
+    DenyCapabilityRequisite,
 }
 
-pub(crate) fn check_management_auth(headers: &HeaderMap, path: &str) -> ManagementAuthDecision {
+/// A2A-OEM-EXPLICIT-ROLE-USER-GATE：`method` 与 `peer` 参与判定 ——
+/// · role=user 的只读白名单（`user_key_may_access`）按方法判读/写；
+/// · 无 Key 时的 S-01 回环判定只看 TCP peer（`ConnectInfo`），XFF 不参与。
+pub(crate) fn check_management_auth(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> ManagementAuthDecision {
     let panel_session = crate::server::access::session_valid(headers);
     let model_access = api::model_access::authenticate(headers, "").ok();
     let is_restricted = model_access.as_ref().is_some_and(|access| {
@@ -2085,6 +2097,12 @@ pub(crate) fn check_management_auth(headers: &HeaderMap, path: &str) -> Manageme
             if is_model_ep {
                 return ManagementAuthDecision::AllowApiKey(Box::new(access));
             }
+            // A2A-OEM-EXPLICIT-ROLE-USER-GATE：role=user 的只读白名单
+            // （profiles 读 / plugin-store 只读 / /api/plugins 四条只读）先于受限与角色闸门放行。
+            let role = crate::server::core::key_scope::effective_role(access.scope.as_ref());
+            if !role.is_admin() && user_key_may_access(method, path) {
+                return ManagementAuthDecision::AllowApiKey(Box::new(access));
+            }
             if is_restricted {
                 return ManagementAuthDecision::DenyForbidden {
                     code: "management_access_denied",
@@ -2092,7 +2110,6 @@ pub(crate) fn check_management_auth(headers: &HeaderMap, path: &str) -> Manageme
                 };
             }
             // A2A-OEM-EXPLICIT-ROLE-USER-GATE：role=user Key 不能访问管理接口（仅模型端点与用户只读白名单）。
-            let role = crate::server::core::key_scope::effective_role(access.scope.as_ref());
             if !role.is_admin() {
                 return ManagementAuthDecision::DenyForbidden {
                     code: "management_access_denied",
@@ -2122,13 +2139,17 @@ pub(crate) fn check_management_auth(headers: &HeaderMap, path: &str) -> Manageme
             return ManagementAuthDecision::AllowSession;
         }
         if let Some(access) = model_access {
+            // A2A-OEM-EXPLICIT-ROLE-USER-GATE：role=user 只读白名单先行放行。
+            let role = crate::server::core::key_scope::effective_role(access.scope.as_ref());
+            if !role.is_admin() && user_key_may_access(method, path) {
+                return ManagementAuthDecision::AllowApiKey(Box::new(access));
+            }
             if !is_model_ep && is_restricted {
                 return ManagementAuthDecision::DenyForbidden {
                     code: "management_access_denied",
                     message: "受限 API Key 不能访问管理接口，请使用管理员会话登录",
                 };
             }
-            let role = crate::server::core::key_scope::effective_role(access.scope.as_ref());
             if !role.is_admin() {
                 return ManagementAuthDecision::DenyForbidden {
                     code: "management_access_denied",
@@ -2142,6 +2163,15 @@ pub(crate) fn check_management_auth(headers: &HeaderMap, path: &str) -> Manageme
 
     if panel_session {
         return ManagementAuthDecision::AllowSession;
+    }
+    // A2A-OEM-EXPLICIT-ROLE-USER-GATE：role=user 只读白名单先于受限与角色闸门放行。
+    if model_access.as_ref().is_some_and(|access| {
+        let role = crate::server::core::key_scope::effective_role(access.scope.as_ref());
+        !role.is_admin() && user_key_may_access(method, path)
+    }) {
+        if let Some(access) = model_access {
+            return ManagementAuthDecision::AllowApiKey(Box::new(access));
+        }
     }
     if let Some(access) = &model_access {
         if is_restricted && !is_model_ep {
@@ -2161,6 +2191,20 @@ pub(crate) fn check_management_auth(headers: &HeaderMap, path: &str) -> Manageme
         }
     }
     if crate::server::config::current().active_api_keys().is_empty() {
+        // A2A-PLATFORM S-01：没有创建任何网关 Key 时，管理面只放行**回环**来源。
+        // 对端回环判定以 TCP peer 为准，XFF 不参与（伪造不了的是 ConnectInfo）。
+        // 扩展缺失（单测 / 未启用 ConnectInfo）时保持旧行为，避免误伤。
+        if let Some(addr) = peer {
+            if !addr.ip().is_loopback() {
+                return ManagementAuthDecision::DenyAnonymousRemote;
+            }
+        }
+        // A2A-PLATFORM S-14：手机上「同设备」不等于「同应用」，还要求本机能力令牌。
+        if let Some(token) = local_capability() {
+            if !capability_matches(headers, token) {
+                return ManagementAuthDecision::DenyCapabilityRequisite;
+            }
+        }
         return ManagementAuthDecision::AllowAnonymous;
     }
     if let Some(access) = model_access {
@@ -2295,7 +2339,12 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
 
-    match check_management_auth(request.headers(), &path) {
+    // A2A-PLATFORM S-01：TCP 对端（ConnectInfo）是「来自本机」的唯一事实来源。
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    match check_management_auth(&method, &path, request.headers(), peer) {
         ManagementAuthDecision::AllowSession => next.run(request).await,
         ManagementAuthDecision::AllowAnonymous => {
             request.extensions_mut().insert(crate::server::request_stats::ApiKeyIdentity {
@@ -2325,6 +2374,19 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
                 );
             }
             errors::panel_login_required_response_with_refresh_state(live_refresh)
+        }
+        ManagementAuthDecision::DenyAnonymousRemote => {
+            errors::management_error(
+                401,
+                "尚未创建网关 Key，且请求不来自本机；请先在网关上创建 Key 后重试",
+            )
+        }
+        ManagementAuthDecision::DenyCapabilityRequisite => {
+            logging::log(
+                "[Security]",
+                &format!("⛔ 拒绝缺少本机能力令牌的请求: {method} {path}"),
+            );
+            capability_denied_response(StatusCode::UNAUTHORIZED)
         }
         ManagementAuthDecision::DenyUnauthorized => {
             let method = request.method().as_str().to_string();

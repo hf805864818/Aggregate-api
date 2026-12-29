@@ -46,7 +46,7 @@ fn authorized(headers: &HeaderMap) -> bool {
     }
     use crate::server::http::{check_management_auth, ManagementAuthDecision};
     matches!(
-        check_management_auth(headers, "/api/panel/events"),
+        check_management_auth(&axum::http::Method::GET, "/api/panel/events", headers, None),
         ManagementAuthDecision::AllowSession
             | ManagementAuthDecision::AllowApiKey(_)
             | ManagementAuthDecision::AllowAnonymous
