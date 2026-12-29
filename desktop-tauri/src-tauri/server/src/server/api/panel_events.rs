@@ -11,8 +11,10 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::server::api::model_access;
+use crate::server::access;
 use crate::server::core::panel_events::{self, Revisions};
-use crate::server::{access, api::model_access, ServerState};
+use crate::server::ServerState;
 
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const COALESCE: Duration = Duration::from_millis(150);
@@ -33,16 +35,29 @@ struct Events {
 }
 
 fn authorized(headers: &HeaderMap) -> bool {
-    if access::session_valid(headers) {
-        return true;
+    // A2A-PLUGIN-STORE-ROLE-FIX: role=user API keys only access model endpoints/user read paths; panel events requires admin.
+    if !access::session_valid(headers) {
+        if let Ok(model_access) = model_access::authenticate(headers, "") {
+            let role = crate::server::core::key_scope::effective_role(model_access.scope.as_ref());
+            if !role.is_admin() {
+                return false;
+            }
+        }
     }
-    if let Ok(access) = model_access::authenticate(headers, "") {
-        // 管理面事件流只服务管理员：显式角色（含环境变量 Key 的 scope=None）。
-        return crate::server::core::key_scope::effective_role(access.scope.as_ref()).is_admin();
-    }
-    !access::panel_gate() && !access::panel_auth_enabled()
-        && crate::server::config::current().active_api_keys().is_empty()
+    use crate::server::http::{check_management_auth, ManagementAuthDecision};
+    matches!(
+        check_management_auth(headers, "/api/panel/events"),
+        ManagementAuthDecision::AllowSession
+            | ManagementAuthDecision::AllowApiKey(_)
+            | ManagementAuthDecision::AllowAnonymous
+    )
 }
+
+#[cfg(test)]
+pub(crate) fn authorized_for_test(headers: &HeaderMap) -> bool {
+    authorized(headers)
+}
+
 
 #[derive(Clone, Copy)]
 enum RevisionTopic {

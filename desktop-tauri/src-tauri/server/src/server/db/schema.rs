@@ -139,6 +139,8 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // A2A-VOUCHER-KV-FIX：不登记则整份配置写回会把它们当 stale 键删掉。
     "voucherClientId",
     "voucherClaimedMap",
+    // 全局 IP 白名单（server::access::ip_whitelist）：开关、生效范围、回环豁免与规则列表。
+    "panelIpWhitelist",
     // ALTCHA 机器人校验的 HMAC 密钥（server::altcha）：首次签发 challenge
     // 时生成并落库，只经 HMAC 使用、从不外发。属于「其它零散状态」，
     // 配置写入绝不能动它。

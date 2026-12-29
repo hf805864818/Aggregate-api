@@ -112,7 +112,13 @@ function ActiveSheetHost() {
         />
       )
     case 'account-detail':
-      return <AccountDetailSheet account={sheet.account} onClose={close} />
+      return (
+        <AccountDetailSheet
+          account={sheet.account}
+          initialQuotaTab={sheet.initialQuotaTab}
+          onClose={close}
+        />
+      )
     case 'accounts-batch':
       return (
         <AccountsBatchSheet

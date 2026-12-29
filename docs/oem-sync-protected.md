@@ -237,3 +237,17 @@ IosUpdaterPlugin.swift 与 MobileBrowserAuthPlugin.swift 与已有 MobileBrowser
 
 ### A2A-CHAT-KEEPALIVE-LAYOUT-FIX 保活包装层高度修复
 - `mobile/src/App.tsx` 的 `mobile-chat-keepalive` 外层必须同时设置 `width:100%; height:100%; minHeight:0`（否则 `#root > .fc-app-shell {height:100%}` 失去确定高度，`.fc-chat-list {flex:1}` 被内容高度撑开，输入框贴到上方）。测试 `chat-keepalive.test.mjs` 已断言该高度样式，上游同步时不得改成只有 `display:block` 的裸 div。
+
+
+### 同步官方 v3.7.7（3.7.7-oem.1 发版）
+
+- 基线：OEM 3.7.5-oem.15 → 官方 aimod-cc/Agent2API v3.7.7（`ea45a84f8f46a11a1811a8cfd66745136d0041ec`，2026-12-27）。新 OEM 版本号 `3.7.7-oem.1`（iOS build 16，Android versionCode 3070701）。
+- 合并方法：以官方 3.7.5 快照 `_official/3.7.5` 为 base、OEM `oem13-src` 为 ours、官方 `oem16-sync/v377` 为 theirs 做三方合并，输出 `oem16-sync/merged`（结构同 OEM 工作区）。
+- 保留的 OEM 语义/保护：
+  - `App.tsx` `mobile-chat-keepalive` 宽高 `100%`/`minHeight:0`、`ChatView` 挂载保留/tab隐藏；`ChatView.tsx` 发送前保存+流式节流保存；提示词规则摘要与限高滚动 CSS；i18n OEM 文案与 zh-Hant opencc 重建。
+  - 手机端 `AccountSheets.tsx`/`AccountsView.tsx` 同时保留 OEM 旧用量卡/每日消耗/分组/批量操作与上游新增 `usage-controller` 状态、`AccountQuotaDetailCard`/`AccountQuotaSection`、`GroupQuotaHeader`、`BatchQuotaBanner`、`MobileQuotaCard` 等组件（修复了合并中缺失的 `usage`/`usageBusy` state、重复导入、`quotaBusy` 重命名冲突）。
+  - `ModelsView.tsx` 保留 OEM 模型卡片同时补入上游语音/转写标签；`ForwardingSheets.tsx` 保留 OEM Key 模型范围/别名逻辑并补入 `ModelTestSheet` 的 imports；`SettingsSheets.tsx` 保留 OEM `LogsSheet` 与 `RequestsSheet` 独立导出；`SettingsView.tsx` 保留 OEM 设置开关并合入上游手机网页切换入口；`CheckinView.tsx` 保留 OEM `CheckinMakeupPanel` 并合入 `CheckinVoucherCard`；`icons.tsx` 图标 `image/file/paperclip/download` 与 `gauge/monitor` 并集。
+  - Rust 后端冲突：`http.rs` 保留 OEM `plugin_routes`（含 plugin-store 路由，避免与上游 `/api/plugins/*` 重复注册），合入上游 IP 白名单中间件/`check_management_auth`；在 `check_management_auth` 加回 OEM `role=user` API Key 管理接口 403 门禁（`A2A-OEM-EXPLICIT-ROLE-USER-GATE`）；`panel_events.rs` 保留 OEM API Key 角色判定+上游 `authorized_for_test`；`schema.rs` 保留 `voucherClientId`/`voucherClaimedMap` 并加入上游 `panelIpWhitelist`；`plugin_host/catalog.rs` 保留 OEM `mark_unversioned_official` 并与上游 `apply_host_compatibility_for_version`/`evaluate_compatibility_for_version`/`select_catalog_release` 夹具并存，测试并集（修复两处拼接缺闭合大括号）；`plugin_host/operations.rs` 保留 OEM `version/platform` 解析并加上游 `hostCompatible`/`upgradeAppRequired` 预检；`upstream/mod.rs` `forward_assistant_chat` 调用补上游新增 `transcription` 参数。
+  - 版本号 8 文件维持 `3.7.5-oem.15`；`Cargo.lock` 版本 ours；桌面/移动生成物由本地依赖重建：移动 Vite 产物 `ui/m/mobile.*` + `ui/sw.js`、i18n `ui/i18n` + zh-Hant opencc 11202 条、桌面 ui-islands（`ui/islands/ui.js`、`ui.css`、`login.js`、`float-island.*` 与 chunks）。
+  - 移动端 `tsc --noEmit` 通过、手机 764/764 单测通过；`cargo check --lib --locked` 通过；`cargo test --lib --locked --no-run` 正在/已通过（详见同步报告）；`scripts/i18n-check.mjs --max-missing 0` exit 0。
+- 待办：若用户确认发布，再更新版本与日志需另行确认；本轮未推 main/tag、未动 Release。

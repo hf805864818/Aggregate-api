@@ -3,10 +3,10 @@ import {
   clearAccountRateLimits,
   deleteAccount,
   fetchAccount,
-  fetchAccountUsage,
   fetchCustomProviders,
   fetchUserAgentPresets,
   fetchUsageSnapshot,
+  fetchAccountUsage,
   fetchProxyPool,
   promoteAccount,
   refreshAccount,
@@ -41,12 +41,19 @@ import { parseDailyBurnSnapshot, type DailyBurnSummary } from '../core/accounts-
 import { formatDateTime, providerDisplayName } from '../core/format'
 import { t } from '../core/i18n'
 import { usageDisplayOf } from '../core/usage'
-import { store } from '../core/store'
+import { store, useStore } from '../core/store'
 import { groupsOf, limiterBadgeOf, limiterChanges, type LimiterGroup, type LimiterSnapshot } from '../core/account-limiter'
 import { BottomSheet, CommonCard, CommonSwitch, ListGroup, ListItem, SegmentedControl, TonalChip } from '../ui/components'
+import { parseMobileQuota, supportsAccountUsage } from '../core/usage-model'
+import {
+  syncUsageSnapshot,
+  useUsageClock,
+  useUsageStore,
+} from '../core/usage-controller'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
 import { useConfirm } from '../ui/confirm-dialog'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
+import { usageTaskPending } from '../../../ui-shared/usage-query-task'
 import { accountTitle, isAccountBalancePaused, isAccountRateLimited } from './AccountsView'
 import { MobileAccountCaptchaCard } from './MobileAccountCaptchaCard'
 import { MobileAccountCredentials } from './MobileAccountCredentials'
@@ -57,6 +64,7 @@ import type { PlanEntry } from '../../../ui-shared/checkin'
 import { LimiterSection } from './AccountLimiter'
 import { AccountProxySheet, accountProxySummary, proxyErrorText } from './accounts-proxy-form'
 import { accountProxySource, readProxyDraft, supportsProxyRotate } from '../core/accounts-proxy'
+import { AccountQuotaDetailCard } from './MobileQuotaDetail'
 import {
   CODEX_SERVICE_TIER_OPTIONS,
   accountUserAgentEditable,
@@ -108,11 +116,15 @@ const ACCOUNT_RPM_WAIT_MAX = 300
 
 export function AccountDetailSheet({
   account: initialAccount,
+  initialQuotaTab,
   onClose,
 }: {
   account: Account
+  initialQuotaTab?: 'windows' | 'models'
   onClose: () => void
 }) {
+  const { session } = useStore()
+  const usageState = useUsageStore()
   const [account, setAccount] = useState<Account>(initialAccount)
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [nameInput, setNameInput] = useState(() => accountTitle(initialAccount))
@@ -129,8 +141,6 @@ export function AccountDetailSheet({
   const [usageScheduleMode, setUsageScheduleMode] = useState<UsageScheduleMode>(
     () => normalizeUsageScheduleMode(initialUsageQuery.scheduleMode),
   )
-  const [usage, setUsage] = useState<UsageRow | null>(null)
-  const [usageBusy, setUsageBusy] = useState(false)
   const [proxies, setProxies] = useState<ProxyPoolItem[]>([])
   const [busyAction, setBusyAction] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -165,6 +175,8 @@ export function AccountDetailSheet({
   const [breakerNow, setBreakerNow] = useState(() => Date.now())
   const [clockNow, setClockNow] = useState(() => Date.now())
   const [dailyBurn, setDailyBurn] = useState<DailyBurnSummary | null>(null)
+  const [usage, setUsage] = useState<UsageRow | null>(null)
+  const [usageBusy, setUsageBusy] = useState(false)
   const [windowsBoardOpen, setWindowsBoardOpen] = useState(false)
   const [creditDetailOpen, setCreditDetailOpen] = useState(false)
   const [codexSwitchOpen, setCodexSwitchOpen] = useState(false)
@@ -231,6 +243,7 @@ export function AccountDetailSheet({
         setLimiterSnapshot(snapshot)
       })
       .catch(() => {})
+    void syncUsageSnapshot({ signal: controller.signal })
     if (String(initialAccount.provider || '').startsWith('custom-')) {
       fetchCustomProviders(controller.signal)
         .then(res => {
@@ -277,6 +290,18 @@ export function AccountDetailSheet({
       setUsageBusy(false)
     }
   }
+  const usageRow = usageState.rows[account.id]
+  const usageTask = usageState.tasks[account.id]
+  const usageStarting = usageState.startingKeys.includes(`single:${account.id}`)
+  const quotaBusy = usageStarting || usageTaskPending(usageTask)
+  const accSupportsUsage = supportsAccountUsage(account, session?.accountFeatures)
+  const usageHasCountdown = Boolean(
+    usageRow && parseMobileQuota(usageRow, usageState.dailyBurn[account.id]).hasLiveCountdown,
+  )
+  const quotaNow = useUsageClock(
+    quotaBusy || usageHasCountdown,
+    quotaBusy ? 1_000 : 30_000,
+  )
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     if (busyAction) return
@@ -493,7 +518,7 @@ export function AccountDetailSheet({
           </div>
         ) : null}
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8 }}>
           <button
             type='button'
             className='fc-btn is-tonal is-sm'
@@ -521,15 +546,6 @@ export function AccountDetailSheet({
             }
           >
             刷新令牌
-          </button>
-          <button
-            type='button'
-            className='fc-btn is-sm'
-            style={{ height: 38 }}
-            disabled={usageBusy}
-            onClick={handleQueryUsage}
-          >
-            {usageBusy ? '查询中…' : '查余额'}
           </button>
         </div>
       </CommonCard>
@@ -794,6 +810,17 @@ export function AccountDetailSheet({
           </div>
         </CommonCard>
       ) : null}
+      <AccountQuotaDetailCard
+        account={account}
+        row={usageRow}
+        task={usageTask}
+        allTasks={usageState.tasks}
+        starting={usageStarting}
+        dailyBurn={usageState.dailyBurn[account.id]}
+        supportsUsage={accSupportsUsage}
+        initialTab={initialQuotaTab}
+        now={quotaNow}
+      />
 
       <CommonCard>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>

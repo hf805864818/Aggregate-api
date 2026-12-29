@@ -127,6 +127,7 @@ if (typeof window !== 'undefined') {
     console.error('[A2A] unhandledrejection', event.reason)
   })
 }
+import './ui/quota.css'
 
 const container = document.getElementById('root')
 if (container) {

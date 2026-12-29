@@ -60,3 +60,8 @@
 
 ### 3.7.5-oem.15 发布
 以官方 v3.7.5 同步并修补 OEM；包含桌面 ui-islands 正式生成产物（81 chunks）、完整 zh-Hant 词典、7 CSS 与 TTS/隐私/KV 等自检修复。详见 `oem15-release-notes.txt` 对应 Release 正文。
+
+
+## OEM 3.7.7-oem.1（2026-12-29）
+- 上游同步：aimod-cc/Agent2API v3.7.6/v3.7.7（ea45a84f8f46a11a1811a8cfd66745136d0041ec）。
+- 本地合并保留全部 A2A 标记与 OEM 手机端/后端保护（详见 docs/oem-sync-protected.md 的 v3.7.7 段与 reports/SYNC-REPORT-3.7.7.md）。

@@ -1153,6 +1153,7 @@
   "，下一次最快 {minutes} 分钟后": "、次回は最短 {minutes} 分後",
   "，已写入 {count} 个模型": "、{count} 件のモデルを保存しました",
   "，并从 {n} 把 Key 的可用提供商里移除": "、Key {n} 個を利用可能なプロバイダーからも除外しました",
+  "OpenAI 兼容填到 /v1；无需追加 /chat/completions、/responses、/embeddings、/rerank、/decisions、/systemone、/audio/speech 或 /audio/transcriptions": "OpenAI 互換は /v1 まで入力（/chat/completions、/responses、/embeddings、/rerank、/decisions、/systemone、/audio/speech、/audio/transcriptions は不要）",
   "用 App 内登录页登录": "アプリ内ログインページでログイン",
   "已拿到登录 Cookie，但该提供商没有「粘贴 Cookie」登录方式，无法自动提交": "ログイン Cookie は取得しましたが、このプロバイダには Cookie 貼り付けログイン方式がないため自動送信できません",
   "已拿到登录 Cookie，正在完成账号登录…": "ログイン Cookie を取得しました。アカウントログインを完了しています…",

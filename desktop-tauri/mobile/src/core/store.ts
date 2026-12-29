@@ -85,7 +85,7 @@ const NAV_TABS_KEY = 'agent2api.mobile.navTabs'
 export type SheetState =
   | { kind: 'servers' }
   | { kind: 'add-account'; defaultProvider?: string; initialTab?: 'plugin' | 'preset' | 'custom' }
-  | { kind: 'account-detail'; account: Account }
+  | { kind: 'account-detail'; account: Account; initialQuotaTab?: 'windows' | 'models' }
   // 账号批量操作面板：accounts 是本次选中的账号；allAccounts 是当前已加载的账号列表，
   // 供「全部启用中的账号将被禁用/删除」的兜底提醒判断存活账号（与桌面 confirmOperation 同口径）。
   | { kind: 'accounts-batch'; accounts: Account[]; allAccounts: Account[] }
@@ -1050,6 +1050,13 @@ export const store = {
             }
           : payload
       syncProviderLabels(mergedPayload.accounts?.providers)
+      if (Array.isArray(mergedPayload.models)) {
+        syncProviderLabels(
+          mergedPayload.models
+            .filter(item => item?.provider && item?.providerLabel)
+            .map(item => ({ provider: item.provider, providerLabel: item.providerLabel })),
+        )
+      }
       patchState({
         session: mergedPayload,
         loading: false,
@@ -1080,6 +1087,21 @@ export const store = {
         .then(res => {
           if (serverIdentity() !== identity || controller.signal.aborted) return
           if (syncProviderLabels(res?.providers)) {
+            patchState({})
+          }
+        })
+        .catch(() => {})
+      void apiCall<{
+        packs?: Array<{ providers?: Array<{ id?: string | null; label?: string | null }> | null }> | null
+        scripts?: {
+          packages?: Array<{ providers?: Array<{ id?: string | null; label?: string | null }> | null }> | null
+        } | null
+      }>('/api/plugins?scope=installed&icons=url', { signal: controller.signal })
+        .then(res => {
+          if (serverIdentity() !== identity || controller.signal.aborted) return
+          const changedPacks = syncProviderLabels(res?.packs)
+          const changedScripts = syncProviderLabels(res?.scripts?.packages)
+          if (changedPacks || changedScripts) {
             patchState({})
           }
         })

@@ -1153,6 +1153,7 @@
   "zcode-switch 加密导出包": "Pacote criptografado zcode-switch",
   "zcode-switch 里没有属于当前版本的账号（另有 {n} 个「{other}」账号）": "Nenhuma conta no zcode-switch corresponde a esta edição ({n} conta(s) \"{other}\" encontrada(s))",
   "zcode-switch 账号包": "Pacote de contas zcode-switch",
+  "OpenAI 兼容填到 /v1；无需追加 /chat/completions、/responses、/embeddings、/rerank、/decisions、/systemone、/audio/speech 或 /audio/transcriptions": "Preencha a URL base compatível com OpenAI até /v1; não precisa adicionar /chat/completions, /responses, /embeddings, /rerank, /decisions, /systemone, /audio/speech ou /audio/transcriptions",
   "用 App 内登录页登录": "Entrar com página de login no app",
   "已拿到登录 Cookie，但该提供商没有「粘贴 Cookie」登录方式，无法自动提交": "Cookie de login obtido, mas este provedor não tem login por colar Cookie para enviar automaticamente",
   "已拿到登录 Cookie，正在完成账号登录…": "Cookie de login obtido; concluindo o login da conta…",

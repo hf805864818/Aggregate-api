@@ -1153,6 +1153,7 @@
   "zcode-switch 加密导出包": "zcode-switch Encrypted Bundle",
   "zcode-switch 里没有属于当前版本的账号（另有 {n} 个「{other}」账号）": "No accounts in zcode-switch match this edition ({n} \"{other}\" account(s) found)",
   "zcode-switch 账号包": "zcode-switch Account Bundle",
+  "OpenAI 兼容填到 /v1；无需追加 /chat/completions、/responses、/embeddings、/rerank、/decisions、/systemone、/audio/speech 或 /audio/transcriptions": "Fill the OpenAI-compatible base URL up to /v1; no need to append /chat/completions, /responses, /embeddings, /rerank, /decisions, /systemone, /audio/speech or /audio/transcriptions",
   "用 App 内登录页登录": "Sign in with in-app browser",
   "已拿到登录 Cookie，但该提供商没有「粘贴 Cookie」登录方式，无法自动提交": "Got the login cookie, but this provider has no paste-cookie sign-in method to submit it",
   "已拿到登录 Cookie，正在完成账号登录…": "Got the login cookie, finishing account sign-in…",

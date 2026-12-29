@@ -2708,6 +2708,7 @@ mod tests {
     /// `permissions` 不一致的对账用例。
     fn pack_zip_requires(id: &str, version: &str, requires: &[&str]) -> Vec<u8> {
         let manifest = proto::PackManifest {
+            min_app_version: None,
             id: id.to_string(),
             name: format!("商店测试包 {id}"),
             version: version.to_string(),

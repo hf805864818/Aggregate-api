@@ -28,6 +28,7 @@ import {
   formatDateTime,
   formatDuration,
   providerDisplayName,
+  syncProviderLabels,
 } from '../core/format'
 import { formatCost, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
 import {
@@ -297,6 +298,7 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState('')
   const alive = useRef(true)
   const { confirm, dialog: confirmDialog } = useConfirm()
+
 
   useEffect(() => {
     alive.current = true

@@ -12,9 +12,9 @@ import {
   setAccountEnabled,
   type Account,
   type AccountQueryCounts,
+  type UsageRow,
   type AccountQueryGroup,
   type AccountStatusFilter,
-  type UsageRow,
 } from '../core/api'
 import {
   ALL_GROUP_FILTER,
@@ -41,6 +41,15 @@ import {
   type UsageBalanceInput,
 } from '../core/settings-misc'
 import { usageDisplayOf } from '../core/usage'
+import { parseMobileQuota, supportsAccountUsage } from '../core/usage-model'
+import {
+  cancelAllUsageQueries,
+  queryBatchUsage,
+  setUsageSettledHandler,
+  syncUsageSnapshot,
+  useUsageClock,
+  useUsageStore,
+} from '../core/usage-controller'
 import { store, useStore } from '../core/store'
 import {
   ACCOUNT_PAGE_SIZES,
@@ -75,6 +84,7 @@ import {
   TonalIconButton,
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
+import { usageTaskPending } from '../../../ui-shared/usage-query-task'
 import {
   AccountsFilterSheet,
   activeAdvancedFilterCount,
@@ -85,6 +95,11 @@ import { AccountsHiddenSheet } from './AccountsHiddenSheet'
 import { PluginsMissingSheet } from './PluginsMissingSheet'
 import { AccountsWarmupBanner, AccountsWarmupSheet, WarmupRecordSheet } from './AccountsWarmupSheet'
 import { CreditDetailSheet } from './AccountUsageSheets'
+import {
+  AccountQuotaSection,
+  BatchQuotaBanner,
+  GroupQuotaHeader,
+} from './MobileQuotaCard'
 
 const MAX_AUTO_PAGES = 50
 const COLLAPSED_PROVIDERS_KEY = 'agent2api.mobile.accounts.collapsed'
@@ -164,6 +179,7 @@ export function AccountsView() {
   )
   const [usageMap, setUsageMap] = useState<Record<string, UsageRow>>({})
   const [limiterSnapshot, setLimiterSnapshot] = useState<LimiterSnapshot>({})
+  const usageState = useUsageStore()
   const [keyword, setKeyword] = useState('')
   const [filters, setFilters] = useState<AccountFilters>(DEFAULT_ACCOUNT_FILTERS)
   const [filterOpen, setFilterOpen] = useState(false)
@@ -463,6 +479,60 @@ export function AccountsView() {
     const timer = window.setInterval(() => setClockNow(Date.now()), 15_000)
     return () => window.clearInterval(timer)
   }, [])
+
+  // 额度查询任务完成后自动刷新分组汇总与筛选计数
+  const loadAccountsRef = useRef(loadAccounts)
+  loadAccountsRef.current = loadAccounts
+  useEffect(() => {
+    setUsageSettledHandler(() => {
+      void loadAccountsRef.current()
+    })
+    return () => setUsageSettledHandler(null)
+  }, [])
+
+  const accountFeatures = session?.accountFeatures
+  const hasPendingUsage = useMemo(
+    () => Object.values(usageState.tasks).some(usageTaskPending),
+    [usageState.tasks],
+  )
+  const startingAllUsage = usageState.startingKeys.includes('batch:*')
+  const hasVisibleCountdowns = useMemo(
+    () => accounts.some(acc => {
+      const row = usageState.rows[acc.id]
+      if (!row) return false
+      return parseMobileQuota(row, usageState.dailyBurn[acc.id]).hasLiveCountdown
+    }),
+    [accounts, usageState.rows, usageState.dailyBurn],
+  )
+  const quotaNow = useUsageClock(
+    hasPendingUsage || hasVisibleCountdowns,
+    hasPendingUsage ? 1_000 : 30_000,
+  )
+
+  const queryableIdsByProvider = useMemo(() => {
+    const byId = new Map<string, Account>()
+    for (const acc of session?.accounts?.accounts || []) {
+      if (acc.id) byId.set(acc.id, acc)
+    }
+    for (const acc of accounts) {
+      if (acc.id) byId.set(acc.id, acc)
+    }
+    const map = new Map<string, string[]>()
+    for (const acc of byId.values()) {
+      if (acc.available === false || !supportsAccountUsage(acc, accountFeatures)) continue
+      const key = (acc.provider || 'other').trim().toLowerCase()
+      const list = map.get(key)
+      if (list) list.push(acc.id)
+      else map.set(key, [acc.id])
+    }
+    return map
+  }, [session?.accounts?.accounts, accounts, accountFeatures])
+
+  const totalQueryableCount = useMemo(() => {
+    let n = 0
+    for (const ids of queryableIdsByProvider.values()) n += ids.length
+    return n
+  }, [queryableIdsByProvider])
 
   const [breakerNow, setBreakerNow] = useState(() => Date.now())
   const hasActiveBreaker = useMemo(
@@ -1105,6 +1175,18 @@ export function AccountsView() {
           </button>
         ) : null}
       </div>
+      <BatchQuotaBanner
+        batch={usageState.batch}
+        tasks={usageState.tasks}
+        rows={usageState.rows}
+        onlyFailedActive={filters.usage === 'failed'}
+        onToggleOnlyFailed={() =>
+          setFilters(prev => ({
+            ...prev,
+            usage: prev.usage === 'failed' ? 'all' : 'failed',
+          }))
+        }
+      />
     </>
   )
 
@@ -1119,6 +1201,17 @@ export function AccountsView() {
           <TonalIconButton icon='close' label={t('取消')} onClick={exitSelection} />
         ) : (
           <>
+          <TonalIconButton
+            icon={hasPendingUsage ? 'stop' : 'gauge'}
+            primary={hasPendingUsage}
+            spinning={startingAllUsage}
+            disabled={startingAllUsage || (!hasPendingUsage && totalQueryableCount === 0)}
+            onClick={() => {
+              if (hasPendingUsage) void cancelAllUsageQueries()
+              else void queryBatchUsage(undefined, t('全部'))
+            }}
+            title={hasPendingUsage ? t('取消额度查询') : t('查询全部账号额度')}
+          />
           <TonalIconButton
             icon='calendar'
             onClick={() => store.setTab('checkin')}
@@ -1231,6 +1324,13 @@ export function AccountsView() {
                   n: groupBalance.total,
                 })
             : ''
+
+          const providerKey = provider.toLowerCase()
+          const groupQueryableIds = queryableIdsByProvider.get(providerKey) || []
+          let groupBusyCount = 0
+          for (const id of groupQueryableIds) {
+            if (usageTaskPending(usageState.tasks[id])) groupBusyCount++
+          }
           return (
           <div
             key={provider}
@@ -1327,6 +1427,14 @@ export function AccountsView() {
               }
             />
             {isCollapsed ? null : list.map(acc => {
+              const usageRow = usageState.rows[acc.id]
+              const usageTask = usageState.tasks[acc.id]
+              const usageStarting = usageState.startingKeys.includes(`single:${acc.id}`)
+              const accSupportsUsage = supportsAccountUsage(acc, accountFeatures)
+              const quotaNow = useUsageClock(
+                Boolean(usageRow && parseMobileQuota(usageRow, usageState.dailyBurn[acc.id]).hasLiveCountdown) || usageTaskPending(usageTask),
+                usageTaskPending(usageTask) ? 1_000 : 30_000,
+              )
               const title = accountTitle(acc)
               const shownTitle = displayAccountName(title, accountPrefs.namesHidden)
               const enabled = acc.enabled !== false
@@ -1519,7 +1627,17 @@ export function AccountsView() {
                       </div>
                     </div>
                   ) : null}
-                </RecordCard>
+                <AccountQuotaSection
+                        account={acc}
+                        row={usageRow}
+                        task={usageTask}
+                        allTasks={usageState.tasks}
+                        starting={usageStarting}
+                        dailyBurn={usageState.dailyBurn[acc.id]}
+                        supportsUsage={accSupportsUsage}
+                        now={quotaNow}
+                      />
+                    </RecordCard>
                 </div>
               )
             })}

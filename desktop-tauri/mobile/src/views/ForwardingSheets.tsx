@@ -6,15 +6,23 @@ import {
   removeModelMapping,
   resetKeyUsage,
   saveModelMapping,
+  testModelOnline,
   updateKey,
   type GatewayKey,
   type GatewayKeyRole,
   type ManageMapping,
   type ManageModel,
+  type ModelTestResponse,
   type ProviderSummary,
 } from '../core/api'
 import { KeyUsageLimitCard, mobileDraftFromLimit, parseMobileUsageDraft } from './KeyUsageLimitCard'
-import { providerDisplayName } from '../core/format'
+import {
+  DEFAULT_MOBILE_IMAGE_EDIT_PROMPT,
+  DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT,
+  ModelTestImageParams,
+  ModelTestImageResults,
+} from './ModelTestImageView'
+import { formatDuration, providerDisplayName } from '../core/format'
 import {
   danglingMappingKey,
   danglingMappings,
@@ -46,6 +54,341 @@ import {
   normalizeListMode,
   type ListMode,
 } from '../core/key-model-scope'
+
+type ProtocolType =
+  | 'chat_completions'
+  | 'responses'
+  | 'anthropic'
+  | 'gemini'
+  | 'images_generations'
+  | 'images_edits'
+  | 'embeddings'
+  | 'rerank'
+  | 'decisions'
+  | 'systemone'
+  | 'tts'
+  | 'transcription'
+
+const PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'chat_completions', label: 'OpenAI Chat' },
+  { id: 'responses', label: 'Responses' },
+  { id: 'anthropic', label: 'Anthropic' },
+  { id: 'gemini', label: 'Gemini' },
+]
+
+const EMBEDDING_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'embeddings', label: 'Embeddings' },
+]
+
+const RERANK_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'rerank', label: 'Rerank' },
+]
+
+const DECISION_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'decisions', label: 'Decisions' },
+  { id: 'systemone', label: 'System One' },
+]
+
+const TTS_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'tts', label: 'Speech' },
+]
+
+const TRANSCRIPTION_PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+  { id: 'transcription', label: 'Transcription' },
+]
+
+/* ─── 1. 在线模型测试抽屉 ────────────────────────────────── */
+
+export function ModelTestSheet({
+  model,
+  onClose,
+}: {
+  model: ManageModel
+  onClose: () => void
+}) {
+  const modelId = model.id || model.name || ''
+  const provider = model.provider || ''
+  const isImage = model.kind === 'image'
+    || model.supports_image_generation === true
+    || model.supports_image_editing === true
+    || model.effectiveProtocol === 'images'
+  const supportsImageGen = isImage && (
+    model.supports_image_generation === true
+    || (model.supports_image_generation !== false && model.supports_image_editing !== true)
+  )
+  const supportsImageEdit = isImage && model.supports_image_editing === true
+  const imageUnavailable = isImage && !supportsImageGen && !supportsImageEdit
+  const isEmbedding = model.kind === 'embedding' || model.supports_embeddings === true
+  const isRerank = model.kind === 'rerank' || model.supports_rerank === true
+  const isDecision = model.kind === 'decision' || model.supports_decisions === true
+  const isTts = model.kind === 'speech' || model.effectiveProtocol === 'tts' || model.effectiveProtocol === 'gemini_tts'
+  const isTranscription = model.kind === 'transcription' || model.effectiveProtocol === 'transcription'
+  const imageProtocolOptions: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+    ...(supportsImageGen ? [{ id: 'images_generations' as const, label: '图片生成' }] : []),
+    ...(supportsImageEdit ? [{ id: 'images_edits' as const, label: '图片编辑' }] : []),
+  ]
+  const initialProtocol: ProtocolType = isImage
+    ? (supportsImageGen ? 'images_generations' : 'images_edits')
+    : isEmbedding
+      ? 'embeddings'
+      : isRerank
+        ? 'rerank'
+        : isDecision
+          ? 'decisions'
+          : isTts
+            ? 'tts'
+            : isTranscription
+              ? 'transcription'
+              : 'chat_completions'
+  const defaultPromptFor = (proto: ProtocolType): string => (
+    proto === 'images_generations'
+      ? DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT
+      : proto === 'images_edits'
+        ? DEFAULT_MOBILE_IMAGE_EDIT_PROMPT
+        : isEmbedding
+          ? '你好'
+          : isRerank
+            ? '人工智能'
+            : isDecision
+              ? '订单破损，请尽快退款'
+              : isTts
+                ? '你好，这是一次语音合成连通性测试。'
+                : isTranscription
+                  ? ''
+                  : '你好，请用一句话回答1+1等于几？'
+  )
+  const [protocol, setProtocol] = useState<ProtocolType>(() => initialProtocol)
+  const [prompt, setPrompt] = useState(() => defaultPromptFor(initialProtocol))
+  const [imageSize, setImageSize] = useState('')
+  const [refImages, setRefImages] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<ModelTestResponse | null>(null)
+  const isImageEdit = isImage && protocol === 'images_edits'
+
+  useEffect(() => {
+    setProtocol(initialProtocol)
+    setPrompt(defaultPromptFor(initialProtocol))
+    setImageSize('')
+    setRefImages([])
+    setResult(null)
+  }, [modelId, provider, initialProtocol])
+
+  const handleProtocolChange = (next: ProtocolType) => {
+    const prevDefault = defaultPromptFor(protocol)
+    setProtocol(next)
+    if (!prompt.trim() || prompt.trim() === prevDefault) {
+      setPrompt(defaultPromptFor(next))
+    }
+  }
+
+  const handleRunTest = async () => {
+    if (!modelId || !provider || busy || imageUnavailable) return
+    if (isImageEdit && !refImages.length) {
+      store.toast('图片编辑需要至少选择 1 张参考图', 'danger')
+      return
+    }
+    setBusy(true)
+    setResult(null)
+    try {
+      const effectiveProtocol: ProtocolType = isImage
+        ? (protocol === 'images_edits' && supportsImageEdit ? 'images_edits' : (supportsImageGen ? 'images_generations' : 'images_edits'))
+        : isEmbedding
+          ? 'embeddings'
+          : isRerank
+            ? 'rerank'
+            : isDecision
+              ? (protocol === 'systemone' ? 'systemone' : 'decisions')
+              : isTts
+                ? 'tts'
+                : isTranscription
+                  ? 'transcription'
+                  : protocol
+      const res = await testModelOnline({
+        provider,
+        model: modelId,
+        prompt: prompt.trim() || defaultPromptFor(effectiveProtocol),
+        protocol: effectiveProtocol,
+        ...(isImage && imageSize ? { size: imageSize } : {}),
+        ...(effectiveProtocol === 'images_edits' ? { images: refImages } : {}),
+      })
+      setResult(res)
+    } catch (err) {
+      setResult({
+        ok: false,
+        error: err instanceof Error ? err.message : '请求失败',
+      })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const images = Array.isArray(result?.images) ? result.images : []
+  const durationMs = result?.durationMs ?? result?.duration_ms
+  const accountLabel = result?.accountName || result?.account_name || result?.accountId || result?.account_id
+  const succeeded = Boolean(result && !result.error && (result.ok || result.success || result.reply || result.content || images.length > 0))
+
+  return (
+    <BottomSheet open title='在线模型连通测试' onClose={onClose}>
+      <CommonCard>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <ProviderAvatar provider={provider} label={model.providerLabel} size={42} />
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div
+              className='fc-mono'
+              style={{
+                fontSize: 14.5,
+                fontWeight: 700,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {modelId}
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--fc-text-secondary)' }}>
+              {providerDisplayName(provider, model.providerLabel)}
+            </div>
+          </div>
+        </div>
+
+        {!imageUnavailable ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
+              调用协议
+            </span>
+            <ConnectedButtonGroup
+              inCard
+              options={
+                isImage
+                  ? imageProtocolOptions
+                  : isEmbedding
+                    ? EMBEDDING_PROTOCOL_OPTIONS
+                    : isRerank
+                      ? RERANK_PROTOCOL_OPTIONS
+                      : isDecision
+                        ? DECISION_PROTOCOL_OPTIONS
+                        : isTts
+                          ? TTS_PROTOCOL_OPTIONS
+                          : isTranscription
+                            ? TRANSCRIPTION_PROTOCOL_OPTIONS
+                            : PROTOCOL_OPTIONS
+              }
+              value={protocol}
+              onChange={handleProtocolChange}
+            />
+          </div>
+        ) : (
+          <div className='fc-inner-block' style={{ color: 'var(--fc-danger)', fontSize: 12.5 }}>
+            该提供商当前未启用图片生成或图片编辑通道，请检查并更新提供商插件。
+          </div>
+        )}
+
+        <textarea
+          className='fc-textarea'
+          rows={2}
+          value={prompt}
+          onChange={e => setPrompt(e.target.value)}
+          placeholder={
+            isImage
+              ? (isImageEdit ? '输入图片编辑指令…' : '输入生图提示词…')
+              : isEmbedding
+                ? '输入测试文本…'
+                : isRerank
+                  ? '输入测试查询语句…'
+                  : isDecision
+                    ? '输入待评估材料…'
+                    : isTts
+                      ? '输入待合成文本…'
+                      : isTranscription
+                        ? '留空即可，将自动上传内置短测试音频…'
+                        : '输入测试提示词…'
+          }
+        />
+
+        {isImage && !imageUnavailable ? (
+          <ModelTestImageParams
+            editing={isImageEdit}
+            size={imageSize}
+            onSizeChange={setImageSize}
+            images={refImages}
+            onImagesChange={setRefImages}
+          />
+        ) : null}
+
+        <button
+          type='button'
+          className='fc-btn is-primary'
+          disabled={busy || imageUnavailable || (isImageEdit && !refImages.length)}
+          onClick={handleRunTest}
+        >
+          <GlyphIcon name='bolt' size={16} />
+          <span>{busy ? (isImage ? '正在等待上游出图…' : '正在请求上游模型…') : '发送测试请求'}</span>
+        </button>
+      </CommonCard>
+
+      {result ? (
+        <CommonCard>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontSize: 14, fontWeight: 700 }}>测试结果</span>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {durationMs !== undefined ? (
+                <TonalChip>{formatDuration(durationMs)}</TonalChip>
+              ) : null}
+              <TonalChip tone={succeeded ? 'success' : 'danger'}>
+                {succeeded ? '连通正常' : '调用失败'}
+              </TonalChip>
+            </div>
+          </div>
+
+          {accountLabel ? (
+            <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
+              命中账号：{accountLabel}
+            </div>
+          ) : null}
+
+          {result.error ? (
+            <div
+              className='fc-inner-block'
+              style={{ color: 'var(--fc-danger)', fontSize: 13, wordBreak: 'break-word' }}
+            >
+              {result.error}
+            </div>
+          ) : null}
+
+          {result.reasoning ? (
+            <div
+              className='fc-inner-block'
+              style={{
+                fontSize: 12.5,
+                color: 'var(--fc-text-secondary)',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              思考过程：{result.reasoning}
+            </div>
+          ) : null}
+
+          {images.length > 0 ? (
+            <ModelTestImageResults images={images} />
+          ) : result.reply || result.content ? (
+            <div
+              className='fc-inner-block'
+              style={{
+                fontSize: 13.5,
+                color: 'var(--fc-text)',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              {result.reply || result.content}
+            </div>
+          ) : null}
+        </CommonCard>
+      ) : null}
+    </BottomSheet>
+  )
+}
 
 /* ─── 2. 模型别名映射抽屉 ────────────────────────────────── */
 

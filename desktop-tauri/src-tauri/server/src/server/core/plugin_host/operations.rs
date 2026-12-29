@@ -545,6 +545,13 @@ pub(crate) async fn start_with_entry(
             .unwrap_or("插件更新检查失败")
             .to_string());
     }
+    if entry["hostCompatible"] == false || entry["upgradeAppRequired"] == true {
+        return Err(entry["compatibilityReason"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("当前主程序版本过低，请升级主程序后再安装")
+            .to_string());
+    }
     let (version, platform) = match version_in_entry {
         Some(version) => (
             version.to_string(),

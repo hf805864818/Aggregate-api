@@ -42,6 +42,7 @@ import { CheckinActivitySheet } from './CheckinActivitySheet'
 import { CheckinRecordsPanel, CheckinRecordsStickyControls } from './CheckinRecordsPanel'
 import { CheckinSchedulePanel } from './CheckinSchedulePanel'
 import { CheckinMakeupPanel } from './CheckinMakeupPanel'
+import { CheckinVoucherCard } from './CheckinVoucherCard'
 
 type MainTab = 'daily' | 'schedules' | 'makeup' | 'records'
 
@@ -103,6 +104,7 @@ export function CheckinView() {
   })
   const [clearRecordsOpen, setClearRecordsOpen] = useState(false)
   const [recordsNonce, setRecordsNonce] = useState(0)
+  const [voucherNonce, setVoucherNonce] = useState(0)
 
   const onBack = navTabs.includes('checkin') ? undefined : () => store.returnFromSubPage()
 
@@ -111,6 +113,7 @@ export function CheckinView() {
     try {
       const next = await getFullCheckinCenter(signal)
       syncProviderLabels(next.auto?.providerOptions)
+      syncProviderLabels(next.daily?.providers)
       setCenter(next)
     } catch (err) {
       if (!signal?.aborted) {
@@ -128,6 +131,7 @@ export function CheckinView() {
   }, [loadCenter])
 
   const refreshAll = async () => {
+    setVoucherNonce(n => n + 1)
     await loadCenter()
     if (mainTab === 'records') setRecordsNonce(n => n + 1)
     void store.refresh(true)
@@ -299,6 +303,10 @@ export function CheckinView() {
         />
       }
     >
+      <CheckinVoucherCard
+        refreshNonce={voucherNonce}
+        inBenefits={mainTab === 'daily' && section === 'benefits'}
+      />
       {loading && !center ? (
         <EmptyBlock icon='calendar' title={t('正在加载签到中心…')} />
       ) : !center ? (
