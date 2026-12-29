@@ -260,3 +260,19 @@ v3.7.7 上游重写 `http.rs` 的 `check_management_auth` 后两处 OEM 保护�
 - `role=user` 只读白名单未接入：`user_key_may_access(method, path)`（`/api/profiles` 读、`/api/plugin-store/*` 只读、`/api/plugins` 四条只读）此前已定义却无人调用，所有 `role=user` 管理面请求一律 403（上游 fail 测试 `key_roles_gate_management_surface`）。恢复：`check_management_auth` 增加 `method`、`peer` 两个参数；三段角色闸门都在受限判定/角色拒绝之前统一对白名单放行（`AllowApiKey`）；`panel_events::authorized` 调用点同步改为 `check_management_auth(&axum::http::Method::GET, "/api/panel/events", headers, None)`。
 - `A2A-PLATFORM S-01`（无 Key 时只放行回环 TCP peer，非回环一律 401）与 `S-14`（无 Key + 回环还须本机能力令牌）从 `check_management_auth` 的 `AllowAnonymous` 分支丢失：`active_api_keys().is_empty()` 分支恢复 `ConnectInfo` 的 `addr.ip().is_loopback()` 判定（返回 `DenyAnonymousRemote` → 401 `management_error`）与 `local_capability()` / `capability_matches(headers, token)` 判定（返回 `DenyCapabilityRequisite` → `capability_denied_response(StatusCode::UNAUTHORIZED)`）。`require_api_key` 传入 `request.extensions()` 的 `ConnectInfo` peer。
 - 同步保护：改动 `http.rs` 时以上区域 ours 必赢；上游若再重构 `check_management_auth` / `require_api_key`，必须先核对这两项判定（测试 `key_roles_gate_management_surface`、`require_api_key_extracts_client_ip_only_for_trusted_proxies`）。
+
+
+### 同步官方 v3.7.8（3.7.8-oem.1）
+
+- 基线：官方 aimod-cc/Agent2API v3.7.8（commit `8e1fc766d59cd28f082ecbb29c9df5a74f8fa9e4`，2026-12-29，官方 Release 501954132）。base=官方 v3.7.7 快照 `oem16-sync/v377`、ours=OEM 3.7.7-oem.1（`oem13-src`）、theirs=官方 v3.7.8 快照 `oem16-sync/v378`（由 compare API 逐文件取回并校验 300 条 blob sha 全部一致）。
+- 上游变更：300 文件（新增 42 / 修改 228 / 删除 26 / 改名 4）。主要新增：管理面板登录安全入口（`x-panel-entry`，服务器设置可填 entryPath，未通过安全入口访问面板/登录 404）；插件验证码 7 款新引擎；调试报文三档（off / errors_only / all，`debug_traffic.capture_mode` / `error_attempts`）；FIFO 账号排队；密钥多维筛选（KeysFilterSheet）；手机端跨页 page-cache；若干流式超时与 CatPaw 余额识别修复。
+- 冲突取舍（OEM 必赢区域）：
+  - `mobile/src/App.tsx`：保留 OEM ChatView 保活（`chatMounted` / `mobile-chat-keepalive` 宽高 100%）与 OEM 登录探测/首装向导分支；不采用上游 visitedTabs 重构（其 `active` prop 传参也未使用）。
+  - `mobile/src/views/ModelsView.tsx` / `ScheduledView.tsx` / `DashboardView.tsx`：OEM 定制版整体保留（模型批量选择与自定义提供商、手机插件商店 tab `TaskPluginPanel`/storeItems/updates、报表 ReportSummary 趋势与额度卡），不套用上游对这三页的 page-cache 重写。page-cache 在 AccountsView / ChatView 等仍生效。
+  - `mobile/src/views/SettingsSheets.tsx`：由 OEM 原文件重建，并入上游安全入口字段（`parseServerInput` / `entryPath`）与调试三档（`DebugModeLevel`、`DEBUG_MODE_CHOIES`、`fetchDebugMode` 兼容旧布尔）。
+  - `server/db/schema.rs`：由 OEM 原文件重建；上游 v3.7.8 的「版本 53」（debug_traffic 三档列）在本仓顺延为版本 59（`SCHEMA_VERSION = 59`、`v59_upgrade_debug_traffic_error_attempts`）；其余本仓 v47–v58 保持。
+  - `server/http.rs`：保留上一轮恢复的 OEM 保护（role=user 只读白名单 `user_key_may_access`、S-01 非回环无 Key 401、S-14 本机能力令牌块），CORS `CORS_HEADERS` 并入上游 `x-panel-entry` 并保留 `x-a2a-capability`。
+  - `mobile/src/views/AccountsView.tsx` / `ChatView.tsx` / `KeysView.tsx` / `AuthView.tsx` / `ForwardingSheets.tsx` / `MobileSmsLogin.tsx` / `SettingsView.tsx` / `core/auth.ts` / `core/store.ts` 等：保留 OEM 丰富功能/文案，并合入上游 active/refreshSeq、安全入口 `entryHeaders`、KeysFilterSheet、cookie/body 登录兼容等（auth.ts 以 `entryHeaders` 加 OEM cookieMode/isPackaged 条件）。
+  - `i18n-src/*/*.json` 33 个双方改动语言包：OEM 文案优先保留，逐键并入上游新增键（added 6~83 键/文件）；`i18n` 生成的 23 域 × 5 语 + 5 个 combined 重编。
+- 版本号：3.7.7-oem.1 → 3.7.8-oem.1（package.json×3、mobile/package-lock.json×2、Cargo.toml×2、tauri.conf.json、Cargo.lock×2）。`Cargo.toml` 并入上游 default-members=[""] 调整。
+- 验证：mobile tsc + vite build 通过（mobile.js 2.60MB / css 61.98kB）；mobile 单测 764/764；i18n build（zh-Hant opencc 11298/人工 5103）与 `i18n-check --max-missing 0` exit 0；`cargo check --lib --locked` exit 0；`cargo test --lib --locked` 1732 passed / 0 failed / 11 ignored。

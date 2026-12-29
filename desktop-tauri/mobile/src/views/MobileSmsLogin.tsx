@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { formatSmsNotice, safeHttpsUrl } from '../../../ui-shared/plugin-captcha-frames'
-import { cancelDynamicLogin, fetchLoginInteraction, startDynamicLogin, submitLoginInteraction, waitDynamicLogin, type SmsConfig, type SmsInteractionStep } from '../core/api'
+import { detectCaptchaEngine, formatSmsNotice, safeHttpsUrl, type PluginCaptchaConfig } from '../../../ui-shared/plugin-captcha-frames'
+import {
+  cancelDynamicLogin,
+  fetchLoginInteraction,
+  startDynamicLogin,
+  submitLoginInteraction,
+  waitDynamicLogin,
+  type SmsConfig,
+  type SmsInteractionStep,
+} from '../core/api'
 import { t } from '../core/i18n'
 import { formatLoginError } from '../core/login-browser-hint'
 import { apiBase, openExternalUrl } from '../core/servers'
 import { judgeSmsLogin, smsCountdownRemaining, smsSendButtonLabel } from '../core/sms-login-flow'
 import { PickerSheet, PickerTrigger } from '../ui/pickers'
-import { MobileAlicom4Captcha, MobileAliyunCaptcha, MobileGeetestCaptcha } from './MobileCaptcha'
+import { MobilePluginCaptcha } from './MobileCaptcha'
 
 type Props = {
   provider: string
@@ -338,7 +346,8 @@ export function MobileSmsLogin({
 
   const phoneLocked = Boolean(sms.phone)
   const external = sms.challenge?.type === 'external' ? safeHttpsUrl(sms.challenge.url) : ''
-  const requiresSolvedCaptcha = sms.challenge?.type === 'geetest' || sms.challenge?.type === 'alicom4' || sms.challenge?.type === 'aliyun'
+  const challengeEngine = sms.challenge && sms.challenge.type !== 'external' ? detectCaptchaEngine(sms.challenge) : null
+  const requiresSolvedCaptcha = Boolean(challengeEngine)
   const showChallenge = Boolean(sms.challenge && (!sms.sent || countdown <= 0))
   const sendDisabled = Boolean(busy) || Boolean(disabled) || (!flow && starting) || countdown > 0 || !phone || (requiresSolvedCaptcha && !captcha)
   const countryLabel = country
@@ -416,17 +425,10 @@ export function MobileSmsLogin({
       ) : null}
 
       {showChallenge && sms.challenge ? (
-        sms.challenge.type === 'alicom4' ? (
-          <MobileAlicom4Captcha
+        challengeEngine && challengeEngine !== 'geetest' ? (
+          <MobilePluginCaptcha
             key={`${active.id}:${captchaGeneration}`}
-            config={sms.challenge}
-            disabled={Boolean(busy) || disabled}
-            onChange={setCaptcha}
-          />
-        ) : sms.challenge.type === 'aliyun' ? (
-          <MobileAliyunCaptcha
-            key={`${active.id}:${captchaGeneration}`}
-            config={sms.challenge}
+            config={sms.challenge as PluginCaptchaConfig}
             disabled={Boolean(busy) || disabled}
             onChange={setCaptcha}
           />
@@ -435,10 +437,10 @@ export function MobileSmsLogin({
             <div style={{ fontSize: 12.5, lineHeight: 1.5, color: 'var(--fc-text-secondary)' }}>
               {t('需要先完成人机验证，短信尚未发送。完成后请再次获取验证码。')}
             </div>
-            {sms.challenge.type === 'geetest' ? (
-              <MobileGeetestCaptcha
+            {challengeEngine === 'geetest' ? (
+              <MobilePluginCaptcha
                 key={`${active.id}:${captchaGeneration}`}
-                config={sms.challenge}
+                config={sms.challenge as PluginCaptchaConfig}
                 disabled={Boolean(busy) || disabled}
                 onChange={setCaptcha}
               />

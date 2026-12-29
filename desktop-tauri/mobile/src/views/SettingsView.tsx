@@ -93,7 +93,7 @@ function channelPatchOf(choice: ChannelChoice): { stable: boolean; beta: boolean
   return { stable: true, beta: false }
 }
 
-export function SettingsView() {
+export function SettingsView({ active = true }: { active?: boolean }) {
   const {
     server,
     servers,
@@ -108,6 +108,7 @@ export function SettingsView() {
     mobileUpdate,
     revision,
     sheet,
+    refreshSeq,
   } = useStore()
   const currentLocale = rawLocale()
   /**
@@ -158,6 +159,10 @@ export function SettingsView() {
   const [compacting, setCompacting] = useState(false)
   const [probing, setProbing] = useState(false)
   const [gatewayVer, setGatewayVer] = useState<string>('')
+  const configFetchedAtRef = useRef(0)
+  const configRefreshSeqRef = useRef(-1)
+  const metaFetchedAtRef = useRef(0)
+  const metaRefreshSeqRef = useRef(-1)
 
   // 插件设置：三个接口各管一段（详见 core/api-plugin-settings.ts 的模块头）
   const [pluginSettings, setPluginSettings] = useState<PluginSettings | null>(null)
@@ -189,13 +194,23 @@ export function SettingsView() {
   const selfUpdate = canSelfUpdate()
 
   useEffect(() => {
-    if (!session) return
+    if (!active || !session) return
+    const now = Date.now()
+    if (
+      configRefreshSeqRef.current === refreshSeq
+      && configFetchedAtRef.current > 0
+      && now - configFetchedAtRef.current < 60_000
+    ) {
+      return
+    }
+    configRefreshSeqRef.current = refreshSeq
+    configFetchedAtRef.current = now
     const controller = new AbortController()
     fetchGatewayConfig(controller.signal)
       .then(cfg => setNewAccountsDisabled(cfg?.newAccountsDisabledByDefault === true))
       .catch(() => {})
     return () => controller.abort()
-  }, [session, server, revision])
+  }, [active, session, server, refreshSeq])
 
   async function toggleNewAccountsDisabled(next: boolean) {
     if (!session || newAccountsDisabledBusy) return
@@ -237,9 +252,19 @@ export function SettingsView() {
   }, [mobileUpdate])
 
   useEffect(() => {
+    if (!active || !server?.base) return
+    const now = Date.now()
+    if (
+      metaRefreshSeqRef.current === refreshSeq
+      && metaFetchedAtRef.current > 0
+      && now - metaFetchedAtRef.current < 60_000
+    ) {
+      return
+    }
+    metaRefreshSeqRef.current = refreshSeq
+    metaFetchedAtRef.current = now
     const controller = new AbortController()
     const id = serverIdentity()
-    if (!server?.base) return
     fetchStorageInfo(controller.signal)
       .then(info => {
         if (serverIdentity() === id) setStorage(info)
@@ -251,7 +276,7 @@ export function SettingsView() {
       })
       .catch(() => {})
     return () => controller.abort()
-  }, [revision, server?.base])
+  }, [active, refreshSeq, server?.base])
 
   // 弹层关闭时重读插件设置：弹层里改过的值（容量 / 检查计划 / 出网代理 / Bun）
   // 必须立刻反映到这一节的副标题上，不能等切服务器或刷新会话。

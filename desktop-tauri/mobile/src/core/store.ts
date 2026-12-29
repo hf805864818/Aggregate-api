@@ -42,6 +42,13 @@ import {
   setNetworkHandlers,
   syncNetworkTarget,
 } from './network'
+import {
+  configurePageCacheBridge,
+  markMobilePageCacheStale,
+  resetMobilePageCache,
+  scheduleMobilePreload,
+  syncKeysCacheTimestamp,
+} from './page-cache'
 import { getCachedMobileUpdate, type MobileUpdateInfo } from './updater'
 import { markProfileGateCompleted, markSetupPending, openModePicker } from './onboarding'
 import {
@@ -235,6 +242,7 @@ export type AppState = {
   localGateway: LocalGatewayAutoState
   toasts: ToastItem[]
   revision: number
+  refreshSeq: number
 }
 
 const THEME_KEY = 'workbuddy-desktop-theme'
@@ -337,6 +345,7 @@ let state: AppState = {
   localGateway: { enabled: readLocalGatewayAutoStart(), phase: 'idle', lastError: '' },
   toasts: [],
   revision: 0,
+  refreshSeq: 0,
 }
 
 const listeners = new Set<() => void>()
@@ -709,6 +718,7 @@ export const store = {
       keysMutationSeq += 1
     }
     if (keysData?.providers) syncProviderLabels(keysData.providers)
+    syncKeysCacheTimestamp(Boolean(keysData))
     patchState({ keysData })
   },
 
@@ -740,6 +750,7 @@ export const store = {
     }
     setActiveServer(id)
     keysMutationSeq += 1
+    resetMobilePageCache()
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       ...profilesResetPatch(),
@@ -759,7 +770,7 @@ export const store = {
   },
 
   upsertServer(
-    input: { id?: string; name?: string; base: string },
+    input: { id?: string; name?: string; base: string; entryPath?: string },
     makeActive = true,
     options: { deferRefresh?: boolean } = {},
   ): ServerEntry {
@@ -779,6 +790,7 @@ export const store = {
     }
     if (targetChanged) {
       keysMutationSeq += 1
+      resetMobilePageCache()
     }
     const identityChanged = makeActive && serverIdentity() !== previousIdentity
     patchState({
@@ -817,6 +829,7 @@ export const store = {
   deleteServer(id: string): void {
     removeServer(id)
     keysMutationSeq += 1
+    resetMobilePageCache()
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       ...profilesResetPatch(),
@@ -842,6 +855,7 @@ export const store = {
     clearPanelAuth()
     storeApiKey('')
     keysMutationSeq += 1
+    resetMobilePageCache()
     patchState({
       authLost: 'login',
       // 与 `setAuthLost` 同一条理由：登录页是没有层级的整页，覆盖层必须先卸掉。
@@ -1023,6 +1037,7 @@ export const store = {
 
     const hadSession = Boolean(state.session)
     const hadError = Boolean(state.sessionError)
+    const refreshStartedAt = Date.now()
     const cachedIcons = state.session?.providerIcons
     const iconsRev = cachedIcons ? state.session?.providerIconsRev : undefined
 
@@ -1057,12 +1072,17 @@ export const store = {
             .map(item => ({ provider: item.provider, providerLabel: item.providerLabel })),
         )
       }
+      if (hadSession || hadError) {
+        markMobilePageCacheStale(refreshStartedAt)
+      }
       patchState({
         session: mergedPayload,
         loading: false,
         sessionError: '',
         authLost: null,
-        ...(hadSession || hadError ? { revision: state.revision + 1 } : {}),
+        ...(hadSession || hadError
+          ? { revision: state.revision + 1, refreshSeq: state.refreshSeq + 1 }
+          : {}),
       })
       // 会话就绪即读接入档案：首装（空列表）要进向导，已配置的要在设置里列出来。
       // 放在这里而不是 App 的 effect 里，是因为登录 / 切服务器 / 重连都会走 refresh，
@@ -1073,6 +1093,7 @@ export const store = {
       // 会话已经打通，把当前网关地址交给 iOS：watchdog 心跳只有在
       // UserDefaults 里有 gatewayBase 时才起得来。失败只 warning，不影响刷新。
       syncKeepAliveGateway(srv.base)
+      scheduleMobilePreload(identity)
       void fetchGatewayConfig(controller.signal)
         .then(cfg => {
           if (serverIdentity() !== identity || controller.signal.aborted) return
@@ -1134,6 +1155,14 @@ export const store = {
 
 setAuthLostHandler(mode => {
   store.setAuthLost(mode)
+})
+
+configurePageCacheBridge({
+  getNavTabs: () => state.navTabs,
+  isAuthLost: () => Boolean(state.authLost),
+  getKeysData: () => state.keysData,
+  getKeysMutationSeq: () => keysMutationSeq,
+  setKeysData: (keysData, options) => store.setKeysData(keysData, options),
 })
 
 setNetworkHandlers({

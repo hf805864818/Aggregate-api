@@ -9,7 +9,7 @@ import {
 } from '../core/auth'
 import { probe, storeApiKey, url } from '../core/client'
 import { markSetupPending, openModePicker } from '../core/onboarding'
-import { apiBase, baseLabel, isPackaged, normalizeBase, openExternalUrl, serverIdentity } from '../core/servers'
+import { apiBase, baseLabel, isPackaged, normalizeBase, normalizeEntryPath, openExternalUrl, parseServerInput, serverIdentity } from '../core/servers'
 import { hasStoredCredential as localStorageHasCredential } from '../core/client'
 import { t } from '../core/i18n'
 import { resumePendingLocalProfile } from '../core/local-profile-flow'
@@ -134,6 +134,7 @@ function TurnstileFrame({
 export function ServerSetupView() {
   const [name, setName] = useState('')
   const [address, setAddress] = useState('')
+  const [entryPath, setEntryPath] = useState('')
   const [busy, setBusy] = useState(false)
 
   /**
@@ -149,15 +150,15 @@ export function ServerSetupView() {
   }
 
   const handleConnect = async () => {
-    const normalized = normalizeBase(address)
-    if (!normalized) {
+    const parsed = parseServerInput(address, entryPath)
+    if (!parsed) {
       store.toast('请输入合法的网关 IP 或域名', 'danger')
       return
     }
     setBusy(true)
     try {
-      const check = await probe(normalized)
-      store.upsertServer({ name: name.trim(), base: normalized }, true)
+      const check = await probe(parsed.base)
+      store.upsertServer({ name: name.trim(), base: parsed.base, entryPath: parsed.entryPath || undefined }, true)
       // 地址已经交出结果：清掉「待填」中间态，否则 App 的门禁会继续把这一页顶在最前面。
       markSetupPending(false)
       if (check.ok) {
@@ -203,6 +204,15 @@ export function ServerSetupView() {
               value={address}
               onChange={e => setAddress(e.target.value)}
               placeholder='例如 192.168.1.10:3065 或 https://gw.example.com'
+            />
+            <input
+              type='text'
+              className='fc-input fc-mono'
+              value={entryPath}
+              onChange={e => setEntryPath(e.target.value)}
+              placeholder='安全入口（选填，如启用登录安全入口则填写）'
+              autoCapitalize='off'
+              autoCorrect='off'
             />
             <InsecureHttpNotice base={address} />
 
@@ -360,7 +370,7 @@ export function AuthGateView({
       window.removeEventListener('wb:mobile-reconnected', onReconnected)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, server?.base])
+  }, [mode, server?.base, server?.entryPath])
 
   /**
    * 登录成功后的收尾（密码登录与第三方登录共用）。
@@ -499,7 +509,11 @@ export function AuthGateView({
           <ListItem
             icon='server'
             title={server?.name || baseLabel(server?.base || '') || '当前服务器'}
-            subtitle={server?.base || ''}
+            subtitle={
+              server?.entryPath
+                ? `${server.base}/${normalizeEntryPath(server.entryPath)}`
+                : server?.base || ''
+            }
             trailing={<TonalChip tone='primary'>切换</TonalChip>}
             chevron={packaged}
             onClick={() => packaged && store.openSheet({ kind: 'servers' })}
@@ -567,7 +581,11 @@ export function AuthGateView({
                   </div>
                 ) : provider === 'turnstile' ? (
                   <TurnstileFrame
-                    endpointUrl={url('/api/panel/turnstile')}
+                    endpointUrl={
+                      normalizeEntryPath(server?.entryPath)
+                        ? `${url('/api/panel/turnstile')}?entry=${encodeURIComponent(normalizeEntryPath(server?.entryPath))}`
+                        : url('/api/panel/turnstile')
+                    }
                     resetKey={turnstileReset}
                     onToken={setCaptcha}
                     onState={setCaptchaState}

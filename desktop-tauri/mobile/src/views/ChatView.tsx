@@ -65,6 +65,7 @@ import {
 import { prepareImage } from '../core/assistant-media'
 import { copyText, formatRelativeTime, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
+import { getCachedModels, loadCachedKeys, loadCachedModels } from '../core/page-cache'
 import { serverIdentity } from '../core/servers'
 import { store, useStore } from '../core/store'
 import {
@@ -124,15 +125,19 @@ function skippedToast(item: SkippedAttachment): void {
   }
 }
 
-export function ChatView() {
-  const { server, session, revision, navTabs } = useStore()
+export function ChatView({ active = true }: { active?: boolean }) {
+  const { server, session, revision, refreshSeq, navTabs, keysData } = useStore()
 
-  const [models, setModels] = useState<ManageModel[]>([])
+  const [models, setModels] = useState<ManageModel[]>(
+    () => (getCachedModels()?.manage?.models || []).filter(m => m.enabled !== false),
+  )
   // 自定义提供商（`custom-` 前缀）：它们的模型不在 `/api/models/manage` 里，
   // 要另从 `/api/custom-providers` 取（与「模型管理」页 ModelsView 同一口径），
   // 否则「选择对话模型」抽屉会漏掉整批自定义提供商的模型。
   const [customProviders, setCustomProviders] = useState<CustomProviderSummary[]>([])
-  const [keys, setKeys] = useState<GatewayKey[]>([])
+  const [keys, setKeys] = useState<GatewayKey[]>(
+    () => (keysData?.keys || []).filter(k => k.enabled !== false),
+  )
   const [config, setConfig] = useState<AssistantConfig | null>(null)
   const [selectedModel, setSelectedModel] = useState<string>('')
   const [selectedKeyId, setSelectedKeyId] = useState<string>('')
@@ -164,20 +169,29 @@ export function ChatView() {
   const pendingConfirmRef = useRef<{ callId: string; resolve: (run: boolean) => void } | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const loadedRefreshSeqRef = useRef(-1)
 
   useEffect(() => {
+    if (keysData?.keys) {
+      setKeys(keysData.keys.filter(k => k.enabled !== false))
+    }
+  }, [keysData])
+
+  useEffect(() => {
+    if (!active || !server?.base) return
+    if (loadedRefreshSeqRef.current === refreshSeq) return
+    loadedRefreshSeqRef.current = refreshSeq
     const controller = new AbortController()
     const id = serverIdentity()
-    if (!server?.base) return
 
     Promise.all([
-      fetchManageModels(controller.signal).catch(() => null),
-      fetchKeys(controller.signal).catch(() => null),
+      loadCachedModels().catch(() => null),
+      loadCachedKeys().catch(() => null),
       fetchAssistantConfig(controller.signal).catch(() => null),
       fetchCustomProviders(controller.signal).catch(() => null),
-    ]).then(([mView, kView, aCfg, cView]) => {
+    ]).then(([mBundle, kView, aCfg, cView]) => {
       if (serverIdentity() !== id) return
-      const mList = (mView?.models || []).filter(m => m.enabled !== false)
+      const mList = (mBundle?.manage?.models || []).filter(m => m.enabled !== false)
       const kList = (kView?.keys || []).filter(k => k.enabled !== false)
       // 自定义提供商（`custom-` 前缀）不在 `/api/models/manage` 里 —— 与「模型管理」页
       // ModelsView 同样另取 `/api/custom-providers` 并补齐动态展示名，否则抽屉会漏掉
@@ -200,14 +214,14 @@ export function ChatView() {
         session?.lastRequestModel ||
         chatChoices[0]?.id ||
         ''
-      if (defaultModel) setSelectedModel(defaultModel)
+      if (defaultModel) setSelectedModel(prev => prev || defaultModel)
 
       const defaultKeyId = cfg?.apiKeyId || kList[0]?.id || ''
-      if (defaultKeyId) setSelectedKeyId(defaultKeyId)
+      if (defaultKeyId) setSelectedKeyId(prev => prev || defaultKeyId)
     })
 
     return () => controller.abort()
-  }, [revision, server?.base, session?.defaultModel, session?.lastRequestModel])
+  }, [active, refreshSeq, server?.base, session?.defaultModel, session?.lastRequestModel])
 
   useEffect(() => {
     if (listRef.current) {

@@ -467,5 +467,16 @@
   "阶段时间线": "Phase timeline",
   "代理 {addr}": "Proxy {addr}",
   "协议转换": "Protocol conversion",
-  "转发与网络": "Forwarding & network"
+  "转发与网络": "Forwarding & network",
+  "多开窗口": "Multi-instance window",
+  "排队中 · 第{pos}位": "Queued · #{pos}",
+  "本地账号并发满，按到达顺序排队中（第 {pos}/{total} 位）；客户端断开时自动移出队列": "Local account concurrency is full; queued in FIFO order ({pos}/{total}). Automatically removed if the client disconnects.",
+  "本地账号并发满，按到达顺序排队等待空闲槽位；客户端断开时自动移出队列": "Local account concurrency is full; waiting in FIFO order for a free slot. Automatically removed if the client disconnects.",
+  "排队 {time}": "Queued {time}",
+  "本地排队 {time}": "Local queue {time}",
+  "本地排队 {time}（{pct}%）": "Local queue {time} ({pct}%)",
+  "上游处理与返回 {time}（{pct}%）": "Upstream processing {time} ({pct}%)",
+  "上游首字等待 {time}（{pct}%）": "Upstream TTFT {time} ({pct}%)",
+  "本地账号排队中（第 {pos}/{total} 位 · 已等待 {time}）": "Queued locally (#{pos}/{total} · waited {time})",
+  "本地账号排队等待中（已等待 {time}）": "Waiting in local queue (waited {time})"
 }

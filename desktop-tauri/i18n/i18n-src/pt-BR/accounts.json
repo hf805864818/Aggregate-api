@@ -1847,5 +1847,11 @@
   "已更新账号出站代理": "Proxy de saída da conta atualizado",
   "其他订阅": "Outra assinatura",
   "{label}：{value} {unit}": "{label}: {value} {unit}",
-  "阈值必须是非负数字": "O limite deve ser um número não negativo"
+  "阈值必须是非负数字": "O limite deve ser um número não negativo",
+  "{count} 模型": "{count} modelos",
+  "上游受限": "Restrito",
+  "时段 · {n} 模型": "Janela · {n} modelos",
+  "最低顺位": "Menor prioridade",
+  "规则跳过": "Regra ignorada",
+  "跳过 {n} 模型": "Ignorar {n} modelos"
 }

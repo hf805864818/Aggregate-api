@@ -31,6 +31,7 @@ import {
   removeDanglingMappings,
 } from '../core/models-batch'
 import { t } from '../core/i18n'
+import { getCachedModels, loadCachedModels, updateCachedModels } from '../core/page-cache'
 import { serverIdentity } from '../core/servers'
 import { store } from '../core/store'
 import {
@@ -393,10 +394,11 @@ export function ModelTestSheet({
 /* ─── 2. 模型别名映射抽屉 ────────────────────────────────── */
 
 export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
-  const [mappings, setMappings] = useState<ManageMapping[]>([])
-  const [models, setModels] = useState<ManageModel[]>([])
+  const initialManage = getCachedModels()?.manage
+  const [mappings, setMappings] = useState<ManageMapping[]>(() => initialManage?.mappings || [])
+  const [models, setModels] = useState<ManageModel[]>(() => initialManage?.models || [])
   const [alias, setAlias] = useState('')
-  const [target, setTarget] = useState('')
+  const [target, setTarget] = useState(() => initialManage?.models?.[0]?.id || '')
   /** 当前选中的平台（provider）筛选：只影响「选择目标模型」的候选范围；空串 = 全部平台。 */
   const [providerFilter, setProviderFilter] = useState('')
   const [providerPickerOpen, setProviderPickerOpen] = useState(false)
@@ -410,7 +412,8 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
 
   const reload = async () => {
     try {
-      const view = await fetchManageModels()
+      const bundle = await loadCachedModels()
+      const view = bundle.manage
       setMappings(view.mappings || [])
       setModels(view.models || [])
       if (!target && view.models?.[0]?.id) {
@@ -448,6 +451,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         create: true,
       })
       setMappings(updated.mappings || [])
+      updateCachedModels({ manage: updated })
       setAlias('')
       store.toast(providerFilter ? t('已添加模型别名映射：{alias}（平台 {name}）', { alias: finalAlias, name: selectedProviderLabel }) : t('已添加模型别名映射：{alias}', { alias: finalAlias }), 'success')
       void store.refresh(true)
@@ -468,6 +472,7 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
         provider: m.provider,
       })
       setMappings(updated.mappings || [])
+      updateCachedModels({ manage: updated })
       store.toast('已移除映射', 'success')
       void store.refresh(true)
     } catch (err) {

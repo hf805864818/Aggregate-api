@@ -14,6 +14,7 @@ import {
   saveAutoContinue,
   saveCompatSwitch,
   saveDebugMode,
+  type DebugModeLevel,
   savePrivacyQuickSettings,
   saveQueueSettings,
   saveRetrySettings,
@@ -60,7 +61,8 @@ import {
   apiBase,
   baseLabel,
   isPackaged,
-  normalizeBase,
+  normalizeEntryPath,
+  parseServerInput,
 } from '../core/servers'
 import {
   store,
@@ -103,18 +105,22 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
   const [editId, setEditId] = useState<string | undefined>(undefined)
   const [name, setName] = useState('')
   const [address, setAddress] = useState('')
+  const [entryPath, setEntryPath] = useState('')
   const [busy, setBusy] = useState(false)
 
   const handleSave = async () => {
-    const normalized = normalizeBase(address)
-    if (!normalized) {
+    const parsed = parseServerInput(address, entryPath)
+    if (!parsed) {
       store.toast('请输入合法的 IP 或域名地址', 'danger')
       return
     }
     setBusy(true)
     try {
-      const check = await probe(normalized)
-      store.upsertServer({ id: editId, name: name.trim(), base: normalized }, true)
+      const check = await probe(parsed.base)
+      store.upsertServer(
+        { id: editId, name: name.trim(), base: parsed.base, entryPath: parsed.entryPath || undefined },
+        true,
+      )
       if (check.ok) {
         store.toast(
           `已连接网关${check.version ? ` v${check.version}` : ''} (${check.latencyMs ?? 1} ms)`,
@@ -127,6 +133,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
       setEditId(undefined)
       setName('')
       setAddress('')
+      setEntryPath('')
     } catch (err) {
       store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
     } finally {
@@ -174,7 +181,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
                       className='fc-mono'
                       style={{ fontSize: 12, color: 'var(--fc-text-secondary)', marginTop: 2 }}
                     >
-                      {item.base}
+                      {item.entryPath ? `${item.base}/${normalizeEntryPath(item.entryPath)}` : item.base}
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -187,6 +194,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
                         setEditId(item.id)
                         setName(item.name)
                         setAddress(item.base)
+                        setEntryPath(item.entryPath || '')
                       }}
                     >
                       编辑
@@ -230,6 +238,15 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
           onChange={e => setAddress(e.target.value)}
           placeholder='例如 192.168.1.10:3065 或 https://gw.example.com'
         />
+        <input
+          type='text'
+          className='fc-input fc-mono'
+          value={entryPath}
+          onChange={e => setEntryPath(e.target.value)}
+          placeholder='安全入口（选填，若服务器已启用则填写）'
+          autoCapitalize='off'
+          autoCorrect='off'
+        />
         <InsecureHttpNotice base={address} />
 
         <div style={{ display: 'flex', gap: 8 }}>
@@ -241,6 +258,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
                 setEditId(undefined)
                 setName('')
                 setAddress('')
+                setEntryPath('')
               }}
             >
               取消编辑
@@ -272,6 +290,12 @@ const LOG_LEVELS: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
   { id: 'error', label: '仅错误' },
 ]
 
+const DEBUG_MODE_CHOICES: Array<{ id: DebugModeLevel; label: string }> = [
+  { id: 'off', label: '关闭' },
+  { id: 'errors_only', label: '仅错误' },
+  { id: 'all', label: '全部' },
+]
+
 const LOG_TIME_LABELS: Record<LogTimePreset, string> = {
   today: '今天',
   yesterday: '昨天',
@@ -287,7 +311,7 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [matched, setMatched] = useState<number | null>(null)
   const [stats, setStats] = useState<LogStatsCounts | null>(null)
-  const [debugMode, setDebugMode] = useState(false)
+  const [debugMode, setDebugMode] = useState<DebugModeLevel>('off')
   const [loading, setLoading] = useState(false)
   const [busyAction, setBusyAction] = useState<'export' | 'clear' | null>(null)
   const [exportResult, setExportResult] = useState<{
@@ -354,7 +378,12 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
     void loadStats()
     fetchDebugMode()
       .then(res => {
-        if (alive.current) setDebugMode(Boolean(res.debugMode))
+        if (!alive.current) return
+        if (res.mode === 'off' || res.mode === 'errors_only' || res.mode === 'all') {
+          setDebugMode(res.mode)
+        } else {
+          setDebugMode(res.debugMode ? 'all' : 'off')
+        }
       })
       .catch(() => {})
   }, [])
@@ -517,28 +546,38 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           <ListGroup>
             <ListItem
               icon='terminal'
-              title={t('调试日志模式 (Debug)')}
-              subtitle={t('输出详细的协议转换与上游交互日志')}
-              trailing={
-                <CommonSwitch
-                  checked={debugMode}
-                  onChange={async next => {
-                    setDebugMode(next)
-                    try {
-                      await saveDebugMode(next)
-                      store.toast(
-                        next ? t('已开启调试日志') : t('已关闭调试日志'),
-                        'success',
-                      )
-                    } catch (err) {
-                      setDebugMode(!next)
-                      store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
-                    }
-                  }}
-                />
+              title={t('调试模式')}
+              subtitle={
+                debugMode === 'errors_only'
+                  ? t('仅记录真实错误尝试的原始报文，正常请求不落盘')
+                  : debugMode === 'all'
+                    ? t('记录全部请求的上下游原始报文与详细日志')
+                    : t('关闭，不保存原始报文')
               }
             />
           </ListGroup>
+          <ConnectedButtonGroup
+            options={DEBUG_MODE_CHOICES}
+            value={debugMode}
+            onChange={async next => {
+              const prev = debugMode
+              setDebugMode(next)
+              try {
+                await saveDebugMode(next)
+                store.toast(
+                  next === 'all'
+                    ? t('调试模式已设为「全部」')
+                    : next === 'errors_only'
+                      ? t('调试模式已设为「仅错误」')
+                      : t('调试模式已关闭'),
+                  'success',
+                )
+              } catch (err) {
+                setDebugMode(prev)
+                store.toast(err instanceof Error ? err.message : t('保存失败'), 'danger')
+              }
+            }}
+          />
           <SearchField
             value={filters.keyword}
             onChange={keyword => patchFilters({ keyword })}

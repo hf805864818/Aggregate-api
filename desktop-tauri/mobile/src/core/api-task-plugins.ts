@@ -136,6 +136,8 @@ export function updateTaskPluginCaptchaPermission(
   })
 }
 
+import type { PluginCaptchaEngine } from '../../../ui-shared/plugin-captcha-frames'
+
 export type MobileTaskCaptchaTask = {
   requestId: string
   pluginId: string
@@ -143,7 +145,7 @@ export type MobileTaskCaptchaTask = {
   jobId: string
   jobName: string
   title: string
-  engine: 'aliyun' | 'geetest' | 'alicom4'
+  engine: PluginCaptchaEngine
   config: Record<string, unknown>
   expiresAt: number
   remainingMs: number

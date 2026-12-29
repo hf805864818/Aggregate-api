@@ -1847,5 +1847,11 @@
   "已更新账号出站代理": "Account outbound proxy updated",
   "其他订阅": "Other subscription",
   "{label}：{value} {unit}": "{label}: {value} {unit}",
-  "阈值必须是非负数字": "The threshold must be a non-negative number"
+  "阈值必须是非负数字": "The threshold must be a non-negative number",
+  "{count} 模型": "{count} models",
+  "上游受限": "Upstream limited",
+  "时段 · {n} 模型": "Window · {n} models",
+  "最低顺位": "Lowest priority",
+  "规则跳过": "Rule skipped",
+  "跳过 {n} 模型": "Skip {n} models"
 }

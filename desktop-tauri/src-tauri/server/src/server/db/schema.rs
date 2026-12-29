@@ -579,7 +579,11 @@ pub fn is_reserved(key: &str) -> bool {
 /// 把 `log_cleared` 作为尾列补入 13 个请求日志索引（语句见 `schema_v58_log_cleared_indexes.sql`，
 /// 与上游 `schema_v52_log_cleared_indexes.sql` 逐字一致），请求日志的总数、分页、分项计数与
 /// 筛选 GROUP BY 恢复纯覆盖索引扫描，不带 `log_cleared` 的查询保持兼容。
-pub const SCHEMA_VERSION: i64 = 58;
+/// ── 版本 59：调试报文支持三档模式与真实错误尝试记录（上游 v3.7.8 的「版本 53」，按上游
+/// 版本号顺延排到本仓库 59）──
+/// `debug_traffic` 增加 `capture_mode`（`all` / `errors_only`）与
+/// `error_attempts`（JSON 数组，保存单次请求内捕获并去重的真实错误尝试原文及计数）。
+pub const SCHEMA_VERSION: i64 = 59;
 
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
@@ -1479,6 +1483,9 @@ fn apply_version(
         // v58：请求日志索引纳入 log_cleared（上游 v3.6.10 的「版本 52」，按上游版本号顺延
         // 排到本仓库 58；语句见 schema_v58_log_cleared_indexes.sql，与上游逐字一致）。
         58 => conn.execute_batch(include_str!("schema_v58_log_cleared_indexes.sql")),
+        // v59：debug_traffic 三档调试模式与真实错误尝试记录（上游 v3.7.8 的「版本 53」，按
+        // 上游版本号顺延排到本仓库 59；语句见 v59_upgrade_debug_traffic_error_attempts）。
+        59 => v59_upgrade_debug_traffic_error_attempts(conn),
         _ => Err(rusqlite::Error::ToSqlConversionFailure(
             format!(
                 "schema 迁移缺少版本 {version} 的迁移臂（SCHEMA_VERSION = {SCHEMA_VERSION}）。
@@ -1959,5 +1966,31 @@ fn reset_model_refresh_cooldown(conn: &Connection) -> rusqlite::Result<()> {
         "UPDATE kv SET value = ?1 WHERE key = 'backgroundTaskState'",
         rusqlite::params![encoded],
     )?;
+    Ok(())
+}
+
+
+/// 版本 59：为 `debug_traffic` 补齐 `capture_mode` 与 `error_attempts` 列，支持「仅错误」档按尝试捕获并去重。
+fn v59_upgrade_debug_traffic_error_attempts(conn: &Connection) -> rusqlite::Result<()> {
+    let has_capture_mode: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('debug_traffic') WHERE name = 'capture_mode'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_capture_mode == 0 {
+        conn.execute_batch(
+            "ALTER TABLE debug_traffic ADD COLUMN capture_mode TEXT NOT NULL DEFAULT 'all';",
+        )?;
+    }
+    let has_error_attempts: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('debug_traffic') WHERE name = 'error_attempts'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_error_attempts == 0 {
+        conn.execute_batch(
+            "ALTER TABLE debug_traffic ADD COLUMN error_attempts TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
     Ok(())
 }
