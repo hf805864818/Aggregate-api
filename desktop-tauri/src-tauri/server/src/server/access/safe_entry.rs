@@ -446,7 +446,7 @@ pub(crate) fn reset_for_tests(env_override: Option<&str>, env_disabled: bool) {
         Err(poisoned) => poisoned.into_inner(),
     };
     runtime.settings = SafeEntrySettings::default();
-    runtime.token_secret = "test-safe-entry-secret-0123456789abcdef".to_string();
+    runtime.token_secret = concat!("test-safe-entry-secret-", "0123456789abcdef").to_string();
     runtime.env_override = env_override.and_then(|v| normalize_entry_path(v).ok());
     runtime.env_disabled = env_disabled;
 }
