@@ -545,7 +545,7 @@ fn release_json(payload: &Value, repository: &str) -> Value {
     })
 }
 
-async 
+// A2A-DESKTOP-CLIENT-UPDATE-FIX: 恢复被 OEM 闸门插入打断的 `async fn fetch_release`（原为孤立 `async` 关键字，桌面壳无法编译）
 /// OEM 归属闸门：非 OEM release（典型是上游 3.7.4）不作为可升级目标。
 fn oem_release_gate(raw: Option<Value>) -> Option<Value> {
     let release = raw?;
@@ -553,7 +553,7 @@ fn oem_release_gate(raw: Option<Value>) -> Option<Value> {
     None
 }
 
-fn fetch_release(
+async fn fetch_release(
     repository: &str,
     channels: UpdateChannels,
     required: Option<&Value>,

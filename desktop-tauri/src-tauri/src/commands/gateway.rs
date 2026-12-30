@@ -432,6 +432,8 @@ pub async fn change_lan_access(app: AppHandle, enabled: bool, panel: bool) -> Re
         let entry = crate::server::core::api_keys::add(
             "默认",
             None,
+            // A2A-DESKTOP-KEYROLE-FIX: OEM server 的 api_keys::add 多了第 3 个 role 参数，自动创建的默认 Key 只用于本地模型调用，取 user角色
+            crate::server::core::key_scope::KeyRole::User,
             Vec::new(),
             Vec::new(),
             Vec::new(),
