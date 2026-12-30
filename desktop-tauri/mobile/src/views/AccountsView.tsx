@@ -1468,10 +1468,9 @@ export function AccountsView({ active = true }: { active?: boolean }) {
               const usageTask = usageState.tasks[acc.id]
               const usageStarting = usageState.startingKeys.includes(`single:${acc.id}`)
               const accSupportsUsage = supportsAccountUsage(acc, accountFeatures)
-              const quotaNow = useUsageClock(
-                Boolean(usageRow && parseMobileQuota(usageRow, usageState.dailyBurn[acc.id]).hasLiveCountdown) || usageTaskPending(usageTask),
-                usageTaskPending(usageTask) ? 1_000 : 30_000,
-              )
+              // A2A-ACCOUNTS-HOOKS-FIX：不得在 list.map 内调用 useUsageClock ——
+              // 折叠分组会让这些 hook 调用消失，React 报 #300（Rendered fewer hooks）。
+              // 统一复用组件顶层的 quotaNow（外层 useUsageClock，始终调用）。
               const title = accountTitle(acc)
               const shownTitle = displayAccountName(title, accountPrefs.namesHidden)
               const enabled = acc.enabled !== false

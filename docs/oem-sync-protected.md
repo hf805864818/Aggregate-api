@@ -276,3 +276,38 @@ v3.7.7 上游重写 `http.rs` 的 `check_management_auth` 后两处 OEM 保护�
   - `i18n-src/*/*.json` 33 个双方改动语言包：OEM 文案优先保留，逐键并入上游新增键（added 6~83 键/文件）；`i18n` 生成的 23 域 × 5 语 + 5 个 combined 重编。
 - 版本号：3.7.7-oem.1 → 3.7.8-oem.1（package.json×3、mobile/package-lock.json×2、Cargo.toml×2、tauri.conf.json、Cargo.lock×2，并同步 iOS 原生 `Info.plist`（CFBundleShortVersionString=3.7.8-oem.1、CFBundleVersion=17）与 `project.pbxproj`（MARKETING_VERSION=3.7.8-oem.1、CURRENT_PROJECT_VERSION=17），保证 ios-ipa-any 同版本断言通过）。`Cargo.toml` 并入上游 default-members=[""] 调整。
 - 验证：mobile tsc + vite build 通过（mobile.js 2.60MB / css 61.98kB）；mobile 单测 764/764；i18n build（zh-Hant opencc 11298/人工 5103）与 `i18n-check --max-missing 0` exit 0；`cargo check --lib --locked` exit 0；`cargo test --lib --locked` 1732 passed / 0 failed / 11 ignored；`scripts/audit-secrets.sh` CLEAN（上游 `access/safe_entry.rs` 的 `reset_for_tests` 测试密钥字面量被规则命中，改为 `concat!` 拼接同值，避免误报）。
+
+
+### A2A-ACCOUNTS-HOOKS-FIX 手机账号页折叠/展开触发 React #300（本地未发版）
+
+- 现象：手机 App / 手机网页（`ui/m/mobile.js`）在账号页点击分组折叠/展开按钮，报 `Minified React error #300`（Rendered fewer hooks than expected）。
+- 根因：`mobile/src/views/AccountsView.tsx` 在账户列表渲染 `{isCollapsed ? null : list.map(acc => { ... })}` 的 `.map()` 回调内调用 `useUsageClock(...)`（OEM 旧版即有），折叠分组时这些 hook 调用消失，AccountsView 本次渲染的 hook 数少于上次 → React #300；展开时则相反为 #310。hook 还随账户数量/筛选结果变化，任何增删账户都会触发。
+- 修复：删除 `list.map` 内的 `useUsageClock`，统一使用组件顶层无条件调用的 `quotaNow = useUsageClock(active && (hasPendingUsage || hasVisibleCountdowns), hasPendingUsage ? 1000 : 30000)`（`now={quotaNow}` 传给 `AccountQuotaSection`）；补充同文件 `A2A-ACCOUNTS-HOOKS-FIX` 注释。
+- 同类隐患顺手修复：`mobile/src/ui/components.tsx` 的 `SegmentedControl` 把 `useRef` / `useEffect` 写在 `if (scrollable) {` 内（scrollable 变化会触发 #300/#310），改为顶层无条件调用、effect 内 `if (!scrollable) return`。
+- 回归测试：`mobile/test/accounts-hooks.test.mjs`（断言 AccountsView 仅顶层一次 useUsageClock 且 list.map 体内无 hook；SegmentedControl 的 scrollerRef/useEffect 不再位于 if (scrollable) 内）。
+- 影响范围：仅手机前端 bundle（`ui/m/mobile.js`，随 APK/IPA 及网关 `/m` 手机页分发），与网关类型无关——云端网关、本机网关用手机 App/手机页都会复现；桌面端 `ui-islands`（桌面客户端/网页端账号页）不经过该文件，折叠逻辑无此问题。
+- 验证：`npm run build`（tsc + vite）exit 0；`node --test test/*.test.mjs` **766/766** pass（原 764 + 新 2）。版本号仍为 3.7.8-oem.1（未提交/未发版；待确认后随 3.7.8-oem.2 发布）。
+
+
+### 同步官方 v3.7.9（3.7.9-oem.1）
+
+- 基线：官方 aimod-cc/Agent2API v3.7.9（commit `179edcc7cc66a3dab39ec84d7b820378102ccb24`，官方 Release 502739179）。base=官方 v3.7.8 tree `ad1f3057…`，ours=OEM（3.7.8-oem.1 + A2A-ACCOUNTS-HOOKS-FIX 本地修复），theirs=官方 v3.7.9 tree `0f38853a…`（483 文件：新增 174 / 修改 250 / 删除 59，全部经 git tree 对比 + blob sha 校验）。
+- 上游主要新增：GitHub Copilot 订阅提供商；16 款预置 API 提供商模板（含阿里云百炼/火山方舟按量付费）；路由「主力满载策略」；路由分组别名成员与速度档位绑定；手机端完整路由管理与更新中心（SettingsUpdatesSection / RoutingGroupMobilePanel / RoutingProfilePanel / RoutingQueuePanel / RoutingScopeSheet）；移动端模型连通测试选 Key 与单模型/批量指纹检测（#1180）；签到验证码 10 款引擎（#1202）；OpenRouter 余额查询（#1188）；Antigravity 多开修复（#1200）。
+- 冲突取舍（OEM 必赢区域，全部手工合并）：
+  - `mobile/src/App.tsx`：并集导入与 sheet 分支——保留 OEM PluginStoreView / AgentConfigView / plugin-settings sheets / ModelConfigSheet / ModelsFetchSheet / ModelsProviderSheet 等，同时并入上游 `MobileBatchFingerprintSheet`（`model-batch-fingerprint`）与 `PluginUpdatesSheet`（`plugin-updates`）。
+  - `mobile/src/views/RoutingView.tsx`：采用上游 v3.7.9 新版路由管理 UI（配置/队列/并发/错误/分组/模型独立路由/作用域），并补回 OEM 特殊请求路由入口（压缩上下文路由 / 标题生成路由 / 图片兼容 → RoutingCompactSheet / RoutingTitleSheet / RoutingVisionSheet）。
+  - `mobile/src/core/api-routing.ts`：以官方 v3.7.9 文件为主体（新增 RouteProfile.accountOrderMode/providerScope、RouteMember.accountScope、RoutingWorkspace/RoutingWorkspaceAccount/RoutingSectionKey 及 13 个路由工具函数），追加 OEM 专用 G-13 回放与执行追踪 API、特殊请求路由 API、RoutePreview/previewRouting，并用兼容别名（RouteGroups=RouteGroupsPayload、RouteWorkspace=RoutingWorkspace、RouteWorkspaceAccount=RoutingWorkspaceAccount、RouteWorkspaceProvider=RoutingProviderRow、RouteWorkspaceSorting=AccountSorting）保住 OEM 旧 RoutingGroupsSheet / RoutingModelRoutesSheet / routing-groups.ts。顶部补 `TraceRow` 导入/再导出。
+  - `mobile/src/core/api.ts`：testModelOnline 兼容新旧两套调用形态（旧 `(payload, signal?, {apiKey}?)` 供 OEM models-test-sheet/assistant-tools/models-fingerprint/ForwardingSheets 部分调用；新 `(payload, {signal?, apiKey?}?)` 供上游 MobileBatchFingerprintSheet/ModelFingerprintPanel 使用，标记 `A2A-MOBILE-TESTMODEL-OPTIONS-FIX`）；保留 OEM 指纹 API 段；清理 ModelTestResponse 合并产生的 4 个重复字段。
+  - `mobile/src/core/client.ts`：`if (!pinned && !init.suppressNetworkError) markNetworkFailure(...)`（同时尊重 OEM pinned 旧网关与上游 suppressNetworkError）；补齐 `suppressNetworkError` 字段。
+  - `mobile/src/core/store.ts`：并集 sheet 类型（保留 OEM accounts-batch/accounts-groups/model-fingerprint 等 + 上游 model-test.initialMode/model-batch-fingerprint）、状态字段（OEM profiles/localGateway + 上游 gatewayUpdate/pluginUpdateCount）与 actions（setGatewayUpdate/setPluginUpdateCount）。
+  - `mobile/src/views/SettingsView.tsx`：保留 OEM inline 更新卡片（含 A2A-UPDATE-FIX，重新补入 core/updater 导入）、插件设置/本地网关/工具等全部 OEM 段，并并入上游 `<SettingsUpdatesSection>`（更新中心）与新 `active`/`refreshSeq` 解构。
+  - `mobile/src/views/ModelsView.tsx` / `ScheduledView.tsx` / `DashboardView.tsx` / `AccountsView.tsx`：OEM 定制版整体保留（模型批量选择/指纹、手机插件商店 tab、报表趋势与额度卡、A2A-ACCOUNTS-HOOKS-FIX 顶层时钟修复），不套用上游对这几页的 page-cache/指纹条重写。
+  - `mobile/src/views/ForwardingSheets.tsx`：导入并集（OEM key-model-scope / models-batch / confirm + 上游 model-fingerprint helpers、PickerTrigger、ModelFingerprintPanel；testModelOnline 调用由兼容签名支持）。
+  - `mobile/src/ui/components.tsx`：上游改动与 OEM `A2A-ACCOUNTS-HOOKS-FIX`（SegmentedControl scrollerRef/useEffect 提到顶层）自动合并成功，保留两方。
+  - `mobile/src/ui/flclash-controls.css`：统一 LF；base+OEM 定制段（A2A-KEYBOARD-OVERLAP-FIX 等中段规则 + Plugin Store 起全部 OEM 追加覆盖）在前，插入上游 v3.7.9 新增样式段（指纹进度/候选条等），保持 OEM 覆盖顺序在后。
+  - `i18n/scan.mjs`：models/update/common 三个 domain 登记并集（新增 ModelFingerprintPanel/ModelFingerprintResultCard/MobileBatchFingerprintSheet/model-fingerprint.ts/gateway-updater/SettingsUpdatesSection/SettingsMobileUpdateCard/SettingsGatewayUpdateCard/plugin-updater/PluginUpdatesSheet）。
+  - `i18n-src/*/*.json` 61 个语言包逐键合并（OEM 译文优先保留、并入上游新增 143~196 键/文件）；i18n 构建重编 23 域×5 语（zh-Hant opencc 12050/人工 5139），`i18n-check --max-missing 0` exit 0。
+  - Rust 后端 90 个改动文件三方合并无冲突（OEM 相关保护区域未受影响）；`cargo check --lib --locked` exit 0，`cargo test --lib --locked` **1776 passed / 0 failed / 11 ignored**。
+  - docs/README.* 保留 OEM 版；docs/plugin-development.md 与 docs/provider-plugins.md 并入上游 `verification.claim.v1` 10 引擎协议章节。
+- 版本号：3.7.8-oem.1 → 3.7.9-oem.1（package.json×3、mobile/package-lock.json×2、Cargo.toml×2、tauri.conf.json、Cargo.lock×2；iOS Info.plist/MARKETING_VERSION=3.7.9-oem.1、build 18）。生成物重建：mobile vite（mobile.js 2,699.04 kB / css 68.17 kB）+ sw.js、desktop ui-islands chunks、i18n 产物。
+- 验证：mobile tsc+vite build exit 0、mobile 单测 766/766（含 accounts-hooks 2 条）、ui-islands build exit 0、i18n-check exit 0、cargo check/test 通过。A2A-ACCOUNTS-HOOKS-FIX（手机账号页折叠/展开 React #300）随本版首次发布。

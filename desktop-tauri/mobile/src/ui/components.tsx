@@ -121,11 +121,15 @@ export function getTabMeta(id: TabId): TabMeta {
 }
 
 export function NavigationDock() {
-  const { tab, navTabs, packaged, mobileUpdate } = useStore()
+  const { tab, navTabs, packaged, mobileUpdate, gatewayUpdate, pluginUpdateCount } = useStore()
   const items = navTabs.map(id => getTabMeta(id))
   const activeIdx = items.findIndex(item => item.id === tab)
   if (activeIdx < 0) return null
-  const showSettingsDot = packaged && mobileUpdate?.hasUpdate === true
+  const showSettingsDot =
+    (packaged && mobileUpdate?.hasUpdate === true)
+    || gatewayUpdate?.hasUpdate === true
+    || gatewayUpdate?.pendingRestart === true
+    || pluginUpdateCount > 0
 
   return (
     <div className='fc-dock-wrap'>
@@ -342,23 +346,25 @@ export function SegmentedControl<T extends string>({
   const count = Math.max(1, options.length)
   const matchedIdx = options.findIndex(item => item.id === value)
   const activeIdx = Math.max(0, matchedIdx)
-
   // A2A-MOBILE-SEGMENT-SCROLL-FIX：可横滑形态——外层横向滚动容器，内层 grid 按内容宽度
   // 排布（每格 `minmax(76px, max-content)`），滑块用内联宽度 + translateX 跟随。
+  // A2A-ACCOUNTS-HOOKS-FIX：hook 必须无条件调用（原先放在 if (scrollable) 内，
+  // scrollable 变化会让 hook 数量变化触发 React #300/#310）。
+  const scrollerRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (!scrollable) return
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    const buttons = scroller.querySelectorAll<HTMLButtonElement>('.fc-segmented-btn')
+    const active = buttons[activeIdx]
+    if (!active) return
+    // 把当前选中的格子滚进可见区（水平居中）
+    try {
+      const target = active.offsetLeft - scroller.clientWidth / 2 + active.offsetWidth / 2
+      scroller.scrollTo({ left: Math.max(0, target), behavior: 'smooth' })
+    } catch { /* 老 WebView 不支持 smooth scrollTo */ }
+  }, [scrollable, activeIdx, count])
   if (scrollable) {
-    const scrollerRef = useRef<HTMLDivElement | null>(null)
-    useEffect(() => {
-      const scroller = scrollerRef.current
-      if (!scroller) return
-      const buttons = scroller.querySelectorAll<HTMLButtonElement>('.fc-segmented-btn')
-      const active = buttons[activeIdx]
-      if (!active) return
-      // 把当前选中的格子滚进可见区（水平居中）
-      try {
-        const target = active.offsetLeft - scroller.clientWidth / 2 + active.offsetWidth / 2
-        scroller.scrollTo({ left: Math.max(0, target), behavior: 'smooth' })
-      } catch { /* 老 WebView 不支持 smooth scrollTo */ }
-    }, [activeIdx, count])
     const gridTemplateColumns = options.map(() => 'minmax(max-content, 1fr)').join(' ')
     return (
       <div className='fc-segmented-scroll' ref={scrollerRef}>

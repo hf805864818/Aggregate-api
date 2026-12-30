@@ -60,6 +60,7 @@ import { LocalGatewaySection } from './LocalGatewaySection'
 import { PluginStoreSection } from './PluginStoreSection'
 import { ToolsSection } from './ToolsSection'
 import { ProfileSettingsSection } from './ProfileSettingsSection'
+import { SettingsUpdatesSection } from './SettingsUpdatesSection'
 
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeMode; label: string }> = [
   { id: 'system', label: '跟随系统' },
@@ -229,27 +230,6 @@ export function SettingsView({ active = true }: { active?: boolean }) {
       setNewAccountsDisabledBusy(false)
     }
   }
-
-  useEffect(() => {
-    void hasDownloadedApk().then(res => {
-      if (res.exists) setUpdatePhase('downloaded')
-    })
-  }, [])
-
-  useEffect(() => {
-    if (!mobileUpdate) {
-      setUpdateInfo(null)
-      setUpdatePhase(prev => (prev === 'available' || prev === 'latest' ? 'idle' : prev))
-      return
-    }
-    setUpdateInfo(mobileUpdate)
-    setUpdatePhase(prev => {
-      if (prev === 'downloading' || prev === 'downloaded' || prev === 'checking') return prev
-      if (mobileUpdate.hasUpdate === true) return 'available'
-      if (mobileUpdate.hasUpdate === false) return 'latest'
-      return prev
-    })
-  }, [mobileUpdate])
 
   useEffect(() => {
     if (!active || !server?.base) return
@@ -1282,6 +1262,13 @@ export function SettingsView({ active = true }: { active?: boolean }) {
         ) : null}
       </CommonCard>
 
+      <SettingsUpdatesSection
+        active={active}
+        gatewayVer={gatewayVer}
+        onGatewayVersionChange={setGatewayVer}
+      />
+
+      <SectionHeader title={t('数据与安全')} />
       <ListGroup>
         <ListItem
           icon='database'

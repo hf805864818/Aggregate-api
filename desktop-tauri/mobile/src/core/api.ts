@@ -1271,6 +1271,10 @@ export type ModelTestResponse = {
   duration_ms?: number
   firstByteMs?: number
   firstResponseMs?: number
+  ttfb_ms?: number | null
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
   accountId?: string
   account_id?: string
   accountName?: string
@@ -1289,10 +1293,6 @@ export type ModelTestResponse = {
   reasoning?: string
   images?: ModelTestImage[]
   error?: string
-  ttfb_ms?: number | null
-  prompt_tokens?: number
-  completion_tokens?: number
-  total_tokens?: number
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number }
 }
 
@@ -1323,14 +1323,22 @@ export function testModelOnline(
       | 'tts'
       | 'transcription'
   },
-  signal?: AbortSignal,
-  options?: { apiKey?: string },
+  options?: AbortSignal | { signal?: AbortSignal; apiKey?: string },
+  legacyOptions?: { apiKey?: string },
 ): Promise<ModelTestResponse> {
+  // A2A-MOBILE-TESTMODEL-OPTIONS-FIX：兼容两套调用形态 ——
+  // 旧：(payload, signal?, { apiKey }?)（OEM models-test-sheet / assistant-tools / models-fingerprint）；
+  // 新：(payload, { signal?, apiKey? }?)（上游 v3.7.9 新增指纹面板 / ForwardingSheets）。
+  const legacy = options instanceof AbortSignal || legacyOptions !== undefined
+  const signal = legacy ? (options instanceof AbortSignal ? options : undefined) : options?.signal
+  const apiKey = legacy
+    ? legacyOptions?.apiKey ?? (options && !(options instanceof AbortSignal) ? options.apiKey : undefined)
+    : options?.apiKey
   return apiCall<ModelTestResponse>('/api/models/test', {
     method: 'POST',
     body: payload,
     signal,
-    ...(options?.apiKey ? { apiKey: options.apiKey } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
   })
 }
 
@@ -1370,12 +1378,14 @@ export type RouteSettings = {
   routingStrategy?: string
   routingSticky?: string
   routingPriority?: string
+  routingBusyPolicy?: string
   routingFailoverBackoff?: boolean
   routingSink?: boolean
   routingBreakerEnabled?: boolean
   routingBreakerThreshold?: number
   routingBreakerTimeoutSeconds?: number
   routingBreakerSuccessThreshold?: number
+  providerPrefixedModels?: boolean
 }
 
 export type RouteQueueEntry = {
@@ -1393,6 +1403,7 @@ export type RouteQueuePayload = {
   strategy?: string
   sticky?: string
   priority?: string
+  busyPolicy?: string
   model?: string | null
   lastRequestModel?: string | null
   pickedId?: string

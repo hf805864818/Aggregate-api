@@ -42,6 +42,7 @@ import {
   setNetworkHandlers,
   syncNetworkTarget,
 } from './network'
+import { resetMobileFingerprintStore } from './model-fingerprint'
 import {
   configurePageCacheBridge,
   markMobilePageCacheStale,
@@ -49,6 +50,8 @@ import {
   scheduleMobilePreload,
   syncKeysCacheTimestamp,
 } from './page-cache'
+import { getCachedGatewayUpdate, type GatewayUpdateInfo } from './gateway-updater'
+import { countUpdatableFromPluginsPayload } from './plugin-updater'
 import { getCachedMobileUpdate, type MobileUpdateInfo } from './updater'
 import { markProfileGateCompleted, markSetupPending, openModePicker } from './onboarding'
 import {
@@ -100,8 +103,9 @@ export type SheetState =
   | { kind: 'accounts-group-settings'; provider: string; label?: string }
   // 账号导出 / 导入 / cc-switch 导入（设置 → 应用更新与数据安全）：单抽屉内分三段。
   | { kind: 'accounts-transfer' }
-  | { kind: 'model-test'; model: ManageModel }
+  | { kind: 'model-test'; model: ManageModel; initialMode?: 'connectivity' | 'fingerprint' }
   | { kind: 'model-fingerprint'; model?: ManageModel; models?: ManageModel[] }
+  | { kind: 'model-batch-fingerprint'; models: ManageModel[] }
   | { kind: 'model-mappings' }
   | { kind: 'model-config'; model: ManageModel }
   | { kind: 'models-fetch'; providerId?: string; customProviderId?: string }
@@ -123,6 +127,7 @@ export type SheetState =
   | { kind: 'password' }
   | { kind: 'notifications' }
   | { kind: 'oauth' }
+  | { kind: 'plugin-updates' }
   | { kind: 'pricing'; provider?: string; model?: string; pricing?: import('./pricing').ModelPricingInfo | null }
   // 插件商店是整屏覆盖层（列表 → 详情两级），不是底部抽屉：这里只登记「开没开」，
   // 列表与详情的选中态留在这个组件内部，按 esc/返回逐级退出。
@@ -240,6 +245,8 @@ export type AppState = {
   pendingLocalProfile: PendingLocalProfile | null
   /** 冷启动自启本机网关的偏好与阶段（见 `LocalGatewayAutoState`） */
   localGateway: LocalGatewayAutoState
+  gatewayUpdate: GatewayUpdateInfo | null
+  pluginUpdateCount: number
   toasts: ToastItem[]
   revision: number
   refreshSeq: number
@@ -343,6 +350,8 @@ let state: AppState = {
   profileWizardPreset: null,
   pendingLocalProfile: null,
   localGateway: { enabled: readLocalGatewayAutoStart(), phase: 'idle', lastError: '' },
+  gatewayUpdate: null,
+  pluginUpdateCount: 0,
   toasts: [],
   revision: 0,
   refreshSeq: 0,
@@ -698,6 +707,14 @@ export const store = {
     patchLocalGateway({ phase: 'idle', lastError: '' })
     void ensureLocalGatewayOnBoot()
   },
+  setGatewayUpdate(gatewayUpdate: GatewayUpdateInfo | null): void {
+    patchState({ gatewayUpdate })
+  },
+
+  setPluginUpdateCount(pluginUpdateCount: number): void {
+    const next = Number.isFinite(pluginUpdateCount) ? Math.max(0, Math.floor(pluginUpdateCount)) : 0
+    if (next !== state.pluginUpdateCount) patchState({ pluginUpdateCount: next })
+  },
 
   getKeysMutationSeq(): number {
     return keysMutationSeq
@@ -751,6 +768,7 @@ export const store = {
     setActiveServer(id)
     keysMutationSeq += 1
     resetMobilePageCache()
+    resetMobileFingerprintStore()
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       ...profilesResetPatch(),
@@ -761,6 +779,8 @@ export const store = {
       sessionError: '',
       authLost: null,
       mobileUpdate: null,
+      gatewayUpdate: null,
+      pluginUpdateCount: 0,
     })
     // 用户显式切换过服务器：目标网关即使 profiles 为空也不再按「首装」整页拦截。
     markSetupPending(false)
@@ -791,6 +811,7 @@ export const store = {
     if (targetChanged) {
       keysMutationSeq += 1
       resetMobilePageCache()
+      resetMobileFingerprintStore()
     }
     const identityChanged = makeActive && serverIdentity() !== previousIdentity
     patchState({
@@ -802,6 +823,7 @@ export const store = {
             sessionError: '',
             authLost: null,
             mobileUpdate: null,
+            ...(targetChanged ? { gatewayUpdate: null, pluginUpdateCount: 0 } : {}),
           }
         : {}),
       // 旧网关的会话属于旧网关：切到新地址后不能继续拿它去判「有没有管理员会话」。
@@ -830,6 +852,7 @@ export const store = {
     removeServer(id)
     keysMutationSeq += 1
     resetMobilePageCache()
+    resetMobileFingerprintStore()
     syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       ...profilesResetPatch(),
@@ -840,6 +863,8 @@ export const store = {
       sessionError: '',
       authLost: null,
       mobileUpdate: null,
+      gatewayUpdate: null,
+      pluginUpdateCount: 0,
     })
     if (activeServer()) {
       void store.refresh(true)
@@ -856,6 +881,7 @@ export const store = {
     storeApiKey('')
     keysMutationSeq += 1
     resetMobilePageCache()
+    resetMobileFingerprintStore()
     patchState({
       authLost: 'login',
       // 与 `setAuthLost` 同一条理由：登录页是没有层级的整页，覆盖层必须先卸掉。
@@ -1112,19 +1138,24 @@ export const store = {
           }
         })
         .catch(() => {})
-      void apiCall<{
-        packs?: Array<{ providers?: Array<{ id?: string | null; label?: string | null }> | null }> | null
-        scripts?: {
-          packages?: Array<{ providers?: Array<{ id?: string | null; label?: string | null }> | null }> | null
-        } | null
-      }>('/api/plugins?scope=installed&icons=url', { signal: controller.signal })
+      void apiCall<import('../../../ui-shared/plugins').PluginsPayload>(
+        '/api/plugins?scope=installed&icons=url',
+        { signal: controller.signal },
+      )
         .then(res => {
           if (serverIdentity() !== identity || controller.signal.aborted) return
           const changedPacks = syncProviderLabels(res?.packs)
           const changedScripts = syncProviderLabels(res?.scripts?.packages)
-          if (changedPacks || changedScripts) {
-            patchState({})
+          const nextCount = countUpdatableFromPluginsPayload(res)
+          if (changedPacks || changedScripts || nextCount !== state.pluginUpdateCount) {
+            patchState({ pluginUpdateCount: nextCount })
           }
+        })
+        .catch(() => {})
+      void getCachedGatewayUpdate(controller.signal)
+        .then(info => {
+          if (serverIdentity() !== identity || controller.signal.aborted || !info) return
+          patchState({ gatewayUpdate: info })
         })
         .catch(() => {})
       if (state.packaged) {

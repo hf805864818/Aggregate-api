@@ -478,5 +478,9 @@
   "上游处理与返回 {time}（{pct}%）": "Processamento upstream {time} ({pct}%)",
   "上游首字等待 {time}（{pct}%）": "TTFT upstream {time} ({pct}%)",
   "本地账号排队中（第 {pos}/{total} 位 · 已等待 {time}）": "Na fila local (#{pos}/{total} · aguardou {time})",
-  "本地账号排队等待中（已等待 {time}）": "Aguardando na fila local (aguardou {time})"
+  "本地账号排队等待中（已等待 {time}）": "Aguardando na fila local (aguardou {time})",
+  "{n} 项生效": "",
+  "全屏": "Tela cheia",
+  "已激活 {n} 项筛选": "",
+  "退出全屏": "Sair da tela cheia"
 }

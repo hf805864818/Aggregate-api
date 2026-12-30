@@ -24,6 +24,7 @@ import { ModelConfigSheet } from './views/models-config-sheet'
 import { ModelsFetchSheet } from './views/models-fetch-sheet'
 import { ModelsProviderSheet } from './views/models-provider-sheet'
 import { ModelTestSheet } from './views/models-test-sheet'
+import { MobileBatchFingerprintSheet } from './views/MobileBatchFingerprintSheet'
 import { KeysView } from './views/KeysView'
 import { ModelFingerprintSheet } from './views/models-fingerprint'
 import { ModelsView } from './views/ModelsView'
@@ -59,6 +60,7 @@ import {
   PluginCheckPlanSheet,
   PluginProxySheet,
 } from './views/PluginSettingsSheets'
+import { PluginUpdatesSheet } from './views/PluginUpdatesSheet'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
@@ -155,6 +157,8 @@ function ActiveSheetHost() {
       )
     case 'model-fingerprint':
       return <ModelFingerprintSheet initialModel={sheet.model} models={sheet.models} onClose={close} />
+    case 'model-batch-fingerprint':
+      return <MobileBatchFingerprintSheet models={sheet.models} onClose={close} />
     case 'model-mappings':
       return <ModelMappingSheet onClose={close} />
     case 'key-editor':
@@ -231,6 +235,8 @@ function ActiveSheetHost() {
       return <PluginProxySheet editable={canWritePluginSettings} onClose={close} />
     case 'plugin-bun':
       return <PluginBunRuntimeSheet editable={canWritePluginSettings} onClose={close} />
+    case 'plugin-updates':
+      return <PluginUpdatesSheet onClose={close} />
     case 'pricing':
       return (
         <PricingSheet
