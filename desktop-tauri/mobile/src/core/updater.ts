@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { apiCall } from './client'
 import { nativePlatform } from './servers'
+import { pickFastestMirror } from './update-mirror'
 
 declare const __APP_VERSION__: string
 
@@ -423,7 +424,14 @@ async function verifyOemChecksum(url: string, expectedDigest: string): Promise<v
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), UPDATE_TIMEOUT_MS)
   try {
-    const response = await fetch(sumsUrl.href, { headers: { Accept: 'text/plain', 'User-Agent': 'agent2api-mobile' }, signal: controller.signal })
+    // A2A-UPDATE-MIRROR-FIX: 并发探测「直连 + 公共 GitHub 加速镜像」，取最快通道下载
+    // 校验和文件（镜像只改变取字节的地址；内容仍须与 GitHub API 的摘要完全一致）。
+    const choice = await pickFastestMirror(sumsUrl.href, isAllowedOemGithubDownload, async (probeUrl, signal) => {
+      const response = await fetch(probeUrl, { headers: { Accept: 'text/plain', Range: 'bytes=0-0' }, signal })
+      return { status: response.status }
+    })
+    const target = choice?.requestUrl ?? sumsUrl.href
+    const response = await fetch(target, { headers: { Accept: 'text/plain', 'User-Agent': 'agent2api-mobile' }, signal: controller.signal })
     if (!response.ok) throw new Error(`OEM SHA256SUMS 下载失败（HTTP ${response.status}）`)
     const text = await response.text()
     const escaped = assetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

@@ -119,7 +119,8 @@ public class ApkUpdaterPlugin extends Plugin {
                 if (old.exists() && !old.delete()) throw new Exception("无法清理上次下载的安装包");
                 if (cancelled.get()) throw new Exception("已取消下载");
 
-                connection = ApkUpdateConnection.open(url, SystemClock.elapsedRealtime() + 12_000, cancelled, connections);
+                // A2A-UPDATE-MIRROR-FIX: 预留给镜像并发测速（最长 6 秒）的时间，再建立正式下载连接。
+                connection = ApkUpdateConnection.open(url, SystemClock.elapsedRealtime() + 20_000, cancelled, connections);
                 int status = connection.getResponseCode();
                 if (status == 429) throw new Exception("官网请求过于频繁，请稍后重试");
                 if (status != HttpURLConnection.HTTP_OK) {

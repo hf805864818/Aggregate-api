@@ -121,6 +121,21 @@ pub fn oem_github_redirect_url(value: &str) -> bool {
     allowed_host && url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
 }
 
+/// A2A-UPDATE-MIRROR-FIX: 桌面壳与服务端共用的镜像入口（详见 `mirror` 模块）。
+/// 对可信的 OEM GitHub 资产地址并发测速，返回最先可用的下载通道。
+pub async fn pick_fastest_mirror(
+    trusted: &str,
+    client: &reqwest::Client,
+    user_agent: &str,
+) -> Option<super::mirror::MirrorChoice> {
+    super::mirror::pick_fastest(trusted, client, user_agent).await
+}
+
+/// 地址是否落在配置的 GitHub 加速镜像域名下（放行镜像内部重定向）。
+pub fn is_mirror_url(value: &str) -> bool {
+    super::mirror::is_mirror_url(value)
+}
+
 pub fn download_url(value: &str) -> bool {
     if oem_github_asset_url(value) { return true; }
     trusted_url(value) && url::Url::parse(value).is_ok_and(|url| {
@@ -275,8 +290,22 @@ pub async fn request(
     let mut last_error = "无法连接官网更新服务".to_string();
     for (_, target) in client::resolve_egress_candidates().map_err(UpdateError::new)? {
         let http = egress::resolved_client(target.proxy(), target.system_proxy(), "", &[]).map_err(UpdateError::new)?;
+        // A2A-UPDATE-MIRROR-FIX: OEM 安装包先并发测速（直连 + 公共 GitHub 加速镜像），
+        // 谁先给出有效响应就用谁。只改写「从哪取字节」，可信地址仍以 `value`
+        // 为准（来源校验在上方已完成，大小与 SHA-256 由下载方按发布记录校验）。
+        // 测速没有胜出者时 `start` 与 `value` 相同，行为与修复前逐字一致。
+        // 用与正式下载同一个出网客户端测速，保证「测得快的」就是「实际能走的」。
+        let start: String = if oem_github {
+            match super::mirror::pick_fastest(value, &http, super::USER_AGENT).await {
+                Some(choice) => choice.request_url,
+                None => value.to_string(),
+            }
+        } else {
+            value.to_string()
+        };
+        let via_mirror = start != value;
         let attempt = async {
-            let mut target = url::Url::parse(value).map_err(|_| UpdateError::new("官网更新地址无效"))?;
+            let mut target = url::Url::parse(&start).map_err(|_| UpdateError::new("官网更新地址无效"))?;
             for _ in 0..10 {
                 let mut builder = http.get(target.clone())
                     .header(reqwest::header::USER_AGENT, super::USER_AGENT);
@@ -294,7 +323,11 @@ pub async fn request(
                 let location = response.headers().get(reqwest::header::LOCATION).and_then(|value| value.to_str().ok())
                     .ok_or_else(|| UpdateError::new("官网更新跳转缺少地址"))?;
                 let next = target.join(location).map_err(|_| UpdateError::new("官网更新跳转地址无效"))?;
-                let allowed = valid(next.as_str()) || (oem_github && oem_github_redirect_url(next.as_str()));
+                // 走镜像时，镜像自身域名下的跳转也是合法的（镜像把请求转给
+                // 上游或 CDN 时可能先在自家域名内重定向）；其余仍按原规则。
+                let allowed = valid(next.as_str())
+                    || (oem_github && oem_github_redirect_url(next.as_str()))
+                    || (via_mirror && super::mirror::is_mirror_url(next.as_str()));
                 if !allowed { return Err(UpdateError::new("官网更新请求跳转到未允许的地址")); }
                 target = next;
             }

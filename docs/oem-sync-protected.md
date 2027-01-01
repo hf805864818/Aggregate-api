@@ -350,3 +350,20 @@ v3.7.7 上游重写 `http.rs` 的 `check_management_auth` 后两处 OEM 保护�
   - 产物全部按本地源码重建：mobile（`mobile.js` 2,702.76 kB、`mobile.css` 68.17 kB、`sw.js` 缓存名重算）、ui-islands（chunks 与 `ui/islands/ui.js` 重算）、i18n。
   - 版本号：3.7.10-oem.1 → **3.8.0-oem.1**（package.json×3、mobile/package-lock.json×2、Cargo.toml×2、Cargo.lock×2、tauri.conf.json；iOS Info.plist/MARKETING_VERSION=3.8.0-oem.1、CFBundleVersion/CURRENT_PROJECT_VERSION 19→20）。
 - 验证：`cargo check --lib --locked`（`workbuddy-proxy-desktop` 库，含 agent2api-server / protocol）exit 0；`cargo test -p agent2api-server --lib --locked` **1805 passed / 0 failed / 11 ignored**（较上版 +27 条上游新测）；mobile `node --test` **766/766**；mobile `tsc + vite build` exit 0；ui-islands `npm run build` exit 0、`npm test` **200/200**（放宽至 30s 超时；本机高负载下 requests-page / island-lazy 两条贴近 vitest 默认 5s 超时，非功能回归）；i18n `check.mjs` 与 `scripts/i18n-check.mjs --max-missing 0` exit 0。
+
+
+### A2A-UPDATE-MIRROR-FIX OEM 安装包下载 GitHub 加速镜像并发测速（3.8.0-oem.1 之后）
+
+- 需求：OEM 产物安装包托管在本 fork 的 GitHub Release；部分网络直连 `github.com` 很慢甚至超时。改为下载前并发探测「直连 + 4 个公共 GitHub 加速镜像」，谁先给出有效响应就用谁。镜像列表（三端 + Rust 共 4 处同一份）：`https://ghfast.top/`、`https://gh-proxy.com/`、`https://gh-proxy.org/`、`https://ghproxy.net/`（形式均为 `<镜像前缀><原始 GitHub 地址>`）。
+- 安全边界（未放宽任何来源校验）：
+  - 「可信地址」仍是 `https://github.com/hf805864818/Aggregate-api/releases/download/oem-v*/Agent2API-*`（以及原有的 agent2api.dev / cdn.agent2api.dev 官网地址）；镜像只改写「发请求的起点」，不会让任意 URL 生效。
+  - 探测用 `Range: bytes=0-0`，**只接受 `206 Partial Content`**：200（镜像落地页 HTML）、403、5xx、超时都判失败；先成功后取消其余探测；失败者剔除后继续等下一个（不重发请求）；整体预算 6 秒，无胜出者或全部失败则回退原有直连逻辑（行为与修复前逐字一致）。
+  - 走镜像时重定向只额外放行「配置的镜像域名」（`is_mirror_url`）与既有 GitHub 资产域名（`oem_github_redirect_url`）；其他跳转仍拒绝。
+  - 下载完成后仍按发布记录校验**大小与 SHA-256**（桌面 `download_verified`、Android `ApkUpdaterPlugin.download`、iOS `IosUpdaterPlugin.startDownload`、JS `verifyOemChecksum`），被篡改/截断的镜像内容会在校验处被拒。
+- 落点（标记统一 `A2A-UPDATE-MIRROR-FIX`）：
+  - 服务端 `server/core/update/mirror.rs`（新增：镜像列表、`mirror_url`、`is_mirror_url`、`pick_fastest` 并发探测）+ `server/core/update/website.rs` 的 `request()`（OEM GitHub 资产先测速，起始地址改用胜出通道；`pick_fastest_mirror` / `is_mirror_url` 供桌面壳复用）+ `server/core/update/mod.rs` 注册 `pub mod mirror`。覆盖 server 自更新、桌面更新管理器（`UpdateManager`）及桌面壳下载。
+  - 桌面壳 `desktop-tauri/src-tauri/src/client_update.rs` 的 `website_request()`：同步接入镜像测速；并补上 `oem_github_asset_url` 作为可接受的更新地址（此前该函数只认 agent2api.dev，OEM GitHub Release 附件会被「更新只允许访问 Agent2API 官网」拒绝；服务端 `website::request` 早已接受 OEM GitHub 资产，这里对齐）。测速用与正式下载相同的出网客户端（同一代理设置）。
+  - 手机端 JS `desktop-tauri/mobile/src/core/update-mirror.ts`（新增纯逻辑模块：`GITHUB_MIRRORS` / `mirrorUrl` / `isMirrorUrl` / `listCandidates` / `pickFastestMirror`，不依赖 `AbortSignal.any` 以兼容旧 WebView）；`desktop-tauri/mobile/src/core/updater.ts` 的 `verifyOemChecksum()` 用 `pickFastestMirror` 选最快通道下载 `SHA256SUMS`（任一候选失败自动回退直连）。新增 `mobile/test/update-mirror.test.mjs` 10 条单测。
+  - Android `desktop-tauri/mobile/android/app/src/main/java/com/agent2api/mobile/ApkUpdateConnection.java`：`GITHUB_MIRRORS` 常量、`isOemGithubAsset`/`isMirrorAsset` 校验、`pickFastestMirror()`（`ExecutorCompletionService` 并发探测、206 判定、6s 预算、取消感知）、`open()` 里对 OEM GitHub 资产先选通道并在下载中放行镜像域名与 GitHub 资产域名重定向；`ApkUpdaterPlugin.download()` 的首连+重定向预算由 12s 提到 20s（给测速预留最长 6s）。APK 仍校验大小与 SHA-256。
+  - iOS `desktop-tauri/mobile/ios/App/App/BrowserLogin/IosUpdaterPlugin.swift`：`mirrors` 常量、`isMirrorHost`/`isMirrorURL`、`pickFastestMirror()`（`URLSession` + `DispatchGroup`/`ProbeState` 并发探测，206 判定，6s 整体超时，全部失败回退直连）、`AssetRedirectGuard`（仅放行 GitHub 资产域名与镜像域名重定向）、`startDownload()` 承接选中的通道并保持大小与 SHA-256 校验。
+- 验证（2027-01-02）：`cargo test -p agent2api-server --lib --locked update::` 36 passed（含 mirror 4 条 + website 既有用例）；`cargo check --lib --locked`（桌面壳 `workbuddy-proxy-desktop`，含 `client_update.rs`）exit 0；`cargo test -p agent2api-server --lib --locked` 全量 **1809 passed / 0 failed / 11 ignored**；mobile `node --test test/*.test.mjs` **776/776**（原 766 + 新增 10）；mobile `tsc + vite build` exit 0（`mobile.js` 2,704.18 kB）。实测四个代理对 `oem-v3.8.0-oem.1` APK 的真实地址：`gh-proxy.com` 2.8MB/s、`gh-proxy.org` 1.56MB/s、`ghproxy.net` 1.08MB/s、直连 0.99MB/s（`ghfast.top` 当日本机 DNS 解析失败——正说明必须并发探测+剔除不可用，不能写死顺序）。

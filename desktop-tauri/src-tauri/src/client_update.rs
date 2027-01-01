@@ -297,12 +297,15 @@ async fn website_request(
     headers: &[(&str, &str)],
     timeout_ms: Option<u64>,
 ) -> Result<reqwest::Response, String> {
-    if !website::trusted_url(value) {
+    let oem_github = website::oem_github_asset_url(value);
+    if !website::trusted_url(value) && !oem_github {
         return Err("更新只允许访问 Agent2API 官网".to_string());
     }
     let download = website::download_url(value);
     let valid: fn(&str) -> bool = if website::api_url(value) {
         website::api_url
+    } else if oem_github {
+        website::oem_github_asset_url
     } else if download {
         website::download_url
     } else {
@@ -311,8 +314,21 @@ async fn website_request(
     let clients = http_clients()?;
     let mut last_error = "无法连接官网更新服务".to_string();
     for http in clients {
+        // A2A-UPDATE-MIRROR-FIX: OEM 安装包先并发测速（直连 + 公共 GitHub 加速
+        // 镜像），谁先给出有效响应就用谁。只改写「从哪取字节」：可信地址仍以
+        // `value` 为准，下载完成后仍按发布记录校验大小与 SHA-256。测速没有
+        // 胜出者时 `start` 与 `value` 相同，行为与修复前逐字一致。
+        let start: String = if oem_github {
+            match website::pick_fastest_mirror(value, &http, USER_AGENT).await {
+                Some(choice) => choice.request_url,
+                None => value.to_string(),
+            }
+        } else {
+            value.to_string()
+        };
+        let via_mirror = start != value;
         let attempt = async {
-            let mut target = url::Url::parse(value).map_err(|_| "官网更新地址无效".to_string())?;
+            let mut target = url::Url::parse(&start).map_err(|_| "官网更新地址无效".to_string())?;
             for _ in 0..10 {
                 let mut builder = http
                     .get(target.clone())
@@ -341,7 +357,10 @@ async fn website_request(
                 let next = target
                     .join(location)
                     .map_err(|_| "官网更新跳转地址无效".to_string())?;
-                if !valid(next.as_str()) {
+                let allowed = valid(next.as_str())
+                    || (oem_github && website::oem_github_redirect_url(next.as_str()))
+                    || (via_mirror && website::is_mirror_url(next.as_str()));
+                if !allowed {
                     return Err("官网更新请求跳转到未允许的地址".to_string());
                 }
                 target = next;

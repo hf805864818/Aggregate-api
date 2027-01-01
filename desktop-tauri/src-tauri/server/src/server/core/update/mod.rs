@@ -2,6 +2,7 @@
 
 mod check;
 mod download;
+pub mod mirror;
 pub mod capabilities;
 pub mod systemd;
 pub mod windows_service;
