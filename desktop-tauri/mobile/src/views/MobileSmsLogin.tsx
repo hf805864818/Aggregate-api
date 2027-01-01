@@ -20,6 +20,7 @@ type Props = {
   provider: string
   methodIndex: number
   config: SmsConfig
+  extraInputs?: Record<string, string>
   remark: string
   disabled?: boolean
   onFlowChange: (stateToken: string, gatewayBase?: string) => void
@@ -36,6 +37,7 @@ export function MobileSmsLogin({
   provider,
   methodIndex,
   config,
+  extraInputs,
   remark,
   disabled = false,
   onFlowChange,
@@ -207,6 +209,9 @@ export function MobileSmsLogin({
     return () => window.clearInterval(timer)
   }, [sms.retryAfterSeconds, active.id])
 
+  const extraInputsRef = useRef(extraInputs)
+  extraInputsRef.current = extraInputs
+
   const startFlow = useCallback(async (): Promise<boolean> => {
     if (starting || flow || disabled) return false
     setStarting(true)
@@ -214,7 +219,12 @@ export function MobileSmsLogin({
     const attempt = ++startAttempt.current
     try {
       const requestBase = apiBase()
-      const started = await startDynamicLogin({ provider, methodIndex, inputs: {}, gatewayBase: requestBase })
+      const started = await startDynamicLogin({
+        provider,
+        methodIndex,
+        inputs: extraInputsRef.current ?? {},
+        gatewayBase: requestBase,
+      })
       const state = started.state || started.flow || ''
       if (!alive.current || startAttempt.current !== attempt) {
         if (state) void cancelDynamicLogin(state, requestBase)

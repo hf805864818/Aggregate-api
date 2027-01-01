@@ -1041,5 +1041,6 @@
   "默认使用第一把可用 Key": "",
   "（专属 {time}）": "",
   "（已跑）": "",
-  "（插件未就绪，保留原配置）": ""
+  "（插件未就绪，保留原配置）": "",
+  "清空后将删除所有历史签到明细，无法恢复。": "Ao limpar, todo o histórico de check-ins será excluído e não poderá ser recuperado."
 }

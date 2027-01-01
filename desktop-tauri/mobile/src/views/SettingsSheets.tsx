@@ -5,7 +5,7 @@ import {
 } from 'react'
 import {
   changePanelPassword,
-  clearLogs,
+  clearLogsWithQuery,
   fetchDebugMode,
   fetchForwardingBundle,
   fetchQueueSettings,
@@ -470,7 +470,7 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
     if (!allowed) return
     setBusyAction('clear')
     try {
-      await clearLogs(clearLogQuery(filters))
+      await clearLogsWithQuery(clearLogQuery(filters))
       if (!alive.current) return
       setLogs([])
       setMatched(0)
