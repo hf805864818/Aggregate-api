@@ -127,7 +127,9 @@ final class ApkUpdateConnection {
                     probe.setRequestMethod("GET");
                     probe.setConnectTimeout(PROBE_PER_ATTEMPT_MS);
                     probe.setReadTimeout(PROBE_PER_ATTEMPT_MS);
-                    probe.setInstanceFollowRedirects(false);
+                    // 跟随 github.com → release-assets.githubusercontent.com 的 302：
+                    // 否则直连候选永远只看到 302、被误判为不可用。
+                    probe.setInstanceFollowRedirects(true);
                     probe.setRequestProperty("User-Agent", "agent2api-mobile");
                     probe.setRequestProperty("Range", "bytes=0-0");
                     probe.setRequestProperty("Accept", "application/octet-stream");
